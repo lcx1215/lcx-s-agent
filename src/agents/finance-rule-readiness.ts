@@ -924,9 +924,12 @@ export function buildFinanceRuleReadiness(
   const conflictedKeys = new Set(
     barConflicts.map((conflict) => `${conflict.instrument.toUpperCase()}@${dayOf(conflict.at)}`),
   );
-  const bars = (options.bars ?? []).filter(
-    (bar) => !conflictedKeys.has(`${bar.instrument.toUpperCase()}@${dayOf(bar.at)}`),
-  );
+  const bars =
+    conflictedKeys.size === 0
+      ? (options.bars ?? [])
+      : (options.bars ?? []).filter(
+          (bar) => !conflictedKeys.has(`${bar.instrument.toUpperCase()}@${dayOf(bar.at)}`),
+        );
   const rules = options.rules.map((rule) =>
     buildEntry(
       rule,
