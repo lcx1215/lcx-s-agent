@@ -35,7 +35,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
 import { z } from "zod";
 import { applySqliteMigrations, type SqliteMigration } from "../memory/sqlite-migrations.js";
@@ -937,7 +937,7 @@ function* readVerifiedBrokerHistoryRows(db: PositionDatabase) {
   const utf8 = db.prepare("PRAGMA encoding").get()?.encoding === "UTF-8";
   for (const row of db
     .prepare(
-      `SELECT ref,typeof(body) AS body_type,${utf8 ? "CAST(body AS BLOB)" : "body"} AS body FROM finance_broker_history ORDER BY sequence`,
+      `SELECT sequence,ref,typeof(body) AS body_type,${utf8 ? "CAST(body AS BLOB)" : "body"} AS body FROM finance_broker_history ORDER BY sequence`,
     )
     .iterate()) {
     if (
@@ -990,6 +990,7 @@ function* readVerifiedBrokerHistoryRows(db: PositionDatabase) {
     const canonicalRef = proof?.ref ?? caseflowFingerprint(raw);
     if (
       canonicalRef !== row.ref ||
+      header.sequence !== row.sequence ||
       header.previousRef !== previousRef ||
       header.sequence !== ++sequence
     ) {
@@ -1037,6 +1038,8 @@ export async function appendFinanceBrokerHistory(
   options: { signal?: AbortSignal } = {},
 ) {
   options.signal?.throwIfAborted();
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  directory = await fs.realpath(directory);
   const key = databasePath(directory);
   const previous = brokerHistoryAppendTurns.get(key);
   let release = () => {};
@@ -1055,6 +1058,66 @@ export async function appendFinanceBrokerHistory(
   }
 }
 
+type BrokerWriter = {
+  db: PositionDatabase;
+  dev: number;
+  ino: number;
+  busy: boolean;
+  head?: { version: number; sequence: number; ref: string | null };
+};
+const brokerWriters = new Map<string, BrokerWriter>();
+const MAX_BROKER_WRITERS = 8;
+
+function acquireBrokerWriter(directory: string): BrokerWriter {
+  const filename = databasePath(directory);
+  const cached = brokerWriters.get(filename);
+  const stat = statSync(filename, { throwIfNoEntry: false });
+  if (cached && !cached.busy) {
+    brokerWriters.delete(filename);
+    if (stat && stat.dev === cached.dev && stat.ino === cached.ino) {
+      cached.busy = true;
+      brokerWriters.set(filename, cached);
+      return cached;
+    }
+    cached.db.close();
+  }
+  const { DatabaseSync } = requireNodeSqlite();
+  const db = new DatabaseSync(filename);
+  try {
+    chmodSync(filename, 0o600);
+    db.exec(
+      "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE;",
+    );
+    applySqliteMigrations({
+      db,
+      ledgerTable: POSITION_LEDGER_MIGRATION_LEDGER,
+      migrations: POSITION_LEDGER_MIGRATIONS,
+    });
+    // Disposable acceleration only: populated from a fully verified canonical chain.
+    // SQLite can spill this index to disk; historical payloads never live in JS caches.
+    db.exec(
+      "CREATE TEMP TABLE broker_append_lookup (fingerprint TEXT PRIMARY KEY, sequence INTEGER NOT NULL)",
+    );
+    const opened = statSync(filename);
+    const writer: BrokerWriter = { db, dev: opened.dev, ino: opened.ino, busy: true };
+    if (brokerWriters.size >= MAX_BROKER_WRITERS) {
+      const idle = [...brokerWriters].find(([, entry]) => !entry.busy);
+      if (idle) {
+        brokerWriters.delete(idle[0]);
+        idle[1].db.close();
+      }
+    }
+    // Under pressure an active lease is never evicted. Extra writers are ephemeral.
+    if (!brokerWriters.has(filename) && brokerWriters.size < MAX_BROKER_WRITERS) {
+      brokerWriters.set(filename, writer);
+    }
+    return writer;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
 async function appendBrokerHistoryOnTurn(
   directory: string,
   body: BrokerHistoryBody,
@@ -1063,54 +1126,64 @@ async function appendBrokerHistoryOnTurn(
   options.signal?.throwIfAborted();
   const validated = BrokerHistoryBodySchema.parse(body);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const { DatabaseSync } = requireNodeSqlite();
-  const db = new DatabaseSync(databasePath(directory));
+  const writer = acquireBrokerWriter(directory);
+  const { db } = writer;
   try {
-    chmodSync(databasePath(directory), 0o600);
-    db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
-    applySqliteMigrations({
-      db,
-      ledgerTable: POSITION_LEDGER_MIGRATION_LEDGER,
-      migrations: POSITION_LEDGER_MIGRATIONS,
-    });
     db.exec("BEGIN IMMEDIATE");
     try {
-      const fingerprint = caseflowFingerprint(validated);
-      let last: { sequence: number; ref: string } | undefined;
-      let existing: BrokerHistoryRecord | undefined;
-      // Finding a duplicate never ends validation: corrupt tails and other accounts
-      // must still fail before returning the first matching observation.
-      for (const row of readVerifiedBrokerHistoryRows(db)) {
-        if (row.header.sequence % 64 === 0) {
-          await new Promise<void>((resolve) => setImmediate(resolve));
-        }
-        options.signal?.throwIfAborted();
-        last = { sequence: row.header.sequence, ref: row.ref };
-        if (
-          !existing &&
-          row.header.accountId === validated.accountId &&
-          row.header.venue === validated.venue &&
-          row.header.query === validated.query &&
-          row.header.cursor === validated.cursor &&
-          row.header.payloadCount === validated.payload.length
-        ) {
-          const bodyFingerprint =
+      const version = db.prepare("PRAGMA data_version").get()?.data_version;
+      if (typeof version !== "number") {
+        throw new Error("broker history data version unavailable");
+      }
+      if (writer.head?.version !== version) {
+        writer.head = undefined;
+        db.exec("DELETE FROM broker_append_lookup");
+        let sequence = 0;
+        let ref: string | null = null;
+        const index = db.prepare("INSERT OR IGNORE INTO broker_append_lookup VALUES (?,?)");
+        for (const row of readVerifiedBrokerHistoryRows(db)) {
+          if (row.header.sequence % 64 === 0) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          options.signal?.throwIfAborted();
+          const fingerprint =
             row.proof?.bodyFingerprint ?? caseflowFingerprint(row.readRecord().body);
           if (row.proof) {
-            row.proof.bodyFingerprint = bodyFingerprint;
+            row.proof.bodyFingerprint = fingerprint;
           }
-          if (bodyFingerprint === fingerprint) {
-            existing = row.readRecord();
-          }
+          index.run(fingerprint, row.header.sequence);
+          sequence = row.header.sequence;
+          ref = row.ref;
         }
+        writer.head = { version, sequence, ref };
       }
-      if (existing) {
+      options.signal?.throwIfAborted();
+      const fingerprint = caseflowFingerprint(validated);
+      const match = db
+        .prepare("SELECT sequence FROM broker_append_lookup WHERE fingerprint=?")
+        .get(fingerprint);
+      if (match) {
+        const row = db
+          .prepare("SELECT ref,body FROM finance_broker_history WHERE sequence=?")
+          .get(match.sequence);
+        if (!row || typeof row.body !== "string" || typeof row.ref !== "string") {
+          throw new Error("broker history duplicate index mismatch");
+        }
+        const raw: unknown = JSON.parse(row.body);
+        const record = BrokerHistoryRecordSchema.parse(raw);
+        if (
+          record.sequence !== match.sequence ||
+          caseflowFingerprint(raw) !== row.ref ||
+          caseflowFingerprint(record.body) !== fingerprint
+        ) {
+          throw new Error("broker history duplicate integrity mismatch");
+        }
         db.exec("COMMIT");
-        return { record: existing, appended: false };
+        return { record: { ...record, ref: row.ref }, appended: false };
       }
       const record = {
-        sequence: (last?.sequence ?? 0) + 1,
-        previousRef: last?.ref ?? null,
+        sequence: writer.head.sequence + 1,
+        previousRef: writer.head.ref,
         body: validated,
       };
       const ref = caseflowFingerprint(record);
@@ -1119,14 +1192,22 @@ async function appendBrokerHistoryOnTurn(
         ref,
         JSON.stringify(record),
       );
+      db.prepare("INSERT INTO broker_append_lookup VALUES (?,?)").run(fingerprint, record.sequence);
       db.exec("COMMIT");
+      writer.head = { version, sequence: record.sequence, ref };
       return { record: { ...record, ref }, appended: true };
     } catch (error) {
-      db.exec("ROLLBACK");
+      writer.head = undefined;
+      if (db.isTransaction) {
+        db.exec("ROLLBACK");
+      }
       throw error;
     }
   } finally {
-    db.close();
+    writer.busy = false;
+    if (brokerWriters.get(databasePath(directory)) !== writer) {
+      db.close();
+    }
   }
 }
 /** Pure local projection: verify the global chain, retaining only caller-owned state. */

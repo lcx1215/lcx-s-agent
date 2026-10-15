@@ -1858,3 +1858,86 @@ it("decodes only sealed account activities while validating every broker row", a
     ),
   ).rejects.toThrow(/integrity|chain mismatch/);
 });
+
+it("reuses a verified broker append prefix without rescanning unchanged history", async () => {
+  const { directory, body } = await cooperativeHistoryFixture();
+  await appendFinanceBrokerHistory(directory, { ...body, cursor: "warm-prefix" });
+  const { DatabaseSync } = requireNodeSqlite();
+  const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+  try {
+    const appended = await appendFinanceBrokerHistory(directory, { ...body, cursor: "next-page" });
+    expect(appended.record.sequence).toBe(602);
+    expect(prepare.mock.calls.some(([sql]) => sql.includes("ORDER BY sequence"))).toBe(false);
+    const duplicate = await appendFinanceBrokerHistory(directory, { ...body, cursor: "next-page" });
+    expect(duplicate.appended).toBe(false);
+    expect(duplicate.record).toEqual(appended.record);
+  } finally {
+    prepare.mockRestore();
+  }
+});
+
+it("invalidates the resident append proof on external inserts and altered index binding", async () => {
+  const directory = await storeDirectory();
+  const body = {
+    kind: "broker_history" as const,
+    accountId: "resident",
+    venue: "alpaca:paper",
+    query: "activities:resident",
+    cursor: "1",
+    payload: [{ id: "1" }],
+  };
+  const first = await appendFinanceBrokerHistory(directory, body);
+  const externalBody = { ...body, cursor: "2" };
+  const external = { sequence: 2, previousRef: first.record.ref, body: externalBody };
+  const db = openDatabase(directory);
+  db.prepare("INSERT INTO finance_broker_history(sequence,ref,body) VALUES (?,?,?)").run(
+    2,
+    caseflowFingerprint(external),
+    JSON.stringify(external),
+  );
+  try {
+    const duplicate = await appendFinanceBrokerHistory(directory, externalBody);
+    expect(duplicate.appended).toBe(false);
+    expect(duplicate.record.sequence).toBe(2);
+    db.exec("DROP TRIGGER finance_broker_history_no_update");
+    db.exec("UPDATE finance_broker_history SET sequence=20 WHERE sequence=2");
+    await expect(appendFinanceBrokerHistory(directory, body)).rejects.toThrow(/chain mismatch/);
+  } finally {
+    db.close();
+  }
+});
+
+it("keeps a cold writer lease alive under connection pool pressure", async () => {
+  const { directory, body } = await cooperativeHistoryFixture();
+  const others = await Promise.all(Array.from({ length: 10 }, () => storeDirectory()));
+  const results = await Promise.all([
+    appendFinanceBrokerHistory(directory, { ...body, cursor: "busy-cold-owner" }),
+    ...others.map((target, i) =>
+      appendFinanceBrokerHistory(target, { ...body, cursor: `pool-${i}` }),
+    ),
+  ]);
+  expect(results[0].record.sequence).toBe(601);
+  expect(results.every((r) => r.appended)).toBe(true);
+  expect(
+    (await appendFinanceBrokerHistory(directory, { ...body, cursor: "busy-cold-owner" })).appended,
+  ).toBe(false);
+});
+
+it("reopens a replaced broker database without retaining the old append head", async () => {
+  const directory = await storeDirectory();
+  const body = {
+    kind: "broker_history" as const,
+    accountId: "replace",
+    venue: "alpaca:paper",
+    query: "activities:replace",
+    cursor: "1",
+    payload: [{ id: "1" }],
+  };
+  await appendFinanceBrokerHistory(directory, body);
+  await fs.rm(directory, { recursive: true, force: true });
+  await fs.mkdir(directory);
+  const recreated = await appendFinanceBrokerHistory(directory, body);
+  expect(recreated.appended).toBe(true);
+  expect(recreated.record.sequence).toBe(1);
+  expect(recreated.record.previousRef).toBeNull();
+});
