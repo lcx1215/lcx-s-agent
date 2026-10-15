@@ -907,3 +907,42 @@ it("yields during full-chain reads without mixing a concurrent append into the s
     }
   }
 });
+
+it("keeps cold writers leased under pool pressure and serializes alias appends", async () => {
+  const stores: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const directory = await storeDirectory();
+    stores.push(directory);
+    let tail = (await appendFinanceBars(directory, ohlcvInput())).record;
+    for (let row = 1; row < 80; row++) {
+      tail = appendLegacyRecord(directory, tail, tail.body);
+    }
+  }
+  const alias = path.join(await storeDirectory(), "alias");
+  await fs.symlink(stores[0], alias);
+  let yielded = false;
+  const turn = setImmediate(() => {
+    yielded = true;
+  });
+  try {
+    const writes = stores.map((directory) =>
+      appendFinanceBars(directory, ohlcvInput({ instrument: "BBB" })),
+    );
+    writes.push(appendFinanceBars(alias, ohlcvInput({ instrument: "BBB" })));
+    const results = await Promise.all(writes);
+    expect(yielded).toBe(true);
+    expect(
+      results.slice(0, 10).every((result) => result.appended && result.recordCount === 81),
+    ).toBe(true);
+    expect(results[10]).toMatchObject({
+      appended: false,
+      recordCount: 81,
+      headRef: results[0].headRef,
+    });
+    for (const directory of stores) {
+      expect((await readFinanceBarLedger(directory)).recordCount).toBe(81);
+    }
+  } finally {
+    clearImmediate(turn);
+  }
+});

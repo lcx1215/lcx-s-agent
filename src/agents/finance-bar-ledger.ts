@@ -237,9 +237,11 @@ type BarWriter = {
   db: BarDatabase;
   dev: number;
   ino: number;
+  busy: boolean;
+  filename: string;
   head?: { version: number; sequence: number; ref: string | null };
 };
-// Append is synchronous from acquisition through COMMIT/release (no await).
+// Busy leases cannot be evicted while a cold integrity audit yields.
 // Keep only bounded connections and disposable SQLite indexes, never historical payloads.
 const barWriters = new Map<string, BarWriter>();
 function acquireBarWriter(directory: string): BarWriter {
@@ -247,9 +249,10 @@ function acquireBarWriter(directory: string): BarWriter {
   const filename = financeBarLedgerPath(realpathSync(directory));
   const cached = barWriters.get(filename);
   const stat = statSync(filename, { throwIfNoEntry: false });
-  if (cached) {
+  if (cached && !cached.busy) {
     barWriters.delete(filename);
     if (stat && stat.dev === cached.dev && stat.ino === cached.ino) {
+      cached.busy = true;
       barWriters.set(filename, cached);
       return cached;
     }
@@ -261,19 +264,42 @@ function acquireBarWriter(directory: string): BarWriter {
       CREATE TEMP TABLE bar_content_lookup (signature TEXT PRIMARY KEY, ref TEXT NOT NULL);
       CREATE TEMP TABLE bar_key_lookup (record_key TEXT PRIMARY KEY, ref TEXT NOT NULL);`);
     const opened = statSync(filename);
-    const writer: BarWriter = { db, dev: opened.dev, ino: opened.ino };
+    const writer: BarWriter = { db, dev: opened.dev, ino: opened.ino, filename, busy: true };
     if (barWriters.size >= 8) {
-      const oldest = barWriters.entries().next().value;
+      const oldest = [...barWriters].find(([, writer]) => !writer.busy);
       if (oldest) {
         barWriters.delete(oldest[0]);
         oldest[1].db.close();
       }
     }
-    barWriters.set(filename, writer);
+    if (!barWriters.has(filename) && barWriters.size < 8) {
+      barWriters.set(filename, writer);
+    }
     return writer;
   } catch (error) {
     db.close();
     throw error;
+  }
+}
+
+const barWriteTurns = new Map<string, Promise<void>>();
+async function withBarWriteTurn<T>(directory: string, write: () => Promise<T>): Promise<T> {
+  mkdirSync(directory, { recursive: true });
+  const filename = financeBarLedgerPath(realpathSync(directory));
+  const previous = barWriteTurns.get(filename) ?? Promise.resolve();
+  let release!: () => void;
+  const turn = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  barWriteTurns.set(filename, turn);
+  await previous;
+  try {
+    return await write();
+  } finally {
+    release();
+    if (barWriteTurns.get(filename) === turn) {
+      barWriteTurns.delete(filename);
+    }
   }
 }
 
@@ -288,7 +314,7 @@ function indexBarRecord(db: BarDatabase, record: FinanceBarRecord): void {
   );
 }
 
-function verifyBarWriter(writer: BarWriter) {
+async function verifyBarWriter(writer: BarWriter) {
   const version = writer.db.prepare("PRAGMA data_version").get()?.data_version;
   if (typeof version !== "number") {
     throw new Error("bar database version unavailable");
@@ -299,10 +325,15 @@ function verifyBarWriter(writer: BarWriter) {
   writer.db.exec("DELETE FROM bar_content_lookup; DELETE FROM bar_key_lookup;");
   let sequence = 0;
   let ref: string | null = null;
+  let lastYieldAt = performance.now();
   for (const record of readStoredRecords(writer.db)) {
     indexBarRecord(writer.db, record);
     sequence = record.sequence;
     ref = record.ref;
+    if (sequence % 64 === 0 || performance.now() - lastYieldAt >= 8) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      lastYieldAt = performance.now();
+    }
   }
   writer.head = { version, sequence, ref };
   return writer.head;
@@ -468,94 +499,101 @@ export async function appendFinanceBars(
     throw new Error("bar record observation cannot be dated in the future");
   }
 
-  const writer = acquireBarWriter(directory);
-  const db = writer.db;
-  try {
-    db.exec("BEGIN IMMEDIATE");
+  return withBarWriteTurn(directory, async () => {
+    const writer = acquireBarWriter(directory);
+    const db = writer.db;
     try {
-      const head = verifyBarWriter(writer);
-      const recordCount = head.sequence;
-      const lookup = db.prepare("SELECT ref FROM bar_content_lookup WHERE signature = ?");
-      const fresh = body.bars.filter((bar) => !lookup.get(barSignature(bar)));
-      const repeatsSkipped = body.bars.length - fresh.length;
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const head = await verifyBarWriter(writer);
+        const recordCount = head.sequence;
+        const lookup = db.prepare("SELECT ref FROM bar_content_lookup WHERE signature = ?");
+        const fresh = body.bars.filter((bar) => !lookup.get(barSignature(bar)));
+        const repeatsSkipped = body.bars.length - fresh.length;
 
-      if (fresh.length === 0) {
-        const first = body.bars[0];
-        const holder = first ? lookup.get(barSignature(first))?.ref : head.ref;
-        if (typeof holder !== "string") {
-          throw new Error("bar replay holder missing");
+        if (fresh.length === 0) {
+          const first = body.bars[0];
+          const holder = first ? lookup.get(barSignature(first))?.ref : head.ref;
+          if (typeof holder !== "string") {
+            throw new Error("bar replay holder missing");
+          }
+          const record = readIndexedBarRecord(db, holder);
+          db.exec("COMMIT");
+          // Everything here was already on file. Report the record that holds it, so "nothing was
+          // filed" can be told apart from "the book is empty and nothing was ever filed".
+          return Object.freeze({
+            record,
+            appended: false,
+            repeatsSkipped,
+            recordCount,
+            headRef: head?.ref ?? null,
+          });
         }
-        const record = readIndexedBarRecord(db, holder);
-        db.exec("COMMIT");
-        // Everything here was already on file. Report the record that holds it, so "nothing was
-        // filed" can be told apart from "the book is empty and nothing was ever filed".
-        return Object.freeze({
-          record,
-          appended: false,
-          repeatsSkipped,
-          recordCount,
-          headRef: head?.ref ?? null,
-        });
-      }
 
-      const filed = { ...body, bars: fresh };
-      const recordKey = caseflowFingerprint({
-        instrument: filed.instrument,
-        derivation: filed.derivation,
-        origin: filed.provenance.origin,
-        bars: [...filed.bars]
-          .map(
-            (bar) =>
-              `${bar.date}:${bar.open}:${bar.high}:${bar.low}:${bar.close}:${bar.volume ?? ""}:${bar.sampleCount ?? ""}`,
-          )
-          .toSorted(),
-      });
-      const existingRef = db
-        .prepare("SELECT ref FROM bar_key_lookup WHERE record_key = ?")
-        .get(recordKey)?.ref;
-      const existing =
-        typeof existingRef === "string" ? readIndexedBarRecord(db, existingRef) : undefined;
-      if (existing) {
-        db.exec("COMMIT");
-        return Object.freeze({
-          record: existing,
-          appended: false,
-          repeatsSkipped,
-          recordCount,
-          headRef: head?.ref ?? null,
+        const filed = { ...body, bars: fresh };
+        const recordKey = caseflowFingerprint({
+          instrument: filed.instrument,
+          derivation: filed.derivation,
+          origin: filed.provenance.origin,
+          bars: [...filed.bars]
+            .map(
+              (bar) =>
+                `${bar.date}:${bar.open}:${bar.high}:${bar.low}:${bar.close}:${bar.volume ?? ""}:${bar.sampleCount ?? ""}`,
+            )
+            .toSorted(),
         });
+        const existingRef = db
+          .prepare("SELECT ref FROM bar_key_lookup WHERE record_key = ?")
+          .get(recordKey)?.ref;
+        const existing =
+          typeof existingRef === "string" ? readIndexedBarRecord(db, existingRef) : undefined;
+        if (existing) {
+          db.exec("COMMIT");
+          return Object.freeze({
+            record: existing,
+            appended: false,
+            repeatsSkipped,
+            recordCount,
+            headRef: head?.ref ?? null,
+          });
+        }
+        const record = StoredRecordSchema.parse({
+          schemaVersion: FINANCE_BAR_RECORD_SCHEMA,
+          recordKey,
+          sequence: recordCount + 1,
+          previousRef: head?.ref ?? null,
+          recordedAt: new Date().toISOString(),
+          body: filed,
+        });
+        const ref = caseflowFingerprint(record);
+        db.prepare(
+          "INSERT INTO finance_bar_records (ref, sequence, previous_ref, recorded_at, body) VALUES (?, ?, ?, ?, ?)",
+        ).run(ref, record.sequence, record.previousRef, record.recordedAt, JSON.stringify(record));
+        indexBarRecord(db, { ...record, ref });
+        db.exec("COMMIT");
+        writer.head = { version: head.version, sequence: record.sequence, ref };
+        return Object.freeze({
+          record: { ...record, ref },
+          appended: true,
+          repeatsSkipped,
+          recordCount: recordCount + 1,
+          headRef: ref,
+        });
+      } catch (error) {
+        writer.head = undefined;
+        db.exec("ROLLBACK");
+        throw error;
       }
-      const record = StoredRecordSchema.parse({
-        schemaVersion: FINANCE_BAR_RECORD_SCHEMA,
-        recordKey,
-        sequence: recordCount + 1,
-        previousRef: head?.ref ?? null,
-        recordedAt: new Date().toISOString(),
-        body: filed,
-      });
-      const ref = caseflowFingerprint(record);
-      db.prepare(
-        "INSERT INTO finance_bar_records (ref, sequence, previous_ref, recorded_at, body) VALUES (?, ?, ?, ?, ?)",
-      ).run(ref, record.sequence, record.previousRef, record.recordedAt, JSON.stringify(record));
-      indexBarRecord(db, { ...record, ref });
-      db.exec("COMMIT");
-      writer.head = { version: head.version, sequence: record.sequence, ref };
-      return Object.freeze({
-        record: { ...record, ref },
-        appended: true,
-        repeatsSkipped,
-        recordCount: recordCount + 1,
-        headRef: ref,
-      });
     } catch (error) {
       writer.head = undefined;
-      db.exec("ROLLBACK");
       throw error;
+    } finally {
+      writer.busy = false;
+      if (barWriters.get(writer.filename) !== writer) {
+        writer.db.close();
+      }
     }
-  } catch (error) {
-    writer.head = undefined;
-    throw error;
-  }
+  });
 }
 
 /**
