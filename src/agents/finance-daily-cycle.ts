@@ -1294,6 +1294,7 @@ export async function runFinanceDailyCycle(
   >();
   const executionQuoteErrors = new Map<string, string>();
   const reviewCandidates: FinanceTradeDecisionCandidate[] = [];
+  const reviewedExecutionQuotes = new Map<string, FinanceDailyCycleExecutionQuote>();
   const readExecutionQuote = async (candidate: {
     instrument: string;
     side: "buy" | "sell";
@@ -1337,6 +1338,7 @@ export async function runFinanceDailyCycle(
     if (executionQuoteIssue(executionQuote, quoteObservedAt) !== null || !executionQuote) {
       continue;
     }
+    reviewedExecutionQuotes.set(candidate.candidateId, { ...executionQuote });
     reviewCandidates.push({
       ...candidate,
       executionQuote: {
@@ -1583,6 +1585,27 @@ export async function runFinanceDailyCycle(
             modelVetoCount += 1;
             refusals.push(
               item.instrument + ": model vetoed the proposed candidate: " + decision.rationale,
+            );
+            continue;
+          }
+          const reviewedQuote = reviewedExecutionQuotes.get(candidateId);
+          // Refreshing a timestamp does not authorize changing the terms approved
+          // by the reviewer. Keep deterministic fallback separate from a completed
+          // decision, and let the next natural cycle review changed terms.
+          if (
+            !reviewedQuote ||
+            !executionQuote ||
+            executionQuote.referencePrice !== reviewedQuote.referencePrice ||
+            executionQuote.bidPrice !== reviewedQuote.bidPrice ||
+            executionQuote.askPrice !== reviewedQuote.askPrice ||
+            executionQuote.sourceUrlOrArtifact !== reviewedQuote.sourceUrlOrArtifact ||
+            executionQuote.feed !== reviewedQuote.feed ||
+            executionQuote.priceBasis !== reviewedQuote.priceBasis ||
+            executionQuote.maxAgeMs !== reviewedQuote.maxAgeMs ||
+            Date.parse(executionQuote.referencePriceAt) < Date.parse(reviewedQuote.referencePriceAt)
+          ) {
+            refusals.push(
+              `${item.instrument}: execution quote changed since model review; requires a new decision`,
             );
             continue;
           }

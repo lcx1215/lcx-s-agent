@@ -362,6 +362,39 @@ describe("daily cycle execution data boundary", () => {
       }),
     );
   });
+  it.each([
+    { askPrice: 260, referencePrice: 260 },
+    { bidPrice: 248 },
+    { sourceUrlOrArtifact: "fixture://different-source" },
+    { feed: "changed-feed" },
+    { maxAgeMs: 60_000 },
+  ])("does not reuse daily approval after refreshed quote terms change: %j", async (changed) => {
+    let executionAt = Date.parse(asOf);
+    let reviewed = false;
+    const executionQuoteProvider = vi.fn(async () => ({
+      referencePrice: 250,
+      referencePriceAt: new Date(executionAt).toISOString(),
+      sourceUrlOrArtifact: "fixture://execution-quote",
+      bidPrice: 249,
+      askPrice: 250,
+      maxAgeMs: 30_000,
+      ...(reviewed ? changed : {}),
+    }));
+    const report = await runFinanceDailyCycle({
+      ...params,
+      executionQuoteProvider,
+      executionNow: () => executionAt,
+      tradeDecisionReviewer: async (request) => {
+        const result = await params.tradeDecisionReviewer(request);
+        reviewed = true;
+        executionAt += 40_000;
+        return result;
+      },
+    });
+    expect(executionQuoteProvider).toHaveBeenCalledTimes(4);
+    expect(mocks.order).not.toHaveBeenCalled();
+    expect(report.refusals.join()).toContain("execution quote changed since model review");
+  });
   it("retries a transient pre-review quote failure with a fresh quote when review is not needed", async () => {
     const executionQuoteProvider = vi
       .fn()
