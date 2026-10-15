@@ -805,63 +805,98 @@ it("delivers account attribution through the daily judgment and its durable repo
 });
 
 it.each([
-  { instrument: "MSFT", quantity: 240, marketValue: 60000, firstSide: "sell" },
-  { instrument: "AAPL", quantity: 40, marketValue: 10000, firstSide: "buy" },
-])("prioritizes allocation convergence over symbol order ($firstSide)", async (holding) => {
-  mocks.order.mockImplementation(async (request) => {
-    if (request.ordersPlacedThisRun >= request.budget.maxOrdersPerRun) {
-      return { ok: false, stage: "gate", refusals: ["fixture order limit"] };
-    }
-    return {
-      ok: true,
-      receipt: {
-        schemaVersion: FINANCE_EXECUTION_RECEIPT_SCHEMA,
-        receiptId: "priority-fill",
-        intentId: "priority-intent",
-        runAuthorizationId: "synthetic",
-        adapterId: "fixture",
-        adapterKind: "venue",
-        venue: "alpaca:paper",
-        instrument: request.conclusion.instrument,
-        side: request.conclusion.direction,
-        orderType: "market",
-        quantity: 4,
-        referencePrice: 250,
-        referencePriceAt: asOf,
-        notional: 1000,
-        fill: { filledQuantity: 4, fillPrice: 250, filledAt: asOf, venueRef: "fixture-fill" },
-        executionAuthority: "declared_execution_adapter_required",
-        recordedAt: asOf,
+  { instrument: "MSFT", quantity: 240, marketValue: 60000, firstSide: "sell", refusal: "none" },
+  { instrument: "AAPL", quantity: 40, marketValue: 10000, firstSide: "buy", refusal: "none" },
+  { instrument: "AAPL", quantity: 40, marketValue: 10000, firstSide: "buy", refusal: "veto" },
+  { instrument: "AAPL", quantity: 40, marketValue: 10000, firstSide: "buy", refusal: "gate" },
+])(
+  "prioritizes allocation convergence over symbol order ($firstSide/$refusal)",
+  async (holding) => {
+    mocks.order.mockImplementation(async (request) => {
+      if (holding.refusal === "gate" && request.conclusion.instrument === "MSFT") {
+        return { ok: false, stage: "gate", refusals: ["fixture definite gate rejection"] };
+      }
+      if (request.ordersPlacedThisRun >= request.budget.maxOrdersPerRun) {
+        return { ok: false, stage: "gate", refusals: ["fixture order limit"] };
+      }
+      return {
+        ok: true,
+        receipt: {
+          schemaVersion: FINANCE_EXECUTION_RECEIPT_SCHEMA,
+          receiptId: "priority-fill",
+          intentId: "priority-intent",
+          runAuthorizationId: "synthetic",
+          adapterId: "fixture",
+          adapterKind: "venue",
+          venue: "alpaca:paper",
+          instrument: request.conclusion.instrument,
+          side: request.conclusion.direction,
+          orderType: "market",
+          quantity: 4,
+          referencePrice: 250,
+          referencePriceAt: asOf,
+          notional: 1000,
+          fill: { filledQuantity: 4, fillPrice: 250, filledAt: asOf, venueRef: "fixture-fill" },
+          executionAuthority: "declared_execution_adapter_required",
+          recordedAt: asOf,
+        },
+      };
+    });
+    const report = await runFinanceDailyCycle({
+      ...params,
+      caps: { ...params.caps, maxOrdersPerRun: 1 },
+      tradeDecisionReviewer: async (request) => {
+        const reviewed = await params.tradeDecisionReviewer(request);
+        return {
+          ...reviewed,
+          decisions: reviewed.decisions?.map((decision) => ({
+            ...decision,
+            decision:
+              holding.refusal === "veto" &&
+              request.candidates.find((candidate) => candidate.candidateId === decision.candidateId)
+                ?.instrument === "MSFT"
+                ? ("veto" as const)
+                : ("approve" as const),
+          })),
+        };
       },
-    };
-  });
-  const report = await runFinanceDailyCycle({
-    ...params,
-    caps: { ...params.caps, maxOrdersPerRun: 1 },
-    accountId: "bound-account",
-    executionQuotes: quotes(),
-    accountBookProvider: async () => ({
       accountId: "bound-account",
-      venue: "alpaca:paper",
-      equity: 100000,
-      observedAt: asOf,
-      expiresAt: new Date(Date.parse(asOf) + 60000).toISOString(),
-      positions: [holding],
-    }),
-  });
-  expect(report.drift).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ instrument: "AAPL", action: "buy" }),
-      expect.objectContaining({ instrument: "MSFT", action: holding.firstSide }),
-    ]),
-  );
-  expect(mocks.order.mock.calls[0][0].conclusion).toMatchObject({
-    instrument: "MSFT",
-    direction: holding.firstSide,
-  });
-  expect(report.placed).toEqual([{ instrument: "MSFT", quantity: 4, notional: 1000 }]);
-  expect(mocks.order.mock.calls[1][0].ordersPlacedThisRun).toBe(1);
-});
+      executionQuotes: quotes(),
+      accountBookProvider: async () => ({
+        accountId: "bound-account",
+        venue: "alpaca:paper",
+        equity: 100000,
+        observedAt: asOf,
+        expiresAt: new Date(Date.parse(asOf) + 60000).toISOString(),
+        positions: [holding],
+      }),
+    });
+    expect(report.drift).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ instrument: "AAPL", action: "buy" }),
+        expect.objectContaining({ instrument: "MSFT", action: holding.firstSide }),
+      ]),
+    );
+    if (holding.refusal !== "none") {
+      expect(report.placed).toEqual([{ instrument: "AAPL", quantity: 4, notional: 1000 }]);
+      const accepted = mocks.order.mock.calls.find(
+        ([request]) => request.conclusion.instrument === "AAPL",
+      );
+      expect(accepted?.[0].ordersPlacedThisRun).toBe(0);
+      expect(mocks.order).toHaveBeenCalledTimes(holding.refusal === "veto" ? 1 : 2);
+      expect(report.refusals.join(" ")).toContain(
+        holding.refusal === "veto" ? "model vetoed" : "definite gate rejection",
+      );
+      return;
+    }
+    expect(mocks.order.mock.calls[0][0].conclusion).toMatchObject({
+      instrument: "MSFT",
+      direction: holding.firstSide,
+    });
+    expect(report.placed).toEqual([{ instrument: "MSFT", quantity: 4, notional: 1000 }]);
+    expect(mocks.order.mock.calls[1][0].ordersPlacedThisRun).toBe(1);
+  },
+);
 
 it.each(["receipt_write", "mark_write", "no_fill"] as const)(
   "stops the remaining portfolio after accepted execution cannot be projected (%s)",
