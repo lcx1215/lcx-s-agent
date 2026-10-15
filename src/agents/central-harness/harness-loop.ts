@@ -1573,6 +1573,7 @@ function projectFinanceBudgetFacts(
               "through",
               "accountEquityChange",
               "inheritedGrossPnl",
+              "inheritedExitDecisionGrossPnl",
               "newDecisionGrossPnl",
               "unlinkedGrossPnl",
               "unallocatedPnl",

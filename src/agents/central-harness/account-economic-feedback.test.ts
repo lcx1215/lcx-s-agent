@@ -20,6 +20,7 @@ it("preserves current account attribution and fee gaps through original budget p
     through: asOf,
     accountEquityChange: 61.25,
     inheritedGrossPnl: 61.25,
+    inheritedExitDecisionGrossPnl: 40,
     newDecisionGrossPnl: 0,
     unlinkedGrossPnl: 0,
     unallocatedPnl: 0,
@@ -58,6 +59,8 @@ it("preserves current account attribution and fee gaps through original budget p
   expect(bounded.report.overBudget).toBe(false);
   const check = (prompt: string) => {
     expect(prompt).toContain('"inheritedGrossPnl":61.25');
+    expect(prompt).toContain('"inheritedExitDecisionGrossPnl":40');
+    expect(prompt).toContain("nonadditive subset");
     expect(prompt).toContain('"newDecisionGrossPnl":0');
     expect(prompt).toContain('"historicalCashFees":4.05');
     expect(prompt).toContain('"historicalAssetFeeValue":0.08052845');

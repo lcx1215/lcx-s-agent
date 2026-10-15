@@ -131,3 +131,25 @@ it("does not disclose a reconciliation gap beyond the requested cutoff", () => {
     ),
   ).toMatchObject({ status: "unavailable" });
 });
+
+it("keeps inherited exits driven by new decisions as a nonadditive subset instead of losing sell feedback", () => {
+  const s = source();
+  const r = projectFinanceAccountEconomicFeedback(
+    {
+      ...s,
+      postRepair: {
+        attribution: {
+          ...s.postRepair.attribution,
+          inheritedExitsByNewDecision: { grossPnl: 40 },
+        },
+      },
+    },
+    "paper",
+    asOf,
+  );
+  expect(r).toMatchObject({
+    inheritedGrossPnl: 61.25,
+    inheritedExitDecisionGrossPnl: 40,
+    newDecisionGrossPnl: 0,
+  });
+});

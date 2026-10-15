@@ -345,3 +345,53 @@ it("retains historical attribution but exposes a newer unresolved cash snapshot 
   });
   expect(recovered).not.toHaveProperty("reconciliationStatus");
 });
+
+it("uses explicit fee creation time ahead of settlement date without claiming balance posting time", () => {
+  const f = fixture();
+  const lateFee = {
+    id: "late-created",
+    activity_type: "FEE",
+    status: "executed",
+    currency: "USD",
+    net_amount: "-0.24",
+    date: "2026-10-14",
+    created_at: "2026-10-15T05:45:00.000Z",
+  };
+  const r = attributeFinancePaperEconomics({ ...f, activities: [...f.activities, lateFee] });
+  expect(r.fees.periodConfirmedReportedCashFees).toBeCloseTo(3.24);
+  expect(r.fees.feeEvidence.find((e) => e.activityId === lateFee.id)).toHaveProperty(
+    "createdAt",
+    lateFee.created_at,
+  );
+  expect(r.fees.periodTimingBasis).toContain("not_balance_posting");
+});
+
+it.each([
+  {
+    id: "explicit-first",
+    transaction_time: "2026-10-15T04:00:00.000Z",
+    created_at: "2026-10-15T05:45:00.000Z",
+    expected: 3,
+    unknown: [],
+  },
+  { id: "future-created", created_at: "2026-10-15T07:00:00.000Z", expected: 3, unknown: [] },
+  { id: "bad-created", created_at: "2026-10-15T05:45:00", expected: 3, unknown: ["bad-created"] },
+])("preserves fee timing priority and uncertainty for $id", ({ expected, unknown, ...fee }) => {
+  const f = fixture();
+  const r = attributeFinancePaperEconomics({
+    ...f,
+    activities: [
+      ...f.activities,
+      {
+        ...fee,
+        activity_type: "FEE",
+        status: "executed",
+        currency: "USD",
+        net_amount: "-0.24",
+        date: "2026-10-14",
+      },
+    ],
+  });
+  expect(r.fees.periodConfirmedReportedCashFees).toBe(expected);
+  expect(r.fees.periodTimeAmbiguousActivityIds).toEqual(unknown);
+});

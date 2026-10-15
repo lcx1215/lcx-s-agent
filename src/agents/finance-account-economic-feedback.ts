@@ -24,6 +24,7 @@ export const FinanceAccountEconomicFeedbackSchema = z
     through: z.string().datetime().optional(),
     accountEquityChange: Amount.optional(),
     inheritedGrossPnl: Amount.optional(),
+    inheritedExitDecisionGrossPnl: Amount.optional(),
     newDecisionGrossPnl: Amount.optional(),
     unlinkedGrossPnl: Amount.optional(),
     unallocatedPnl: Amount.optional(),
@@ -52,6 +53,7 @@ const Source = z.object({
       through: z.string().datetime(),
       accountEquityChange: Amount,
       unallocatedPnl: Amount,
+      inheritedExitsByNewDecision: z.object({ grossPnl: Amount }).optional(),
       cohorts: z.object({
         inheritedPositions: z.object({ grossPnl: Amount }),
         newDecisions: z.object({ grossPnl: Amount }),
@@ -116,6 +118,7 @@ export function projectFinanceAccountEconomicFeedback(
     through: a.through,
     accountEquityChange: a.accountEquityChange,
     inheritedGrossPnl: a.cohorts.inheritedPositions.grossPnl,
+    inheritedExitDecisionGrossPnl: a.inheritedExitsByNewDecision?.grossPnl ?? null,
     newDecisionGrossPnl: a.cohorts.newDecisions.grossPnl,
     unlinkedGrossPnl: a.cohorts.unlinkedPostAnchorEntries.grossPnl,
     unallocatedPnl: a.unallocatedPnl,

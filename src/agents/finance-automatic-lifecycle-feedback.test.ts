@@ -834,6 +834,7 @@ it("keeps new account attribution in the original two-kilobyte lifecycle economi
     through: observedAt,
     accountEquityChange: 61.25,
     inheritedGrossPnl: 61.25,
+    inheritedExitDecisionGrossPnl: 40,
     newDecisionGrossPnl: 0,
     unlinkedGrossPnl: 0,
     unallocatedPnl: 0,
