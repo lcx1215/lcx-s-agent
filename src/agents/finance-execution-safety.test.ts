@@ -1702,3 +1702,148 @@ it.each(["transport", "cancelled"])(
     expect(JSON.stringify({ claims, outcome })).not.toContain("private");
   },
 );
+
+it("reads a growing recovery journal beyond 16 MiB without losing an old unresolved claim", async () => {
+  const f = await fixture();
+  await placeFinanceOrder({
+    ...f.request,
+    safetyContext: createFinanceExecutionSafetyContext(f.input),
+  });
+  const journalName = (await fs.readdir(f.input.stateDir)).find((name) => name.endsWith(".jsonl"))!;
+  const journalPath = path.join(f.input.stateDir, journalName);
+  const terminal = JSON.parse((await fs.readFile(journalPath, "utf8")).trim().split("\n").at(-1)!);
+  const pending = {
+    id: "old-unresolved",
+    run: "old-run",
+    instrument: "SPY",
+    notional: 100,
+    snapshotId: "old-snapshot",
+    at: terminal.at,
+    status: "unknown",
+  };
+  const line = JSON.stringify(terminal) + "\n";
+  const copies = Math.ceil((17 * 1024 * 1024) / Buffer.byteLength(line));
+  await fs.writeFile(journalPath, JSON.stringify(pending) + "\n" + line.repeat(copies));
+  const claims = await readFinanceExecutionSafetyClaims({
+    stateDir: f.input.stateDir,
+    accountId: f.input.accountId,
+    venue: f.input.venue,
+  });
+  expect(claims.map((claim) => claim.id)).toEqual([pending.id, terminal.id]);
+  expect(claims[0].status).toBe("unknown");
+  expect(claims[1].receipt).toEqual(terminal.receipt);
+  const execute = vi.fn(f.adapter.execute);
+  const next = await placeFinanceOrder({
+    ...f.request,
+    adapters: [{ ...f.adapter, execute }],
+    safetyContext: createFinanceExecutionSafetyContext(f.input),
+  });
+  expect(next.refusalReasons).toContain("execution_safety_account_requires_reconciliation");
+  expect(execute).not.toHaveBeenCalled();
+});
+
+it("validates retirement against earlier state across recovery read chunks", async () => {
+  const f = await fixture();
+  const pending = await seedAlpacaPendingClaim(f);
+  const args = retirementParams(pending);
+  await retireFinancePaperExecutionClaim(args);
+  const rows = (await fs.readFile(pending.journalPath, "utf8")).trim().split("\n");
+  const marker = rows.pop()!;
+  await fs.writeFile(pending.journalPath, rows.join("\n") + "\n".repeat(70000) + marker + "\n");
+  const claims = await readFinanceExecutionSafetyClaims({
+    stateDir: args.stateDir,
+    accountId: args.accountId,
+    venue: "alpaca:paper",
+  });
+  expect(claims.at(-1)?.status).toBe("operator_retired");
+  await fs.writeFile(pending.journalPath, "\n".repeat(70000) + marker + "\n");
+  await expect(
+    readFinanceExecutionSafetyClaims({
+      stateDir: args.stateDir,
+      accountId: args.accountId,
+      venue: "alpaca:paper",
+    }),
+  ).rejects.toThrow("invalid execution safety journal");
+});
+
+it.each(["unicode", "oversized", "partial"] as const)(
+  "preserves bounded record and snapshot semantics (%s)",
+  async (mode) => {
+    const f = await fixture();
+    const pending = await seedAlpacaPendingClaim(f);
+    const base = JSON.parse(pending.raw.trim().split("\n").at(-1)!);
+    const claim = {
+      ...base,
+      snapshotId: mode === "oversized" ? "x".repeat(16 * 1024 * 1024) : "连续状态".repeat(20000),
+    };
+    await fs.writeFile(
+      pending.journalPath,
+      JSON.stringify(claim) + (mode === "partial" ? "" : "\n"),
+    );
+    const read = readFinanceExecutionSafetyClaims({
+      stateDir: pending.input.stateDir,
+      accountId: pending.input.accountId,
+      venue: pending.input.venue,
+    });
+    if (mode === "unicode") {
+      expect((await read)[0].snapshotId).toBe(claim.snapshotId);
+    } else {
+      await expect(read).rejects.toThrow(
+        mode === "partial"
+          ? "incomplete execution safety journal snapshot"
+          : "execution safety journal record too large",
+      );
+    }
+  },
+);
+
+it.each(["append", "truncate"] as const)(
+  "keeps the captured recovery prefix stable during %s",
+  async (mode) => {
+    const f = await fixture();
+    const pending = await seedAlpacaPendingClaim(f);
+    const open = fs.open.bind(fs);
+    const spy = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      if (
+        typeof args[0] === "string" &&
+        path.basename(args[0]) === path.basename(pending.journalPath) &&
+        args[1] === "r"
+      ) {
+        const snapshot = await handle.stat();
+        vi.spyOn(handle, "stat").mockImplementationOnce(async () => {
+          if (mode === "append") {
+            await fs.appendFile(pending.journalPath, '{"incomplete":');
+          } else {
+            await fs.truncate(pending.journalPath, 0);
+          }
+          return snapshot;
+        });
+      }
+      return handle;
+    });
+    try {
+      const read = readFinanceExecutionSafetyClaims({
+        stateDir: pending.input.stateDir,
+        accountId: pending.input.accountId,
+        venue: pending.input.venue,
+      });
+      if (mode === "append") {
+        expect((await read).at(-1)?.id).toBe(pending.claim.id);
+      } else {
+        await expect(read).rejects.toThrow("incomplete execution safety journal snapshot");
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    if (mode === "append") {
+      await expect(
+        readFinanceExecutionSafetyClaims({
+          stateDir: pending.input.stateDir,
+          accountId: pending.input.accountId,
+          venue: pending.input.venue,
+        }),
+      ).rejects.toThrow("incomplete execution safety journal snapshot");
+    }
+  },
+);
