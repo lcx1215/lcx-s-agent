@@ -995,9 +995,15 @@ it.each(["receipt_write", "mark_write", "no_fill"] as const)(
   },
 );
 
-it.each(["approve", "veto"] as const)(
+it.each(["approve", "veto", "skipped", "partial"] as const)(
   "consumes verified prior daily %s in the next candidate judgment",
   async (priorDecision) => {
+    const recordedDecision = priorDecision === "veto" ? "veto" : "approve";
+    const partial = priorDecision === "partial";
+    const previousRefusal =
+      priorDecision === "skipped"
+        ? "AAPL: not attempted after MSFT execution outcome became uncertain; pending reconciliation"
+        : "AAPL: no prior execution";
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "daily-consumer-"));
     const priorAt = "2026-09-21T19:30:00.000Z";
     try {
@@ -1029,13 +1035,13 @@ it.each(["approve", "veto"] as const)(
               decisions: [
                 {
                   candidateId: "previous-aapl",
-                  decision: priorDecision,
+                  decision: recordedDecision,
                   rationale: "Fixture historical mechanism evidence.",
                 },
               ],
             },
-            placed: [],
-            refusals: ["AAPL: no prior execution"],
+            placed: partial ? [{ instrument: "AAPL", quantity: 2, notional: 500 }] : [],
+            refusals: partial ? [] : [previousRefusal],
           }),
         },
       ]);
@@ -1061,8 +1067,9 @@ it.each(["approve", "veto"] as const)(
           }
           expect(request.decisionHistory?.entries[0]).toMatchObject({
             runId: "previous-decision",
-            decision: priorDecision,
-            reportedPlacement: null,
+            decision: recordedDecision,
+            reportedPlacement: partial ? { quantity: 2, notional: 500 } : null,
+            refusals: partial ? [] : [previousRefusal],
           });
           // Scripted consumer proves the source-to-decision wiring, not natural model adoption.
           return {
@@ -1083,6 +1090,7 @@ it.each(["approve", "veto"] as const)(
       const report = await runFinanceDailyCycle({
         ...params,
         directory,
+        caps: { ...params.caps, maxInstrumentNotional: 1000 },
         executionQuotes: quotes(),
         accountId: "bound-account",
         accountBookProvider: async () => ({
@@ -1091,15 +1099,23 @@ it.each(["approve", "veto"] as const)(
           equity: 100000,
           observedAt: asOf,
           expiresAt: new Date(Date.parse(asOf) + 60000).toISOString(),
-          positions: [],
+          positions: partial ? [{ instrument: "AAPL", quantity: 2, marketValue: 500 }] : [],
         }),
         tradeDecisionReviewer: reviewer,
       });
       expect(reviewer).toHaveBeenCalledOnce();
-      expect(report.tradeDecisionReview.decisionHistory?.entries[0].decision).toBe(priorDecision);
+      expect(report.tradeDecisionReview.decisionHistory?.entries[0].decision).toBe(
+        recordedDecision,
+      );
       expect(
         mocks.order.mock.calls.some(([request]) => request.conclusion.instrument === "AAPL"),
-      ).toBe(priorDecision === "approve");
+      ).toBe(recordedDecision === "approve");
+      if (recordedDecision === "approve") {
+        const order = mocks.order.mock.calls.find(
+          ([request]) => request.conclusion.instrument === "AAPL",
+        );
+        expect(order?.[0].targetWeightAuthorization.maxOrderNotional).toBe(partial ? 500 : 1000);
+      }
       expect(
         mocks.order.mock.calls.some(([request]) => request.conclusion.instrument === "MSFT"),
       ).toBe(true);
