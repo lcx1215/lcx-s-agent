@@ -498,7 +498,34 @@ it.each([1, 0.5])(
     expect(settled.portfolio?.unallocatedCashWeight).toBeCloseTo(0.8);
     expect(settled.tradeDecisionReview.status).toBe("not_needed");
     expect(requested).toEqual([10_000, 10_000, 10_000, fourthOrder, 10_000]);
-    expect((await readFinancePositionLedger(directory)).receipts).toHaveLength(5);
+    const restored = await runCycle(directory, "budget_weighted", {
+      place: true,
+      positions,
+      slowBudget: 0.4,
+      maxInstrumentNotional: 40_000,
+    });
+    expect(restored.drift[0]).toMatchObject({
+      action: "buy",
+      current: 0.25,
+      target: 0.4,
+      notional: 10_000,
+    });
+    const restoredReadback = await runCycle(directory, "budget_weighted", {
+      place: true,
+      positions,
+      slowBudget: 0.4,
+      maxInstrumentNotional: 40_000,
+    });
+    expect(restoredReadback.drift[0]).toMatchObject({
+      action: "none",
+      current: 0.35,
+      target: 0.4,
+      notional: 0,
+    });
+    expect(restoredReadback.placed).toEqual([]);
+    expect(requested).toEqual([10_000, 10_000, 10_000, fourthOrder, 10_000, 10_000]);
+
+    expect((await readFinancePositionLedger(directory)).receipts).toHaveLength(6);
   },
 );
 
