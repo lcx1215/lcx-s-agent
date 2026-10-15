@@ -1109,13 +1109,24 @@ it.each(["approve", "veto"] as const)(
   },
 );
 
-it.each([1500, 0])(
-  "budgets reviewed daily buys across the observed account funds (%i)",
-  async (cash) => {
+it.each([
+  { cash: 1500, stale: false },
+  { cash: 0, stale: false },
+  { cash: 1500, stale: true },
+])(
+  "budgets reviewed daily buys across the observed account funds ($cash, stale=$stale)",
+  async ({ cash, stale }) => {
+    const executionQuotes = quotes();
+    if (stale) {
+      executionQuotes.set("AAPL", {
+        ...executionQuotes.get("AAPL")!,
+        referencePriceAt: "2026-09-21T19:30:00.000Z",
+      });
+    }
     const report = await runFinanceDailyCycle({
       ...params,
       accountId: "funded-account",
-      executionQuotes: quotes(),
+      executionQuotes,
       accountBookProvider: async () => ({
         accountId: "funded-account",
         venue: "alpaca:paper",
@@ -1145,7 +1156,13 @@ it.each([1500, 0])(
         },
       }),
     });
-    if (cash > 0) {
+    if (stale) {
+      expect(
+        report.tradeDecisionReview.candidateInputs?.map((c) => [c.instrument, c.notional]),
+      ).toEqual([["MSFT", 1000]]);
+      expect(mocks.order).toHaveBeenCalledOnce();
+      expect(mocks.order.mock.calls[0][0].targetWeightAuthorization.maxOrderNotional).toBe(1000);
+    } else if (cash > 0) {
       expect(
         report.tradeDecisionReview.candidateInputs?.map((c) => [c.instrument, c.notional]),
       ).toEqual([

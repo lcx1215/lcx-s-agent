@@ -1262,39 +1262,6 @@ export async function runFinanceDailyCycle(
       a.instrument.localeCompare(b.instrument),
   );
 
-  const capacity =
-    accountBook && params.accountId
-      ? freshExecutionCapacity(accountBook, params.accountId, (params.executionNow ?? Date.now)())
-      : undefined;
-  if (capacity) {
-    let remaining = Math.max(
-      0,
-      Math.min(
-        capacity.maxGrossExposure - capacity.grossExposure - capacity.uncertaintyReserve,
-        capacity.availableCash === undefined
-          ? Number.POSITIVE_INFINITY
-          : capacity.availableCash - capacity.uncertaintyReserve,
-      ),
-    );
-    // Allocate the observed funds in the same priority as execution, before review.
-    // Unfilled sales and vetoed orders do not authorize reallocating reviewed amounts.
-    executionDrift = executionDrift.map((item) => {
-      if (item.action !== "buy") {
-        return item;
-      }
-      const notional = Math.max(0, Math.min(item.notional, Math.floor(remaining * 100) / 100));
-      remaining = Math.max(0, remaining - notional);
-      if (notional === 0) {
-        refusals.push(
-          `${item.instrument}: buy bounded by observed account funding; target remains unmet`,
-        );
-      }
-      return { ...item, notional, action: notional > 0 ? "buy" : "none" };
-    });
-    const funded = new Map(executionDrift.map((item) => [item.instrument, item]));
-    drift = drift.map((item) => funded.get(item.instrument) ?? item);
-  }
-
   // Notional already committed to each instrument *in this run*. Without it every order looks
   // like the first one of the run and both declared caps (`maxOrdersPerRun`,
   // `maxInstrumentNotional`) silently stop being enforced.
@@ -1430,6 +1397,50 @@ export async function runFinanceDailyCycle(
       },
     });
   }
+  const capacity =
+    accountBook && params.accountId
+      ? freshExecutionCapacity(accountBook, params.accountId, (params.executionNow ?? Date.now)())
+      : undefined;
+  if (capacity) {
+    const eligible = new Set(reviewCandidates.map((candidate) => candidate.instrument));
+    let remaining = Math.max(
+      0,
+      Math.min(
+        capacity.maxGrossExposure - capacity.grossExposure - capacity.uncertaintyReserve,
+        capacity.availableCash === undefined
+          ? Number.POSITIVE_INFINITY
+          : capacity.availableCash - capacity.uncertaintyReserve,
+      ),
+    );
+    // Allocate the observed funds in the same priority as execution, before review.
+    // Unfilled sales and vetoed orders do not authorize reallocating reviewed amounts.
+    executionDrift = executionDrift.map((item) => {
+      if (
+        item.action !== "buy" ||
+        (params.place === true && params.venue === "alpaca" && !eligible.has(item.instrument)) ||
+        unpricedPositions.has(item.instrument) ||
+        inconsistentMarkBars.has(item.instrument)
+      ) {
+        return item;
+      }
+      const notional = Math.max(0, Math.min(item.notional, Math.floor(remaining * 100) / 100));
+      remaining = Math.max(0, remaining - notional);
+      if (notional === 0) {
+        refusals.push(
+          `${item.instrument}: buy bounded by observed account funding; target remains unmet`,
+        );
+      }
+      return { ...item, notional, action: notional > 0 ? "buy" : "none" };
+    });
+    const funded = new Map(executionDrift.map((item) => [item.instrument, item]));
+    drift = drift.map((item) => funded.get(item.instrument) ?? item);
+    const fundedCandidates = reviewCandidates.flatMap((candidate) => {
+      const item = funded.get(candidate.instrument);
+      return item && item.notional > 0 ? [{ ...candidate, notional: item.notional }] : [];
+    });
+    reviewCandidates.splice(0, reviewCandidates.length, ...fundedCandidates);
+  }
+
   const reviewCandidateById = new Map(
     reviewCandidates.map((candidate) => [candidate.candidateId, candidate]),
   );
