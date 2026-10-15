@@ -1126,18 +1126,22 @@ it.each(["approve", "veto", "skipped", "partial"] as const)(
 );
 
 it.each([
-  { cash: 1500, stale: false },
-  { cash: 0, stale: false },
-  { cash: 1500, stale: true },
+  { cash: 1500, stale: false, expensive: false },
+  { cash: 0, stale: false, expensive: false },
+  { cash: 1500, stale: true, expensive: false },
+  { cash: 1500, stale: false, expensive: true },
 ])(
-  "budgets reviewed daily buys across the observed account funds ($cash, stale=$stale)",
-  async ({ cash, stale }) => {
+  "budgets reviewed daily buys across the observed account funds ($cash, stale=$stale, expensive=$expensive)",
+  async ({ cash, stale, expensive }) => {
     const executionQuotes = quotes();
     if (stale) {
       executionQuotes.set("AAPL", {
         ...executionQuotes.get("AAPL")!,
         referencePriceAt: "2026-09-21T19:30:00.000Z",
       });
+    }
+    if (expensive) {
+      executionQuotes.set("AAPL", { ...executionQuotes.get("AAPL")!, referencePrice: 2000 });
     }
     const report = await runFinanceDailyCycle({
       ...params,
@@ -1172,7 +1176,14 @@ it.each([
         },
       }),
     });
-    if (stale) {
+    if (expensive) {
+      expect(report.drift.find((item) => item.instrument === "AAPL")).toMatchObject({
+        action: "none",
+        notional: 0,
+      });
+      expect(report.refusals.join()).toContain("cannot fund one whole share; target remains unmet");
+    }
+    if (stale || expensive) {
       expect(
         report.tradeDecisionReview.candidateInputs?.map((c) => [c.instrument, c.notional]),
       ).toEqual([["MSFT", 1000]]);

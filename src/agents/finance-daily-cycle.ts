@@ -1424,6 +1424,15 @@ export async function runFinanceDailyCycle(
         return item;
       }
       const notional = Math.max(0, Math.min(item.notional, Math.floor(remaining * 100) / 100));
+      const quote = reviewedExecutionQuotes.get(reviewCandidateId(item));
+      // The Alpaca compiler requires whole shares. An unfundable share must not
+      // reserve cash ahead of another eligible candidate before review.
+      if (quote && notional > 0 && notional < quote.referencePrice) {
+        refusals.push(
+          `${item.instrument}: available buy budget cannot fund one whole share; target remains unmet`,
+        );
+        return { ...item, notional: 0, action: "none" };
+      }
       remaining = Math.max(0, remaining - notional);
       if (notional === 0) {
         refusals.push(
