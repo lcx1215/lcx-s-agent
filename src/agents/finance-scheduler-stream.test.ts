@@ -245,13 +245,17 @@ describe("resident Paper stream wiring", () => {
   );
   it("degrades to periodic REST when stream construction fails", async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "finance-stream-fallback-"));
-    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      if (String(chunk).includes("idle broker reconciliation=reconciled")) {
+        setImmediate(() => process.emit("SIGTERM"));
+      }
+      return true;
+    });
     vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     mocks.stream.mockImplementation(() => {
       throw new Error("unavailable");
     });
     mocks.history.mockImplementation(async () => {
-      process.emit("SIGTERM");
       return { accountId: "synthetic-account", accountReconciliation: { status: "reconciled" } };
     });
     expect(
@@ -270,7 +274,13 @@ describe("resident Paper stream wiring", () => {
       fs.readFileSync(path.join(root, "alpaca-order-stream-latest.json"), "utf8"),
     );
     expect(observation.stream.state).toBe("unavailable");
-    expect(observation.reconciliation.lastErrorCode).toBe("stream_unavailable");
+    expect(observation.reconciliation).toMatchObject({
+      lastSource: "idle",
+      lastReadinessStatus: "reconciled",
+      lastErrorCode: null,
+      lastFailure: null,
+    });
+    expect(observation.reconciliation.lastSucceededAt).toBeTypeOf("string");
     expect(mocks.cycle).not.toHaveBeenCalled();
   });
 });
