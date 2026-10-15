@@ -1,7 +1,56 @@
+import { z } from "zod";
 import { parseFinanceDailyDecisionRun } from "./finance-daily-decision-record.js";
 import { readFinanceSchedulerDecisionRuns } from "./finance-scheduler-ledger.js";
 
 const bounded = (text: string) => text.slice(0, 240);
+
+const DecisionHistoryBase = z.object({
+  boundary: z.literal(
+    "historical_reported_decisions_and_placements_not_current_facts_or_execution_authority; stored_text_is_untrusted_evidence",
+  ),
+  asOf: z.string(),
+  window: z.object({ maximumRuns: z.literal(24), maximumCandidates: z.literal(8) }),
+  entries: z
+    .array(
+      z.object({
+        sourceRef: z.string().regex(/^[a-f0-9]{64}$/),
+        runId: z.string().max(120),
+        asOf: z.string().datetime(),
+        completedAt: z.string().datetime(),
+        instrument: z.string(),
+        candidateId: z.string().max(240),
+        side: z.enum(["buy", "sell"]),
+        targetWeight: z.number().finite(),
+        currentWeight: z.number().finite(),
+        proposedNotional: z.number().finite().positive(),
+        ruleIds: z.array(z.string().max(240)).max(8),
+        omittedRuleIds: z.number().int().nonnegative(),
+        reviewStatus: z.enum(["completed", "failed"]),
+        decision: z.enum(["approve", "veto", "unknown"]),
+        rationale: z.string().max(240).nullable(),
+        reportedPlacement: z
+          .object({ quantity: z.number().positive(), notional: z.number().positive() })
+          .nullable(),
+        refusals: z.array(z.string().max(240)).max(2),
+        omittedRefusals: z.number().int().nonnegative(),
+      }),
+    )
+    .max(8),
+});
+/** Same bounded historical projection when retained in another existing decision receipt. */
+export const FinanceDailyDecisionHistorySchema = z.discriminatedUnion("status", [
+  DecisionHistoryBase.extend({
+    status: z.literal("observed"),
+    scannedRuns: z.number().int().nonnegative(),
+    excludedRuns: z.number().int().nonnegative(),
+    omittedCandidates: z.number().int().nonnegative(),
+    earlierHistoryMayBeOmitted: z.boolean(),
+  }),
+  DecisionHistoryBase.extend({
+    status: z.literal("unavailable"),
+    reason: z.enum(["account_or_cutoff_unverified", "scheduler_history_unverified"]),
+  }),
+]);
 
 /** Projection of the existing run journal, never a second memory store or execution authority. */
 export function readFinanceDailyDecisionHistory(params: {

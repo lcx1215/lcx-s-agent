@@ -53,6 +53,7 @@ import {
   readFinancePositionRecords,
 } from "./finance-position-ledger.js";
 import { buildFinanceResearchPortfolioPlan } from "./finance-research-portfolio-plan.js";
+import { commitFinanceSchedulerDatabaseState } from "./finance-scheduler-ledger.js";
 import {
   activateFinanceStrategyRule,
   declareFinanceStrategyRule,
@@ -4304,79 +4305,143 @@ it.each([
   }
 });
 
-it("delivers account attribution before the fresh quote and preserves it in the original intraday outcome", async () => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "account-economic-wiring-"));
-  temporary.push(directory);
-  const at = "2026-09-18T15:00:02.000Z";
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(at);
-  const binding = await activeRuleBinding(directory);
-  const economics = {
-    accountId: "paper-account",
-    venue: "alpaca:paper" as const,
-    asOf: at,
-    status: "observed" as const,
-    inheritedGrossPnl: 61.25,
-    newDecisionGrossPnl: 0,
-    historicalCashFees: 4.05,
-    historicalAssetFeeValue: 0.08052845,
-    pendingFees: "unknown" as const,
-    modelBill: null,
-  };
-  const read = vi
-    .spyOn(accountEconomicsReader, "readFinanceAccountEconomicFeedback")
-    .mockResolvedValue(economics);
-  const decision = (
-    await appendFinanceIntradayDecision(directory, {
-      signalId: "intraday-economic-next",
-      instrument: "SPY",
-      sessionDate: "2026-09-18",
-      action: "buy",
-      reason: "opening_range_breakout",
-      referencePrice: 100,
-      referencePriceAt: "2026-09-18T15:00:01.000Z",
-      stopPrice: 99,
-      targetPrice: 102,
-      datasetHeadRef: "c".repeat(64),
-      strategyRule: FINANCE_INTRADAY_OPENING_RANGE_RULE,
-      strategyBinding: binding,
-    })
-  ).record;
-  const reviewer = approvingReviewer();
-  const runOrder = vi.fn(async () => ({ ok: false as const, refusals: ["isolated final gate"] }));
-  await executeFinanceIntradayDecision({
-    directory,
-    decision,
-    controller: {
-      accountId: "paper-account",
-      accountBookProvider: async () => ({
-        accountId: "paper-account",
-        venue: "alpaca:paper" as const,
-        observedAt: at,
-        expiresAt: "2026-09-18T15:01:02.000Z",
-        equity: 100000,
-        positions: [],
-      }),
-      executionQuoteProvider: async () => {
-        expect(read).toHaveBeenCalledOnce();
-        return {
-          referencePrice: 100,
-          referencePriceAt: at,
-          bidPrice: 99.9,
-          askPrice: 100,
-          sourceUrlOrArtifact: "fixture://quote",
-          maxAgeMs: 30000,
-        };
+it.each(["approve", "veto"] as const)(
+  "delivers account attribution and prior daily %s to the original intraday consumer",
+  async (priorDecision) => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "account-economic-wiring-"));
+    temporary.push(directory);
+    const at = "2026-09-18T15:00:02.000Z";
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(at);
+    const binding = await activeRuleBinding(directory);
+    const previousAt = "2026-09-17T19:30:00.000Z";
+    commitFinanceSchedulerDatabaseState(directory, "{}", [
+      {
+        runId: "previous-daily",
+        mode: "day",
+        firedAt: previousAt,
+        completedAt: "2026-09-17T19:31:00.000Z",
+        outputTruncated: false,
+        execution: { placementEnabled: true, venue: "alpaca" },
+        stdout: JSON.stringify({
+          mode: "day",
+          asOf: previousAt,
+          ruleIds: ["daily-trend"],
+          positionBook: { source: "controller_account", accountId: "paper-account" },
+          tradeDecisionReview: {
+            status: "completed",
+            candidateInputs: [
+              {
+                candidateId: "previous-spy",
+                instrument: "SPY",
+                side: "buy",
+                targetWeight: 0.2,
+                currentWeight: 0,
+                notional: 1000,
+              },
+            ],
+            decisions: [
+              {
+                candidateId: "previous-spy",
+                decision: priorDecision,
+                rationale: "Fixture prior economic evidence",
+              },
+            ],
+          },
+          placed: [],
+          refusals: [],
+        }),
       },
-      createSafetyContext: vi.fn(),
-    },
-    caps: { maxOrderNotional: 5000, maxInstrumentNotional: 10000, maxOrdersPerRun: 1 },
-    tradeDecisionReviewer: reviewer,
-    now: () => Date.parse(at),
-    runOrder: runOrder as never,
-  });
-  expect(reviewer).toHaveBeenCalledOnce();
-  expect(reviewer.mock.calls[0][0].accountEconomics).toEqual(economics);
-  const outcome = await readFinanceIntradayOutcome(directory, decision.input.signalId);
-  expect(outcome?.tradeDecisionReview?.request.accountEconomics).toEqual(economics);
-});
+    ]);
+    const economics = {
+      accountId: "paper-account",
+      venue: "alpaca:paper" as const,
+      asOf: at,
+      status: "observed" as const,
+      inheritedGrossPnl: 61.25,
+      newDecisionGrossPnl: 0,
+      historicalCashFees: 4.05,
+      historicalAssetFeeValue: 0.08052845,
+      pendingFees: "unknown" as const,
+      modelBill: null,
+    };
+    const read = vi
+      .spyOn(accountEconomicsReader, "readFinanceAccountEconomicFeedback")
+      .mockResolvedValue(economics);
+    const decision = (
+      await appendFinanceIntradayDecision(directory, {
+        signalId: "intraday-economic-next",
+        instrument: "SPY",
+        sessionDate: "2026-09-18",
+        action: "buy",
+        reason: "opening_range_breakout",
+        referencePrice: 100,
+        referencePriceAt: "2026-09-18T15:00:01.000Z",
+        stopPrice: 99,
+        targetPrice: 102,
+        datasetHeadRef: "c".repeat(64),
+        strategyRule: FINANCE_INTRADAY_OPENING_RANGE_RULE,
+        strategyBinding: binding,
+      })
+    ).record;
+    const baseReviewer = approvingReviewer();
+    const reviewer = vi.fn(async (request: FinanceTradeDecisionReviewRequest) => {
+      const result = await baseReviewer(request);
+      const previous = request.decisionHistory?.entries[0];
+      expect(previous).toMatchObject({
+        runId: "previous-daily",
+        instrument: "SPY",
+        decision: priorDecision,
+      });
+      return {
+        ...result,
+        decisions: result.decisions.map((decision) => ({
+          ...decision,
+          decision: previous?.decision === "veto" ? ("veto" as const) : ("approve" as const),
+          rationale:
+            "Scripted reassessment of the previous economic reason under current fixture facts",
+        })),
+      };
+    });
+    const runOrder = vi.fn(async () => ({ ok: false as const, refusals: ["isolated final gate"] }));
+    await executeFinanceIntradayDecision({
+      directory,
+      decision,
+      controller: {
+        accountId: "paper-account",
+        accountBookProvider: async () => ({
+          accountId: "paper-account",
+          venue: "alpaca:paper" as const,
+          observedAt: at,
+          expiresAt: "2026-09-18T15:01:02.000Z",
+          equity: 100000,
+          positions: [],
+        }),
+        executionQuoteProvider: async () => {
+          expect(read).toHaveBeenCalledOnce();
+          return {
+            referencePrice: 100,
+            referencePriceAt: at,
+            bidPrice: 99.9,
+            askPrice: 100,
+            sourceUrlOrArtifact: "fixture://quote",
+            maxAgeMs: 30000,
+          };
+        },
+        createSafetyContext: vi.fn(),
+      },
+      caps: { maxOrderNotional: 5000, maxInstrumentNotional: 10000, maxOrdersPerRun: 1 },
+      tradeDecisionReviewer: reviewer,
+      now: () => Date.parse(at),
+      runOrder: runOrder as never,
+    });
+    expect(reviewer).toHaveBeenCalledOnce();
+    expect(runOrder).toHaveBeenCalledTimes(priorDecision === "approve" ? 1 : 0);
+    expect(reviewer.mock.calls[0][0].accountEconomics).toEqual(economics);
+    const outcome = await readFinanceIntradayOutcome(directory, decision.input.signalId);
+    expect(outcome?.tradeDecisionReview?.request.accountEconomics).toEqual(economics);
+    expect(outcome?.tradeDecisionReview?.request.decisionHistory?.entries[0].decision).toBe(
+      priorDecision,
+    );
+  },
+);

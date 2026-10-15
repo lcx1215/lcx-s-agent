@@ -166,6 +166,7 @@ export type FinanceIntradayTradeDecisionReviewRequest = Readonly<{
     marketValue: number;
   }>[];
   decisionContext?: FinanceThesisDecisionContext;
+  decisionHistory?: FinanceDailyDecisionHistory;
   accountEconomics?: FinanceAccountEconomicFeedback;
   candidates: readonly [FinanceIntradayTradeDecisionCandidate];
 }>;

@@ -13,6 +13,7 @@ import {
 } from "./finance-alpaca-safety-provider.js";
 import { isSafeFinanceReadFailure } from "./finance-alpaca-safety-transport.js";
 import { caseflowFingerprint } from "./finance-caseflow.js";
+import { FinanceDailyDecisionHistorySchema } from "./finance-daily-decision-history.js";
 import {
   FINANCE_EXECUTION_SAFETY_FAILURE_CATEGORIES,
   FINANCE_EXECUTION_SAFETY_FAILURE_OPERATIONS,
@@ -312,6 +313,7 @@ const IntradayReviewRequestSchema = z
     strategyFeedback: FinanceStrategyReviewFeedbackSchema.optional(),
     brokerExitFeedback: FinanceBrokerExitFeedbackSchema.optional(),
     accountEconomics: FinanceAccountEconomicFeedbackSchema.optional(),
+    decisionHistory: FinanceDailyDecisionHistorySchema.optional(),
     asOf: Iso,
     signalAnchor: Text,
     ruleIds: z.array(Text).min(1),

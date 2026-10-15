@@ -15,6 +15,7 @@ import {
   type FinanceDailyCycleParams,
   type FinanceDailyCycleExecutionQuote,
 } from "./finance-daily-cycle.js";
+import { readFinanceDailyDecisionHistory } from "./finance-daily-decision-history.js";
 import { freshExecutionCapacity } from "./finance-execution-capacity.js";
 import {
   financeExecutionGrossExposureIssue,
@@ -766,6 +767,14 @@ export async function executeFinanceIntradayDecision(params: {
           ),
         )
       : undefined;
+    const decisionHistory = !protectiveExit
+      ? readFinanceDailyDecisionHistory({
+          directory: params.directory,
+          accountId: params.controller.accountId,
+          instruments: [input.instrument],
+          asOf: new Date(now()).toISOString(),
+        })
+      : undefined;
     setStage("initial_quote");
     let quote = {
       ...(await waitForPreparation(signal, (signal) =>
@@ -984,6 +993,7 @@ export async function executeFinanceIntradayDecision(params: {
         ...(strategyFeedback ? { strategyFeedback } : {}),
         ...(brokerExitFeedback ? { brokerExitFeedback } : {}),
         ...(accountEconomics ? { accountEconomics } : {}),
+        ...(decisionHistory ? { decisionHistory } : {}),
         asOf: new Date(reviewAtMs).toISOString(),
         signalAnchor: input.signalId,
         ruleIds: [input.strategyRule],
