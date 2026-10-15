@@ -620,3 +620,18 @@ it.each(["receipt", "decision"] as const)(
     expect(result.cohorts.unlinkedPostAnchorEntries.grossPnl).toBe(10);
   },
 );
+
+it.each([false, true])(
+  "keeps daily candidate identity distinct within a multi-candidate report (duplicate=%s)",
+  (duplicate) => {
+    const input = dailyFixture();
+    const original = input.dailyOutput.tradeDecisionReview.candidateInputs[0];
+    const candidateId = duplicate ? original.candidateId : `${original.candidateId}:other`;
+    input.dailyOutput.tradeDecisionReview.candidateInputs.push({ ...original, candidateId });
+    input.dailyOutput.tradeDecisionReview.decisions.push({ candidateId, decision: "veto" });
+    input.dailyRuns[0].run.stdout = JSON.stringify(input.dailyOutput);
+    const result = attributeFinancePaperEconomics(input);
+    expect(result.cohorts.newDecisions.grossPnl).toBe(duplicate ? 0 : 10);
+    expect(result.cohorts.unlinkedPostAnchorEntries.grossPnl).toBe(duplicate ? 10 : 0);
+  },
+);
