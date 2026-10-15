@@ -252,27 +252,30 @@ export function readFinanceSchedulerDecisionRuns(
     const read = db.prepare(
       "SELECT body, digest FROM scheduler_runs WHERE sequence=? AND mode='day'",
     );
-    return [...selected]
-      .toSorted(([left], [right]) => left - right)
-      .map(([sequence, indexed]) => {
-        const row = read.get(sequence);
-        const body = readBody(row);
-        const run: unknown = JSON.parse(body);
-        const parsed = parseFinanceDailyDecisionRun(run);
-        if (
-          row?.digest !== indexed.digest ||
-          !parsed ||
-          parsed.report.positionBook.accountId !== scope.accountId ||
-          Date.parse(parsed.run.completedAt) !== indexed.completedAt ||
-          Date.parse(parsed.run.completedAt) >= Date.parse(scope.asOf) ||
-          !parsed.report.tradeDecisionReview.candidateInputs.some(
-            (candidate) => candidate.instrument === indexed.instrument,
-          )
-        ) {
-          throw new Error("scheduler decision index does not match verified run");
-        }
-        return { ref: hash(body), run };
-      });
+    return (
+      [...selected]
+        // Recovery imports may append older decisions after newer ones.
+        .toSorted(([left, a], [right, b]) => a.completedAt - b.completedAt || left - right)
+        .map(([sequence, indexed]) => {
+          const row = read.get(sequence);
+          const body = readBody(row);
+          const run: unknown = JSON.parse(body);
+          const parsed = parseFinanceDailyDecisionRun(run);
+          if (
+            row?.digest !== indexed.digest ||
+            !parsed ||
+            parsed.report.positionBook.accountId !== scope.accountId ||
+            Date.parse(parsed.run.completedAt) !== indexed.completedAt ||
+            Date.parse(parsed.run.completedAt) >= Date.parse(scope.asOf) ||
+            !parsed.report.tradeDecisionReview.candidateInputs.some(
+              (candidate) => candidate.instrument === indexed.instrument,
+            )
+          ) {
+            throw new Error("scheduler decision index does not match verified run");
+          }
+          return { ref: hash(body), run };
+        })
+    );
   } finally {
     db.exec("ROLLBACK");
     db.close();

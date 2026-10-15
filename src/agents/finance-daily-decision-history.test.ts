@@ -247,3 +247,17 @@ it("rolls back backfill and state together on a corrupt legacy record", () => {
   ).toBe("{}");
   db.close();
 });
+
+it("orders recovered decisions by completion time rather than import order", () => {
+  commitFinanceSchedulerDatabaseState(directory, "{}", [
+    run("latest", "account", "2026-09-21T20:00:00.000Z"),
+  ]);
+  commitFinanceSchedulerDatabaseState(
+    directory,
+    "{}",
+    Array.from({ length: 10 }, (_, i) => run(`late-import-${i}`)),
+  );
+  const history = read();
+  expect(history.entries[0]?.runId).toBe("latest");
+  expect(history.entries).toHaveLength(8);
+});
