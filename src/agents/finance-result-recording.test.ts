@@ -10,6 +10,7 @@ import {
   recordFinanceIntradayResult,
   recordFinanceResearchResult,
 } from "./finance-result-recording.js";
+import { createFinanceTradeResultRecallCapability } from "./finance-trade-result-recall.js";
 
 vi.mock("../config/config.js", () => ({
   loadConfig: () => {
@@ -84,6 +85,39 @@ describe("trusted finance result recording", () => {
         venue: "alpaca:paper",
         decision,
         outcome,
+      });
+      const recall = createFinanceTradeResultRecallCapability({
+        config: host.host.config,
+        workspaceDir: host.workspaceDir,
+      });
+      expect(
+        await recall.execute(
+          {
+            moduleId: "portfolio_risk_gates",
+            accountId: "paper-a",
+            venue: "alpaca:paper",
+            asOf: new Date(Date.now() + 1000).toISOString(),
+            question: "What happened to the prior order?",
+            candidate: {
+              candidateId: "next-signal",
+              instrument: "SPY",
+              side: "buy",
+              strategyRule: decision.input.strategyRule,
+              signalReason: "opening_range_breakout",
+              signalReferencePrice: 500,
+              signalReferencePriceAt: decision.input.referencePriceAt,
+              datasetHeadRef: decision.input.datasetHeadRef,
+              intradayOwnedQuantity: 0,
+              brokerPositionQuantity: 0,
+            },
+          },
+          new AbortController().signal,
+        ),
+      ).toMatchObject({
+        ok: true,
+        sourceArtifactId: first.id,
+        sourceSha256: first.sha256,
+        recordedResult: { outcome: status, reasons: ["original reason"] },
       });
       const store = ArtifactStore.open({
         dbPath: host.dbPath,
