@@ -2837,6 +2837,15 @@ async function maintainAfterSuccessfulReconciliation(context: CycleContext, read
   // so failed maintenance cannot become a hot loop on frequent stream events.
   context.lastHistoricalMaintenanceAtMs = now;
   try {
+    // The scheduler already owns its process lock and the account lane here.
+    // Resume one bounded journal projection batch, without scheduling a model run.
+    initializeFinanceSchedulerDatabase(context.root.directory);
+  } catch {
+    process.stderr.write(
+      "scheduler decision history maintenance unavailable; history remains unverified\n",
+    );
+  }
+  try {
     await runHistoricalMaintenanceAfterReconciliation(context);
   } catch {
     context.historicalMaintenance = {

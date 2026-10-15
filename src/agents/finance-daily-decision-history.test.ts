@@ -8,6 +8,7 @@ import {
   commitFinanceSchedulerDatabaseState,
   FINANCE_SCHEDULER_DATABASE,
 } from "./finance-scheduler-ledger.js";
+import { initializeFinanceSchedulerDatabase } from "./finance-scheduler-state.js";
 let directory: string;
 beforeEach(() => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), "daily-history-"));
@@ -175,16 +176,19 @@ it("resumes bounded legacy backfill and refuses incomplete history", () => {
     "DROP TABLE scheduler_decision_index; DROP TABLE scheduler_decision_index_progress; DELETE FROM finance_scheduler_migrations WHERE version=2",
   );
   expect(read()).toMatchObject({ status: "unavailable" });
-  commitFinanceSchedulerDatabaseState(directory, "{}", []);
+  initializeFinanceSchedulerDatabase(directory);
   expect(
     db.prepare("SELECT through_sequence FROM scheduler_decision_index_progress").get()
       ?.through_sequence,
   ).toBe(64);
   expect(read()).toMatchObject({ status: "unavailable" });
-  commitFinanceSchedulerDatabaseState(directory, "{}", []);
+  initializeFinanceSchedulerDatabase(directory);
   expect(read()).toMatchObject({ status: "unavailable" });
-  commitFinanceSchedulerDatabaseState(directory, "{}", []);
+  initializeFinanceSchedulerDatabase(directory);
   expect(read().entries[0]?.runId).toBe("legacy-129");
+  const version = db.prepare("PRAGMA data_version").get();
+  initializeFinanceSchedulerDatabase(directory);
+  expect(db.prepare("PRAGMA data_version").get()).toEqual(version);
   expect(db.prepare("SELECT count(*) AS n FROM scheduler_decision_index").get()?.n).toBe(130);
   expect(
     db

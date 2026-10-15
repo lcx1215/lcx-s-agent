@@ -107,6 +107,33 @@ export function readFinanceSchedulerDatabaseDayRuns(
   }
 }
 
+/** Cheap readiness check for the scheduler's existing startup/maintenance owner. */
+export function isFinanceSchedulerDecisionIndexCurrent(directory: string): boolean {
+  const db = openRead(directory);
+  if (!db) {
+    return false;
+  }
+  try {
+    if (
+      !db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name='scheduler_decision_index_progress'",
+        )
+        .get()
+    ) {
+      return false;
+    }
+    const row = db
+      .prepare(`SELECT through_sequence,
+      (SELECT COALESCE(MAX(sequence), 0) FROM scheduler_runs) AS latest
+      FROM scheduler_decision_index_progress WHERE id=1`)
+      .get();
+    return row !== undefined && row.through_sequence === row.latest;
+  } finally {
+    db.close();
+  }
+}
+
 /** Original journal projection. A bounded writer-owned backfill must finish before use. */
 function indexDecisionRuns(db: Database): void {
   const cursor = db
