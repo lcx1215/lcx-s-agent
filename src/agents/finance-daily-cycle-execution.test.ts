@@ -1130,9 +1130,11 @@ it.each([
   { cash: 0, stale: false, expensive: false },
   { cash: 1500, stale: true, expensive: false },
   { cash: 1500, stale: false, expensive: true },
+  { cash: 1500, stale: false, expensive: false, sharePrice: 1000 },
+  { cash: 1500, stale: false, expensive: true, sharePrice: 1000.01 },
 ])(
-  "budgets reviewed daily buys across the observed account funds ($cash, stale=$stale, expensive=$expensive)",
-  async ({ cash, stale, expensive }) => {
+  "budgets reviewed daily buys across the observed account funds ($cash, stale=$stale, expensive=$expensive, price=$sharePrice)",
+  async ({ cash, stale, expensive, sharePrice }) => {
     const executionQuotes = quotes();
     if (stale) {
       executionQuotes.set("AAPL", {
@@ -1140,8 +1142,11 @@ it.each([
         referencePriceAt: "2026-09-21T19:30:00.000Z",
       });
     }
-    if (expensive) {
-      executionQuotes.set("AAPL", { ...executionQuotes.get("AAPL")!, referencePrice: 2000 });
+    if (expensive || sharePrice !== undefined) {
+      executionQuotes.set("AAPL", {
+        ...executionQuotes.get("AAPL")!,
+        referencePrice: sharePrice ?? 2000,
+      });
     }
     const report = await runFinanceDailyCycle({
       ...params,
