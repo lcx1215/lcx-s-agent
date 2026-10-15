@@ -864,3 +864,46 @@ describe("finance-bar-ledger", () => {
     expect(appended.record.previousRef).toBeNull();
   });
 });
+
+it("yields during full-chain reads without mixing a concurrent append into the snapshot", async () => {
+  const directory = await storeDirectory();
+  let tail = (await appendFinanceBars(directory, ohlcvInput())).record;
+  for (let i = 1; i < 80; i++) {
+    tail = appendLegacyRecord(directory, tail, tail.body);
+  }
+  let interleaved = false;
+  let mutationTurn: ReturnType<typeof setImmediate> | undefined;
+  let appended: ReturnType<typeof appendFinanceBars> | undefined;
+  const { DatabaseSync } = requireNodeSqlite();
+  // oxlint-disable-next-line typescript/unbound-method -- called below with its native database receiver.
+  const original = DatabaseSync.prototype.prepare;
+  const spy = vi
+    .spyOn(DatabaseSync.prototype, "prepare")
+    .mockImplementation(function (this: InstanceType<typeof DatabaseSync>, sql) {
+      if (
+        sql === "SELECT ref, sequence, body FROM finance_bar_records ORDER BY sequence" &&
+        !mutationTurn
+      ) {
+        mutationTurn = setImmediate(() => {
+          if (!interleaved) {
+            interleaved = true;
+            appended = appendFinanceBars(directory, ohlcvInput({ instrument: "BBB" }));
+          }
+        });
+      }
+      return original.call(this, sql);
+    });
+  try {
+    const snapshot = await readFinanceBarLedger(directory);
+    expect(interleaved).toBe(true);
+    expect(snapshot.recordCount).toBe(80);
+    expect(snapshot.headRef).toBe(tail.ref);
+    await appended;
+    expect((await readFinanceBarLedger(directory)).recordCount).toBe(81);
+  } finally {
+    spy.mockRestore();
+    if (mutationTurn) {
+      clearImmediate(mutationTurn);
+    }
+  }
+});

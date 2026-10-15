@@ -1,5 +1,6 @@
 import { chmodSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
+import { performance } from "node:perf_hooks";
 import { z } from "zod";
 import { applySqliteMigrations, type SqliteMigration } from "../memory/sqlite-migrations.js";
 import { requireNodeSqlite } from "../memory/sqlite.js";
@@ -669,6 +670,7 @@ export async function readFinanceBarLedger(
     });
   }
   const db = openReadOnlyDatabase(directory);
+  db.exec("BEGIN");
   try {
     if (!hasBarRecordsTable(db)) {
       return Object.freeze({
@@ -695,11 +697,18 @@ export async function readFinanceBarLedger(
     let omittedSourceRecordCount = 0;
     const allSourceCloses = new Map<string, number>();
     const allSourceDivergentKeys = new Set<string>();
+    let lastYieldAt = performance.now();
     // Consume the entire verified chain even for a narrow read. Only the requested
     // projection is retained; a filtered-out or trailing corruption still rejects it.
     for (const record of readStoredRecords(db)) {
       recordCount += 1;
       headRef = record.ref;
+      // Keep the complete integrity audit responsive to timers and cancellation
+      // owners. The read transaction pins the same chain across every yield.
+      if (recordCount % 64 === 0 || performance.now() - lastYieldAt >= 8) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        lastYieldAt = performance.now();
+      }
       if (asOf !== undefined && asOf.length > 0 && record.body.observedAt.localeCompare(asOf) > 0) {
         continue;
       }
@@ -817,6 +826,7 @@ export async function readFinanceBarLedger(
         : {}),
     });
   } finally {
+    db.exec("ROLLBACK");
     db.close();
   }
 }
