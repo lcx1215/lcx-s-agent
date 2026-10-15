@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { requireNodeSqlite } from "../memory/sqlite.js";
 import {
   appendFinanceBars,
@@ -139,6 +139,35 @@ describe("finance-bar-ledger", () => {
     expect(ledger.bars[0]?.close).toBe(102);
     // A vendor bar carries a real range, so there is nothing to count.
     expect(ledger.bars[0]?.sampleCount).toBeNull();
+  });
+
+  it("audits once per append and preserves the latest legacy replay holder", async () => {
+    const directory = await storeDirectory();
+    const first = await appendFinanceBars(directory, ohlcvInput());
+    const holder = appendLegacyRecord(directory, first.record, first.record.body);
+    const tail = appendLegacyRecord(directory, holder, {
+      ...first.record.body,
+      instrument: "BBB",
+      bars: first.record.body.bars.map((bar) => ({ ...bar, instrument: "BBB" })),
+    });
+    const { DatabaseSync } = requireNodeSqlite();
+    const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+    try {
+      const replay = await appendFinanceBars(directory, ohlcvInput());
+      expect(replay).toMatchObject({ appended: false, recordCount: 3, headRef: tail.ref });
+      expect(replay.record.ref).toBe(holder.ref);
+      prepare.mockClear();
+      const next = await appendFinanceBars(directory, ohlcvInput({ instrument: "CCC" }));
+      expect(next).toMatchObject({ appended: true, recordCount: 4, headRef: next.record.ref });
+      expect(next.record.previousRef).toBe(tail.ref);
+      expect(
+        prepare.mock.calls.filter(
+          ([sql]) => sql === "SELECT ref, body FROM finance_bar_records ORDER BY sequence",
+        ),
+      ).toHaveLength(1);
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   it("files only the days that are new when a full history is re-collected", async () => {

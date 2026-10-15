@@ -384,13 +384,25 @@ export async function appendFinanceBars(
   try {
     db.exec("BEGIN IMMEDIATE");
     try {
-      const records = Array.from(readStoredRecords(db));
-
-      // Content, not batch identity, decides what is new: see `repeatsSkipped`.
+      // Retain only membership for this incoming batch, not every historical bar.
+      // Still consume the complete verified chain before accepting even a replay.
+      const incoming = new Set(body.bars.map(barSignature));
+      const firstSignature = body.bars[0] ? barSignature(body.bars[0]) : undefined;
       const known = new Set<string>();
-      for (const record of records) {
+      let head: FinanceBarRecord | undefined;
+      let holder: FinanceBarRecord | undefined;
+      let recordCount = 0;
+      for (const record of readStoredRecords(db)) {
+        head = record;
+        recordCount++;
         for (const bar of record.body.bars) {
-          known.add(barSignature(bar));
+          const signature = barSignature(bar);
+          if (incoming.has(signature)) {
+            known.add(signature);
+          }
+          if (signature === firstSignature) {
+            holder = record;
+          }
         }
       }
       const fresh = body.bars.filter((bar) => !known.has(barSignature(bar)));
@@ -400,20 +412,12 @@ export async function appendFinanceBars(
         db.exec("COMMIT");
         // Everything here was already on file. Report the record that holds it, so "nothing was
         // filed" can be told apart from "the book is empty and nothing was ever filed".
-        const first = body.bars[0];
-        const holder = first
-          ? [...records]
-              .toReversed()
-              .find((record) =>
-                record.body.bars.some((bar) => barSignature(bar) === barSignature(first)),
-              )
-          : undefined;
         return Object.freeze({
-          record: holder ?? records.at(-1)!,
+          record: holder ?? head!,
           appended: false,
           repeatsSkipped,
-          recordCount: records.length,
-          headRef: records.at(-1)?.ref ?? null,
+          recordCount,
+          headRef: head?.ref ?? null,
         });
       }
 
@@ -429,22 +433,30 @@ export async function appendFinanceBars(
           )
           .toSorted(),
       });
-      const existing = records.find((record) => record.recordKey === recordKey);
+      // The chain above verified these bytes under the same write transaction.
+      const existingRow = db
+        .prepare(
+          "SELECT ref, body FROM finance_bar_records WHERE json_extract(body, '$.recordKey') = ? ORDER BY sequence LIMIT 1",
+        )
+        .get(recordKey) as { ref: string; body: string } | undefined;
+      const existing = existingRow
+        ? { ...StoredRecordSchema.parse(JSON.parse(existingRow.body)), ref: existingRow.ref }
+        : undefined;
       if (existing) {
         db.exec("COMMIT");
         return Object.freeze({
           record: existing,
           appended: false,
           repeatsSkipped,
-          recordCount: records.length,
-          headRef: records.at(-1)?.ref ?? null,
+          recordCount,
+          headRef: head?.ref ?? null,
         });
       }
       const record = StoredRecordSchema.parse({
         schemaVersion: FINANCE_BAR_RECORD_SCHEMA,
         recordKey,
-        sequence: records.length + 1,
-        previousRef: records.at(-1)?.ref ?? null,
+        sequence: recordCount + 1,
+        previousRef: head?.ref ?? null,
         recordedAt: new Date().toISOString(),
         body: filed,
       });
@@ -453,12 +465,11 @@ export async function appendFinanceBars(
         "INSERT INTO finance_bar_records (ref, sequence, previous_ref, recorded_at, body) VALUES (?, ?, ?, ?, ?)",
       ).run(ref, record.sequence, record.previousRef, record.recordedAt, JSON.stringify(record));
       db.exec("COMMIT");
-      const after = Array.from(readStoredRecords(db));
       return Object.freeze({
         record: { ...record, ref },
         appended: true,
         repeatsSkipped,
-        recordCount: after.length,
+        recordCount: recordCount + 1,
         headRef: ref,
       });
     } catch (error) {
