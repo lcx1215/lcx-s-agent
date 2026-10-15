@@ -1480,7 +1480,17 @@ export async function runFinanceDailyCycle(
   }
 
   if (params.place === true) {
-    for (const item of drift) {
+    // Converge toward the approved allocation with scarce order slots: reduce
+    // overweights before adding exposure, then address the largest target gap.
+    // This is execution priority, not a new investment score. Every order still
+    // passes the original review, fresh account/quote, and execution gates.
+    const executionDrift = drift.toSorted(
+      (a, b) =>
+        Number(b.action === "sell") - Number(a.action === "sell") ||
+        Math.abs(b.delta) - Math.abs(a.delta) ||
+        a.instrument.localeCompare(b.instrument),
+    );
+    for (const item of executionDrift) {
       if (item.action === "none") {
         continue;
       }
