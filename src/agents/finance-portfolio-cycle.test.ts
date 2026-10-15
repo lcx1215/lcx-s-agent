@@ -52,12 +52,14 @@ async function runCycle(
     planAccountId?: string;
     withholdFast?: boolean;
     expiresDuringReview?: boolean;
+    slowBudget?: number;
+    positions?: () => Promise<{ instrument: string; quantity: number; marketValue: number }[]>;
   } = {},
 ) {
   mocks.collect.mockResolvedValue(bars());
   const asOf = "2026-09-22T20:00:30.000Z";
   const allocations = [
-    { strategyId: "slow", budgetFraction: 0.4 },
+    { strategyId: "slow", budgetFraction: options.slowBudget ?? 0.4 },
     { strategyId: "fast", budgetFraction: options.withholdFast ? 0 : 0.4 },
   ];
   const portfolioPlan: FinancePortfolioPlan = options.withProvenance
@@ -116,7 +118,7 @@ async function runCycle(
             observedAt: asOf,
             expiresAt: "2026-09-22T20:01:30.000Z",
             equity: 100_000,
-            positions: [],
+            positions: options.positions ? await options.positions() : [],
           }),
           executionQuotes: new Map([
             [
@@ -393,4 +395,80 @@ it("does not execute a portfolio that expired during completed review", async ()
   expect(report.tradeDecisionReview.status).toBe("completed");
   expect(mocks.placeAlpaca).not.toHaveBeenCalled();
   expect(report.refusals.join()).toContain("portfolio plan no longer valid at execution");
+});
+
+it("converges across bounded fills using the next account readback and stops inside the band", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "portfolio-convergence-"));
+  dirs.push(directory);
+  const requested: number[] = [];
+  mocks.placeAlpaca.mockImplementation(async (request: FinanceAlpacaRunRequest) => {
+    const notional = request.targetWeightAuthorization!.maxOrderNotional;
+    requested.push(notional);
+    const base = fixtureVenueReceipt(request);
+    const id = `fixture:convergence:${requested.length}`;
+    return {
+      ok: true,
+      receipt: {
+        ...base,
+        receiptId: id,
+        intentId: id,
+        quantity: notional / request.market.referencePrice,
+        notional,
+        fill: {
+          ...base.fill,
+          filledQuantity: notional / request.market.referencePrice,
+          venueRef: id,
+          terminalOrderIdentity: { orderId: id, terminal: true },
+        },
+      },
+      notes: [],
+    };
+  });
+  const positions = async () => {
+    const ledger = await readFinancePositionLedger(directory);
+    const quantity = ledger.receipts.reduce(
+      (total, receipt) => total + (receipt.side === "buy" ? 1 : -1) * receipt.fill.filledQuantity,
+      0,
+    );
+    return quantity > 0 ? [{ instrument: "ACME", quantity, marketValue: quantity * 200 }] : [];
+  };
+  const reports = [];
+  for (let cycle = 0; cycle < 5; cycle += 1) {
+    reports.push(await runCycle(directory, "budget_weighted", { place: true, positions }));
+  }
+  expect(requested).toEqual([10_000, 10_000, 10_000, 5_000]);
+  expect(reports.map((report) => report.drift[0].current)).toEqual([0, 0.1, 0.2, 0.3, 0.35]);
+  expect(reports[4].drift[0]).toMatchObject({ action: "none", notional: 0 });
+  expect(reports[4].placed).toEqual([]);
+  expect(reports[4].tradeDecisionReview.status).toBe("not_needed");
+  expect((await readFinancePositionLedger(directory)).receipts).toHaveLength(4);
+
+  // A subsequent allocation changes the destination; old fills stay in the
+  // readback and are reduced, rather than being forgotten or bought again.
+  const reduced = await runCycle(directory, "budget_weighted", {
+    place: true,
+    positions,
+    slowBudget: 0.2,
+  });
+  expect(reduced.drift[0]).toMatchObject({
+    action: "sell",
+    current: 0.35,
+    target: 0.2,
+    notional: 10_000,
+  });
+  const settled = await runCycle(directory, "budget_weighted", {
+    place: true,
+    positions,
+    slowBudget: 0.2,
+  });
+  expect(settled.drift[0]).toMatchObject({
+    action: "none",
+    current: 0.25,
+    target: 0.2,
+    notional: 0,
+  });
+  expect(settled.portfolio?.unallocatedCashWeight).toBeCloseTo(0.8);
+  expect(settled.tradeDecisionReview.status).toBe("not_needed");
+  expect(requested).toEqual([10_000, 10_000, 10_000, 5_000, 10_000]);
+  expect((await readFinancePositionLedger(directory)).receipts).toHaveLength(5);
 });

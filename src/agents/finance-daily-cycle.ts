@@ -1208,15 +1208,17 @@ export async function runFinanceDailyCycle(
       ? 0
       : Math.max(0, Math.abs(delta) - band);
     const desiredNotional = excess * equity;
-    const notional = Math.min(desiredNotional, params.caps.maxOrderNotional);
-    const action = excess <= 0 ? "none" : delta > 0 ? "buy" : "sell";
+    // Decide action at the same currency precision sent downstream. Floating
+    // point residue at the band must not create repeated zero-notional reviews.
+    const notional = Number(Math.min(desiredNotional, params.caps.maxOrderNotional).toFixed(2));
+    const action = notional <= 0 ? "none" : delta > 0 ? "buy" : "sell";
     return {
       instrument: target.instrument,
       target: Number(target.weight.toFixed(4)),
       current: Number(current.toFixed(4)),
       delta: Number(delta.toFixed(4)),
       action,
-      notional: Number(notional.toFixed(2)),
+      notional,
     };
   });
 
