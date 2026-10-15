@@ -47,6 +47,7 @@ import {
   FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES,
   financeMonthlyTrendReturn,
 } from "./finance-daily-strategy.js";
+import { freshExecutionCapacity } from "./finance-execution-capacity.js";
 export { annualisedVol } from "./finance-daily-strategy.js";
 import {
   financeExecutionResearchLineageSchema,
@@ -1209,7 +1210,7 @@ export async function runFinanceDailyCycle(
   // blow the per-order cap (SPY alone wants ~21k of a 100k book). Trading the excess instead
   // means the book converges over a few sessions, which is both cap-safe and honest: a target
   // weight is a destination, not a single order.
-  const drift: FinanceDailyCycleDrift[] = targets.map((target) => {
+  let drift: FinanceDailyCycleDrift[] = targets.map((target) => {
     const current = currentWeight.get(target.instrument) ?? 0;
     const delta = target.weight - current;
     const excess = blockedInstruments.has(target.instrument)
@@ -1254,12 +1255,45 @@ export async function runFinanceDailyCycle(
   // overweights before adding exposure, then address the largest target gap.
   // This is execution priority, not a new investment score. Every order still
   // passes the original review, fresh account/quote, and execution gates.
-  const executionDrift = drift.toSorted(
+  let executionDrift = drift.toSorted(
     (a, b) =>
       Number(b.action === "sell") - Number(a.action === "sell") ||
       Math.abs(b.delta) - Math.abs(a.delta) ||
       a.instrument.localeCompare(b.instrument),
   );
+
+  const capacity =
+    accountBook && params.accountId
+      ? freshExecutionCapacity(accountBook, params.accountId, (params.executionNow ?? Date.now)())
+      : undefined;
+  if (capacity) {
+    let remaining = Math.max(
+      0,
+      Math.min(
+        capacity.maxGrossExposure - capacity.grossExposure - capacity.uncertaintyReserve,
+        capacity.availableCash === undefined
+          ? Number.POSITIVE_INFINITY
+          : capacity.availableCash - capacity.uncertaintyReserve,
+      ),
+    );
+    // Allocate the observed funds in the same priority as execution, before review.
+    // Unfilled sales and vetoed orders do not authorize reallocating reviewed amounts.
+    executionDrift = executionDrift.map((item) => {
+      if (item.action !== "buy") {
+        return item;
+      }
+      const notional = Math.max(0, Math.min(item.notional, Math.floor(remaining * 100) / 100));
+      remaining = Math.max(0, remaining - notional);
+      if (notional === 0) {
+        refusals.push(
+          `${item.instrument}: buy bounded by observed account funding; target remains unmet`,
+        );
+      }
+      return { ...item, notional, action: notional > 0 ? "buy" : "none" };
+    });
+    const funded = new Map(executionDrift.map((item) => [item.instrument, item]));
+    drift = drift.map((item) => funded.get(item.instrument) ?? item);
+  }
 
   // Notional already committed to each instrument *in this run*. Without it every order looks
   // like the first one of the run and both declared caps (`maxOrdersPerRun`,

@@ -1108,3 +1108,61 @@ it.each(["approve", "veto"] as const)(
     }
   },
 );
+
+it.each([1500, 0])(
+  "budgets reviewed daily buys across the observed account funds (%i)",
+  async (cash) => {
+    const report = await runFinanceDailyCycle({
+      ...params,
+      accountId: "funded-account",
+      executionQuotes: quotes(),
+      accountBookProvider: async () => ({
+        accountId: "funded-account",
+        venue: "alpaca:paper",
+        observedAt: asOf,
+        expiresAt: new Date(Date.parse(asOf) + 60_000).toISOString(),
+        equity: 100000,
+        positions: [],
+        reconciliation: {
+          status: "ready",
+          historyStatus: "reconciled",
+          quarantinedInstruments: [],
+          uncertaintyReserve: 0,
+          reasons: [],
+        },
+        executionCapacity: {
+          source: "controller_account_safety_facts",
+          accountId: "funded-account",
+          venue: "alpaca:paper",
+          observedAt: asOf,
+          expiresAt: new Date(Date.parse(asOf) + 60_000).toISOString(),
+          policyPlanId: "fixture",
+          policyRevision: "1",
+          grossExposure: 0,
+          maxGrossExposure: 100000,
+          uncertaintyReserve: 0,
+          availableCash: cash,
+        },
+      }),
+    });
+    if (cash > 0) {
+      expect(
+        report.tradeDecisionReview.candidateInputs?.map((c) => [c.instrument, c.notional]),
+      ).toEqual([
+        ["AAPL", 1000],
+        ["MSFT", 500],
+      ]);
+      expect(
+        mocks.order.mock.calls.map(
+          ([request]) => request.targetWeightAuthorization.maxOrderNotional,
+        ),
+      ).toEqual([1000, 500]);
+      expect(report.drift.map((item) => item.notional)).toEqual([1000, 500]);
+    } else {
+      expect(report.tradeDecisionReview.status).toBe("not_needed");
+      expect(mocks.order).not.toHaveBeenCalled();
+      expect(report.drift.every((item) => item.action === "none" && item.target > 0)).toBe(true);
+      expect(report.refusals.join()).toContain("observed account funding; target remains unmet");
+    }
+  },
+);
