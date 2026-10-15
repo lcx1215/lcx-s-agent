@@ -3,7 +3,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { AlpacaOrderUncertainError } from "./finance-alpaca-execution-adapter.js";
+import {
+  AlpacaOrderUncertainError,
+  clientOrderIdentity,
+} from "./finance-alpaca-execution-adapter.js";
 import {
   buildFinanceExecutionReceipt,
   createPaperExecutionAdapter,
@@ -1847,3 +1850,64 @@ it.each(["append", "truncate"] as const)(
     }
   },
 );
+
+it("distinguishes daily continuation from retry while consuming prior fills at the locked gate", async () => {
+  const f = await fixture();
+  let held = f.facts.positionQuantity;
+  const brokerIds = new Set<string>();
+  const attempt = async (day: string, reconciled = true) => {
+    const intent = {
+      ...f.request.intent,
+      intentId: "intent:daily_cycle:2026-08-31:SPY",
+      runAuthorizationId: `daily-cycle:${day}`,
+      targetWeightAuthorization: {
+        targetWeight: 0.1,
+        driftBandFraction: 0.02,
+        maxOrderNotional: 100,
+      },
+    };
+    brokerIds.add(clientOrderIdentity("paper", intent));
+    const claims = await readFinanceExecutionSafetyClaims({
+      stateDir: f.input.stateDir,
+      accountId: f.input.accountId,
+      venue: f.input.venue,
+    });
+    const safetyContext = createFinanceExecutionSafetyContext({
+      ...f.input,
+      intent,
+      readFacts: async () => ({
+        ...f.facts,
+        reconciledThroughClaimId: reconciled ? claims.at(-1)?.id : undefined,
+        snapshotId: `snapshot:${day}:${held}`,
+        observedAt: new Date().toISOString(),
+        positionQuantity: held,
+        account: {
+          ...f.facts.account,
+          grossExposure: held * 100,
+          availableCash: 10_500 - held * 100,
+        },
+      }),
+    });
+    const result = await placeFinanceOrder({ ...f.request, intent, safetyContext });
+    if (result.status === "placed") {
+      held += result.receipt!.fill.filledQuantity;
+    }
+    return result;
+  };
+  expect((await attempt("2026-09-21")).status).toBe("placed");
+  expect((await attempt("2026-09-21")).refusalReasons).toContain(
+    "execution_safety_intent_already_claimed",
+  );
+  expect((await attempt("2026-09-22", false)).refusalReasons).toContain(
+    "execution_safety_snapshot_precedes_last_claim",
+  );
+  const next = await attempt("2026-09-22");
+  expect(next.status, JSON.stringify(next)).toBe("placed");
+  expect((await attempt("2026-09-23")).status).toBe("placed");
+  expect(held).toBe(8);
+  expect((await attempt("2026-09-24")).refusalReasons).toContain(
+    "execution_safety_target_weight_drift_no_longer_authorizes_side",
+  );
+  expect(held).toBe(8);
+  expect(brokerIds.size).toBe(4);
+});
