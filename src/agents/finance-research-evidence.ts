@@ -84,8 +84,27 @@ export function buildFinanceMonthlyTrendDerivedEvidence(
     (value): value is FinanceEvidenceRecord =>
       isEvidenceRecord(value) && value.form === "cross_asset_trend",
   );
-  if (trendRules.length !== 1) {
+  if (
+    trendRules.length === 0 ||
+    new Set(trendRules.map((rule) => rule.ruleId)).size !== trendRules.length
+  ) {
     return [];
+  }
+  if (trendRules.length > 1) {
+    // Arithmetic is scoped to each identified method. The original single-rule
+    // binder still validates it; portfolio composition alone owns execution budgets.
+    return Object.freeze(
+      trendRules.flatMap((rule) =>
+        buildFinanceMonthlyTrendDerivedEvidence(
+          controllerEvidence.map((item) =>
+            item === activeRuleItems[0]
+              ? { ...item, text: JSON.stringify({ activeRules: [rule] }) }
+              : item,
+          ),
+          asOf,
+        ),
+      ),
+    );
   }
   const rule = trendRules[0];
   const ruleInstrumentsValue = rule.instruments;

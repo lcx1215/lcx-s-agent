@@ -98,17 +98,41 @@ describe("deterministic monthly trend evidence", () => {
     ).toHaveLength(1);
   });
 
-  it("refuses duplicate supported monthly rules as ambiguous", () => {
-    const [activeRulesEvidence, eodEvidence] = monthlyTrendEvidence([
+  it("compares distinct monthly methods without discarding their separate horizons", () => {
+    const [active, history] = monthlyTrendEvidence([
+      ["2024-08-30", 80],
       ["2025-08-29", 100],
       ["2026-08-31", 110],
     ]);
-    const payload = JSON.parse(activeRulesEvidence.text) as { activeRules: unknown[] };
-    payload.activeRules.push(monthlyTrendRule("another-trend-rule"));
-
+    const second = {
+      ...monthlyTrendRule("two-year"),
+      body: { frozenRule: { lookbackMonths: 24 } },
+    };
+    const evidence = [
+      { ...active, text: JSON.stringify({ activeRules: [monthlyTrendRule(), second] }) },
+      history,
+    ];
+    const derived = buildFinanceMonthlyTrendDerivedEvidence(evidence, monthlyTrendAsOf);
+    expect(derived).toHaveLength(2);
+    expect(derived[0].id).toContain("trend-rule:SPY");
+    expect(derived[0].text).toContain("+10.0%");
+    expect(derived[1].id).toContain("two-year:SPY");
+    expect(derived[1].text).toContain("+37.5%");
+  });
+  it("refuses duplicate rule identities rather than choosing one horizon", () => {
+    const [active, history] = monthlyTrendEvidence([
+      ["2025-08-29", 100],
+      ["2026-08-31", 110],
+    ]);
     expect(
       buildFinanceMonthlyTrendDerivedEvidence(
-        [{ ...activeRulesEvidence, text: JSON.stringify(payload) }, eodEvidence],
+        [
+          {
+            ...active,
+            text: JSON.stringify({ activeRules: [monthlyTrendRule(), monthlyTrendRule()] }),
+          },
+          history,
+        ],
         monthlyTrendAsOf,
       ),
     ).toEqual([]);

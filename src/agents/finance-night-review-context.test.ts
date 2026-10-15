@@ -1151,6 +1151,25 @@ it.each([12, 24, 120])(
         reason: "paper test",
         observedAt: "2025-09-02T00:00:00.000Z",
       });
+      if (lookbackMonths === 120) {
+        await declareFinanceStrategyRule(directory, {
+          kind: "declared",
+          ruleId: "short-trend",
+          form: "cross_asset_trend",
+          formVersion: "1",
+          instruments: ["SPY"],
+          emits: "target_weights",
+          schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
+          body: { frozenRule: { lookbackMonths: 12 } },
+          observedAt: "2025-09-01T00:00:00.000Z",
+        });
+        await activateFinanceStrategyRule(directory, {
+          kind: "activated",
+          ruleId: "short-trend",
+          reason: "compare explicit horizons",
+          observedAt: "2025-09-02T00:00:00.000Z",
+        });
+      }
       const priorYear = 2026 - lookbackMonths / 12;
       const priorDate = `${priorYear}-08-29`;
       const denseBars = [];
@@ -1197,6 +1216,13 @@ it.each([12, 24, 120])(
       expect(derived?.text).toContain("anchor close 110 on 2026-08-31");
       expect(derived?.text).toContain(`prior close 100 on ${priorDate}`);
       expect(derived?.text).toContain("formula (anchor/prior - 1) * 100 = +10.0%");
+      if (lookbackMonths === 120) {
+        const shorter = evidence.find(
+          (item) => item.id === "finance-derived:monthly-close-change:short-trend:SPY",
+        );
+        expect(shorter?.text).toContain("lookback=12 calendar months");
+        expect(shorter?.text).toContain("+4.8%");
+      }
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }
