@@ -1119,6 +1119,31 @@ it("includes existing holdings in instrument limits even in a new run", async ()
     ).refusalReasons,
   ).toContain("execution_safety_durable_budget_exceeded");
 });
+it.each([2, 3])(
+  "executes only the remaining held-position headroom (%i shares)",
+  async (quantity) => {
+    const f = await fixture();
+    const intent = { ...f.input.intent, quantity };
+    const facts = { ...f.facts, positionQuantity: 18 };
+    const input = { ...f.input, intent, readFacts: async () => facts };
+    const result = await placeFinanceOrder({
+      ...f.request,
+      intent,
+      committedInstrumentNotional: 0,
+      safetyContext: createFinanceExecutionSafetyContext(input),
+    });
+    if (quantity === 2) {
+      expect(result.receipt?.fill).toMatchObject({ filledQuantity: 2, fillPrice: 100 });
+      expect(result.refusalReasons).toEqual([]);
+      const claims = await readFinanceExecutionSafetyClaims(input);
+      expect(claims.some((claim) => claim.status === "confirmed")).toBe(true);
+    } else {
+      expect(result.receipt).toBeUndefined();
+      expect(result.refusalReasons).toContain("execution_safety_durable_budget_exceeded");
+      expect(await readFinanceExecutionSafetyClaims(input)).toEqual([]);
+    }
+  },
+);
 it("binds actual adapter identity and execute reference before an await", async () => {
   const f = await fixture();
   let release!: () => void;
