@@ -19,6 +19,7 @@ import {
   appendFinanceExecutionReceipt,
   appendFinancePositionMark,
   appendFinanceBrokerHistory,
+  withFinanceBrokerHistorySnapshot,
   FINANCE_POSITION_LEDGER_PROJECTION,
   FINANCE_POSITION_LEDGER_SCHEMA,
   projectFinancePositions,
@@ -1940,4 +1941,70 @@ it("reopens a replaced broker database without retaining the old append head", a
   expect(recreated.appended).toBe(true);
   expect(recreated.record.sequence).toBe(1);
   expect(recreated.record.previousRef).toBeNull();
+});
+
+it("shares one verified broker snapshot across projections and retains its cutoff during external append", async () => {
+  const directory = await storeDirectory();
+  const body = {
+    kind: "broker_history" as const,
+    accountId: "snapshot",
+    venue: "alpaca:paper",
+    query: "activities:snapshot",
+    cursor: "1",
+    payload: [{ id: "1" }],
+  };
+  await appendFinanceBrokerHistory(directory, body);
+  const foreign = await appendFinanceBrokerHistory(directory, { ...body, accountId: "foreign" });
+  const { DatabaseSync } = requireNodeSqlite();
+  const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+  try {
+    await withFinanceBrokerHistorySnapshot(directory, async () => {
+      const before = await reduceFinanceBrokerHistoryRecords(
+        directory,
+        "snapshot",
+        "alpaca:paper",
+        0,
+        (n) => n + 1,
+      );
+      const db = openDatabase(directory);
+      try {
+        const external = {
+          sequence: 3,
+          previousRef: foreign.record.ref,
+          body: { ...body, cursor: "2", payload: [{ id: "2" }] },
+        };
+        db.prepare("INSERT INTO finance_broker_history(sequence,ref,body) VALUES (?,?,?)").run(
+          3,
+          caseflowFingerprint(external),
+          JSON.stringify(external),
+        );
+      } finally {
+        db.close();
+      }
+      const [after, activities] = await Promise.all([
+        reduceFinanceBrokerHistoryRecords(directory, "snapshot", "alpaca:paper", 0, (n) => n + 1),
+        readFinanceBrokerHistoryActivities(directory, "snapshot", "alpaca:paper", 3),
+      ]);
+      expect(after).toEqual(before);
+      expect(activities.activities).toEqual([{ id: "1" }]);
+      expect(prepare.mock.calls.filter(([sql]) => sql.includes("typeof(body)"))).toHaveLength(1);
+    });
+  } finally {
+    prepare.mockRestore();
+  }
+  expect(
+    (await readFinanceBrokerHistoryActivities(directory, "snapshot", "alpaca:paper", 3)).activities,
+  ).toEqual([{ id: "1" }, { id: "2" }]);
+  const db = openDatabase(directory);
+  try {
+    db.exec("DROP TRIGGER finance_broker_history_no_update");
+    db.prepare("UPDATE finance_broker_history SET ref=? WHERE sequence=2").run("0".repeat(64));
+  } finally {
+    db.close();
+  }
+  const consume = vi.fn(async () => "must not run");
+  await expect(withFinanceBrokerHistorySnapshot(directory, consume)).rejects.toThrow(
+    /chain mismatch/,
+  );
+  expect(consume).not.toHaveBeenCalled();
 });

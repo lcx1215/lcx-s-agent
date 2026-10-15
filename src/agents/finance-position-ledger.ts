@@ -34,6 +34,7 @@
  *   `ref` is the canonical hash of its content. A read re-verifies both.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
@@ -1023,6 +1024,83 @@ function* readVerifiedBrokerHistoryRows(db: PositionDatabase) {
   }
 }
 
+type BrokerReadSnapshot = { filename: string; db: PositionDatabase };
+const brokerReadSnapshots = new AsyncLocalStorage<BrokerReadSnapshot>();
+
+/** One verified, repeatable local snapshot for a compound economic projection. */
+export async function withFinanceBrokerHistorySnapshot<T>(
+  directory: string,
+  read: () => Promise<T>,
+): Promise<T> {
+  const filename = databasePath(directory);
+  if (brokerReadSnapshots.getStore()?.filename === filename) {
+    return read();
+  }
+  const db = await openReadOnly(directory);
+  if (!db) {
+    return read();
+  }
+  try {
+    db.exec("PRAGMA temp_store=FILE; BEGIN");
+    db.exec(
+      "CREATE TEMP TABLE broker_read_headers (sequence INTEGER PRIMARY KEY, ref TEXT NOT NULL, header TEXT NOT NULL)",
+    );
+    const insert = db.prepare("INSERT INTO broker_read_headers VALUES (?,?,?)");
+    // Complete global verification before exposing the snapshot to concurrent readers.
+    for (const row of readVerifiedBrokerHistoryRows(db)) {
+      insert.run(row.header.sequence, row.ref, JSON.stringify(row.header));
+      if (row.header.sequence % 64 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+    return await brokerReadSnapshots.run({ filename, db }, read);
+  } finally {
+    if (db.isTransaction) {
+      db.exec("ROLLBACK");
+    }
+    db.close();
+  }
+}
+
+function* readSnapshotBrokerHistoryRows(snapshot: BrokerReadSnapshot) {
+  const { db } = snapshot;
+  for (const row of db
+    .prepare("SELECT sequence,ref,header FROM broker_read_headers ORDER BY sequence")
+    .iterate()) {
+    const header = JSON.parse(String(row.header)) as BrokerHistoryProofHeader;
+    const ref = String(row.ref);
+    yield {
+      header,
+      ref,
+      proof: undefined as BrokerHistoryHashProof | undefined,
+      readRecord: () => {
+        const stored = db
+          .prepare("SELECT body FROM finance_broker_history WHERE sequence=?")
+          .get(header.sequence);
+        if (typeof stored?.body !== "string") {
+          throw new Error("broker snapshot record unavailable");
+        }
+        const raw: unknown = JSON.parse(stored.body);
+        const proof = brokerHistoryHashProofs.get(
+          createHash("sha256").update(stored.body).digest("hex"),
+        );
+        const record = (
+          proof?.payloadUnchanged
+            ? BrokerHistoryHeaderSchema.parse(raw)
+            : BrokerHistoryRecordSchema.parse(raw)
+        ) as z.infer<typeof BrokerHistoryRecordSchema>;
+        if (
+          (proof?.ref ?? caseflowFingerprint(raw)) !== ref ||
+          record.sequence !== header.sequence
+        ) {
+          throw new Error("broker snapshot record integrity mismatch");
+        }
+        return { ...record, ref };
+      },
+    };
+  }
+}
+
 /** Validate every account's chain while retaining only the caller's selected rows. */
 function* readBrokerHistoryRows(db: PositionDatabase): Generator<BrokerHistoryRecord> {
   for (const row of readVerifiedBrokerHistoryRows(db)) {
@@ -1223,7 +1301,9 @@ export async function reduceFinanceBrokerHistoryRecords<T>(
   if (!accountId.trim() || !venue.trim()) {
     throw new Error("broker history requires account and venue");
   }
-  const db = await openReadOnly(directory);
+  const active = brokerReadSnapshots.getStore();
+  const snapshot = active?.filename === databasePath(directory) ? active : undefined;
+  const db = snapshot?.db ?? (await openReadOnly(directory));
   if (!db) {
     return { value: initial, headRef: null, recordCount: 0 };
   }
@@ -1232,9 +1312,11 @@ export async function reduceFinanceBrokerHistoryRecords<T>(
     let headRef: string | null = null;
     let recordCount = 0;
     const streams = options.streams ? new Set(options.streams) : undefined;
-    for (const row of readVerifiedBrokerHistoryRows(db)) {
+    for (const row of snapshot
+      ? readSnapshotBrokerHistoryRows(snapshot)
+      : readVerifiedBrokerHistoryRows(db)) {
       // Keep socket acknowledgements, heartbeat pongs and host deadlines runnable.
-      // Every current row still receives the original byte/hash/chain validation.
+      // Shared snapshots were fully verified before use; standalone reads verify here.
       if (row.header.sequence % 64 === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
@@ -1251,7 +1333,9 @@ export async function reduceFinanceBrokerHistoryRecords<T>(
     }
     return { value, headRef, recordCount };
   } finally {
-    db.close();
+    if (!snapshot) {
+      db.close();
+    }
   }
 }
 
@@ -1288,14 +1372,18 @@ export async function readFinanceBrokerHistoryActivities(
   ) {
     throw new Error("broker activities require account, venue and sealed sequence");
   }
-  const db = await openReadOnly(directory);
+  const active = brokerReadSnapshots.getStore();
+  const snapshot = active?.filename === databasePath(directory) ? active : undefined;
+  const db = snapshot?.db ?? (await openReadOnly(directory));
   if (!db) {
     return { activities: [], headRef: null };
   }
   try {
     const activities = new Map<string, { fingerprint: string; row: Record<string, unknown> }>();
     let headRef: string | null = null;
-    for (const row of readVerifiedBrokerHistoryRows(db)) {
+    for (const row of snapshot
+      ? readSnapshotBrokerHistoryRows(snapshot)
+      : readVerifiedBrokerHistoryRows(db)) {
       if (row.header.sequence % 64 === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
@@ -1306,7 +1394,7 @@ export async function readFinanceBrokerHistoryActivities(
       if (row.header.sequence > throughSequence || !row.header.query.startsWith("activities:")) {
         continue;
       }
-      // Every row still undergoes current chain verification. Decode only activity payloads
+      // The full chain is verified here or by the shared snapshot. Decode only activity payloads
       // inside this account's sealed window; unrelated pages are not decision input.
       const record = row.readRecord();
       for (const row of record.body.payload) {
@@ -1323,7 +1411,9 @@ export async function readFinanceBrokerHistoryActivities(
     }
     return { activities: [...activities.values()].map(({ row }) => row), headRef };
   } finally {
-    db.close();
+    if (!snapshot) {
+      db.close();
+    }
   }
 }
 
