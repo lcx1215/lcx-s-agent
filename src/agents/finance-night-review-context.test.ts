@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import * as barLedger from "./finance-bar-ledger.js";
 import { appendFinanceBars } from "./finance-bar-ledger.js";
 import { readFinanceBrokerReconciliation } from "./finance-broker-reconciliation.js";
 import { caseflowFingerprint } from "./finance-caseflow.js";
@@ -847,7 +848,7 @@ it("supplies actual active rule bodies and historical closes from the controller
       kind: "declared",
       ruleId: "trend",
       form: "trend",
-      instruments: ["AAA"],
+      instruments: ["AAA", "BBB"],
       emits: "weights",
       schedule: { kind: "monthly" },
       body,
@@ -881,10 +882,28 @@ it("supplies actual active rule bodies and historical closes from the controller
       observedAt: "2026-09-04T01:00:00Z",
       bars: [{ date: "2026-09-02", open: 100, high: 104, low: 98, close: 101 }],
     });
-    const evidence = await buildFinanceActiveStrategyResearchEvidence({
-      directory,
-      asOf: researchAsOf,
+    await appendFinanceBars(directory, {
+      instrument: "BBB",
+      derivation: "ohlcv",
+      provenance: { origin: "fixture" },
+      observedAt: "2026-09-03T00:00:00Z",
+      bars: [{ date: "2026-09-02", open: 200, high: 202, low: 199, close: 201 }],
     });
+    const read = vi.spyOn(barLedger, "readFinanceBarLedger");
+    let evidence: Awaited<ReturnType<typeof buildFinanceActiveStrategyResearchEvidence>>;
+    try {
+      evidence = await buildFinanceActiveStrategyResearchEvidence({
+        directory,
+        asOf: researchAsOf,
+      });
+      expect(read).toHaveBeenCalledOnce();
+    } finally {
+      read.mockRestore();
+    }
+    const second = JSON.parse(evidence[2].text);
+    expect(second).toMatchObject({ instrument: "BBB", suppliedBarCount: 1, divergentDates: [] });
+    expect(second.monthlyCloseObservations[0].closeValues).toEqual([201]);
+    expect(second.headRef).toBe(JSON.parse(evidence[1].text).headRef);
     expect(JSON.parse(evidence[0].text).activeRules[0]).toMatchObject({
       ruleId: "trend",
       declaredAt: declaration.record.recordedAt,

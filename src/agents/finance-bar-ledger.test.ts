@@ -478,6 +478,7 @@ describe("finance-bar-ledger", () => {
     [
       { scope: "as-of", options: { asOf: "2026-09-01T00:00:00Z" } },
       { scope: "instrument", options: { instrument: "AAA" } },
+      { scope: "instruments", options: { instruments: ["AAA", "CCC"] } },
     ].flatMap(({ scope, options }) =>
       corruptions.map((corruption) => ({ scope, options, corruption })),
     ),

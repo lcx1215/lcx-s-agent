@@ -680,10 +680,12 @@ export async function readFinanceBarLedger(
   options: {
     asOf?: string;
     instrument?: string;
+    instruments?: readonly string[];
     source?: FinanceBarSourceFilter;
     includeSources?: boolean;
   } = {},
 ): Promise<FinanceBarLedger> {
+  const instruments = options.instruments === undefined ? undefined : new Set(options.instruments);
   const source = options.source === undefined ? undefined : SourceFilter.parse(options.source);
   const sourceSelection = source
     ? {
@@ -751,6 +753,9 @@ export async function readFinanceBarLedger(
         continue;
       }
       if (options.instrument !== undefined && record.body.instrument !== options.instrument) {
+        continue;
+      }
+      if (instruments && !instruments.has(record.body.instrument)) {
         continue;
       }
       if (options.includeSources) {

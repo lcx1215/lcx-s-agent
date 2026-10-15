@@ -794,103 +794,108 @@ async function readFinanceActiveStrategyResearchEvidenceAndSource(params: {
   start.setUTCMonth(start.getUTCMonth() - months - 1);
   const fromDate = start.toISOString().slice(0, 10);
   const toDate = latestCompletedWeekdaySessionDate(params.asOf);
-  const histories = await Promise.all(
-    instruments.map(async (instrument) => {
-      const book = await readFinanceBarLedger(params.directory, { instrument, asOf: params.asOf });
-      const rawWindow = book.bars.filter((bar) => bar.date >= fromDate && bar.date <= toDate);
-      // This is a close-only projection: differing OHLC records with the same close
-      // must not manufacture extra return observations. Conflicting closes remain.
-      const window = [
-        ...new Map(rawWindow.map((bar) => [JSON.stringify([bar.date, bar.close]), bar])).values(),
-      ];
-      const bars = window.slice(-400);
-      const monthEndDates = new Map<string, string>();
-      for (const bar of bars) {
-        const month = bar.date.slice(0, 7);
-        const prior = monthEndDates.get(month);
-        if (!prior || bar.date > prior) {
-          monthEndDates.set(month, bar.date);
+  const book =
+    instruments.length > 0
+      ? await readFinanceBarLedger(params.directory, { instruments, asOf: params.asOf })
+      : undefined;
+  const histories = book
+    ? instruments.map((instrument) => {
+        const rawWindow = book.bars.filter(
+          (bar) => bar.instrument === instrument && bar.date >= fromDate && bar.date <= toDate,
+        );
+        // This is a close-only projection: differing OHLC records with the same close
+        // must not manufacture extra return observations. Conflicting closes remain.
+        const window = [
+          ...new Map(rawWindow.map((bar) => [JSON.stringify([bar.date, bar.close]), bar])).values(),
+        ];
+        const bars = window.slice(-400);
+        const monthEndDates = new Map<string, string>();
+        for (const bar of bars) {
+          const month = bar.date.slice(0, 7);
+          const prior = monthEndDates.get(month);
+          if (!prior || bar.date > prior) {
+            monthEndDates.set(month, bar.date);
+          }
         }
-      }
-      const monthlyCloseObservations = [...monthEndDates.entries()]
-        .toSorted(([left], [right]) => left.localeCompare(right))
-        .map(([month, sessionDate]) => ({
-          month,
-          sessionDate,
-          closeValues: [
-            ...new Set(bars.filter((bar) => bar.date === sessionDate).map((bar) => bar.close)),
-          ].toSorted((left, right) => left - right),
-        }));
-      const divergentDates = book.divergentDates.filter((key) => {
-        const date = key.slice(key.lastIndexOf("@") + 1);
-        return date >= fromDate && date <= toDate;
-      });
-      const historyPayload =
-        params.historyFormat === "daily_calculation"
-          ? {
+        const monthlyCloseObservations = [...monthEndDates.entries()]
+          .toSorted(([left], [right]) => left.localeCompare(right))
+          .map(([month, sessionDate]) => ({
+            month,
+            sessionDate,
+            closeValues: [
+              ...new Set(bars.filter((bar) => bar.date === sessionDate).map((bar) => bar.close)),
+            ].toSorted((left, right) => left - right),
+          }));
+        const divergentDates = book.divergentDates.filter((key) => {
+          const date = key.slice(key.lastIndexOf("@") + 1);
+          return key.startsWith(`${instrument}@`) && date >= fromDate && date <= toDate;
+        });
+        const historyPayload =
+          params.historyFormat === "daily_calculation"
+            ? {
+                instrument,
+                headRef: book.headRef,
+                fromDate,
+                toDate,
+                windowBarCount: window.length,
+                rawBarCount: rawWindow.length,
+                collapsedRepeatedCloses: rawWindow.length - window.length,
+                suppliedBarCount: bars.length,
+                omittedByLimit: window.length - bars.length,
+                divergentDates,
+                closes: bars.map((bar) => [bar.date, bar.close]),
+                monthlyCloseObservations,
+              }
+            : {
+                instrument,
+                headRef: book.headRef,
+                fromDate,
+                toDate,
+                windowBarCount: window.length,
+                rawBarCount: rawWindow.length,
+                collapsedRepeatedCloses: rawWindow.length - window.length,
+                uniqueSessionDates: new Set(window.map((bar) => bar.date)).size,
+                suppliedBarCount: bars.length,
+                omittedByLimit: window.length - bars.length,
+                divergentDates,
+                divergentCloseObservations: divergentDates.map((key) => {
+                  const sessionDate = key.slice(key.lastIndexOf("@") + 1);
+                  return {
+                    sessionDate,
+                    closeValues: [
+                      ...new Set(
+                        window.filter((bar) => bar.date === sessionDate).map((bar) => bar.close),
+                      ),
+                    ].toSorted((left, right) => left - right),
+                  };
+                }),
+                boundary:
+                  "stored historical observations summarized to the last supplied session per calendar month; conflicts remain explicit; not a daily-volatility input, execution quote or independently verified adjusted total return series",
+                columns: ["month", "sessionDate", "closeValues"],
+                monthlyCloseObservations,
+              };
+        const evidence: FinanceCommitteeEvidence = {
+          id: `finance-controller:eod:${instrument}`,
+          source: "finance-bar-ledger",
+          timestamp: params.asOf,
+          text: JSON.stringify(historyPayload),
+        };
+        return {
+          evidence,
+          // Keep daily rows out of model context while the existing numerical engine
+          // still receives its actual inputs. The durable book and headRef retain them.
+          calculationInput: {
+            ...evidence,
+            text: JSON.stringify({
               instrument,
-              headRef: book.headRef,
-              fromDate,
-              toDate,
-              windowBarCount: window.length,
-              rawBarCount: rawWindow.length,
-              collapsedRepeatedCloses: rawWindow.length - window.length,
-              suppliedBarCount: bars.length,
-              omittedByLimit: window.length - bars.length,
               divergentDates,
+              suppliedBarCount: bars.length,
               closes: bars.map((bar) => [bar.date, bar.close]),
-              monthlyCloseObservations,
-            }
-          : {
-              instrument,
-              headRef: book.headRef,
-              fromDate,
-              toDate,
-              windowBarCount: window.length,
-              rawBarCount: rawWindow.length,
-              collapsedRepeatedCloses: rawWindow.length - window.length,
-              uniqueSessionDates: new Set(window.map((bar) => bar.date)).size,
-              suppliedBarCount: bars.length,
-              omittedByLimit: window.length - bars.length,
-              divergentDates,
-              divergentCloseObservations: divergentDates.map((key) => {
-                const sessionDate = key.slice(key.lastIndexOf("@") + 1);
-                return {
-                  sessionDate,
-                  closeValues: [
-                    ...new Set(
-                      window.filter((bar) => bar.date === sessionDate).map((bar) => bar.close),
-                    ),
-                  ].toSorted((left, right) => left - right),
-                };
-              }),
-              boundary:
-                "stored historical observations summarized to the last supplied session per calendar month; conflicts remain explicit; not a daily-volatility input, execution quote or independently verified adjusted total return series",
-              columns: ["month", "sessionDate", "closeValues"],
-              monthlyCloseObservations,
-            };
-      const evidence: FinanceCommitteeEvidence = {
-        id: `finance-controller:eod:${instrument}`,
-        source: "finance-bar-ledger",
-        timestamp: params.asOf,
-        text: JSON.stringify(historyPayload),
-      };
-      return {
-        evidence,
-        // Keep daily rows out of model context while the existing numerical engine
-        // still receives its actual inputs. The durable book and headRef retain them.
-        calculationInput: {
-          ...evidence,
-          text: JSON.stringify({
-            instrument,
-            divergentDates,
-            suppliedBarCount: bars.length,
-            closes: bars.map((bar) => [bar.date, bar.close]),
-          }),
-        },
-      };
-    }),
-  );
+            }),
+          },
+        };
+      })
+    : [];
   const selectedRules = activeRules.map((rule) => ({
     ruleId: rule.ruleId,
     form: rule.form,
