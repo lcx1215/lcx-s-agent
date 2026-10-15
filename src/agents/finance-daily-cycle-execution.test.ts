@@ -1168,6 +1168,8 @@ it.each([
   { cash: 1500, stale: true, expensive: false },
   { cash: 1500, stale: false, expensive: true },
   { cash: 1500, stale: false, expensive: false, sharePrice: 1000 },
+  { cash: 1500, stale: false, expensive: false, sharePrice: 600 },
+  { cash: 1500, stale: false, expensive: false, sharePrice: 600.1234 },
   { cash: 1500, stale: false, expensive: true, sharePrice: 1000.01 },
 ])(
   "budgets reviewed daily buys across the observed account funds ($cash, stale=$stale, expensive=$expensive, price=$sharePrice)",
@@ -1231,6 +1233,20 @@ it.each([
       ).toEqual([["MSFT", 1000]]);
       expect(mocks.order).toHaveBeenCalledOnce();
       expect(mocks.order.mock.calls[0][0].targetWeightAuthorization.maxOrderNotional).toBe(1000);
+    } else if (sharePrice === 600 || sharePrice === 600.1234) {
+      const firstBudget = sharePrice === 600 ? 600 : 600.13;
+      expect(
+        report.tradeDecisionReview.candidateInputs?.map((c) => [c.instrument, c.notional]),
+      ).toEqual([
+        ["AAPL", firstBudget],
+        ["MSFT", 750],
+      ]);
+      expect(
+        mocks.order.mock.calls.map(
+          ([request]) => request.targetWeightAuthorization.maxOrderNotional,
+        ),
+      ).toEqual([firstBudget, 750]);
+      expect(Math.floor(firstBudget / sharePrice)).toBe(1);
     } else if (cash > 0) {
       expect(
         report.tradeDecisionReview.candidateInputs?.map((c) => [c.instrument, c.notional]),

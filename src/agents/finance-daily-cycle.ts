@@ -1423,7 +1423,7 @@ export async function runFinanceDailyCycle(
       ) {
         return item;
       }
-      const notional = Math.max(0, Math.min(item.notional, Math.floor(remaining * 100) / 100));
+      let notional = Math.max(0, Math.min(item.notional, Math.floor(remaining * 100) / 100));
       const quote = reviewedExecutionQuotes.get(reviewCandidateId(item));
       // The Alpaca compiler requires whole shares. An unfundable share must not
       // reserve cash ahead of another eligible candidate before review.
@@ -1432,6 +1432,15 @@ export async function runFinanceDailyCycle(
           `${item.instrument}: available buy budget cannot fund one whole share; target remains unmet`,
         );
         return { ...item, notional: 0, action: "none" };
+      }
+      if (quote) {
+        // Reserve only whole shares executable at the reviewed price. Otherwise
+        // an unusable fractional-share remainder starves later candidates. Round
+        // the reservation up to cents so floating-point sizing cannot lose a share.
+        notional = Math.min(
+          notional,
+          Math.ceil(Math.floor(notional / quote.referencePrice) * quote.referencePrice * 100) / 100,
+        );
       }
       remaining = Math.max(0, remaining - notional);
       if (notional === 0) {
