@@ -1306,6 +1306,7 @@ describe("finance research runner", () => {
     const runAllocation = async (
       contextEvidenceRelation: "supports" | "context",
       withholdIntraday = false,
+      newDecisionGrossPnl = 100,
     ) => {
       const allocationModel = async (request: unknown): Promise<unknown> => {
         const prompt = (request as { task: string }).task;
@@ -1331,10 +1332,17 @@ describe("finance research runner", () => {
             claims: readonly Record<string, unknown>[];
           };
           const requestEvidence =
-            (request as { evidence?: readonly { id: string }[] }).evidence ?? [];
+            (request as { evidence?: readonly { id: string; text: string }[] }).evidence ?? [];
           const controllerEvidenceIds = requestEvidence
             .filter((entry) => entry.id.startsWith("allocation-fixture:"))
             .map((entry) => entry.id);
+          // A scripted consumer proves transport/compilation causality only;
+          // this allocation rule is not installed as an investment policy.
+          const observedEconomics = JSON.parse(
+            requestEvidence.find((entry) => entry.id === "allocation-fixture:supporting")!.text,
+          ) as { inheritedGrossPnl: number; newDecisionGrossPnl: number };
+          expect(observedEconomics.inheritedGrossPnl).toBe(1_000);
+          const feedbackBudget = observedEconomics.newDecisionGrossPnl < 0 ? 0.2 : 0.41;
           const [supportingEvidenceId, contextEvidenceId] = controllerEvidenceIds;
           if (!supportingEvidenceId || !contextEvidenceId || !artifact.claims[0]) {
             throw new Error("fixture artifact is missing its two controller evidence items");
@@ -1361,7 +1369,7 @@ describe("finance research runner", () => {
                   allocations: [
                     {
                       strategyId: "trend",
-                      budgetFraction: 0.41,
+                      budgetFraction: feedbackBudget,
                       evidenceIds: [proposalEvidenceId],
                     },
                     ...(withholdIntraday
@@ -1402,7 +1410,13 @@ describe("finance research runner", () => {
               id: "allocation-fixture:supporting",
               source: "fixture",
               timestamp: AS_OF,
-              text: "A bounded controller evidence item that supports the candidate allocation.",
+              text: JSON.stringify({
+                accountId: "paper-account",
+                inheritedGrossPnl: 1_000,
+                newDecisionGrossPnl,
+                pendingFees: "unknown",
+                modelBill: "unknown",
+              }),
             },
             {
               id: "allocation-fixture:context",
@@ -1493,6 +1507,45 @@ describe("finance research runner", () => {
       expect(await readFinanceResearchPortfolioPlan(capitalDirectory)).toEqual(
         accepted.portfolioPlan,
       );
+      const available = async () => {
+        const plan = (await readFinanceResearchPortfolioPlan(capitalDirectory))!;
+        const composed = composeFinancePortfolioTargets(plan, [
+          {
+            strategyId: "trend",
+            basis: "price_strategy",
+            evidenceReceiptId: "fixture:trend",
+            targets: [{ instrument: "SPY", weight: 1, stance: "accumulate" }],
+          },
+        ]);
+        expect(composed.targets[0].weight).toBeCloseTo(plan.allocations[0].budgetFraction);
+        expect(composed.unallocatedCashWeight).toBeCloseTo(1 - plan.allocations[0].budgetFraction);
+        return financeStrategyCapitalBudget({
+          plan,
+          asOf: AS_OF,
+          accountId: "paper-account",
+          venue: "alpaca",
+          strategyId: "trend",
+          equity: 100_000,
+          committedNotional: 10_000,
+        });
+      };
+      expect(await available()).toMatchObject({
+        allocatedNotional: 41_000,
+        availableNotional: 31_000,
+      });
+      const reduced = await runAllocation("supports", false, -100);
+      expect(reduced.status).toBe("candidate");
+      await publishResearchCapitalOutcome(capitalPath, reduced);
+      expect(await available()).toMatchObject({
+        allocatedNotional: 20_000,
+        availableNotional: 10_000,
+      });
+      // Republishing the supported positive fixture restores budget through the same owner.
+      await publishResearchCapitalOutcome(capitalPath, accepted);
+      expect(await available()).toMatchObject({
+        allocatedNotional: 41_000,
+        availableNotional: 31_000,
+      });
     } finally {
       await fs.rm(capitalDirectory, { recursive: true, force: true });
     }
