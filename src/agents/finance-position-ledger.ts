@@ -516,6 +516,33 @@ function readStoredRecords(db: PositionDatabase): FinancePositionRecord[] {
   return [...readVerifiedPositionRecords(db)];
 }
 
+type PositionHead = { sequence: number; ref: string | null };
+async function readVerifiedPositionHead(db: PositionDatabase): Promise<PositionHead> {
+  let head: PositionHead = { sequence: 0, ref: null };
+  if (!hasTable(db, "finance_position_records")) {
+    return head;
+  }
+  for (const record of readVerifiedPositionRecords(db)) {
+    head = { sequence: record.sequence, ref: record.ref };
+    if (record.sequence % 64 === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  return head;
+}
+
+async function verifyPositionWriterHead(writer: PositionLedgerWriter) {
+  const version = writer.db.prepare("PRAGMA data_version").get()?.data_version;
+  if (typeof version !== "number") {
+    throw new Error("position data version unavailable");
+  }
+  if (writer.positionHead?.version !== version) {
+    writer.positionHead = undefined;
+    writer.positionHead = { version, ...(await readVerifiedPositionHead(writer.db)) };
+  }
+  return writer.positionHead;
+}
+
 async function appendRecord(
   directory: string,
   body: FinancePositionRecordBody,
@@ -548,23 +575,8 @@ async function appendPositionRecordOnTurn(
   try {
     db.exec("BEGIN IMMEDIATE");
     try {
-      const version = db.prepare("PRAGMA data_version").get()?.data_version;
-      if (typeof version !== "number") {
-        throw new Error("position data version unavailable");
-      }
-      if (writer.positionHead?.version !== version) {
-        writer.positionHead = undefined;
-        let sequence = 0;
-        let ref: string | null = null;
-        for (const record of readVerifiedPositionRecords(db)) {
-          sequence = record.sequence;
-          ref = record.ref;
-          if (sequence % 64 === 0) {
-            await new Promise<void>((resolve) => setImmediate(resolve));
-          }
-        }
-        writer.positionHead = { version, sequence, ref };
-      }
+      const head = await verifyPositionWriterHead(writer);
+      const { version } = head;
       const existingRow = db
         .prepare(
           "SELECT ref,body,sequence,kind,record_key FROM finance_position_records WHERE kind=? AND record_key=?",
@@ -597,8 +609,8 @@ async function appendPositionRecordOnTurn(
       const record = StoredRecordSchema.parse({
         schemaVersion: FINANCE_POSITION_RECORD_SCHEMA,
         recordKey,
-        sequence: writer.positionHead.sequence + 1,
-        previousRef: writer.positionHead.ref,
+        sequence: head.sequence + 1,
+        previousRef: head.ref,
         recordedAt: new Date().toISOString(),
         body,
       });
@@ -823,7 +835,7 @@ function readWatermark(
  */
 function statusOf(
   watermark: FinancePositionProjectionWatermark,
-  head: FinancePositionRecord | undefined,
+  head: PositionHead | undefined,
 ): FinancePositionProjectionStatus {
   const headSequence = head?.sequence ?? 0;
   const recordsSince = Math.max(0, headSequence - watermark.sequence);
@@ -844,15 +856,19 @@ export async function readFinancePositionProjectionStatus(
   directory: string,
   projection: string = FINANCE_POSITION_LEDGER_PROJECTION,
 ): Promise<FinancePositionProjectionStatus> {
-  const read = await readFinancePositionRecords(directory);
-  const head = read.records.at(-1);
   const db = await openReadOnly(directory);
   if (!db) {
-    return statusOf(Object.freeze({ projection, ...NEVER_PROJECTED }), head);
+    return statusOf(Object.freeze({ projection, ...NEVER_PROJECTED }), undefined);
   }
   try {
+    // Head and consumed watermark must describe the same committed snapshot.
+    db.exec("BEGIN");
+    const head = await readVerifiedPositionHead(db);
     return statusOf(readWatermark(db, projection), head);
   } finally {
+    if (db.isTransaction) {
+      db.exec("ROLLBACK");
+    }
     db.close();
   }
 }
@@ -883,20 +899,24 @@ async function advancePositionProjectionOnTurn(
   const writer = acquirePositionLedgerWriter(directory);
   const { db } = writer;
   try {
-    const head = readStoredRecords(db).at(-1);
     db.exec("BEGIN IMMEDIATE");
     try {
+      const head = await verifyPositionWriterHead(writer);
       db.prepare(
         "INSERT INTO finance_position_projection_state(projection,sequence,ref,updated_at) " +
           "VALUES (?,?,?,?) ON CONFLICT(projection) DO UPDATE SET " +
           "sequence=excluded.sequence, ref=excluded.ref, updated_at=excluded.updated_at",
       ).run(projection, head?.sequence ?? 0, head?.ref ?? null, new Date().toISOString());
+      const status = statusOf(readWatermark(db, projection), head);
       db.exec("COMMIT");
+      return status;
     } catch (error) {
-      db.exec("ROLLBACK");
+      writer.positionHead = undefined;
+      if (db.isTransaction) {
+        db.exec("ROLLBACK");
+      }
       throw error;
     }
-    return statusOf(readWatermark(db, projection), head);
   } finally {
     writer.busy = false;
     if (positionLedgerWriters.get(databasePath(directory)) !== writer) {

@@ -2027,6 +2027,13 @@ it("appends a mark without rehashing an unchanged position prefix", async () => 
     });
     expect(last.record.sequence).toBe(81);
     expect(hash.mock.calls.length).toBeLessThan(10);
+    hash.mockClear();
+    expect(await advanceFinancePositionProjection(directory)).toMatchObject({
+      sequence: 81,
+      headSequence: 81,
+      stale: false,
+    });
+    expect(hash.mock.calls.length).toBeLessThan(10);
   } finally {
     hash.mockRestore();
   }
@@ -2078,4 +2085,61 @@ it("serializes position writes with a yielding broker audit in the same database
   expect(mark.record.sequence).toBe(1);
   expect(projection.stale).toBe(false);
   expect((await readFinancePositionLedger(directory)).marks).toHaveLength(1);
+});
+
+it("reads projection head and watermark from one database snapshot", async () => {
+  const directory = await storeDirectory();
+  const first = await appendFinancePositionMark(directory, {
+    instrument: "SPY",
+    price: 100,
+    at: "2020-01-01T00:00:00.000Z",
+  });
+  await advanceFinancePositionProjection(directory);
+  const { ref, ...stored } = first.record;
+  const next = {
+    ...stored,
+    sequence: 2,
+    previousRef: ref,
+    recordKey: "mark:SPY@2020-01-02T00:00:00.000Z",
+    body: { kind: "mark", mark: { instrument: "SPY", price: 110, at: "2020-01-02T00:00:00.000Z" } },
+  };
+  const nextRef = caseflowFingerprint(next);
+  const external = openDatabase(directory);
+  const { DatabaseSync } = requireNodeSqlite();
+  // oxlint-disable-next-line typescript-eslint/unbound-method -- Invoked with the intercepted database receiver via .call below.
+  const original = DatabaseSync.prototype.prepare;
+  let injected = false;
+  const prepare = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (
+    this: InstanceType<typeof DatabaseSync>,
+    sql: string,
+  ) {
+    if (!injected && sql.includes("SELECT sequence, ref, updated_at")) {
+      injected = true;
+      external.exec("BEGIN IMMEDIATE");
+      external
+        .prepare(
+          "INSERT INTO finance_position_records(kind,record_key,sequence,ref,body) VALUES (?,?,?,?,?)",
+        )
+        .run("mark", next.recordKey, 2, nextRef, JSON.stringify(next));
+      external
+        .prepare("UPDATE finance_position_projection_state SET sequence=2,ref=?")
+        .run(nextRef);
+      external.exec("COMMIT");
+    }
+    return original.call(this, sql);
+  });
+  try {
+    const status = await readFinancePositionProjectionStatus(directory);
+    expect(injected).toBe(true);
+    expect(status).toMatchObject({ sequence: 1, headSequence: 1, ref, headRef: ref, stale: false });
+  } finally {
+    prepare.mockRestore();
+    external.close();
+  }
+  expect(await readFinancePositionProjectionStatus(directory)).toMatchObject({
+    sequence: 2,
+    headSequence: 2,
+    ref: nextRef,
+    headRef: nextRef,
+  });
 });
