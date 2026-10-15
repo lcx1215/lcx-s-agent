@@ -436,8 +436,12 @@ function normalizeControllerEvidence(
   if (value === undefined) {
     return Object.freeze([]);
   }
-  if (value.length > 24) {
-    throw new Error("controllerEvidence must contain at most 24 items");
+  // Controller history includes citeable per-method arithmetic as well as source
+  // series. Use the existing downstream evidence capacity, not a smaller legacy cap.
+  if (value.length > QUALITY_HARNESS_MAX_EVIDENCE_ITEMS) {
+    throw new Error(
+      `controllerEvidence must contain at most ${QUALITY_HARNESS_MAX_EVIDENCE_ITEMS} items`,
+    );
   }
   let totalBytes = 0;
   const normalized = value.map((item, index) => {

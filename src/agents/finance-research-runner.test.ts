@@ -321,22 +321,46 @@ const BATCH_OPTIONS = {
 } as const;
 
 describe("finance research runner", () => {
-  it("accepts the bounded night packet with all active close-history evidence", async () => {
-    const controllerEvidence = Array.from({ length: 20 }, (_, index) => ({
-      id: `controller-evidence-${index}`,
-      source: "finance-controller-test",
-      timestamp: AS_OF,
-      text: JSON.stringify({ index }),
-    }));
-    const result = await runFinanceResearchRun({
-      input: {
-        ask: "Review bounded controller evidence.",
-        asOf: AS_OF,
-        controllerEvidence,
-      },
-      batchOptions: BATCH_OPTIONS,
-    });
-    expect(result.status).toBe("planned");
+  it.each([20, 43, 64])(
+    "accepts %s controller evidence items within the existing downstream capacity",
+    async (count) => {
+      const controllerEvidence = Array.from({ length: count }, (_, index) => ({
+        id: `controller-evidence-${index}`,
+        source: "finance-controller-test",
+        timestamp: AS_OF,
+        text: JSON.stringify({ index }),
+      }));
+      const result = await runFinanceResearchRun({
+        input: {
+          ask: "Review bounded controller evidence.",
+          asOf: AS_OF,
+          controllerEvidence,
+        },
+        batchOptions: BATCH_OPTIONS,
+      });
+      expect(result.status).toBe("planned");
+    },
+  );
+
+  it.each([
+    { count: 65, text: "bounded", error: "at most 64 items" },
+    { count: 1, text: "x".repeat(256001), error: "256000 UTF-8 bytes" },
+  ])("rejects controller input beyond existing limits: $error", async ({ count, text, error }) => {
+    await expect(
+      runFinanceResearchRun({
+        input: {
+          ask: "Inspect controller evidence",
+          asOf: AS_OF,
+          controllerEvidence: Array.from({ length: count }, (_, index) => ({
+            id: `e-${index}`,
+            source: "fixture",
+            timestamp: AS_OF,
+            text,
+          })),
+        },
+        batchOptions: BATCH_OPTIONS,
+      }),
+    ).rejects.toThrow(error);
   });
 
   it("supplies deterministic prior-month observed-close evidence to the existing quality path", async () => {
@@ -396,6 +420,15 @@ describe("finance research runner", () => {
         }),
       },
     ];
+    controllerEvidence.push(
+      ...Array.from({ length: 41 }, (_, index) => ({
+        id: `finance-controller:context-${index}`,
+        source: "finance-controller-fixture",
+        timestamp: AS_OF,
+        text: JSON.stringify({ index, boundary: "synthetic context" }),
+      })),
+    );
+    expect(controllerEvidence).toHaveLength(43);
     const result = await runFinanceResearchRun({
       input: {
         ask: "Review SPY monthly trend using supplied evidence.",
@@ -422,6 +455,10 @@ describe("finance research runner", () => {
     const volatility = result.batch?.committeeEvidence.find(
       (entry) => entry.id === "finance-derived:annualised-volatility:monthly-trend:SPY",
     );
+    const receivedIds = new Set(
+      requests.flatMap((request) => request.evidence.map((item) => item.id)),
+    );
+    expect(controllerEvidence.every((item) => receivedIds.has(item.id))).toBe(true);
     expect(derived).toBeDefined();
     expect(volatility).toBeDefined();
     expect(derived?.text).toContain("2026-08-31");
@@ -2954,6 +2991,9 @@ it("plans every registered source independently and loads configured source cred
       "fmp_eod_bulk",
       "fmp_earning_call_transcript",
       "fmp_institutional_ownership_symbol_positions_summary",
+      // These adapters require explicit live_now, not this fixed historical cutoff.
+      "deribit_public_option_summary",
+      "deribit_public_future_summary",
     ]);
     expect(inventory.unavailableProviders).toEqual([]);
     expect(receipt.plan.expectedJobCount).toBe(
