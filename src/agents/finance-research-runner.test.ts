@@ -20,6 +20,7 @@ import type {
   FinanceMarketCollectionItem,
 } from "./finance-market-collection-registry.js";
 import { deriveFinanceModuleReplanFeedback } from "./finance-module-execution.js";
+import { buildFinanceBrokerAccountResearchEvidence } from "./finance-night-review-context.js";
 import {
   financeStrategyCapitalBudget,
   readFinanceResearchPortfolioPlan,
@@ -1363,7 +1364,50 @@ describe("finance research runner", () => {
       contextEvidenceRelation: "supports" | "context",
       withholdIntraday = false,
       newDecisionGrossPnl = 100,
+      heldMarketValue?: number,
     ) => {
+      let accountSnapshot:
+        | { positions: { quantity: number; marketValue: number | null }[]; equity: number }
+        | undefined;
+      if (heldMarketValue !== undefined) {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), "allocation-holdings-"));
+        try {
+          await appendFinanceBrokerHistory(directory, {
+            kind: "broker_history",
+            accountId: "paper-account",
+            venue: "alpaca:paper",
+            query: "reconciliation:allocation",
+            cursor: "",
+            payload: [
+              {
+                observedAt: AS_OF,
+                brokerCash: 100_000 - heldMarketValue,
+                positions: [{ symbol: "OTHER", qty: "100", market_value: String(heldMarketValue) }],
+                protection: { coverage: [] },
+                accountObservation: {
+                  accountId: "paper-account",
+                  currency: "USD",
+                  observedAt: AS_OF,
+                  source: "https://paper-api.alpaca.markets/v2/account",
+                  cash: 100_000 - heldMarketValue,
+                  equity: 100_000,
+                  buyingPower: 100_000 - heldMarketValue,
+                  portfolioValue: 100_000,
+                },
+              },
+            ],
+          });
+          const evidence = await buildFinanceBrokerAccountResearchEvidence({
+            directory,
+            asOf: AS_OF,
+            accountId: "paper-account",
+            venue: "alpaca:paper",
+          });
+          accountSnapshot = JSON.parse(evidence.text).positionSnapshots[0];
+        } finally {
+          await fs.rm(directory, { recursive: true, force: true });
+        }
+      }
       const allocationModel = async (request: unknown): Promise<unknown> => {
         const prompt = (request as { task: string }).task;
         expect(prompt).toContain("Decision mode: strategy_candidate");
@@ -1398,7 +1442,18 @@ describe("finance research runner", () => {
             requestEvidence.find((entry) => entry.id === "allocation-fixture:supporting")!.text,
           ) as { inheritedGrossPnl: number; newDecisionGrossPnl: number };
           expect(observedEconomics.inheritedGrossPnl).toBe(1_000);
-          const feedbackBudget = observedEconomics.newDecisionGrossPnl < 0 ? 0.2 : 0.41;
+          let feedbackBudget = observedEconomics.newDecisionGrossPnl < 0 ? 0.2 : 0.41;
+          if (heldMarketValue !== undefined) {
+            const snapshot = JSON.parse(
+              requestEvidence.find((entry) => entry.id === "allocation-fixture:supporting")!.text,
+            ).accountSnapshot as NonNullable<typeof accountSnapshot>;
+            expect(snapshot.positions[0].quantity).toBe(100);
+            expect(snapshot.positions[0].marketValue).toBe(heldMarketValue);
+            feedbackBudget = Math.min(
+              feedbackBudget,
+              Math.round((1 - snapshot.positions[0].marketValue! / snapshot.equity) * 100) / 100,
+            );
+          }
           const [supportingEvidenceId, contextEvidenceId] = controllerEvidenceIds;
           if (!supportingEvidenceId || !contextEvidenceId || !artifact.claims[0]) {
             throw new Error("fixture artifact is missing its two controller evidence items");
@@ -1470,6 +1525,7 @@ describe("finance research runner", () => {
                 accountId: "paper-account",
                 inheritedGrossPnl: 1_000,
                 newDecisionGrossPnl,
+                ...(accountSnapshot ? { accountSnapshot } : {}),
                 pendingFees: "unknown",
                 modelBill: "unknown",
               }),
@@ -1596,6 +1652,18 @@ describe("finance research runner", () => {
         allocatedNotional: 20_000,
         availableNotional: 10_000,
       });
+      for (const [heldValue, allocated] of [
+        [80_000, 20_000],
+        [20_000, 41_000],
+      ]) {
+        const revised = await runAllocation("supports", false, 100, heldValue);
+        expect(revised.status).toBe("candidate");
+        await publishResearchCapitalOutcome(capitalPath, revised);
+        expect(await available()).toMatchObject({
+          allocatedNotional: allocated,
+          availableNotional: allocated - 10_000,
+        });
+      }
       // Republishing the supported positive fixture restores budget through the same owner.
       await publishResearchCapitalOutcome(capitalPath, accepted);
       expect(await available()).toMatchObject({

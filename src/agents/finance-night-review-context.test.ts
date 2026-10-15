@@ -1747,7 +1747,7 @@ describe("shared broker account research evidence", () => {
             portfolioValue: 200,
             accountObservationSource: source,
             accountObservationObservedAt: observedAt,
-            missingFields: [],
+            missingFields: ["positions.market_value"],
             accountBalanceDiagnostics: {
               balanceAsOf: "2026-09-20",
               accruedFees: 0,
@@ -1761,7 +1761,7 @@ describe("shared broker account research evidence", () => {
             buyingPower: null,
             portfolioValue: null,
             accountObservationSource: null,
-            missingFields: ["equity", "buyingPower", "portfolioValue"],
+            missingFields: ["equity", "buyingPower", "portfolioValue", "positions.market_value"],
             accountBalanceDiagnostics: {
               balanceAsOf: null,
               accruedFees: null,
@@ -1897,7 +1897,7 @@ describe("shared broker account research evidence", () => {
             brokerCash: 100,
             equity: null,
             buyingPower: null,
-            missingFields: ["equity", "buyingPower", "portfolioValue"],
+            missingFields: ["equity", "buyingPower", "portfolioValue", "positions.market_value"],
             positions: [{ symbol: "SPY", quantity: 1 }],
           },
         ],
@@ -2314,6 +2314,60 @@ it.each(["cash_difference", "stale", "multiple_accounts", "no_broker"])(
           ),
         ).toEqual(expect.arrayContaining([12, 5]));
       }
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each([
+  { value: "125.50", expected: 125.5 },
+  { value: -125.5, expected: -125.5 },
+  { value: 0, expected: 0 },
+  { value: "", expected: null },
+  { value: "invalid", expected: null },
+  { value: undefined, expected: null },
+])(
+  "preserves observed position valuation or names its gap ($value)",
+  async ({ value, expected }) => {
+    const asOf = "2026-09-22T22:00:00.000Z";
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "position-value-context-"));
+    try {
+      await appendFinanceBrokerHistory(directory, {
+        kind: "broker_history",
+        accountId: "selected",
+        venue: "alpaca:paper",
+        query: "reconciliation:valuation",
+        cursor: "",
+        payload: [
+          {
+            observedAt: asOf,
+            brokerCash: 100,
+            positions: [
+              { symbol: "SPY", qty: "1", ...(value === undefined ? {} : { market_value: value }) },
+            ],
+            protection: { coverage: [] },
+          },
+        ],
+      });
+      const summary = JSON.parse(
+        (
+          await buildFinanceBrokerAccountResearchEvidence({
+            directory,
+            asOf,
+            accountId: "selected",
+            venue: "alpaca:paper",
+          })
+        ).text,
+      );
+      expect(summary.positionSnapshots[0].positions[0]).toEqual({
+        symbol: "SPY",
+        quantity: 1,
+        marketValue: expected,
+      });
+      expect(summary.positionSnapshots[0].missingFields.includes("positions.market_value")).toBe(
+        expected === null,
+      );
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }

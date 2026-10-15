@@ -1079,8 +1079,23 @@ function projectFinanceBrokerAccountResearchSummary(params: {
                 : typeof rawQuantity === "string" && rawQuantity.trim()
                   ? Number(rawQuantity)
                   : Number.NaN;
+            const rawMarketValue = position.market_value;
+            const marketValue =
+              typeof rawMarketValue === "number"
+                ? rawMarketValue
+                : typeof rawMarketValue === "string" && rawMarketValue.trim()
+                  ? Number(rawMarketValue)
+                  : Number.NaN;
             return typeof position.symbol === "string" && Number.isFinite(quantity)
-              ? [{ symbol: position.symbol, quantity }]
+              ? [
+                  {
+                    symbol: position.symbol,
+                    quantity,
+                    ...(params.includeAccountFields
+                      ? { marketValue: Number.isFinite(marketValue) ? marketValue : null }
+                      : {}),
+                  },
+                ]
               : [];
           })
         : [];
@@ -1136,6 +1151,10 @@ function projectFinanceBrokerAccountResearchSummary(params: {
         ...(Array.isArray(snapshotObject.positions) &&
         snapshotPositions.length !== snapshotObject.positions.length
           ? ["positions.invalid_entries"]
+          : []),
+        ...(params.includeAccountFields &&
+        snapshotPositions.some((position) => position.marketValue === null)
+          ? ["positions.market_value"]
           : []),
         ...(!Array.isArray(protection?.coverage) ? ["protectionCoverage"] : []),
       ];
