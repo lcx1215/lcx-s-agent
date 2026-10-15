@@ -1196,6 +1196,13 @@ export async function runFinanceDailyCycle(
     }
   }
 
+  const heldInstrumentNotional = (instrument: string, price: number) =>
+    Math.max(
+      0,
+      (currentWeight.get(instrument) ?? 0) * equity,
+      Number.isFinite(price) && price > 0 ? (ledgerQuantity.get(instrument) ?? 0) * price : 0,
+    );
+
   // Only the part OUTSIDE the band is traded, and never more than the declared cap.
   //
   // Trading the full delta would make a first build concentrate the whole book into one day and
@@ -1211,7 +1218,27 @@ export async function runFinanceDailyCycle(
     const desiredNotional = excess * equity;
     // Decide action at the same currency precision sent downstream. Floating
     // point residue at the band must not create repeated zero-notional reviews.
-    const notional = Number(Math.min(desiredNotional, params.caps.maxOrderNotional).toFixed(2));
+    // The durable gate also counts existing holdings. Plan the feasible remainder
+    // rather than repeatedly proposing an order that exceeds the position cap.
+    const headroom =
+      delta > 0
+        ? Math.max(
+            0,
+            Math.floor(
+              (params.caps.maxInstrumentNotional -
+                heldInstrumentNotional(target.instrument, target.close)) *
+                100,
+            ) / 100,
+          )
+        : Number.POSITIVE_INFINITY;
+    const notional = Number(
+      Math.min(desiredNotional, params.caps.maxOrderNotional, headroom).toFixed(2),
+    );
+    if (delta > 0 && desiredNotional >= 0.01 && headroom < 0.01) {
+      refusals.push(
+        `${target.instrument}: instrument exposure at declared cap; target remains unmet`,
+      );
+    }
     const action = notional <= 0 ? "none" : delta > 0 ? "buy" : "sell";
     return {
       instrument: target.instrument,
@@ -1715,7 +1742,13 @@ export async function runFinanceDailyCycle(
         },
         instruments,
         ordersPlacedThisRun: placed.length,
-        committedInstrumentNotional: committedNotional.get(item.instrument) ?? 0,
+        committedInstrumentNotional:
+          item.action === "buy"
+            ? Math.max(
+                committedNotional.get(item.instrument) ?? 0,
+                heldInstrumentNotional(item.instrument, referencePrice),
+              )
+            : (committedNotional.get(item.instrument) ?? 0),
       } as const;
       // Slippage is a modelling assumption the local simulator needs and the venue does not:
       // an Alpaca fill reports the price it actually got, so passing a modelled one would

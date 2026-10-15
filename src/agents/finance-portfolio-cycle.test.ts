@@ -53,6 +53,7 @@ async function runCycle(
     withholdFast?: boolean;
     expiresDuringReview?: boolean;
     slowBudget?: number;
+    maxInstrumentNotional?: number;
     positions?: () => Promise<{ instrument: string; quantity: number; marketValue: number }[]>;
   } = {},
 ) {
@@ -100,7 +101,11 @@ async function runCycle(
     instruments: ["ACME"],
     asOf,
     equity: 100_000,
-    caps: { maxOrderNotional: 10_000, maxInstrumentNotional: 20_000, maxOrdersPerRun: 2 },
+    caps: {
+      maxOrderNotional: 10_000,
+      maxInstrumentNotional: options.maxInstrumentNotional ?? 20_000,
+      maxOrdersPerRun: 2,
+    },
     runAuthorizationId: "fixture",
     portfolioPlan,
     trendStrategies: [
@@ -438,7 +443,13 @@ it.each([1, 0.5])(
     };
     const reports = [];
     for (let cycle = 0; cycle < 5; cycle += 1) {
-      reports.push(await runCycle(directory, "budget_weighted", { place: true, positions }));
+      reports.push(
+        await runCycle(directory, "budget_weighted", {
+          place: true,
+          positions,
+          maxInstrumentNotional: 40_000,
+        }),
+      );
     }
     const fourthOrder = firstFillFraction === 1 ? 5_000 : 10_000;
     expect(requested).toEqual([10_000, 10_000, 10_000, fourthOrder]);
@@ -464,6 +475,7 @@ it.each([1, 0.5])(
       place: true,
       positions,
       slowBudget: 0.2,
+      maxInstrumentNotional: 40_000,
     });
     expect(reduced.drift[0]).toMatchObject({
       action: "sell",
@@ -475,6 +487,7 @@ it.each([1, 0.5])(
       place: true,
       positions,
       slowBudget: 0.2,
+      maxInstrumentNotional: 40_000,
     });
     expect(settled.drift[0]).toMatchObject({
       action: "none",
@@ -488,3 +501,50 @@ it.each([1, 0.5])(
     expect((await readFinancePositionLedger(directory)).receipts).toHaveLength(5);
   },
 );
+
+it("uses remaining instrument exposure for a positive allocation before review and execution", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "portfolio-headroom-"));
+  dirs.push(directory);
+  mocks.placeAlpaca.mockImplementation(async (request: FinanceAlpacaRunRequest) => ({
+    ok: true,
+    receipt: fixtureVenueReceipt(request),
+  }));
+  const report = await runCycle(directory, "budget_weighted", {
+    place: true,
+    positions: async () => [{ instrument: "ACME", quantity: 90, marketValue: 18000 }],
+  });
+  expect(report.drift[0]).toMatchObject({
+    action: "buy",
+    current: 0.18,
+    target: 0.4,
+    notional: 2000,
+  });
+  expect(report.tradeDecisionReview.candidateInputs?.[0].notional).toBe(2000);
+  expect(mocks.placeAlpaca.mock.calls[0]?.[0]).toMatchObject({
+    committedInstrumentNotional: 18000,
+    targetWeightAuthorization: { maxOrderNotional: 2000 },
+  });
+  const { compileFinanceAlpacaOrderIntent } =
+    await vi.importActual<typeof import("./finance-alpaca-run.js")>("./finance-alpaca-run.js");
+  const compiled = compileFinanceAlpacaOrderIntent(mocks.placeAlpaca.mock.calls[0][0]);
+  expect(compiled.ok).toBe(true);
+  if (!compiled.ok) {
+    throw new Error(compiled.refusals.join("; "));
+  }
+  expect(compiled.intent.quantity * compiled.intent.referencePrice).toBe(2000);
+});
+
+it("keeps an unmet target explicit at the cap without repeatedly requesting another buy", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "portfolio-at-cap-"));
+  dirs.push(directory);
+  const report = await runCycle(directory, "budget_weighted", {
+    place: true,
+    positions: async () => [{ instrument: "ACME", quantity: 100, marketValue: 20000 }],
+  });
+  expect(report.drift[0]).toMatchObject({ action: "none", current: 0.2, target: 0.4, notional: 0 });
+  expect(report.refusals).toContain(
+    "ACME: instrument exposure at declared cap; target remains unmet",
+  );
+  expect(report.tradeDecisionReview.status).toBe("not_needed");
+  expect(mocks.placeAlpaca).not.toHaveBeenCalled();
+});

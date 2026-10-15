@@ -850,7 +850,9 @@ it.each([
     });
     const report = await runFinanceDailyCycle({
       ...params,
-      caps: { ...params.caps, maxOrdersPerRun: 1 },
+      // Keep both buys feasible under the same exposure rule as the durable gate;
+      // this scenario isolates priority and the single available order slot.
+      caps: { ...params.caps, maxInstrumentNotional: 60_000, maxOrdersPerRun: 1 },
       tradeDecisionReviewer: async (request) => {
         const reviewed = await params.tradeDecisionReviewer(request);
         return {
