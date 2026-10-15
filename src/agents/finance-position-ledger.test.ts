@@ -2213,3 +2213,84 @@ it("streams scoped position history without blocking queued work and still check
     readFinancePositionLedger(directory, { asOf: "2020-01-01T00:00:00.000Z" }),
   ).rejects.toThrow(/integrity mismatch/);
 });
+
+it("keeps latest reconciliation on one snapshot while yielding across an external append", async () => {
+  const directory = await storeDirectory();
+  const accountId = path.basename(directory);
+  const body = {
+    kind: "broker_history" as const,
+    accountId,
+    venue: "alpaca:paper",
+    query: "reconciliation:yield",
+    cursor: "initial",
+    payload: [{ observedAt: "2026-10-01T00:00:00Z", label: "before" }],
+  };
+  let last = await appendFinanceBrokerHistory(directory, body);
+  for (let i = 0; i < 80; i++) {
+    last = await appendFinanceBrokerHistory(directory, {
+      ...body,
+      query: "activities:yield",
+      cursor: String(i),
+      payload: [{ id: String(i) }],
+    });
+  }
+  let scheduled = false;
+  let appended = false;
+  const original = caseflow.caseflowFingerprint;
+  const hash = vi.spyOn(caseflow, "caseflowFingerprint").mockImplementation((value) => {
+    if (!scheduled) {
+      scheduled = true;
+      setImmediate(() => {
+        const record = {
+          sequence: 82,
+          previousRef: last.record.ref,
+          body: {
+            ...body,
+            cursor: "next",
+            payload: [{ observedAt: "2026-10-02T00:00:00Z", label: "after" }],
+          },
+        };
+        const db = openDatabase(directory);
+        try {
+          db.prepare("INSERT INTO finance_broker_history(sequence,ref,body) VALUES (?,?,?)").run(
+            82,
+            original(record),
+            JSON.stringify(record),
+          );
+          appended = true;
+        } finally {
+          db.close();
+        }
+      });
+    }
+    return original(value);
+  });
+  const options = { scope: { accountId, venue: "alpaca:paper" } };
+  try {
+    const current = await readFinanceLatestBrokerReconciliations(directory, options);
+    expect(appended).toBe(true);
+    expect(current.records[0]).toMatchObject({
+      sequence: 1,
+      superseded: true,
+      snapshot: { label: "before" },
+    });
+  } finally {
+    hash.mockRestore();
+  }
+  const next = await readFinanceLatestBrokerReconciliations(directory, options);
+  expect(next.records[0]).toMatchObject({
+    sequence: 82,
+    superseded: false,
+    snapshot: { label: "after" },
+  });
+  const db = openDatabase(directory);
+  try {
+    db.exec("DROP TRIGGER finance_broker_history_no_update");
+    db.prepare("UPDATE finance_broker_history SET ref=? WHERE sequence=82").run("0".repeat(64));
+  } finally {
+    db.close();
+  }
+  await expect(readFinanceLatestBrokerReconciliations(directory, options)).rejects.toThrow(
+    "broker history chain mismatch",
+  );
+});
