@@ -365,122 +365,139 @@ describe("finance research runner", () => {
     ).rejects.toThrow(error);
   });
 
-  it("supplies deterministic prior-month observed-close evidence to the existing quality path", async () => {
-    const requests: QualityHarnessModelRequest[] = [];
-    const capture = async (request: unknown) => {
-      requests.push(request as QualityHarnessModelRequest);
-      return modelInvoker(request);
-    };
-    const closes: [string, number][] = [];
-    for (
-      let date = new Date("2025-08-01T00:00:00.000Z");
-      date < new Date(AS_OF.slice(0, 10));
-      date.setUTCDate(date.getUTCDate() + 1)
-    ) {
-      if (date.getUTCDay() === 0 || date.getUTCDay() === 6) {
-        continue;
+  it.each([41, 62])(
+    "preserves deterministic evidence or blocks incomplete coverage with %s extra controller items",
+    async (extraItems) => {
+      const requests: QualityHarnessModelRequest[] = [];
+      const capture = async (request: unknown) => {
+        requests.push(request as QualityHarnessModelRequest);
+        return modelInvoker(request);
+      };
+      const closes: [string, number][] = [];
+      for (
+        let date = new Date("2025-08-01T00:00:00.000Z");
+        date < new Date(AS_OF.slice(0, 10));
+        date.setUTCDate(date.getUTCDate() + 1)
+      ) {
+        if (date.getUTCDay() === 0 || date.getUTCDay() === 6) {
+          continue;
+        }
+        closes.push([date.toISOString().slice(0, 10), 100 + closes.length * 0.02]);
       }
-      closes.push([date.toISOString().slice(0, 10), 100 + closes.length * 0.02]);
-    }
-    const closesByDate = new Map(closes);
-    closesByDate.set("2026-07-31", 100);
-    closesByDate.set("2026-08-31", 110);
-    closesByDate.set("2026-09-07", 999);
-    const controllerCloses = [...closesByDate.entries()].toSorted(([left], [right]) =>
-      left.localeCompare(right),
-    );
-    const controllerEvidence = [
-      {
-        id: "finance-controller:active-strategies",
-        source: "finance-strategy-rule-ledger",
-        timestamp: AS_OF,
-        text: JSON.stringify({
-          activeRules: [
+      const closesByDate = new Map(closes);
+      closesByDate.set("2026-07-31", 100);
+      closesByDate.set("2026-08-31", 110);
+      closesByDate.set("2026-09-07", 999);
+      const controllerCloses = [...closesByDate.entries()].toSorted(([left], [right]) =>
+        left.localeCompare(right),
+      );
+      const controllerEvidence = [
+        {
+          id: "finance-controller:active-strategies",
+          source: "finance-strategy-rule-ledger",
+          timestamp: AS_OF,
+          text: JSON.stringify({
+            activeRules: [
+              {
+                ruleId: "monthly-trend",
+                form: "cross_asset_trend",
+                formVersion: "1",
+                emits: "target_weights",
+                instruments: ["SPY"],
+                schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
+                body: { frozenRule: { lookbackMonths: 1 } },
+                activeObservedAt: "2026-08-01T00:00:00.000Z",
+              },
+            ],
+          }),
+        },
+        {
+          id: "finance-controller:eod:SPY",
+          source: "finance-bar-ledger",
+          timestamp: AS_OF,
+          text: JSON.stringify({
+            instrument: "SPY",
+            divergentDates: [],
+            omittedByLimit: 0,
+            suppliedBarCount: controllerCloses.length,
+            closes: controllerCloses,
+          }),
+        },
+      ];
+      controllerEvidence.push(
+        ...Array.from({ length: extraItems }, (_, index) => ({
+          id: `finance-controller:context-${index}`,
+          source: "finance-controller-fixture",
+          timestamp: AS_OF,
+          text: JSON.stringify({ index, boundary: "synthetic context" }),
+        })),
+      );
+      expect(controllerEvidence).toHaveLength(extraItems + 2);
+      const result = await runFinanceResearchRun({
+        input: {
+          ask: "Review SPY monthly trend using supplied evidence.",
+          asOf: AS_OF,
+          controllerEvidence,
+          targets: [
             {
-              ruleId: "monthly-trend",
-              form: "cross_asset_trend",
-              formVersion: "1",
-              emits: "target_weights",
-              instruments: ["SPY"],
-              schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
-              body: { frozenRule: { lookbackMonths: 1 } },
-              activeObservedAt: "2026-08-01T00:00:00.000Z",
+              id: "derived-path",
+              instrument: "SPY",
+              assetClass: "us_equity",
+              realtime: false,
+              collections: [{ collection: "eod_history", limit: 2, freshnessMaxMinutes: 60 }],
             },
           ],
-        }),
-      },
-      {
-        id: "finance-controller:eod:SPY",
-        source: "finance-bar-ledger",
-        timestamp: AS_OF,
-        text: JSON.stringify({
-          instrument: "SPY",
-          divergentDates: [],
-          omittedByLimit: 0,
-          suppliedBarCount: controllerCloses.length,
-          closes: controllerCloses,
-        }),
-      },
-    ];
-    controllerEvidence.push(
-      ...Array.from({ length: 41 }, (_, index) => ({
-        id: `finance-controller:context-${index}`,
-        source: "finance-controller-fixture",
-        timestamp: AS_OF,
-        text: JSON.stringify({ index, boundary: "synthetic context" }),
-      })),
-    );
-    expect(controllerEvidence).toHaveLength(43);
-    const result = await runFinanceResearchRun({
-      input: {
-        ask: "Review SPY monthly trend using supplied evidence.",
-        asOf: AS_OF,
-        controllerEvidence,
-        targets: [
-          {
-            id: "derived-path",
-            instrument: "SPY",
-            assetClass: "us_equity",
-            realtime: false,
-            collections: [{ collection: "eod_history", limit: 2, freshnessMaxMinutes: 60 }],
-          },
-        ],
-      },
-      liveFetch: true,
-      modelInvoker,
-      qualityModelRouting: mockQualityPromptRouting(capture),
-      batchOptions: BATCH_OPTIONS,
-    });
-    const derived = result.batch?.committeeEvidence.find(
-      (entry) => entry.id === "finance-derived:monthly-close-change:monthly-trend:SPY",
-    );
-    const volatility = result.batch?.committeeEvidence.find(
-      (entry) => entry.id === "finance-derived:annualised-volatility:monthly-trend:SPY",
-    );
-    const receivedIds = new Set(
-      requests.flatMap((request) => request.evidence.map((item) => item.id)),
-    );
-    expect(controllerEvidence.every((item) => receivedIds.has(item.id))).toBe(true);
-    expect(derived).toBeDefined();
-    expect(volatility).toBeDefined();
-    expect(derived?.text).toContain("2026-08-31");
-    expect(derived?.text).not.toContain("999");
-    expect(derived?.text).toContain("month-end session coverage is unverified");
-    expect(derived?.text).toContain("not a validated strategy signal");
-    expect(volatility?.text).toContain("253 supplied closes and 252 daily-return intervals");
-    expect(
-      requests.some((request) =>
-        request.evidence.some((entry) => entry.id === derived?.id && entry.text === derived.text),
-      ),
-    ).toBe(true);
-    expect(
-      requests.some((request) =>
-        request.evidence.some(
-          (entry) => entry.id === volatility?.id && entry.text === volatility.text,
+        },
+        liveFetch: true,
+        modelInvoker,
+        qualityModelRouting: mockQualityPromptRouting(capture),
+        batchOptions: BATCH_OPTIONS,
+      });
+      const derived = result.batch?.committeeEvidence.find(
+        (entry) => entry.id === "finance-derived:monthly-close-change:monthly-trend:SPY",
+      );
+      const volatility = result.batch?.committeeEvidence.find(
+        (entry) => entry.id === "finance-derived:annualised-volatility:monthly-trend:SPY",
+      );
+      if (extraItems === 62) {
+        expect(result.quality?.status).toBe("quality-failed");
+        expect(result.quarterlyOutput.adopted).toBe(false);
+        expect(result.quality?.evidenceCoverage?.controller?.selectedEvidenceIds).toHaveLength(64);
+        expect(result.quality?.evidenceCoverage?.controller?.runnerOmittedEvidenceIds).toEqual(
+          expect.arrayContaining([
+            "finance-derived:monthly-close-change:monthly-trend:SPY",
+            "finance-derived:annualised-volatility:monthly-trend:SPY",
+          ]),
+        );
+        return;
+      }
+      expect(result.quality?.status).toBe("verified");
+      expect(result.quarterlyOutput.adopted).toBe(true);
+      const receivedIds = new Set(
+        requests.flatMap((request) => request.evidence.map((item) => item.id)),
+      );
+      expect(controllerEvidence.every((item) => receivedIds.has(item.id))).toBe(true);
+      expect(derived).toBeDefined();
+      expect(volatility).toBeDefined();
+      expect(derived?.text).toContain("2026-08-31");
+      expect(derived?.text).not.toContain("999");
+      expect(derived?.text).toContain("month-end session coverage is unverified");
+      expect(derived?.text).toContain("not a validated strategy signal");
+      expect(volatility?.text).toContain("253 supplied closes and 252 daily-return intervals");
+      expect(
+        requests.some((request) =>
+          request.evidence.some((entry) => entry.id === derived?.id && entry.text === derived.text),
         ),
-      ),
-    ).toBe(true);
-  });
+      ).toBe(true);
+      expect(
+        requests.some((request) =>
+          request.evidence.some(
+            (entry) => entry.id === volatility?.id && entry.text === volatility.text,
+          ),
+        ),
+      ).toBe(true);
+    },
+  );
 
   it("separates explicit slow research from executable/current quote requirements", () => {
     const target = (ask: string) =>
