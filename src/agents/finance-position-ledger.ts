@@ -1584,7 +1584,14 @@ export async function readFinanceLatestBrokerReconciliations(
   try {
     const latest = new Map<string, BrokerHistoryRecord>();
     const heads = new Map<string, string>();
+    let lastYieldAt = performance.now();
     for (const row of readBrokerHistoryRows(db)) {
+      // This latest-only projection still audits the whole history. Keep its
+      // pinned SQLite iterator responsive just like the other history readers.
+      if (row.sequence % 64 === 0 || performance.now() - lastYieldAt >= 8) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        lastYieldAt = performance.now();
+      }
       // Scope retention, not validation: the generator still verifies every tail row.
       if (
         options.scope &&
