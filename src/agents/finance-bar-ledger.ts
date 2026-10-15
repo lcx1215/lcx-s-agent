@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
 import { z } from "zod";
 import { applySqliteMigrations, type SqliteMigration } from "../memory/sqlite-migrations.js";
@@ -232,6 +232,93 @@ function openDatabase(directory: string): BarDatabase {
   return db;
 }
 
+type BarWriter = {
+  db: BarDatabase;
+  dev: number;
+  ino: number;
+  head?: { version: number; sequence: number; ref: string | null };
+};
+// Append is synchronous from acquisition through COMMIT/release (no await).
+// Keep only bounded connections and disposable SQLite indexes, never historical payloads.
+const barWriters = new Map<string, BarWriter>();
+function acquireBarWriter(directory: string): BarWriter {
+  mkdirSync(directory, { recursive: true });
+  const filename = financeBarLedgerPath(realpathSync(directory));
+  const cached = barWriters.get(filename);
+  const stat = statSync(filename, { throwIfNoEntry: false });
+  if (cached) {
+    barWriters.delete(filename);
+    if (stat && stat.dev === cached.dev && stat.ino === cached.ino) {
+      barWriters.set(filename, cached);
+      return cached;
+    }
+    cached.db.close();
+  }
+  const db = openDatabase(directory);
+  try {
+    db.exec(`PRAGMA temp_store=FILE;
+      CREATE TEMP TABLE bar_content_lookup (signature TEXT PRIMARY KEY, ref TEXT NOT NULL);
+      CREATE TEMP TABLE bar_key_lookup (record_key TEXT PRIMARY KEY, ref TEXT NOT NULL);`);
+    const opened = statSync(filename);
+    const writer: BarWriter = { db, dev: opened.dev, ino: opened.ino };
+    if (barWriters.size >= 8) {
+      const oldest = barWriters.entries().next().value;
+      if (oldest) {
+        barWriters.delete(oldest[0]);
+        oldest[1].db.close();
+      }
+    }
+    barWriters.set(filename, writer);
+    return writer;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function indexBarRecord(db: BarDatabase, record: FinanceBarRecord): void {
+  const content = db.prepare("INSERT OR REPLACE INTO bar_content_lookup VALUES (?, ?)");
+  for (const bar of record.body.bars) {
+    content.run(barSignature(bar), record.ref);
+  }
+  db.prepare("INSERT OR IGNORE INTO bar_key_lookup VALUES (?, ?)").run(
+    record.recordKey,
+    record.ref,
+  );
+}
+
+function verifyBarWriter(writer: BarWriter) {
+  const version = writer.db.prepare("PRAGMA data_version").get()?.data_version;
+  if (typeof version !== "number") {
+    throw new Error("bar database version unavailable");
+  }
+  if (writer.head?.version === version) {
+    return writer.head;
+  }
+  writer.db.exec("DELETE FROM bar_content_lookup; DELETE FROM bar_key_lookup;");
+  let sequence = 0;
+  let ref: string | null = null;
+  for (const record of readStoredRecords(writer.db)) {
+    indexBarRecord(writer.db, record);
+    sequence = record.sequence;
+    ref = record.ref;
+  }
+  writer.head = { version, sequence, ref };
+  return writer.head;
+}
+
+function readIndexedBarRecord(db: BarDatabase, ref: string): FinanceBarRecord {
+  const row = db.prepare("SELECT body FROM finance_bar_records WHERE ref = ?").get(ref);
+  if (typeof row?.body !== "string") {
+    throw new Error("indexed bar record missing");
+  }
+  const raw: unknown = JSON.parse(row.body);
+  if (caseflowFingerprint(raw) !== ref) {
+    throw new Error("bar record integrity mismatch");
+  }
+  return { ...StoredRecordSchema.parse(raw), ref };
+}
+
 function openReadOnlyDatabase(directory: string): BarDatabase {
   const { DatabaseSync } = requireNodeSqlite();
   const db = new DatabaseSync(financeBarLedgerPath(directory), { readOnly: true });
@@ -380,40 +467,29 @@ export async function appendFinanceBars(
     throw new Error("bar record observation cannot be dated in the future");
   }
 
-  const db = openDatabase(directory);
+  const writer = acquireBarWriter(directory);
+  const db = writer.db;
   try {
     db.exec("BEGIN IMMEDIATE");
     try {
-      // Retain only membership for this incoming batch, not every historical bar.
-      // Still consume the complete verified chain before accepting even a replay.
-      const incoming = new Set(body.bars.map(barSignature));
-      const firstSignature = body.bars[0] ? barSignature(body.bars[0]) : undefined;
-      const known = new Set<string>();
-      let head: FinanceBarRecord | undefined;
-      let holder: FinanceBarRecord | undefined;
-      let recordCount = 0;
-      for (const record of readStoredRecords(db)) {
-        head = record;
-        recordCount++;
-        for (const bar of record.body.bars) {
-          const signature = barSignature(bar);
-          if (incoming.has(signature)) {
-            known.add(signature);
-          }
-          if (signature === firstSignature) {
-            holder = record;
-          }
-        }
-      }
-      const fresh = body.bars.filter((bar) => !known.has(barSignature(bar)));
+      const head = verifyBarWriter(writer);
+      const recordCount = head.sequence;
+      const lookup = db.prepare("SELECT ref FROM bar_content_lookup WHERE signature = ?");
+      const fresh = body.bars.filter((bar) => !lookup.get(barSignature(bar)));
       const repeatsSkipped = body.bars.length - fresh.length;
 
       if (fresh.length === 0) {
+        const first = body.bars[0];
+        const holder = first ? lookup.get(barSignature(first))?.ref : head.ref;
+        if (typeof holder !== "string") {
+          throw new Error("bar replay holder missing");
+        }
+        const record = readIndexedBarRecord(db, holder);
         db.exec("COMMIT");
         // Everything here was already on file. Report the record that holds it, so "nothing was
         // filed" can be told apart from "the book is empty and nothing was ever filed".
         return Object.freeze({
-          record: holder ?? head!,
+          record,
           appended: false,
           repeatsSkipped,
           recordCount,
@@ -433,15 +509,11 @@ export async function appendFinanceBars(
           )
           .toSorted(),
       });
-      // The chain above verified these bytes under the same write transaction.
-      const existingRow = db
-        .prepare(
-          "SELECT ref, body FROM finance_bar_records WHERE json_extract(body, '$.recordKey') = ? ORDER BY sequence LIMIT 1",
-        )
-        .get(recordKey) as { ref: string; body: string } | undefined;
-      const existing = existingRow
-        ? { ...StoredRecordSchema.parse(JSON.parse(existingRow.body)), ref: existingRow.ref }
-        : undefined;
+      const existingRef = db
+        .prepare("SELECT ref FROM bar_key_lookup WHERE record_key = ?")
+        .get(recordKey)?.ref;
+      const existing =
+        typeof existingRef === "string" ? readIndexedBarRecord(db, existingRef) : undefined;
       if (existing) {
         db.exec("COMMIT");
         return Object.freeze({
@@ -464,7 +536,9 @@ export async function appendFinanceBars(
       db.prepare(
         "INSERT INTO finance_bar_records (ref, sequence, previous_ref, recorded_at, body) VALUES (?, ?, ?, ?, ?)",
       ).run(ref, record.sequence, record.previousRef, record.recordedAt, JSON.stringify(record));
+      indexBarRecord(db, { ...record, ref });
       db.exec("COMMIT");
+      writer.head = { version: head.version, sequence: record.sequence, ref };
       return Object.freeze({
         record: { ...record, ref },
         appended: true,
@@ -473,11 +547,13 @@ export async function appendFinanceBars(
         headRef: ref,
       });
     } catch (error) {
+      writer.head = undefined;
       db.exec("ROLLBACK");
       throw error;
     }
-  } finally {
-    db.close();
+  } catch (error) {
+    writer.head = undefined;
+    throw error;
   }
 }
 
@@ -489,8 +565,8 @@ export async function appendFinanceBars(
  */
 function* readStoredRecords(db: BarDatabase): Generator<FinanceBarRecord> {
   const rows = db
-    .prepare("SELECT ref, body FROM finance_bar_records ORDER BY sequence")
-    .iterate() as Iterable<{ ref?: unknown; body?: unknown }>;
+    .prepare("SELECT ref, sequence, body FROM finance_bar_records ORDER BY sequence")
+    .iterate() as Iterable<{ ref?: unknown; sequence?: unknown; body?: unknown }>;
   let previousRef: string | null = null;
   let sequence = 0;
   for (const row of rows) {
@@ -502,7 +578,11 @@ function* readStoredRecords(db: BarDatabase): Generator<FinanceBarRecord> {
       throw new Error("bar record integrity mismatch");
     }
     const record = StoredRecordSchema.parse(raw);
-    if (record.sequence !== ++sequence || record.previousRef !== previousRef) {
+    if (
+      record.sequence !== ++sequence ||
+      row.sequence !== record.sequence ||
+      record.previousRef !== previousRef
+    ) {
       throw new Error("bar record chain mismatch");
     }
     previousRef = row.ref;

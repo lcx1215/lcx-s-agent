@@ -203,7 +203,14 @@ describe("finance night review context", () => {
         omittedDecisionCount: 0,
       });
       const review = JSON.parse(evidence[0].text).profitReview;
-      expect(review.questions).toHaveLength(6);
+      expect(review.questions).toHaveLength(8);
+      expect(review.questions).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("Use accountPerformance"),
+          expect.stringContaining("Which reconciled account holdings"),
+          expect.stringContaining("Use methodPerformance"),
+        ]),
+      );
       expect(review.boundaries.join(" ")).toContain("do not invent missed profits");
       const portfolio = JSON.parse(evidence[2].text);
       expect(portfolio.costsReconciled).toBe(false);

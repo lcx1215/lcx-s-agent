@@ -141,7 +141,7 @@ describe("finance-bar-ledger", () => {
     expect(ledger.bars[0]?.sampleCount).toBeNull();
   });
 
-  it("audits once per append and preserves the latest legacy replay holder", async () => {
+  it("avoids warm chain scans and preserves the latest legacy replay holder", async () => {
     const directory = await storeDirectory();
     const first = await appendFinanceBars(directory, ohlcvInput());
     const holder = appendLegacyRecord(directory, first.record, first.record.body);
@@ -162,11 +162,60 @@ describe("finance-bar-ledger", () => {
       expect(next.record.previousRef).toBe(tail.ref);
       expect(
         prepare.mock.calls.filter(
-          ([sql]) => sql === "SELECT ref, body FROM finance_bar_records ORDER BY sequence",
+          ([sql]) =>
+            sql === "SELECT ref, sequence, body FROM finance_bar_records ORDER BY sequence",
         ),
-      ).toHaveLength(1);
+      ).toHaveLength(0);
     } finally {
       prepare.mockRestore();
+    }
+  });
+
+  it("rebuilds a warm writer after database replacement and pool eviction", async () => {
+    const directory = await storeDirectory();
+    await appendFinanceBars(directory, ohlcvInput());
+    const original = financeBarLedgerPath(directory);
+    // Move the complete SQLite file set while the idle writer still holds its old inode.
+    for (const suffix of ["", "-wal", "-shm"]) {
+      await fs
+        .rename(original + suffix, original + ".old" + suffix)
+        .catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") {
+            throw error;
+          }
+        });
+    }
+    const replacement = await appendFinanceBars(directory, ohlcvInput({ instrument: "BBB" }));
+    expect(replacement.record.sequence).toBe(1);
+    expect(replacement.record.previousRef).toBeNull();
+    for (let i = 0; i < 9; i++) {
+      await appendFinanceBars(await storeDirectory(), ohlcvInput());
+    }
+    const replay = await appendFinanceBars(directory, ohlcvInput({ instrument: "BBB" }));
+    expect(replay.appended).toBe(false);
+    expect(replay.record.ref).toBe(replacement.record.ref);
+    expect(replay.recordCount).toBe(1);
+  });
+
+  it("rejects external SQL sequence damage and recovers after a verified repair", async () => {
+    const directory = await storeDirectory();
+    const first = await appendFinanceBars(directory, ohlcvInput());
+    const { DatabaseSync } = requireNodeSqlite();
+    const db = new DatabaseSync(financeBarLedgerPath(directory));
+    try {
+      db.prepare("UPDATE finance_bar_records SET sequence = 99 WHERE ref = ?").run(
+        first.record.ref,
+      );
+      await expect(appendFinanceBars(directory, ohlcvInput())).rejects.toThrow(/chain mismatch/);
+      db.prepare("UPDATE finance_bar_records SET sequence = 1 WHERE ref = ?").run(first.record.ref);
+      const replay = await appendFinanceBars(directory, ohlcvInput());
+      expect(replay.appended).toBe(false);
+      expect(replay.record.ref).toBe(first.record.ref);
+      const next = await appendFinanceBars(directory, ohlcvInput({ instrument: "BBB" }));
+      expect(next.record.sequence).toBe(2);
+      expect(next.record.previousRef).toBe(first.record.ref);
+    } finally {
+      db.close();
     }
   });
 
@@ -469,13 +518,13 @@ describe("finance-bar-ledger", () => {
       const db = new DatabaseSync(financeBarLedgerPath(directory), { readOnly: true });
       try {
         const before = db
-          .prepare("SELECT ref, body FROM finance_bar_records ORDER BY sequence")
+          .prepare("SELECT ref, sequence, body FROM finance_bar_records ORDER BY sequence")
           .all();
         await expect(appendFinanceBars(directory, ohlcvInput())).rejects.toThrow(
           corruption === "hash" ? /integrity mismatch/ : /chain mismatch/,
         );
         expect(
-          db.prepare("SELECT ref, body FROM finance_bar_records ORDER BY sequence").all(),
+          db.prepare("SELECT ref, sequence, body FROM finance_bar_records ORDER BY sequence").all(),
         ).toEqual(before);
       } finally {
         db.close();
