@@ -817,9 +817,18 @@ it.each([
   { instrument: "AAPL", quantity: 40, marketValue: 10000, firstSide: "buy", refusal: "none" },
   { instrument: "AAPL", quantity: 40, marketValue: 10000, firstSide: "buy", refusal: "veto" },
   { instrument: "AAPL", quantity: 40, marketValue: 10000, firstSide: "buy", refusal: "gate" },
+  {
+    instrument: "AAPL",
+    quantity: 40,
+    marketValue: 10000,
+    firstSide: "buy",
+    refusal: "none",
+    filledQuantity: 2,
+  },
 ])(
   "prioritizes allocation convergence over symbol order ($firstSide/$refusal)",
   async (holding) => {
+    const filledQuantity = holding.filledQuantity ?? 4;
     const historyRead = vi.spyOn(dailyHistoryReader, "readFinanceDailyDecisionHistory");
     mocks.order.mockImplementation(async (request) => {
       if (holding.refusal === "gate" && request.conclusion.instrument === "MSFT") {
@@ -845,7 +854,7 @@ it.each([
           referencePrice: 250,
           referencePriceAt: asOf,
           notional: 1000,
-          fill: { filledQuantity: 4, fillPrice: 250, filledAt: asOf, venueRef: "fixture-fill" },
+          fill: { filledQuantity, fillPrice: 250, filledAt: asOf, venueRef: "fixture-fill" },
           executionAuthority: "declared_execution_adapter_required",
           recordedAt: asOf,
         },
@@ -905,7 +914,9 @@ it.each([
       instrument: "MSFT",
       direction: holding.firstSide,
     });
-    expect(report.placed).toEqual([{ instrument: "MSFT", quantity: 4, notional: 1000 }]);
+    expect(report.placed).toEqual([
+      { instrument: "MSFT", quantity: filledQuantity, notional: filledQuantity * 250 },
+    ]);
     expect(mocks.order.mock.calls[1][0].ordersPlacedThisRun).toBe(1);
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "limited-order-history-"));
     try {
@@ -938,7 +949,8 @@ it.each([
       });
       expect(history.entries.find((entry) => entry.instrument === "MSFT")).toMatchObject({
         decision: "approve",
-        reportedPlacement: { quantity: 4, notional: 1000 },
+        proposedNotional: 1000,
+        reportedPlacement: { quantity: filledQuantity, notional: filledQuantity * 250 },
         refusals: [],
       });
     } finally {
