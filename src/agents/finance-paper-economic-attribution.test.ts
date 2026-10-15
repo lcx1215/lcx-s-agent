@@ -295,3 +295,53 @@ it("reads exact hash-bound snapshots and cutoff from the original ledger without
     ),
   ).toHaveProperty("status", "unavailable");
 });
+
+it("retains historical attribution but exposes a newer unresolved cash snapshot and clears it only on reconciliation", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "economic-fee-gap-"));
+  dirs.push(dir);
+  const f = fixture();
+  const append = (at: string, payload: Record<string, unknown>[]) =>
+    appendFinanceBrokerHistory(dir, {
+      kind: "broker_history",
+      accountId: "paper",
+      venue: "alpaca:paper",
+      query: at,
+      cursor: "",
+      payload,
+    });
+  await append("activities:initial", [f.activities[0]]);
+  const opening = await append(`reconciliation:${from}`, [f.opening]);
+  await append(`reconciliation:${through}`, [snapshot(through, 2050, 10, 115)]);
+  const at = "2026-10-15T06:10:00.000Z";
+  const unresolved = await append(`reconciliation:${at}`, [
+    {
+      ...snapshot(at, 2050, 10, 115),
+      status: "unresolved",
+      feesInterpreted: false,
+      cashDifference: 0.24024382,
+      cashComponents: { feeCash: -4.29 },
+    },
+  ]);
+  const anchor = { ...f.anchor, ref: opening.record.ref };
+  const old = await readFinancePaperEconomicAttribution(dir, "paper", anchor, through);
+  expect(old).not.toHaveProperty("reconciliationStatus");
+  const gap = await readFinancePaperEconomicAttribution(dir, "paper", anchor, at);
+  expect(gap).toMatchObject({
+    status: "partially_attributed",
+    through,
+    attributedGrossPnl: 50,
+    reconciliationRef: unresolved.record.ref,
+    reconciliationAt: at,
+    reconciliationStatus: "unresolved",
+    latestCashDifference: 0.24024382,
+    latestFeeCash: -4.29,
+  });
+  const recoveredAt = "2026-10-15T06:20:00.000Z";
+  await append(`reconciliation:${recoveredAt}`, [snapshot(recoveredAt, 2050, 10, 115)]);
+  const recovered = await readFinancePaperEconomicAttribution(dir, "paper", anchor, recoveredAt);
+  expect(recovered).toMatchObject({
+    status: "gross_price_contributions_attributed",
+    through: recoveredAt,
+  });
+  expect(recovered).not.toHaveProperty("reconciliationStatus");
+});

@@ -14,6 +14,13 @@ const Numeric = z
   .union([z.number(), z.string().min(1)])
   .transform(Number)
   .pipe(z.number().finite());
+const ReconciliationObservation = z.object({
+  status: z.enum(["reconciled", "unresolved"]),
+  observedAt: z.string().datetime(),
+  accountObservation: z.object({ accountId: z.string() }),
+  cashDifference: z.number().finite().optional(),
+  cashComponents: z.object({ feeCash: z.number().finite() }).optional(),
+});
 const Snapshot = z.object({
   status: z.literal("reconciled"),
   observedAt: z.string().datetime(),
@@ -443,8 +450,23 @@ export async function readFinancePaperEconomicAttribution(
       directory,
       accountId,
       "alpaca:paper",
-      { opening: undefined as Stored | undefined, closing: undefined as Stored | undefined },
+      {
+        opening: undefined as Stored | undefined,
+        closing: undefined as Stored | undefined,
+        latest: undefined as
+          | { snapshot: z.infer<typeof ReconciliationObservation>; ref: string }
+          | undefined,
+      },
       (state, record) => {
+        const observation = ReconciliationObservation.safeParse(record.body.payload[0]);
+        if (
+          observation.success &&
+          observation.data.accountObservation.accountId === accountId &&
+          Date.parse(observation.data.observedAt) <= Date.parse(asOf) &&
+          (!state.latest || observation.data.observedAt >= state.latest.snapshot.observedAt)
+        ) {
+          state.latest = { snapshot: observation.data, ref: record.ref };
+        }
         const parsed = Snapshot.safeParse(record.body.payload[0]);
         if (
           !parsed.success ||
@@ -483,8 +505,26 @@ export async function readFinancePaperEconomicAttribution(
       receipts: positions.receipts,
       decisions,
     });
+    const latest = snapshots.value.latest;
+    const newerUnresolved =
+      latest?.snapshot.status === "unresolved" &&
+      latest.snapshot.observedAt >= closing.snapshot.observedAt;
     return {
       ...result,
+      ...(newerUnresolved
+        ? {
+            status: "partially_attributed" as const,
+            reconciliationRef: latest.ref,
+            reconciliationAt: latest.snapshot.observedAt,
+            reconciliationStatus: "unresolved" as const,
+            latestCashDifference: latest.snapshot.cashDifference ?? null,
+            latestFeeCash: latest.snapshot.cashComponents?.feeCash ?? null,
+            issues: [
+              ...result.issues,
+              "newer_reconciliation_unresolved; historical_attribution_only",
+            ],
+          }
+        : {}),
       evidence: result.evidence.slice(0, 12),
       omittedEvidenceLots: Math.max(0, result.evidence.length - 12),
       fees: {

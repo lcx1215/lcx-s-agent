@@ -818,6 +818,11 @@ it.each(["failure", "pending", "recovered", "unsafe_failure"])(
 it("keeps new account attribution in the original two-kilobyte lifecycle economic packet", async () => {
   const observedAt = "2026-10-15T07:00:00.000Z";
   const economics = {
+    reconciliationRef: "d".repeat(64),
+    reconciliationAt: "2026-10-15T07:00:00.000Z",
+    reconciliationStatus: "unresolved" as const,
+    latestCashDifference: 0.2402438201897894,
+    latestFeeCash: -4.29,
     accountId: "paper-account",
     venue: "alpaca:paper" as const,
     asOf: observedAt,
