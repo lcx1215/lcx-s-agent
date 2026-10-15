@@ -1717,14 +1717,23 @@ export async function runFinanceDailyCycle(
       if (record.refusal !== null) {
         refusals.push(`${item.instrument}: ${record.refusal}`);
       }
-      if (!record.recorded) {
-        continue;
+      if (record.recorded) {
+        placed.push({
+          instrument: item.instrument,
+          quantity: record.quantity,
+          notional: record.notional,
+        });
       }
-      placed.push({
-        instrument: item.instrument,
-        quantity: record.quantity,
-        notional: record.notional,
-      });
+      if (!record.recorded || !record.marked) {
+        // Acceptance/fill already consumed execution authority. A failed projection
+        // must not turn it into an unused order slot or a trustworthy empty book.
+        // The original confirmed-execution recovery owns replaying receipts/marks,
+        // never another venue order. Keep its exact identity in the cycle report.
+        dataIssues.push(
+          `${item.instrument}: accepted execution projection incomplete; stopped remaining orders pending reconciliation; receiptId=${result.receipt.receiptId}; venueRef=${result.receipt.fill.venueRef}`,
+        );
+        break;
+      }
     }
   }
 

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as accountEconomicsReader from "./finance-account-economic-feedback.js";
 import { AlpacaExecutionQuoteError } from "./finance-alpaca-execution-quote.js";
+import { FINANCE_EXECUTION_RECEIPT_SCHEMA } from "./finance-execution-adapter.js";
 import { FinanceExecutionSafetyUncertainError } from "./finance-execution-safety.js";
 import { syntheticSafetyContext } from "./finance-execution-safety.test-support.js";
 import type {
@@ -19,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   venue: vi.fn(),
   ledger: vi.fn(),
   projection: vi.fn(),
+  appendReceipt: vi.fn(),
+  appendMark: vi.fn(),
 }));
 vi.mock("./finance-free-market-collection-adapters.js", () => ({
   createChinaReachableUsEodHistoryCollectionAdapter: () => ({ collect: mocks.collect }),
@@ -34,8 +37,8 @@ vi.mock("./finance-bar-ledger.js", () => ({
 vi.mock("./finance-position-ledger.js", () => ({
   readFinancePositionLedger: mocks.ledger,
   projectFinancePositions: mocks.projection,
-  appendFinanceExecutionReceipt: vi.fn(),
-  appendFinancePositionMark: vi.fn(),
+  appendFinanceExecutionReceipt: mocks.appendReceipt,
+  appendFinancePositionMark: mocks.appendMark,
 }));
 import {
   runFinanceDailyCycle,
@@ -779,7 +782,7 @@ it.each([
     return {
       ok: true,
       receipt: {
-        schemaVersion: "finance_execution_receipt_v1",
+        schemaVersion: FINANCE_EXECUTION_RECEIPT_SCHEMA,
         receiptId: "priority-fill",
         intentId: "priority-intent",
         runAuthorizationId: "synthetic",
@@ -826,3 +829,51 @@ it.each([
   expect(report.placed).toEqual([{ instrument: "MSFT", quantity: 4, notional: 1000 }]);
   expect(mocks.order.mock.calls[1][0].ordersPlacedThisRun).toBe(1);
 });
+
+it.each(["receipt_write", "mark_write", "no_fill"] as const)(
+  "stops the remaining portfolio after accepted execution cannot be projected (%s)",
+  async (mode) => {
+    if (mode === "receipt_write") {
+      mocks.appendReceipt.mockRejectedValueOnce(new Error("fixture disk failure"));
+    }
+    if (mode === "mark_write") {
+      mocks.appendMark.mockRejectedValueOnce(new Error("fixture mark failure"));
+    }
+    mocks.order.mockImplementation(async (request) => ({
+      ok: true,
+      receipt: {
+        schemaVersion: FINANCE_EXECUTION_RECEIPT_SCHEMA,
+        receiptId: "accepted-fill",
+        intentId: "accepted-intent",
+        runAuthorizationId: "synthetic",
+        adapterId: "fixture",
+        adapterKind: "venue",
+        venue: "alpaca:paper",
+        instrument: request.conclusion.instrument,
+        side: request.conclusion.direction,
+        orderType: "market",
+        quantity: 4,
+        referencePrice: 250,
+        referencePriceAt: asOf,
+        notional: 1000,
+        fill: {
+          filledQuantity: mode === "no_fill" ? 0 : 4,
+          fillPrice: 250,
+          filledAt: asOf,
+          venueRef: "fixture-accepted-order",
+        },
+        executionAuthority: "declared_execution_adapter_required",
+        recordedAt: asOf,
+      },
+    }));
+    const report = await runFinanceDailyCycle({ ...params, executionQuotes: quotes() });
+    expect(report.ok).toBe(false);
+    expect(mocks.order).toHaveBeenCalledOnce();
+    expect(report.dataIssues.join(" ")).toContain(
+      "stopped remaining orders pending reconciliation",
+    );
+    expect(report.placed).toHaveLength(mode === "mark_write" ? 1 : 0);
+    expect(report.dataIssues.join(" ")).toContain("receiptId=accepted-fill");
+    expect(report.dataIssues.join(" ")).toContain("venueRef=fixture-accepted-order");
+  },
+);
