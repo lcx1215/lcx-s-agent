@@ -233,6 +233,8 @@ describe("finance night review context", () => {
       // account reader selects only sealed snapshots available at the cutoff.
       expect(JSON.parse(sharedBrokerSummary.text)).toMatchObject({
         ...brokerSummary,
+        // Only the in-cutoff account contributes an economic window here.
+        accountPerformance: [{ status: "unavailable", reason: "no_account_economic_observation" }],
         accounts: brokerSummary.accounts.filter(
           (account: { status: string }) => account.status !== "snapshot_outside_cutoff",
         ),
