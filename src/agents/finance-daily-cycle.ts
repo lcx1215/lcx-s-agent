@@ -41,6 +41,7 @@ import { appendFinanceBars } from "./finance-bar-ledger.js";
  */
 import type { FinanceExecutionReconciliation } from "./finance-broker-reconciliation.js";
 import { financeUsEquityRegularCloseInstant } from "./finance-cycle-schedule.js";
+import { readFinanceDailyDecisionHistory } from "./finance-daily-decision-history.js";
 import {
   annualisedVol,
   FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES,
@@ -1381,7 +1382,14 @@ export async function runFinanceDailyCycle(
       asOf,
       instruments: reviewCandidates.map((candidate) => candidate.instrument),
     });
+    const decisionHistory = readFinanceDailyDecisionHistory({
+      directory,
+      accountId: accountBook?.accountId,
+      asOf,
+      instruments: reviewCandidates.map((candidate) => candidate.instrument),
+    });
     const reviewRequest = {
+      decisionHistory,
       schemaVersion: FINANCE_TRADE_DECISION_REVIEW_SCHEMA,
       ...(accountEconomics ? { accountEconomics } : {}),
       venue: "alpaca:paper",
@@ -1460,6 +1468,7 @@ export async function runFinanceDailyCycle(
       candidateCount: reviewCandidates.length,
       modelCalls: result.modelCalls ?? (result.attempted ? 1 : 0),
       candidateInputs: reviewCandidates,
+      decisionHistory,
       decisionContext,
       ...(accountEconomics ? { accountEconomics } : {}),
       ...(result.status === "failed" ? { failureCode: result.failureCode } : {}),

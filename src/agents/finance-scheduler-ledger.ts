@@ -74,6 +74,7 @@ export function readFinanceSchedulerDatabaseRuns(
  * Missing pre-migration history stays missing, never inferred from current plans. */
 export function readFinanceSchedulerDatabaseDayRuns(
   directory: string,
+  limit?: number,
 ): readonly { ref: string; run: unknown }[] {
   const db = openRead(directory);
   if (!db) {
@@ -85,13 +86,20 @@ export function readFinanceSchedulerDatabaseDayRuns(
       db.prepare("SELECT body, digest FROM scheduler_states ORDER BY sequence DESC LIMIT 1").get(),
     );
     const runs: { ref: string; run: unknown }[] = [];
-    for (const row of db
-      .prepare("SELECT body, digest FROM scheduler_runs WHERE mode='day' ORDER BY sequence")
-      .iterate()) {
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)) {
+      throw new Error("invalid scheduler day history limit");
+    }
+    const statement =
+      limit === undefined
+        ? db.prepare("SELECT body, digest FROM scheduler_runs WHERE mode='day' ORDER BY sequence")
+        : db.prepare(
+            "SELECT body, digest FROM scheduler_runs WHERE mode='day' ORDER BY sequence DESC LIMIT ?",
+          );
+    for (const row of limit === undefined ? statement.iterate() : statement.iterate(limit)) {
       const body = readBody(row);
       runs.push({ ref: hash(body), run: JSON.parse(body) });
     }
-    return runs;
+    return limit === undefined ? runs : runs.toReversed();
   } finally {
     db.exec("ROLLBACK");
     db.close();

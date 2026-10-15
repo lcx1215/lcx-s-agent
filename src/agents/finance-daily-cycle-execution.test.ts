@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as accountEconomicsReader from "./finance-account-economic-feedback.js";
 import { AlpacaExecutionQuoteError } from "./finance-alpaca-execution-quote.js";
 import { FINANCE_EXECUTION_RECEIPT_SCHEMA } from "./finance-execution-adapter.js";
 import { FinanceExecutionSafetyUncertainError } from "./finance-execution-safety.js";
 import { syntheticSafetyContext } from "./finance-execution-safety.test-support.js";
+import { commitFinanceSchedulerDatabaseState } from "./finance-scheduler-ledger.js";
 import type {
   FinanceTradeDecisionReviewRequest,
   FinanceTradeDecisionReviewResult,
@@ -943,5 +947,107 @@ it.each(["receipt_write", "mark_write", "no_fill"] as const)(
     expect(report.placed).toHaveLength(mode === "mark_write" ? 1 : 0);
     expect(report.dataIssues.join(" ")).toContain("receiptId=accepted-fill");
     expect(report.dataIssues.join(" ")).toContain("venueRef=fixture-accepted-order");
+  },
+);
+
+it.each(["approve", "veto"] as const)(
+  "consumes verified prior daily %s in the next candidate judgment",
+  async (priorDecision) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "daily-consumer-"));
+    const priorAt = "2026-09-21T19:30:00.000Z";
+    try {
+      commitFinanceSchedulerDatabaseState(directory, "{}", [
+        {
+          runId: "previous-decision",
+          mode: "day",
+          firedAt: priorAt,
+          completedAt: "2026-09-21T19:31:00.000Z",
+          outputTruncated: false,
+          execution: { placementEnabled: true, venue: "alpaca" },
+          stdout: JSON.stringify({
+            mode: "day",
+            asOf: priorAt,
+            ruleIds: ["daily-trend"],
+            positionBook: { source: "controller_account", accountId: "bound-account" },
+            tradeDecisionReview: {
+              status: "completed",
+              candidateInputs: [
+                {
+                  candidateId: "previous-aapl",
+                  instrument: "AAPL",
+                  side: "buy",
+                  targetWeight: 0.4,
+                  currentWeight: 0,
+                  notional: 1000,
+                },
+              ],
+              decisions: [
+                {
+                  candidateId: "previous-aapl",
+                  decision: priorDecision,
+                  rationale: "Fixture historical mechanism evidence.",
+                },
+              ],
+            },
+            placed: [],
+            refusals: ["AAPL: no prior execution"],
+          }),
+        },
+      ]);
+      const reviewer = vi.fn(
+        async (
+          request: FinanceTradeDecisionReviewRequest,
+        ): Promise<FinanceTradeDecisionReviewResult> => {
+          const result = await params.tradeDecisionReviewer(request);
+          if (!("decisionHistory" in request)) {
+            throw new Error("history was not delivered");
+          }
+          expect(request.decisionHistory?.entries[0]).toMatchObject({
+            runId: "previous-decision",
+            decision: priorDecision,
+            reportedPlacement: null,
+          });
+          // Scripted consumer proves the source-to-decision wiring, not natural model adoption.
+          return {
+            ...result,
+            decisions: request.candidates.map((candidate) => ({
+              candidateId: candidate.candidateId,
+              decision:
+                candidate.instrument === "AAPL" &&
+                request.decisionHistory?.entries[0]?.decision === "veto"
+                  ? "veto"
+                  : "approve",
+              rationale:
+                "Fixture re-evaluates the supplied previous hypothesis against unchanged current evidence.",
+            })),
+          };
+        },
+      );
+      const report = await runFinanceDailyCycle({
+        ...params,
+        directory,
+        executionQuotes: quotes(),
+        accountId: "bound-account",
+        accountBookProvider: async () => ({
+          accountId: "bound-account",
+          venue: "alpaca:paper",
+          equity: 100000,
+          observedAt: asOf,
+          expiresAt: new Date(Date.parse(asOf) + 60000).toISOString(),
+          positions: [],
+        }),
+        tradeDecisionReviewer: reviewer,
+      });
+      expect(reviewer).toHaveBeenCalledOnce();
+      expect(report.tradeDecisionReview.decisionHistory?.entries[0].decision).toBe(priorDecision);
+      expect(
+        mocks.order.mock.calls.some(([request]) => request.conclusion.instrument === "AAPL"),
+      ).toBe(priorDecision === "approve");
+      expect(
+        mocks.order.mock.calls.some(([request]) => request.conclusion.instrument === "MSFT"),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   },
 );
