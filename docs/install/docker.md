@@ -77,7 +77,7 @@ Optional env vars:
 
 After it finishes:
 
-- Open `http://127.0.0.1:18789/` in your browser.
+- Open `https://127.0.0.1:18789/` in your browser and trust the generated Gateway certificate.
 - Paste the token into the Control UI (Settings → token).
 - Need the URL again? Run `docker compose run --rm lcx-cli dashboard --no-open`.
 
@@ -436,11 +436,12 @@ URL you land on and paste it back into the wizard to finish auth.
 
 ### Health checks
 
-Container probe endpoints (no auth required):
+Container probe endpoints (no auth required). For the default TLS listener, use the
+configured Gateway public certificate as the CA file:
 
 ```bash
-curl -fsS http://127.0.0.1:18789/healthz
-curl -fsS http://127.0.0.1:18789/readyz
+curl --cacert /path/to/gateway-certificate.pem -fsS https://127.0.0.1:18789/healthz
+curl --cacert /path/to/gateway-certificate.pem -fsS https://127.0.0.1:18789/readyz
 ```
 
 Aliases: `/health` and `/ready`.
@@ -475,7 +476,7 @@ pnpm test:docker:qr
 Docker port publishing. Because this is a non-loopback listener, configure
 `gateway.tls.enabled: true` before startup; use HTTPS/WSS and trust the Gateway
 certificate in browsers (CLI clients can pin it). The
-setup script enables TLS automatically for `lan`/`custom` binds. A plain
+setup script enables TLS automatically for `lan`/`custom`/`tailnet` binds. A plain
 HTTP/WS host-published connection is not accepted.
 
 - `lan` (default): host browser + host CLI can reach the published gateway port over TLS.
