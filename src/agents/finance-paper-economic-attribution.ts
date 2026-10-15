@@ -225,8 +225,22 @@ export function attributeFinancePaperEconomics(params: {
       orderQuantity.set(id, (orderQuantity.get(id) ?? 0) + Number(r.qty));
     }
   }
+  // Preserve every matching original, including duplicates: ambiguity must still
+  // prevent attribution. Build these local indexes once per account observation.
+  const receiptsByVenueRef = new Map<string, FinanceExecutionReceipt[]>();
+  for (const receipt of params.receipts) {
+    const bucket = receiptsByVenueRef.get(receipt.fill.venueRef) ?? [];
+    bucket.push(receipt);
+    receiptsByVenueRef.set(receipt.fill.venueRef, bucket);
+  }
+  const decisionsBySignal = new Map<string, Decision[]>();
+  for (const decision of params.decisions) {
+    const bucket = decisionsBySignal.get(decision.input.signalId) ?? [];
+    bucket.push(decision);
+    decisionsBySignal.set(decision.input.signalId, bucket);
+  }
   function decisionFor(orderId: string, instrument: string, side: string, fillAt: string) {
-    const receipts = params.receipts.filter(
+    const receipts = (receiptsByVenueRef.get(`alpaca:paper:${orderId}`) ?? []).filter(
       (r) =>
         r.accountId === params.accountId &&
         r.venue === "alpaca:paper" &&
@@ -286,7 +300,7 @@ export function attributeFinancePaperEconomics(params: {
         ruleIds: match.report.ruleIds,
       };
     }
-    const matches = params.decisions.filter(
+    const matches = (decisionsBySignal.get(receipt.decisionRef?.id ?? "") ?? []).filter(
       (d) =>
         receipt.decisionRef?.source === "intraday_signal" &&
         receipt.decisionRef.id === d.input.signalId &&

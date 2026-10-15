@@ -605,3 +605,18 @@ it("attributes a new daily exit of inherited inventory without adding it to new-
   expect(result.cohorts.inheritedPositions.grossPnl).toBe(130);
   expect(result.cohorts.newDecisions.grossPnl).toBe(10);
 });
+
+it.each(["receipt", "decision"] as const)(
+  "keeps duplicate %s evidence ambiguous after indexed association",
+  (kind) => {
+    const input = fixture();
+    if (kind === "receipt") {
+      input.receipts.push({ ...input.receipts[1] });
+    } else {
+      input.decisions.push({ ...input.decisions[1] });
+    }
+    const result = attributeFinancePaperEconomics(input);
+    expect(result.cohorts.newDecisions.grossPnl).toBe(0);
+    expect(result.cohorts.unlinkedPostAnchorEntries.grossPnl).toBe(10);
+  },
+);
