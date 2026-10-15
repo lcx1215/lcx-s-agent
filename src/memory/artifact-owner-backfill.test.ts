@@ -387,3 +387,35 @@ it("advances past a bad original and rejects a cursor from another workspace", a
   });
   expect(rejected.gaps.some((gap) => gap.reason === "artifact_backfill_cursor_invalid")).toBe(true);
 });
+
+it("continues after the saved original is removed without skipping later nested directories", async () => {
+  await write("memory/module-learning-pipeline-reviews/a/1.json", { runId: "first" });
+  await write("memory/module-learning-pipeline-reviews/a/2.json", { runId: "second" });
+  await write("memory/module-learning-pipeline-reviews/b/1.json", { runId: "third" });
+  const first = await backfillOwnerArtifacts({
+    config,
+    agentId: "main",
+    workspaceDir: root,
+    limit: 1,
+  });
+  expect(first.registered).toBe(1);
+  await fs.unlink(path.join(root, "memory/module-learning-pipeline-reviews/a/1.json"));
+  const second = await backfillOwnerArtifacts({
+    config,
+    agentId: "main",
+    workspaceDir: root,
+    limit: 1,
+    cursor: first.nextCursor,
+  });
+  expect(second.registered).toBe(1);
+  await fs.rm(path.join(root, "memory/module-learning-pipeline-reviews/a"), { recursive: true });
+  const third = await backfillOwnerArtifacts({
+    config,
+    agentId: "main",
+    workspaceDir: root,
+    limit: 1,
+    cursor: second.nextCursor,
+  });
+  expect(third.registered).toBe(1);
+  expect(third.nextCursor).toBeNull();
+});
