@@ -18,6 +18,7 @@ import {
   projectFinancePositions,
   readFinanceLatestBrokerReconciliations,
   readFinancePositionLedger,
+  withFinanceBrokerHistorySnapshot,
 } from "./finance-position-ledger.js";
 import { buildFinanceMonthlyTrendDerivedEvidence } from "./finance-research-evidence.js";
 import type { FinanceActiveStrategyResearchSource } from "./finance-research-portfolio-plan.js";
@@ -1257,7 +1258,15 @@ function projectFinanceBrokerAccountResearchSummary(params: {
 }
 
 /** Local canonical observations only: no broker call, allocation or execution authority. */
-export async function buildFinanceBrokerAccountResearchEvidence(params: {
+export async function buildFinanceBrokerAccountResearchEvidence(
+  params: Parameters<typeof buildFinanceBrokerAccountResearchEvidenceSnapshot>[0],
+) {
+  return withFinanceBrokerHistorySnapshot(params.directory, () =>
+    buildFinanceBrokerAccountResearchEvidenceSnapshot(params),
+  );
+}
+
+async function buildFinanceBrokerAccountResearchEvidenceSnapshot(params: {
   directory: string;
   asOf: string;
   /** Both fields select one canonical book; omit both for the legacy night aggregate. */

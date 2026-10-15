@@ -1979,6 +1979,20 @@ it("shares one verified broker snapshot across projections and retains its cutof
           caseflowFingerprint(external),
           JSON.stringify(external),
         );
+        const reconciliation = {
+          sequence: 4,
+          previousRef: caseflowFingerprint(external),
+          body: {
+            ...body,
+            query: "reconciliation:snapshot",
+            payload: [{ observedAt: "2026-10-15T12:00:00.000Z" }],
+          },
+        };
+        db.prepare("INSERT INTO finance_broker_history(sequence,ref,body) VALUES (?,?,?)").run(
+          4,
+          caseflowFingerprint(reconciliation),
+          JSON.stringify(reconciliation),
+        );
       } finally {
         db.close();
       }
@@ -1986,6 +2000,7 @@ it("shares one verified broker snapshot across projections and retains its cutof
         reduceFinanceBrokerHistoryRecords(directory, "snapshot", "alpaca:paper", 0, (n) => n + 1),
         readFinanceBrokerHistoryActivities(directory, "snapshot", "alpaca:paper", 3),
       ]);
+      expect((await readFinanceLatestBrokerReconciliations(directory)).records).toEqual([]);
       expect(after).toEqual(before);
       expect(activities.activities).toEqual([{ id: "1" }]);
       expect(prepare.mock.calls.filter(([sql]) => sql.includes("typeof(body)"))).toHaveLength(1);
@@ -1996,6 +2011,7 @@ it("shares one verified broker snapshot across projections and retains its cutof
   expect(
     (await readFinanceBrokerHistoryActivities(directory, "snapshot", "alpaca:paper", 3)).activities,
   ).toEqual([{ id: "1" }, { id: "2" }]);
+  expect((await readFinanceLatestBrokerReconciliations(directory)).records[0].sequence).toBe(4);
   const db = openDatabase(directory);
   try {
     db.exec("DROP TRIGGER finance_broker_history_no_update");

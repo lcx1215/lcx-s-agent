@@ -1235,13 +1235,6 @@ function* readSnapshotBrokerHistoryRows(snapshot: BrokerReadSnapshot) {
   }
 }
 
-/** Validate every account's chain while retaining only the caller's selected rows. */
-function* readBrokerHistoryRows(db: PositionDatabase): Generator<BrokerHistoryRecord> {
-  for (const row of readVerifiedBrokerHistoryRows(db)) {
-    yield row.readRecord();
-  }
-}
-
 /** Additive table in the existing database; never appends to the position chain. */
 const positionDatabaseWriteTurns = new Map<string, Promise<void>>();
 export async function appendFinanceBrokerHistory(
@@ -1577,7 +1570,9 @@ export async function readFinanceLatestBrokerReconciliations(
   if (cutoff !== undefined && !Number.isFinite(cutoff)) {
     throw new Error("invalid broker reconciliation cutoff");
   }
-  const db = await openReadOnly(directory);
+  const active = brokerReadSnapshots.getStore();
+  const snapshot = active?.filename === databasePath(directory) ? active : undefined;
+  const db = snapshot?.db ?? (await openReadOnly(directory));
   if (!db) {
     return { records: [], omittedAccounts: 0 };
   }
@@ -1585,23 +1580,27 @@ export async function readFinanceLatestBrokerReconciliations(
     const latest = new Map<string, BrokerHistoryRecord>();
     const heads = new Map<string, string>();
     let lastYieldAt = performance.now();
-    for (const row of readBrokerHistoryRows(db)) {
+    for (const verified of snapshot
+      ? readSnapshotBrokerHistoryRows(snapshot)
+      : readVerifiedBrokerHistoryRows(db)) {
+      const header = verified.header;
       // This latest-only projection still audits the whole history. Keep its
       // pinned SQLite iterator responsive just like the other history readers.
-      if (row.sequence % 64 === 0 || performance.now() - lastYieldAt >= 8) {
+      if (header.sequence % 64 === 0 || performance.now() - lastYieldAt >= 8) {
         await new Promise<void>((resolve) => setImmediate(resolve));
         lastYieldAt = performance.now();
       }
       // Scope retention, not validation: the generator still verifies every tail row.
       if (
         options.scope &&
-        (row.body.accountId !== options.scope.accountId || row.body.venue !== options.scope.venue)
+        (header.accountId !== options.scope.accountId || header.venue !== options.scope.venue)
       ) {
         continue;
       }
-      const key = JSON.stringify([row.body.venue, row.body.accountId]);
-      heads.set(key, row.ref);
-      if (row.body.query.startsWith("reconciliation:")) {
+      const key = JSON.stringify([header.venue, header.accountId]);
+      heads.set(key, verified.ref);
+      if (header.query.startsWith("reconciliation:")) {
+        const row = verified.readRecord();
         const observedAt = row.body.payload[0]?.observedAt;
         if (
           cutoff !== undefined &&
@@ -1628,6 +1627,8 @@ export async function readFinanceLatestBrokerReconciliations(
       omittedAccounts: Math.max(0, selected.length - 3),
     };
   } finally {
-    db.close();
+    if (!snapshot) {
+      db.close();
+    }
   }
 }
