@@ -109,6 +109,13 @@ describe("trusted finance result recording", () => {
               datasetHeadRef: decision.input.datasetHeadRef,
               intradayOwnedQuantity: 0,
               brokerPositionQuantity: 0,
+              executionQuote: {
+                referencePrice: 500,
+                referencePriceAt: decision.input.referencePriceAt,
+                sourceUrlOrArtifact: "fixture",
+                ageMs: 0,
+                maxAgeMs: 30000,
+              },
             },
           },
           new AbortController().signal,

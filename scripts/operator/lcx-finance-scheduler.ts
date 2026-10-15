@@ -2537,6 +2537,20 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
           );
           continue;
         }
+        if ("decision" in result && "outcome" in result && result.outcome) {
+          const artifactEvidence = await recordFinanceIntradayResult({
+            workspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
+            directory: context.root.directory,
+            accountId: exitController.accountId,
+            venue: "alpaca:paper",
+            decision: result.decision,
+            outcome: result.outcome,
+            signal: context.signal,
+          });
+          if (artifactEvidence.status === "unavailable") {
+            process.stderr.write(`finance result recording gap: ${artifactEvidence.reason}\n`);
+          }
+        }
         if (
           (result.status === "decision_recorded" ||
             result.status === "decision_pending_execution") &&
@@ -2553,7 +2567,7 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
             },
             signal: context.signal,
           });
-          if (execution.status !== "already_terminal") {
+          {
             const artifactEvidence = await recordFinanceIntradayResult({
               workspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
               directory: context.root.directory,
@@ -3051,6 +3065,25 @@ async function runTradingTickOnAccountLane(context: CycleContext): Promise<void>
             : {}),
           signal: context.signal,
         });
+        if (
+          context.intradayController &&
+          "decision" in result &&
+          "outcome" in result &&
+          result.outcome
+        ) {
+          const artifactEvidence = await recordFinanceIntradayResult({
+            workspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
+            directory: context.root.directory,
+            accountId: context.intradayController.accountId,
+            venue: "alpaca:paper",
+            decision: result.decision,
+            outcome: result.outcome,
+            signal: context.signal,
+          });
+          if (artifactEvidence.status === "unavailable") {
+            process.stderr.write(`finance result recording gap: ${artifactEvidence.reason}\n`);
+          }
+        }
         monitorReturned = true;
         observedAt = new Date().toISOString();
         progressCandidate = buildIntradayLastTickCandidate(
@@ -3100,7 +3133,7 @@ async function runTradingTickOnAccountLane(context: CycleContext): Promise<void>
               ),
               signal: context.signal,
             });
-            if (execution.status !== "already_terminal") {
+            {
               const artifactEvidence = await recordFinanceIntradayResult({
                 workspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
                 directory: context.root.directory,
