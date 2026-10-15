@@ -727,8 +727,17 @@ export async function executeFinanceIntradayDecision(params: {
           const decisions = await waitForPreparation(signal, () =>
             readFinanceIntradayDecisions(params.directory),
           );
+          // The allocation is for the whole strategy, not a fresh allowance per symbol.
+          // Keep the instrument-scoped ownedBook above for exits and duplicate-position checks.
+          const capitalBook = await waitForPreparation(signal, () =>
+            readFinanceIntradayOwnedPositions({
+              directory: params.directory,
+              accountId: params.controller.accountId,
+              receipts: positionRecords.receipts,
+            }),
+          );
           let committedNotional = 0;
-          for (const lot of ownedBook.openLots) {
+          for (const lot of capitalBook.openLots) {
             const entry = decisions.find(
               (d) =>
                 `intent:${d.input.signalId}` === lot.intentId &&
