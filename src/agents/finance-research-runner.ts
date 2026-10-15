@@ -1215,6 +1215,7 @@ export function buildAllRegisteredFinanceResearchTargets(
   horizonMonths: number,
   realtimeAdapters: readonly FinanceRealtimeSourceAdapter[],
   collectionAdapters: readonly FinanceMarketCollectionAdapter[],
+  asOfMode?: FinanceAsOfMode,
 ): readonly FinanceResearchBatchTarget[] {
   const history = buildHistoryCollection(horizonMonths, asOf);
   const result: FinanceResearchBatchTarget[] = [];
@@ -1226,6 +1227,7 @@ export function buildAllRegisteredFinanceResearchTargets(
               instrument: "BTCUSDT",
               assetClass: "crypto",
               asOf,
+              asOfMode,
               useCase: "finance_research_run",
               freshnessMaxMinutes: 30,
               crossSourceSkewMaxMinutes: 5,
@@ -1236,6 +1238,7 @@ export function buildAllRegisteredFinanceResearchTargets(
       instrument: symbol,
       assetClass: symbol === "BTCUSDT" ? "crypto" : "us_equity",
       asOf,
+      asOfMode,
       useCase: "finance_research_run",
       freshnessMaxMinutes: 24 * 60,
       crossSourceSkewMaxMinutes: 60,
@@ -1253,6 +1256,17 @@ export function buildAllRegisteredFinanceResearchTargets(
   for (const adapter of collectionAdapters) {
     if (adapter.sampleRequest) {
       const sample = adapter.sampleRequest;
+      if (
+        !adapter.supports({
+          ...sample,
+          asOf,
+          asOfMode,
+          limit: 100,
+          freshnessMaxMinutes: 366 * 24 * 60,
+        })
+      ) {
+        continue;
+      }
       result.push({
         id: `source-${adapter.id}`,
         sourceAdapterIds: [adapter.id],
@@ -1311,7 +1325,7 @@ export function buildAllRegisteredFinanceResearchTargets(
           ).map((collection) => ({ collection, limit: 20, freshnessMaxMinutes: 366 * 24 * 60 })),
         ];
     const collection = candidates.find((candidate) =>
-      adapter.supports({ ...candidate, instrument: symbol, assetClass, asOf }),
+      adapter.supports({ ...candidate, instrument: symbol, assetClass, asOf, asOfMode }),
     );
     if (collection) {
       result.push({
@@ -2885,6 +2899,7 @@ export async function runFinanceResearchRun(
           horizonMonths,
           realtimeAdapters,
           collectionAdapters,
+          options.input.asOfMode,
         )
       : buildDefaultFinanceResearchTargets(ask, horizonMonths, asOf, equityUniverseSnapshot));
   const executionTargetPlan =

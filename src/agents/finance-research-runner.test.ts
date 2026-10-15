@@ -9,6 +9,7 @@ import {
 } from "../../scripts/operator/lcx-finance-research-run.js";
 import { caseflowFingerprint } from "./finance-caseflow.js";
 import type { FinanceDataGatewayObservationInput } from "./finance-data-gateway.js";
+import { createDeribitPublicCollectionAdapters } from "./finance-deribit-collection.js";
 import {
   FINANCE_EXECUTION_RECEIPT_SCHEMA,
   type FinanceExecutionReceipt,
@@ -29,6 +30,7 @@ import {
   appendFinanceExecutionReceipt,
 } from "./finance-position-ledger.js";
 import type { FinanceRealtimeSourceAdapter } from "./finance-realtime-source-registry.js";
+import { buildAllRegisteredFinanceResearchTargets } from "./finance-research-runner.js";
 import {
   buildDefaultFinanceResearchTargets,
   inspectFinanceResearchQualityCallerWitness,
@@ -4055,3 +4057,12 @@ it.each(["feedback", "portfolio"])(
     }
   },
 );
+
+it("plans live-only sample sources only under an explicit live-now request", () => {
+  const adapters = createDeribitPublicCollectionAdapters();
+  expect(buildAllRegisteredFinanceResearchTargets(AS_OF, 6, [], adapters)).toEqual([]);
+  const targets = buildAllRegisteredFinanceResearchTargets(AS_OF, 6, [], adapters, "live_now");
+  expect(targets.map((target) => target.sourceAdapterIds)).toEqual(
+    adapters.map((adapter) => [adapter.id]),
+  );
+});
