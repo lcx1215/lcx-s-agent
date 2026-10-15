@@ -1705,6 +1705,20 @@ export async function runFinanceDailyCycle(
       // an Alpaca fill reports the price it actually got, so passing a modelled one would
       // silently overwrite a real observation with a guess.
       //
+      if (params.venue === "alpaca" && params.portfolioPlan) {
+        try {
+          // Collection, review and earlier orders can outlive the plan lease.
+          // Reuse its owner validation at dispatch time, not the cycle's frozen asOf.
+          validateFinancePortfolioPlan(
+            params.portfolioPlan,
+            new Date((params.executionNow ?? Date.now)()).toISOString(),
+            params.venue,
+          );
+        } catch {
+          refusals.push("portfolio plan no longer valid at execution; stopped remaining orders");
+          break;
+        }
+      }
       const result = await attemptCycleOrder(() =>
         params.venue === "alpaca"
           ? runFinanceAlpacaOrder(shared)

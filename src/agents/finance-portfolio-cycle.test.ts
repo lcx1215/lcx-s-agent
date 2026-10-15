@@ -9,6 +9,7 @@ import { syntheticSafetyContext } from "./finance-execution-safety.test-support.
 import type { FinancePortfolioPlan } from "./finance-portfolio-composition.js";
 import { readFinancePositionLedger } from "./finance-position-ledger.js";
 import { buildFinanceResearchPortfolioPlan } from "./finance-research-portfolio-plan.js";
+import type { FinanceTradeDecisionReviewRequest } from "./finance-trade-decision-review.js";
 const mocks = vi.hoisted(() => ({ collect: vi.fn(), placeAlpaca: vi.fn() }));
 vi.mock("./finance-free-market-collection-adapters.js", () => ({
   createChinaReachableUsEodHistoryCollectionAdapter: () => ({ collect: mocks.collect }),
@@ -50,6 +51,7 @@ async function runCycle(
     withProvenance?: boolean;
     planAccountId?: string;
     withholdFast?: boolean;
+    expiresDuringReview?: boolean;
   } = {},
 ) {
   mocks.collect.mockResolvedValue(bars());
@@ -87,6 +89,10 @@ async function runCycle(
         allocations,
         candidates: [],
       };
+  let executionAt = Date.parse(asOf);
+  if (options.expiresDuringReview) {
+    portfolioPlan.validUntil = new Date(executionAt + 1_000).toISOString();
+  }
   return runFinanceDailyCycle({
     directory,
     instruments: ["ACME"],
@@ -123,7 +129,28 @@ async function runCycle(
               },
             ],
           ]),
-          executionNow: () => Date.parse(asOf),
+          executionNow: () => executionAt,
+          ...(options.expiresDuringReview
+            ? {
+                tradeDecisionReviewer: async (request: FinanceTradeDecisionReviewRequest) => {
+                  executionAt += 2_000;
+                  return {
+                    status: "completed" as const,
+                    attempted: true,
+                    provider: "fixture",
+                    modelId: "fixture",
+                    latencyMs: 2_000,
+                    providerCallObserved: true,
+                    adapterAttested: true,
+                    decisions: request.candidates.map((candidate) => ({
+                      candidateId: candidate.candidateId,
+                      decision: "approve" as const,
+                      rationale: "Approved fixture allocation",
+                    })),
+                  };
+                },
+              }
+            : {}),
           createSafetyContext: syntheticSafetyContext,
         }
       : {}),
@@ -350,4 +377,20 @@ describe("portfolio targets reach the existing cycle drift consumer", () => {
     ]);
     expect(result.placed).toEqual([]);
   });
+});
+
+it("does not execute a portfolio that expired during completed review", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "portfolio-expired-review-"));
+  dirs.push(directory);
+  mocks.placeAlpaca.mockImplementation(async (request: FinanceAlpacaRunRequest) => ({
+    ok: true,
+    receipt: fixtureVenueReceipt(request),
+  }));
+  const report = await runCycle(directory, "budget_weighted", {
+    place: true,
+    expiresDuringReview: true,
+  });
+  expect(report.tradeDecisionReview.status).toBe("completed");
+  expect(mocks.placeAlpaca).not.toHaveBeenCalled();
+  expect(report.refusals.join()).toContain("portfolio plan no longer valid at execution");
 });
