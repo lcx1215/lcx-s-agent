@@ -47,6 +47,7 @@ export function readFinanceSchedulerDatabaseRuns(
   if (!db) {
     return undefined;
   }
+  db.exec("BEGIN");
   try {
     readBody(
       db.prepare("SELECT body, digest FROM scheduler_states ORDER BY sequence DESC LIMIT 1").get(),
@@ -64,6 +65,7 @@ export function readFinanceSchedulerDatabaseRuns(
     }
     return latest;
   } finally {
+    db.exec("ROLLBACK");
     db.close();
   }
 }
@@ -77,6 +79,7 @@ export function readFinanceSchedulerDatabaseDayRuns(
   if (!db) {
     return [];
   }
+  db.exec("BEGIN");
   try {
     readBody(
       db.prepare("SELECT body, digest FROM scheduler_states ORDER BY sequence DESC LIMIT 1").get(),
@@ -90,6 +93,7 @@ export function readFinanceSchedulerDatabaseDayRuns(
     }
     return runs;
   } finally {
+    db.exec("ROLLBACK");
     db.close();
   }
 }
