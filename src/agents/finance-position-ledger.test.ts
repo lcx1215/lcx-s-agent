@@ -1794,3 +1794,67 @@ it("cooperative broker appends retain distinct concurrent pages without lock con
     ).recordCount,
   ).toBe(602);
 });
+
+it("decodes only sealed account activities while validating every broker row", async () => {
+  const directory = await storeDirectory();
+  const rows = [];
+  for (const [accountId, query] of [
+    ["activity-select", "orders:unused"],
+    ["activity-select", "activities:sealed"],
+    ["activity-select", "activities:later"],
+    ["foreign-select", "activities:foreign"],
+  ]) {
+    rows.push(
+      await appendFinanceBrokerHistory(directory, {
+        kind: "broker_history",
+        accountId,
+        venue: "alpaca:paper",
+        query,
+        cursor: "",
+        payload: [{ id: query, value: query }],
+      }),
+    );
+  }
+  await reduceFinanceBrokerHistoryRecords(
+    directory,
+    "activity-select",
+    "alpaca:paper",
+    0,
+    (n) => n + 1,
+    { streams: [] },
+  );
+  const parse = vi.spyOn(JSON, "parse");
+  try {
+    const selected = await readFinanceBrokerHistoryActivities(
+      directory,
+      "activity-select",
+      "alpaca:paper",
+      rows[1].record.sequence,
+    );
+    expect(selected.activities).toEqual([{ id: "activities:sealed", value: "activities:sealed" }]);
+    expect(selected.headRef).toBe(rows[2].record.ref);
+    expect(parse).toHaveBeenCalledTimes(1);
+  } finally {
+    parse.mockRestore();
+  }
+  const db = openDatabase(directory);
+  try {
+    db.exec("DROP TRIGGER finance_broker_history_no_update");
+    const row = db.prepare("SELECT body FROM finance_broker_history WHERE sequence=4").get();
+    const value = JSON.parse(String(row?.body));
+    value.body.payload[0].value = "tampered";
+    db.prepare("UPDATE finance_broker_history SET body=? WHERE sequence=4").run(
+      JSON.stringify(value),
+    );
+  } finally {
+    db.close();
+  }
+  await expect(
+    readFinanceBrokerHistoryActivities(
+      directory,
+      "activity-select",
+      "alpaca:paper",
+      rows[1].record.sequence,
+    ),
+  ).rejects.toThrow(/integrity|chain mismatch/);
+});

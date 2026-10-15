@@ -1214,17 +1214,20 @@ export async function readFinanceBrokerHistoryActivities(
   try {
     const activities = new Map<string, { fingerprint: string; row: Record<string, unknown> }>();
     let headRef: string | null = null;
-    for (const record of readBrokerHistoryRows(db)) {
-      if (record.sequence % 64 === 0) {
+    for (const row of readVerifiedBrokerHistoryRows(db)) {
+      if (row.header.sequence % 64 === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
-      if (record.body.accountId !== accountId || record.body.venue !== venue) {
+      if (row.header.accountId !== accountId || row.header.venue !== venue) {
         continue;
       }
-      headRef = record.ref;
-      if (record.sequence > throughSequence || !record.body.query.startsWith("activities:")) {
+      headRef = row.ref;
+      if (row.header.sequence > throughSequence || !row.header.query.startsWith("activities:")) {
         continue;
       }
+      // Every row still undergoes current chain verification. Decode only activity payloads
+      // inside this account's sealed window; unrelated pages are not decision input.
+      const record = row.readRecord();
       for (const row of record.body.payload) {
         if (typeof row.id !== "string" || !row.id) {
           throw new Error("missing activity identity");
