@@ -68,6 +68,32 @@ export function readFinanceSchedulerDatabaseRuns(
   }
 }
 
+/** Verified original day-run history for receipt attribution; skip large night payloads.
+ * Missing pre-migration history stays missing, never inferred from current plans. */
+export function readFinanceSchedulerDatabaseDayRuns(
+  directory: string,
+): readonly { ref: string; run: unknown }[] {
+  const db = openRead(directory);
+  if (!db) {
+    return [];
+  }
+  try {
+    readBody(
+      db.prepare("SELECT body, digest FROM scheduler_states ORDER BY sequence DESC LIMIT 1").get(),
+    );
+    const runs: { ref: string; run: unknown }[] = [];
+    for (const row of db
+      .prepare("SELECT body, digest FROM scheduler_runs WHERE mode='day' ORDER BY sequence")
+      .iterate()) {
+      const body = readBody(row);
+      runs.push({ ref: hash(body), run: JSON.parse(body) });
+    }
+    return runs;
+  } finally {
+    db.close();
+  }
+}
+
 /** Called only by the existing scheduler write owner under its process lock. */
 export function commitFinanceSchedulerDatabaseState(
   directory: string,
