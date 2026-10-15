@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { writeResearchCapitalDecision } from "../../scripts/operator/lcx-finance-research-run.js";
 import * as accountEconomicsReader from "./finance-account-economic-feedback.js";
 import {
   FINANCE_ALPACA_MARKET_CALENDAR_SOURCE,
@@ -1969,6 +1970,22 @@ describe("intraday decision execution bridge", () => {
       const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-execution-"));
       temporary.push(directory);
       const strategyBinding = await activeRuleBinding(directory);
+      await writeResearchCapitalDecision(
+        path.join(directory, "research-portfolio-plan-latest.json"),
+        {
+          asOf: "2026-09-18T14:59:00.000Z",
+          context: {
+            accountId: "paper-account",
+            venue: "alpaca",
+            validityMinutes: 60,
+            conflictPolicy: "block",
+            activeStrategyIds: [FINANCE_INTRADAY_OPENING_RANGE_RULE],
+          },
+          researchReceiptId: "quality:no-new-risk",
+          abstention: { reason: "withhold new exposure", evidenceIds: ["economic-feedback"] },
+        },
+      );
+
       await openFinanceThesis(directory, {
         thesisId: "spy-long-horizon",
         instrument: "SPY",
@@ -4012,7 +4029,7 @@ it.each([
   },
 );
 
-it.each(["zero", "foreign", "expired", "bounded", "changed"] as const)(
+it.each(["zero", "no_allocation", "foreign", "expired", "bounded", "changed"] as const)(
   "original intraday entry consumes research capital allocation %s",
   async (mode) => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-allocation-"));
@@ -4035,6 +4052,24 @@ it.each(["zero", "foreign", "expired", "bounded", "changed"] as const)(
       candidates: [],
     };
     await fs.writeFile(planPath, JSON.stringify(plan));
+    if (mode === "no_allocation") {
+      await writeResearchCapitalDecision(planPath, {
+        asOf: "2026-09-18T15:00:00.000Z",
+        context: {
+          accountId: "paper-account",
+          venue: "alpaca",
+          validityMinutes: 60,
+          conflictPolicy: "block",
+          activeStrategyIds: [FINANCE_INTRADAY_OPENING_RANGE_RULE],
+        },
+        researchReceiptId: "quality:new-economic-review",
+        abstention: {
+          reason: "Retain cash after comparing active methods with observed outcomes",
+          evidenceIds: ["account-economic-result"],
+        },
+      });
+    }
+
     const decision = (
       await appendFinanceIntradayDecision(directory, {
         signalId: `allocation-${mode}`,
@@ -4110,7 +4145,7 @@ it.each(["zero", "foreign", "expired", "bounded", "changed"] as const)(
       });
       expect(result.status).toBe("refused");
       expect(runOrder).not.toHaveBeenCalled();
-      if (mode === "zero" || mode === "foreign" || mode === "expired") {
+      if (mode === "zero" || mode === "no_allocation" || mode === "foreign" || mode === "expired") {
         expect(reviewer).not.toHaveBeenCalled();
       } else {
         expect(reviewer).toHaveBeenCalledOnce();
@@ -4119,7 +4154,7 @@ it.each(["zero", "foreign", "expired", "bounded", "changed"] as const)(
       if (mode === "changed") {
         expect(stored?.reasons).toContain("strategy_capital_budget_changed_or_unavailable");
       }
-      if (mode === "zero") {
+      if (mode === "zero" || mode === "no_allocation") {
         expect(stored?.reasons).toContain("strategy_capital_budget_exhausted");
       }
     } finally {

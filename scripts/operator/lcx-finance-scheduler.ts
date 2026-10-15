@@ -75,7 +75,11 @@ import {
   type FinanceNightSettlementSummary,
 } from "../../src/agents/finance-night-review-context.js";
 import { captureFinancePaperEconomicWindow } from "../../src/agents/finance-paper-economic-window.js";
-import { FINANCE_RESEARCH_PORTFOLIO_PLAN_FILENAME } from "../../src/agents/finance-portfolio-composition.js";
+import {
+  FINANCE_RESEARCH_PORTFOLIO_PLAN_FILENAME,
+  financePortfolioPlanSchema,
+  validateFinancePortfolioPlan,
+} from "../../src/agents/finance-portfolio-composition.js";
 import { readFinancePositionRecords } from "../../src/agents/finance-position-ledger.js";
 import { buildFinanceHistoricalResearchFeedback } from "../../src/agents/finance-research-evidence.js";
 import {
@@ -2232,20 +2236,6 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
       return undefined;
     }
   })();
-  const researchAbstention = (() => {
-    if (
-      !researchPayload ||
-      researchPayload.portfolioPlanWritten !== undefined ||
-      researchPayload.portfolioPlan !== undefined
-    ) {
-      return undefined;
-    }
-    try {
-      return financeResearchPortfolioAbstentionSchema.parse(researchPayload.portfolioAbstention);
-    } catch {
-      return undefined;
-    }
-  })();
   const planWrite = researchPayload?.portfolioPlanWrite;
   const producerPlanBound =
     planWrite?.path === portfolioPlanPath &&
@@ -2255,6 +2245,39 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     research?.portfolioScope !== undefined &&
     planWrite.accountId === research.portfolioScope.accountId &&
     planWrite.venue === research.portfolioScope.venue;
+  const researchAbstention = (() => {
+    if (
+      !researchPayload ||
+      !producerPlanBound ||
+      researchPayload.portfolioPlanWritten !== portfolioPlanPath ||
+      researchPayload.portfolioPlan !== undefined
+    ) {
+      return undefined;
+    }
+    try {
+      const abstention = financeResearchPortfolioAbstentionSchema.parse(
+        researchPayload.portfolioAbstention,
+      );
+      const bytes = fs.readFileSync(portfolioPlanPath);
+      if (createHash("sha256").update(bytes).digest("hex") !== planWrite?.sha256) {
+        return undefined;
+      }
+      const plan = financePortfolioPlanSchema.parse(JSON.parse(bytes.toString("utf8")));
+      validateFinancePortfolioPlan(plan, attempt.firedAt, research.portfolioScope?.venue ?? "");
+      if (
+        plan.asOf !== attempt.firedAt ||
+        plan.accountId !== research.portfolioScope?.accountId ||
+        plan.venue !== research.portfolioScope?.venue ||
+        plan.candidates.length !== 0 ||
+        plan.allocations.some((allocation) => allocation.budgetFraction !== 0)
+      ) {
+        return undefined;
+      }
+      return abstention;
+    } catch {
+      return undefined;
+    }
+  })();
   const researchAccepted =
     research === undefined ||
     (researchPayload !== undefined &&
@@ -2374,8 +2397,10 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
             ok: researchAccepted || researchAbstention !== undefined,
             status: research.status,
             exitCode: research.exitCode,
-            planPath: researchAccepted ? portfolioPlanPath : null,
-            ...(researchAccepted && planWrite ? { portfolioPlanWrite: planWrite } : {}),
+            planPath: researchAccepted || researchAbstention ? portfolioPlanPath : null,
+            ...((researchAccepted || researchAbstention) && planWrite
+              ? { portfolioPlanWrite: planWrite }
+              : {}),
             ...(research.controllerEvidenceStatus
               ? { controllerEvidenceStatus: research.controllerEvidenceStatus }
               : {}),

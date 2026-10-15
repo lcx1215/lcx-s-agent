@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { writeResearchCapitalDecision } from "../../scripts/operator/lcx-finance-research-run.js";
 import {
   parseArgs as parseFinanceResearchCliArgs,
   run as runFinanceResearchCli,
@@ -4257,6 +4258,11 @@ it("automatically wakes the single preflight retry after backoff in the resident
 
 it.each([
   "valid",
+  "unpublished",
+  "nonzero",
+  "tampered",
+  "wrong_account",
+  "expired",
   "failed_gate",
   "failed_source",
   "failed_committee",
@@ -4309,10 +4315,50 @@ it.each([
     ...(variant === "mixed_plan" ? { portfolioPlanWritten: oldPlan } : {}),
     ...(variant === "inline_plan" ? { portfolioPlan: { allocations: [] } } : {}),
   };
-  mocks.runCycle.mockImplementationOnce(async ({ argv }: { argv: readonly string[] }) => ({
-    ...success,
-    stdout: JSON.stringify({ ...payload, controllerHandoff: dispatchedControllerHandoff(argv) }),
-  }));
+  mocks.runCycle.mockImplementationOnce(async ({ argv }: { argv: readonly string[] }) => {
+    const portfolioPlanWrite = [
+      "valid",
+      "nonzero",
+      "tampered",
+      "wrong_account",
+      "expired",
+    ].includes(variant)
+      ? await writeResearchCapitalDecision(oldPlan, {
+          asOf: at,
+          context: JSON.parse(fs.readFileSync(context, "utf8")),
+          researchReceiptId: "quality:withhold",
+          abstention: payload.portfolioAbstention,
+        })
+      : undefined;
+    if (portfolioPlanWrite && variant !== "valid") {
+      const plan = JSON.parse(fs.readFileSync(oldPlan, "utf8"));
+      if (variant === "nonzero") {
+        plan.allocations[0].budgetFraction = 0.5;
+      }
+      if (variant === "wrong_account") {
+        plan.accountId = "foreign-account";
+      }
+      if (variant === "expired") {
+        plan.validUntil = "2026-09-28T00:00:00.000Z";
+      }
+      const bytes = JSON.stringify(plan);
+      fs.writeFileSync(oldPlan, bytes);
+      if (variant !== "tampered") {
+        // Retain matching bytes so native account/budget/time validation is exercised.
+        Object.assign(portfolioPlanWrite, {
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+        });
+      }
+    }
+    return {
+      ...success,
+      stdout: JSON.stringify({
+        ...payload,
+        ...(portfolioPlanWrite ? { portfolioPlanWritten: oldPlan, portfolioPlanWrite } : {}),
+        controllerHandoff: dispatchedControllerHandoff(argv),
+      }),
+    };
+  });
   await expect(
     runFinanceScheduler([
       "--once",
@@ -4333,9 +4379,20 @@ it.each([
       outcome: "not_run",
       blockReason: variant === "valid" ? "research_no_allocation" : "research_plan_not_accepted",
     },
-    researchPlanRefresh: { ok: variant === "valid", planPath: null },
+    researchPlanRefresh: {
+      ok: variant === "valid",
+      planPath: variant === "valid" ? oldPlan : null,
+    },
   });
-  expect(fs.readFileSync(oldPlan, "utf8")).toBe("old-plan-must-not-be-executed");
+  if (variant === "valid") {
+    expect(
+      JSON.parse(fs.readFileSync(oldPlan, "utf8")).allocations.every(
+        (a: { budgetFraction: number }) => a.budgetFraction === 0,
+      ),
+    ).toBe(true);
+  } else if (!["nonzero", "tampered", "wrong_account", "expired"].includes(variant)) {
+    expect(fs.readFileSync(oldPlan, "utf8")).toBe("old-plan-must-not-be-executed");
+  }
   expect(financeResearchPreflightRetryDue(state, new Date("2026-09-29T19:45:00.000Z"))).toBe(
     variant !== "valid",
   );

@@ -3,6 +3,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import {
+  publishResearchCapitalOutcome,
+  writeResearchCapitalDecision,
+} from "../../scripts/operator/lcx-finance-research-run.js";
 import { caseflowFingerprint } from "./finance-caseflow.js";
 import type { FinanceDataGatewayObservationInput } from "./finance-data-gateway.js";
 import {
@@ -15,6 +19,11 @@ import type {
   FinanceMarketCollectionItem,
 } from "./finance-market-collection-registry.js";
 import { deriveFinanceModuleReplanFeedback } from "./finance-module-execution.js";
+import {
+  financeStrategyCapitalBudget,
+  readFinanceResearchPortfolioPlan,
+  composeFinancePortfolioTargets,
+} from "./finance-portfolio-composition.js";
 import {
   appendFinanceBrokerHistory,
   appendFinanceExecutionReceipt,
@@ -1466,6 +1475,27 @@ describe("finance research runner", () => {
         receiptId: expect.stringMatching(/^quality:/u),
       },
     });
+    const capitalDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "capital-resume-"));
+    const capitalPath = path.join(capitalDirectory, "research-portfolio-plan-latest.json");
+    try {
+      await writeResearchCapitalDecision(capitalPath, {
+        asOf: AS_OF,
+        context: accepted.plan.portfolioContext,
+        researchReceiptId: "quality:prior-abstention",
+        abstention: { reason: "prior no allocation", evidenceIds: ["prior-evidence"] },
+      });
+      expect(
+        (await readFinanceResearchPortfolioPlan(capitalDirectory))!.allocations.every(
+          (a) => a.budgetFraction === 0,
+        ),
+      ).toBe(true);
+      await publishResearchCapitalOutcome(capitalPath, accepted);
+      expect(await readFinanceResearchPortfolioPlan(capitalDirectory)).toEqual(
+        accepted.portfolioPlan,
+      );
+    } finally {
+      await fs.rm(capitalDirectory, { recursive: true, force: true });
+    }
     const partial = await runAllocation("supports", true);
     expect(partial.status).toBe("candidate");
     expect(
@@ -1560,6 +1590,43 @@ describe("finance research runner", () => {
     expect(result.gates.every((gate) => gate.passed)).toBe(true);
     expect(result.gates.map((gate) => gate.id)).not.toContain("quarterly_output");
     expect(result.portfolioPlan).toBeUndefined();
+    const capitalDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "reviewed-capital-outcome-"));
+    const capitalPath = path.join(capitalDirectory, "research-portfolio-plan-latest.json");
+    try {
+      await fs.writeFile(capitalPath, "previous positive plan");
+      expect(
+        await publishResearchCapitalOutcome(capitalPath, { ...result, status: "needs_review" }),
+      ).toBeUndefined();
+      expect(await fs.readFile(capitalPath, "utf8")).toBe("previous positive plan");
+      const written = await publishResearchCapitalOutcome(capitalPath, result);
+      expect(written?.sha256).toBe(
+        createHash("sha256")
+          .update(await fs.readFile(capitalPath))
+          .digest("hex"),
+      );
+      const plan = await readFinanceResearchPortfolioPlan(capitalDirectory);
+      expect(plan).toBeDefined();
+      expect(plan!.allocations.every((a) => a.budgetFraction === 0)).toBe(true);
+      expect(composeFinancePortfolioTargets(plan!, [])).toMatchObject({
+        targets: [],
+        unallocatedCashWeight: 1,
+      });
+      for (const allocation of plan!.allocations) {
+        expect(
+          financeStrategyCapitalBudget({
+            plan: plan!,
+            asOf: AS_OF,
+            accountId: plan!.accountId,
+            venue: plan!.venue,
+            strategyId: allocation.strategyId,
+            equity: 100000,
+            committedNotional: 10000,
+          }),
+        ).toMatchObject({ allocatedNotional: 0, availableNotional: 0, committedNotional: 10000 });
+      }
+    } finally {
+      await fs.rm(capitalDirectory, { recursive: true, force: true });
+    }
     expect(result.portfolioAbstention).toEqual({
       reason: "The supplied evidence does not establish a supported positive exposure.",
       evidenceIds: [expect.any(String)],

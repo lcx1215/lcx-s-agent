@@ -126,6 +126,25 @@ direction before ranking operation time. Label the historical side and any
 opposite-direction fallback; a search-summary match is not proof of direction.
 This is prior context for judgment, not a new execution gate or automatic veto.
 
+## Account capital decisions across execution phases
+
+Quality-accepted research allocations use the existing portfolio-plan file and
+controller-owned strategy budgets. A reviewed `no_allocation` also publishes a
+plan there, with zero budgets for the selected active strategies and the original
+source references and validity period. The scheduler verifies those exact bytes,
+account, time and zero budgets before accepting abstention; it records the write
+without invoking the daily rebalance. An abstention with no published capital
+transition is not a completed account decision.
+
+Intraday entries consume that same plan through the existing capital-budget owner
+and recheck its fingerprint before dispatch. Withholding new capital does not
+create liquidation targets: owned-position protection and exits retain their
+original path. Later quality-supported positive allocations can supersede the zero
+budgets normally. Historical positions still consume account capacity; unused
+strategy budget is not proof that broker cash is available. Economic feedback may
+inform these research choices but is not an automatic loss threshold, execution
+promotion or proof of natural model adoption.
+
 ## Profit-first quantitative rule
 
 Directional hit rate is a forecast-classification measure, not economic
