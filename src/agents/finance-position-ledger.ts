@@ -729,6 +729,43 @@ export async function readFinancePositionRecords(
   }
 }
 
+async function reduceVerifiedPositionRecords<T>(
+  directory: string,
+  initial: T,
+  reduce: (state: T, record: FinancePositionRecord) => T,
+) {
+  let value = initial;
+  let recordCount = 0;
+  let receiptRecordCount = 0;
+  let markRecordCount = 0;
+  let headRef: string | null = null;
+  const db = await openReadOnly(directory);
+  try {
+    if (db && hasTable(db, "finance_position_records")) {
+      db.exec("BEGIN");
+      for (const record of readVerifiedPositionRecords(db)) {
+        recordCount += 1;
+        if (record.body.kind === "receipt") {
+          receiptRecordCount += 1;
+        } else {
+          markRecordCount += 1;
+        }
+        headRef = record.ref;
+        value = reduce(value, record);
+        if (record.sequence % 64 === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+      }
+    }
+    return { value, recordCount, receiptRecordCount, markRecordCount, headRef };
+  } finally {
+    if (db?.isTransaction) {
+      db.exec("ROLLBACK");
+    }
+    db?.close();
+  }
+}
+
 /**
  * Re-derive positions and PnL from the stored stream, optionally as of an instant. Fills and
  * marks after `asOf` are excluded, so a historical view is reproducible instead of "latest wins".
@@ -737,28 +774,40 @@ export async function readFinancePositionLedger(
   directory: string,
   options: { asOf?: string } = {},
 ): Promise<FinancePositionLedgerRead> {
-  const read = await readFinancePositionRecords(directory);
   const asOf = options.asOf?.trim() ?? "";
   if (asOf.length > 0 && !Number.isFinite(Date.parse(asOf))) {
     throw new Error("asOf must be an ISO datetime");
   }
   const cutoff = asOf.length === 0 ? undefined : Date.parse(asOf);
-  const consideredReceipts =
-    cutoff === undefined
-      ? read.receipts
-      : read.receipts.filter((receipt) => Date.parse(receipt.fill.filledAt) <= cutoff);
-  const consideredMarks =
-    cutoff === undefined ? read.marks : read.marks.filter((mark) => Date.parse(mark.at) <= cutoff);
+  const read = await reduceVerifiedPositionRecords(
+    directory,
+    { receipts: [] as FinanceExecutionReceipt[], marks: [] as FinancePositionMark[] },
+    (state, record) => {
+      if (record.body.kind === "receipt") {
+        const receipt = record.body.receipt;
+        if (cutoff === undefined || Date.parse(receipt.fill.filledAt) <= cutoff) {
+          state.receipts.push(receipt);
+        }
+      } else {
+        const mark = record.body.mark;
+        if (cutoff === undefined || Date.parse(mark.at) <= cutoff) {
+          state.marks.push(mark);
+        }
+      }
+      return state;
+    },
+  );
+  const { receipts: consideredReceipts, marks: consideredMarks } = read.value;
   // The projection lets the last mark per instrument win, so sorting by time makes "last"
   // mean "latest"; a stable sort keeps append order as the tie-break.
   const orderedMarks = consideredMarks.toSorted((left, right) => left.at.localeCompare(right.at));
   return Object.freeze({
     ledger: projectFinancePositions({ receipts: consideredReceipts, marks: orderedMarks }),
-    receipts: Object.freeze([...consideredReceipts]),
-    marks: Object.freeze([...orderedMarks]),
-    recordCount: read.records.length,
-    receiptRecordCount: read.receipts.length,
-    markRecordCount: read.marks.length,
+    receipts: Object.freeze(consideredReceipts),
+    marks: Object.freeze(orderedMarks),
+    recordCount: read.recordCount,
+    receiptRecordCount: read.receiptRecordCount,
+    markRecordCount: read.markRecordCount,
     headRef: read.headRef,
   });
 }
@@ -935,18 +984,30 @@ export async function readFinanceAccountPositionLedger(
   if (!scope.accountId.trim() || !scope.venue.trim()) {
     throw new Error("explicit account and venue scope required");
   }
-  const read = await readFinancePositionRecords(directory);
-  const receipts = read.receipts.filter(
-    (receipt) => receipt.accountId === scope.accountId && receipt.venue === scope.venue,
+  const read = await reduceVerifiedPositionRecords(
+    directory,
+    { receipts: [] as FinanceExecutionReceipt[], unassignedReceiptCount: 0 },
+    (state, record) => {
+      if (record.body.kind === "receipt") {
+        const receipt = record.body.receipt;
+        if (receipt.accountId === undefined) {
+          state.unassignedReceiptCount += 1;
+        }
+        if (receipt.accountId === scope.accountId && receipt.venue === scope.venue) {
+          state.receipts.push(receipt);
+        }
+      }
+      return state;
+    },
   );
+  const { receipts, unassignedReceiptCount } = read.value;
   return Object.freeze({
     ledger: projectFinancePositions({ receipts }),
     receipts: Object.freeze(receipts),
     historyStatus:
       receipts.length === 0 ? ("missing" as const) : ("recorded_history_only" as const),
-    excludedReceiptCount: read.receipts.length - receipts.length,
-    unassignedReceiptCount: read.receipts.filter((receipt) => receipt.accountId === undefined)
-      .length,
+    excludedReceiptCount: read.receiptRecordCount - receipts.length,
+    unassignedReceiptCount,
     headRef: read.headRef,
   });
 }

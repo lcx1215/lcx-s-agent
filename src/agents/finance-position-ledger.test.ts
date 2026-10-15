@@ -24,6 +24,7 @@ import {
   FINANCE_POSITION_LEDGER_SCHEMA,
   projectFinancePositions,
   readFinancePositionLedger,
+  readFinanceAccountPositionLedger,
   readFinancePositionProjectionStatus,
   readFinancePositionRecords,
   readFinanceLatestBrokerReconciliations,
@@ -2142,4 +2143,73 @@ it("reads projection head and watermark from one database snapshot", async () =>
     ref: nextRef,
     headRef: nextRef,
   });
+});
+
+it("streams scoped position history without blocking queued work and still checks excluded tails", async () => {
+  const directory = await storeDirectory();
+  await appendFinanceExecutionReceipt(
+    directory,
+    receipt({ accountId: "selected", recordedAt: "2020-01-01T00:00:00.000Z" }),
+  );
+  await appendFinanceExecutionReceipt(
+    directory,
+    receipt({ accountId: "foreign", recordedAt: "2020-01-01T00:00:01.000Z" }),
+  );
+  await appendFinanceExecutionReceipt(
+    directory,
+    receipt({ recordedAt: "2020-01-01T00:00:02.000Z" }),
+  );
+  for (let i = 0; i < 80; i += 1) {
+    await appendFinancePositionMark(directory, {
+      instrument: "AAPL",
+      price: 100 + i,
+      at: new Date(Date.UTC(2020, 1, 1, 0, i)).toISOString(),
+    });
+  }
+  let scheduled = false;
+  let yielded = false;
+  const original = caseflow.caseflowFingerprint;
+  const hash = vi.spyOn(caseflow, "caseflowFingerprint").mockImplementation((value) => {
+    if (!scheduled) {
+      scheduled = true;
+      setImmediate(() => {
+        yielded = true;
+      });
+    }
+    return original(value);
+  });
+  try {
+    const scoped = await readFinanceAccountPositionLedger(directory, {
+      accountId: "selected",
+      venue: "paper",
+    });
+    expect(scoped.receipts).toHaveLength(1);
+    expect(scoped).toMatchObject({ excludedReceiptCount: 2, unassignedReceiptCount: 1 });
+    expect(yielded).toBe(true);
+    const historical = await readFinancePositionLedger(directory, {
+      asOf: "2020-01-01T00:00:00.000Z",
+    });
+    expect(historical).toMatchObject({
+      recordCount: 83,
+      receiptRecordCount: 3,
+      markRecordCount: 80,
+    });
+    expect(historical.receipts).toHaveLength(1);
+    expect(historical.marks).toHaveLength(0);
+  } finally {
+    hash.mockRestore();
+  }
+  const db = openDatabase(directory);
+  try {
+    db.exec("DROP TRIGGER finance_position_no_update");
+    db.prepare("UPDATE finance_position_records SET ref=? WHERE sequence=83").run("0".repeat(64));
+  } finally {
+    db.close();
+  }
+  await expect(
+    readFinanceAccountPositionLedger(directory, { accountId: "selected", venue: "paper" }),
+  ).rejects.toThrow(/integrity mismatch/);
+  await expect(
+    readFinancePositionLedger(directory, { asOf: "2020-01-01T00:00:00.000Z" }),
+  ).rejects.toThrow(/integrity mismatch/);
 });
