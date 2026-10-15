@@ -2008,3 +2008,74 @@ it("shares one verified broker snapshot across projections and retains its cutof
   );
   expect(consume).not.toHaveBeenCalled();
 });
+
+it("appends a mark without rehashing an unchanged position prefix", async () => {
+  const directory = await storeDirectory();
+  for (let i = 0; i < 80; i += 1) {
+    await appendFinancePositionMark(directory, {
+      instrument: "SPY",
+      price: 100 + i,
+      at: new Date(Date.UTC(2020, 0, 1, 0, i)).toISOString(),
+    });
+  }
+  const hash = vi.spyOn(caseflow, "caseflowFingerprint");
+  try {
+    const last = await appendFinancePositionMark(directory, {
+      instrument: "SPY",
+      price: 200,
+      at: "2020-02-01T00:00:00.000Z",
+    });
+    expect(last.record.sequence).toBe(81);
+    expect(hash.mock.calls.length).toBeLessThan(10);
+  } finally {
+    hash.mockRestore();
+  }
+});
+
+it("revalidates position prefixes after external writes and binds SQL lookup identity", async () => {
+  const directory = await storeDirectory();
+  const mark = { instrument: "SPY", price: 100, at: "2020-01-01T00:00:00.000Z" };
+  const first = await appendFinancePositionMark(directory, mark);
+  const { ref, ...stored } = first.record;
+  const externalMark = { ...mark, price: 110, at: "2020-01-02T00:00:00.000Z" };
+  const external = {
+    ...stored,
+    sequence: 2,
+    previousRef: ref,
+    recordKey: `mark:SPY@${externalMark.at}`,
+    body: { kind: "mark", mark: externalMark },
+  };
+  const db = openDatabase(directory);
+  try {
+    db.prepare(
+      "INSERT INTO finance_position_records(kind,record_key,sequence,ref,body) VALUES (?,?,?,?,?)",
+    ).run("mark", external.recordKey, 2, caseflowFingerprint(external), JSON.stringify(external));
+    const duplicate = await appendFinancePositionMark(directory, externalMark);
+    expect(duplicate.appended).toBe(false);
+    expect(duplicate.record.sequence).toBe(2);
+    db.exec("DROP TRIGGER finance_position_no_update");
+    db.exec("UPDATE finance_position_records SET record_key='wrong-key' WHERE sequence=2");
+    await expect(appendFinancePositionMark(directory, mark)).rejects.toThrow(
+      /index binding mismatch/,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+it("serializes position writes with a yielding broker audit in the same database", async () => {
+  const { directory, body } = await cooperativeHistoryFixture();
+  const [broker, mark, projection] = await Promise.all([
+    appendFinanceBrokerHistory(directory, { ...body, cursor: "mixed-streams" }),
+    appendFinancePositionMark(directory, {
+      instrument: "SPY",
+      price: 100,
+      at: "2020-01-01T00:00:00.000Z",
+    }),
+    advanceFinancePositionProjection(directory),
+  ]);
+  expect(broker.record.sequence).toBe(601);
+  expect(mark.record.sequence).toBe(1);
+  expect(projection.stale).toBe(false);
+  expect((await readFinancePositionLedger(directory)).marks).toHaveLength(1);
+});

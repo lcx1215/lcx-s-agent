@@ -470,27 +470,64 @@ type PositionDatabase = InstanceType<ReturnType<typeof requireNodeSqlite>["Datab
  * Read every record and re-verify the chain. A row whose stored `ref` no longer matches its
  * body, or whose sequence or back-link is off, is a hard error rather than a silent skip.
  */
-function readStoredRecords(db: PositionDatabase): FinancePositionRecord[] {
-  const rows = db.prepare("SELECT ref, body FROM finance_position_records ORDER BY sequence").all();
+function decodePositionRow(row: {
+  ref?: unknown;
+  body?: unknown;
+  sequence?: unknown;
+  kind?: unknown;
+  record_key?: unknown;
+}): FinancePositionRecord {
+  if (typeof row.body !== "string" || typeof row.ref !== "string") {
+    throw new Error("invalid position record");
+  }
+  const raw: unknown = JSON.parse(row.body);
+  if (caseflowFingerprint(raw) !== row.ref) {
+    throw new Error("position record integrity mismatch");
+  }
+  const record = StoredRecordSchema.parse(raw);
+  if (
+    record.sequence !== row.sequence ||
+    record.body.kind !== row.kind ||
+    record.recordKey !== row.record_key
+  ) {
+    throw new Error("position record index binding mismatch");
+  }
+  return { ...record, ref: row.ref };
+}
+
+function* readVerifiedPositionRecords(db: PositionDatabase) {
   let previousRef: string | null = null;
-  return rows.map((row, index) => {
-    if (typeof row.body !== "string" || typeof row.ref !== "string") {
-      throw new Error("invalid position record");
-    }
-    const raw: unknown = JSON.parse(row.body);
-    if (caseflowFingerprint(raw) !== row.ref) {
-      throw new Error("position record integrity mismatch");
-    }
-    const record = StoredRecordSchema.parse(raw);
-    if (record.sequence !== index + 1 || record.previousRef !== previousRef) {
+  let sequence = 0;
+  for (const row of db
+    .prepare(
+      "SELECT ref,body,sequence,kind,record_key FROM finance_position_records ORDER BY sequence",
+    )
+    .iterate()) {
+    const record = decodePositionRow(row);
+    if (record.sequence !== ++sequence || record.previousRef !== previousRef) {
       throw new Error("position record chain mismatch");
     }
-    previousRef = row.ref;
-    return { ...record, ref: row.ref };
-  });
+    previousRef = record.ref;
+    yield record;
+  }
+}
+
+function readStoredRecords(db: PositionDatabase): FinancePositionRecord[] {
+  return [...readVerifiedPositionRecords(db)];
 }
 
 async function appendRecord(
+  directory: string,
+  body: FinancePositionRecordBody,
+  recordKey: string,
+  observedAt: string,
+): Promise<FinancePositionRecordAppend> {
+  return withPositionDatabaseWriteTurn(directory, (canonical) =>
+    appendPositionRecordOnTurn(canonical, body, recordKey, observedAt),
+  );
+}
+
+async function appendPositionRecordOnTurn(
   directory: string,
   body: FinancePositionRecordBody,
   recordKey: string,
@@ -506,26 +543,34 @@ async function appendRecord(
     throw new Error("position record observation cannot be dated in the future");
   }
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const { DatabaseSync } = requireNodeSqlite();
-  const db = new DatabaseSync(databasePath(directory));
+  const writer = acquirePositionLedgerWriter(directory);
+  const { db } = writer;
   try {
-    chmodSync(databasePath(directory), 0o600);
-    // auto_vacuum must be set before the first journal_mode=WAL write: switching to WAL
-    // initialises the database file and silently freezes auto_vacuum afterwards.
-    db.exec(
-      `PRAGMA busy_timeout=5000; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;`,
-    );
-    applySqliteMigrations({
-      db,
-      ledgerTable: POSITION_LEDGER_MIGRATION_LEDGER,
-      migrations: POSITION_LEDGER_MIGRATIONS,
-    });
     db.exec("BEGIN IMMEDIATE");
     try {
-      const records = readStoredRecords(db);
-      const existing = records.find(
-        (item) => item.body.kind === body.kind && item.recordKey === recordKey,
-      );
+      const version = db.prepare("PRAGMA data_version").get()?.data_version;
+      if (typeof version !== "number") {
+        throw new Error("position data version unavailable");
+      }
+      if (writer.positionHead?.version !== version) {
+        writer.positionHead = undefined;
+        let sequence = 0;
+        let ref: string | null = null;
+        for (const record of readVerifiedPositionRecords(db)) {
+          sequence = record.sequence;
+          ref = record.ref;
+          if (sequence % 64 === 0) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+        }
+        writer.positionHead = { version, sequence, ref };
+      }
+      const existingRow = db
+        .prepare(
+          "SELECT ref,body,sequence,kind,record_key FROM finance_position_records WHERE kind=? AND record_key=?",
+        )
+        .get(body.kind, recordKey);
+      const existing = existingRow ? decodePositionRow(existingRow) : undefined;
       if (existing) {
         const comparable = (value: typeof body) => {
           if (
@@ -552,8 +597,8 @@ async function appendRecord(
       const record = StoredRecordSchema.parse({
         schemaVersion: FINANCE_POSITION_RECORD_SCHEMA,
         recordKey,
-        sequence: records.length + 1,
-        previousRef: records.at(-1)?.ref ?? null,
+        sequence: writer.positionHead.sequence + 1,
+        previousRef: writer.positionHead.ref,
         recordedAt: new Date().toISOString(),
         body,
       });
@@ -562,13 +607,20 @@ async function appendRecord(
         "INSERT INTO finance_position_records(kind,record_key,sequence,ref,body) VALUES (?,?,?,?,?)",
       ).run(body.kind, recordKey, record.sequence, ref, JSON.stringify(record));
       db.exec("COMMIT");
+      writer.positionHead = { version, sequence: record.sequence, ref };
       return Object.freeze({ record: Object.freeze({ ...record, ref }), appended: true });
     } catch (error) {
-      db.exec("ROLLBACK");
+      writer.positionHead = undefined;
+      if (db.isTransaction) {
+        db.exec("ROLLBACK");
+      }
       throw error;
     }
   } finally {
-    db.close();
+    writer.busy = false;
+    if (positionLedgerWriters.get(databasePath(directory)) !== writer) {
+      db.close();
+    }
   }
 }
 
@@ -814,25 +866,23 @@ export async function advanceFinancePositionProjection(
   directory: string,
   params: { projection?: string } = {},
 ): Promise<FinancePositionProjectionStatus> {
+  return withPositionDatabaseWriteTurn(directory, (canonical) =>
+    advancePositionProjectionOnTurn(canonical, params),
+  );
+}
+
+async function advancePositionProjectionOnTurn(
+  directory: string,
+  params: { projection?: string },
+): Promise<FinancePositionProjectionStatus> {
   const projection = params.projection?.trim() || FINANCE_POSITION_LEDGER_PROJECTION;
   if (projection.length === 0) {
     throw new Error("projection name must not be blank");
   }
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const { DatabaseSync } = requireNodeSqlite();
-  const db = new DatabaseSync(databasePath(directory));
+  const writer = acquirePositionLedgerWriter(directory);
+  const { db } = writer;
   try {
-    chmodSync(databasePath(directory), 0o600);
-    // auto_vacuum must be set before the first journal_mode=WAL write: switching to WAL
-    // initialises the database file and silently freezes auto_vacuum afterwards.
-    db.exec(
-      `PRAGMA busy_timeout=5000; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;`,
-    );
-    applySqliteMigrations({
-      db,
-      ledgerTable: POSITION_LEDGER_MIGRATION_LEDGER,
-      migrations: POSITION_LEDGER_MIGRATIONS,
-    });
     const head = readStoredRecords(db).at(-1);
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -848,7 +898,10 @@ export async function advanceFinancePositionProjection(
     }
     return statusOf(readWatermark(db, projection), head);
   } finally {
-    db.close();
+    writer.busy = false;
+    if (positionLedgerWriters.get(databasePath(directory)) !== writer) {
+      db.close();
+    }
   }
 }
 
@@ -1109,52 +1162,62 @@ function* readBrokerHistoryRows(db: PositionDatabase): Generator<BrokerHistoryRe
 }
 
 /** Additive table in the existing database; never appends to the position chain. */
-const brokerHistoryAppendTurns = new Map<string, Promise<void>>();
+const positionDatabaseWriteTurns = new Map<string, Promise<void>>();
 export async function appendFinanceBrokerHistory(
   directory: string,
   body: BrokerHistoryBody,
   options: { signal?: AbortSignal } = {},
 ) {
   options.signal?.throwIfAborted();
+  return withPositionDatabaseWriteTurn(directory, (canonical) =>
+    appendBrokerHistoryOnTurn(canonical, body, options),
+  );
+}
+
+async function withPositionDatabaseWriteTurn<T>(
+  directory: string,
+  write: (canonical: string) => Promise<T> | T,
+): Promise<T> {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   directory = await fs.realpath(directory);
   const key = databasePath(directory);
-  const previous = brokerHistoryAppendTurns.get(key);
+  const previous = positionDatabaseWriteTurns.get(key);
   let release = () => {};
   const turn = new Promise<void>((resolve) => {
     release = resolve;
   });
-  brokerHistoryAppendTurns.set(key, turn);
+  positionDatabaseWriteTurns.set(key, turn);
   try {
     await previous;
-    return await appendBrokerHistoryOnTurn(directory, body, options);
+    return await write(directory);
   } finally {
     release();
-    if (brokerHistoryAppendTurns.get(key) === turn) {
-      brokerHistoryAppendTurns.delete(key);
+    if (positionDatabaseWriteTurns.get(key) === turn) {
+      positionDatabaseWriteTurns.delete(key);
     }
   }
 }
 
-type BrokerWriter = {
+type PositionLedgerWriter = {
   db: PositionDatabase;
   dev: number;
   ino: number;
   busy: boolean;
   head?: { version: number; sequence: number; ref: string | null };
+  positionHead?: { version: number; sequence: number; ref: string | null };
 };
-const brokerWriters = new Map<string, BrokerWriter>();
-const MAX_BROKER_WRITERS = 8;
+const positionLedgerWriters = new Map<string, PositionLedgerWriter>();
+const MAX_POSITION_LEDGER_WRITERS = 8;
 
-function acquireBrokerWriter(directory: string): BrokerWriter {
+function acquirePositionLedgerWriter(directory: string): PositionLedgerWriter {
   const filename = databasePath(directory);
-  const cached = brokerWriters.get(filename);
+  const cached = positionLedgerWriters.get(filename);
   const stat = statSync(filename, { throwIfNoEntry: false });
   if (cached && !cached.busy) {
-    brokerWriters.delete(filename);
+    positionLedgerWriters.delete(filename);
     if (stat && stat.dev === cached.dev && stat.ino === cached.ino) {
       cached.busy = true;
-      brokerWriters.set(filename, cached);
+      positionLedgerWriters.set(filename, cached);
       return cached;
     }
     cached.db.close();
@@ -1163,8 +1226,9 @@ function acquireBrokerWriter(directory: string): BrokerWriter {
   const db = new DatabaseSync(filename);
   try {
     chmodSync(filename, 0o600);
+    // Preserve initialization order: auto_vacuum must precede the first WAL write.
     db.exec(
-      "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE;",
+      "PRAGMA busy_timeout=5000; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE;",
     );
     applySqliteMigrations({
       db,
@@ -1177,17 +1241,20 @@ function acquireBrokerWriter(directory: string): BrokerWriter {
       "CREATE TEMP TABLE broker_append_lookup (fingerprint TEXT PRIMARY KEY, sequence INTEGER NOT NULL)",
     );
     const opened = statSync(filename);
-    const writer: BrokerWriter = { db, dev: opened.dev, ino: opened.ino, busy: true };
-    if (brokerWriters.size >= MAX_BROKER_WRITERS) {
-      const idle = [...brokerWriters].find(([, entry]) => !entry.busy);
+    const writer: PositionLedgerWriter = { db, dev: opened.dev, ino: opened.ino, busy: true };
+    if (positionLedgerWriters.size >= MAX_POSITION_LEDGER_WRITERS) {
+      const idle = [...positionLedgerWriters].find(([, entry]) => !entry.busy);
       if (idle) {
-        brokerWriters.delete(idle[0]);
+        positionLedgerWriters.delete(idle[0]);
         idle[1].db.close();
       }
     }
     // Under pressure an active lease is never evicted. Extra writers are ephemeral.
-    if (!brokerWriters.has(filename) && brokerWriters.size < MAX_BROKER_WRITERS) {
-      brokerWriters.set(filename, writer);
+    if (
+      !positionLedgerWriters.has(filename) &&
+      positionLedgerWriters.size < MAX_POSITION_LEDGER_WRITERS
+    ) {
+      positionLedgerWriters.set(filename, writer);
     }
     return writer;
   } catch (error) {
@@ -1204,7 +1271,7 @@ async function appendBrokerHistoryOnTurn(
   options.signal?.throwIfAborted();
   const validated = BrokerHistoryBodySchema.parse(body);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const writer = acquireBrokerWriter(directory);
+  const writer = acquirePositionLedgerWriter(directory);
   const { db } = writer;
   try {
     db.exec("BEGIN IMMEDIATE");
@@ -1283,7 +1350,7 @@ async function appendBrokerHistoryOnTurn(
     }
   } finally {
     writer.busy = false;
-    if (brokerWriters.get(databasePath(directory)) !== writer) {
+    if (positionLedgerWriters.get(databasePath(directory)) !== writer) {
       db.close();
     }
   }
