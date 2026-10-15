@@ -417,5 +417,13 @@ it("continues after the saved original is removed without skipping later nested 
     cursor: second.nextCursor,
   });
   expect(third.registered).toBe(1);
-  expect(third.nextCursor).toBeNull();
+  const finish = await backfillOwnerArtifacts({
+    config,
+    agentId: "main",
+    workspaceDir: root,
+    limit: 1,
+    cursor: third.nextCursor,
+  });
+  expect(finish.registered).toBe(0);
+  expect(finish.nextCursor).toBeNull();
 });
