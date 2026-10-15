@@ -1262,7 +1262,6 @@ export function buildAllRegisteredFinanceResearchTargets(
           asOf,
           asOfMode,
           limit: 100,
-          freshnessMaxMinutes: 366 * 24 * 60,
         })
       ) {
         continue;
