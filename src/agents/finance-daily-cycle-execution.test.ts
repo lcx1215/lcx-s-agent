@@ -547,6 +547,9 @@ describe("daily cycle execution data boundary", () => {
     expect(mocks.order).toHaveBeenCalledTimes(1);
     expect(report.ok).toBe(false);
     expect(report.dataIssues.join()).toContain("stopped remaining orders");
+    expect(report.refusals).toContain(
+      "MSFT: not attempted after AAPL execution outcome became uncertain; pending reconciliation",
+    );
   });
   it("validates lazy quotes against current control clock, not historical strategy asOf", async () => {
     const now = Date.parse(asOf) + 600000;
@@ -952,6 +955,43 @@ it.each(["receipt_write", "mark_write", "no_fill"] as const)(
     expect(report.placed).toHaveLength(mode === "mark_write" ? 1 : 0);
     expect(report.dataIssues.join(" ")).toContain("receiptId=accepted-fill");
     expect(report.dataIssues.join(" ")).toContain("venueRef=fixture-accepted-order");
+    expect(report.refusals).toContain(
+      "MSFT: not attempted after AAPL accepted execution projection incomplete; pending reconciliation",
+    );
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "stopped-cycle-history-"));
+    try {
+      commitFinanceSchedulerDatabaseState(directory, "{}", [
+        {
+          runId: `stopped-${mode}`,
+          mode: "day",
+          firedAt: report.asOf,
+          completedAt: new Date(Date.parse(report.asOf) + 1000).toISOString(),
+          outputTruncated: false,
+          execution: { placementEnabled: true, venue: "alpaca" },
+          stdout: JSON.stringify({
+            ...report,
+            mode: "day",
+            ruleIds: ["fixture-daily-trend"],
+            positionBook: { source: "controller_account", accountId: "fixture-history" },
+          }),
+        },
+      ]);
+      const history = dailyHistoryReader.readFinanceDailyDecisionHistory({
+        directory,
+        accountId: "fixture-history",
+        asOf: new Date(Date.parse(report.asOf) + 2000).toISOString(),
+        instruments: ["MSFT"],
+      });
+      expect(history.entries[0]).toMatchObject({
+        decision: "approve",
+        reportedPlacement: null,
+        refusals: [
+          "MSFT: not attempted after AAPL accepted execution projection incomplete; pending reconciliation",
+        ],
+      });
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   },
 );
 

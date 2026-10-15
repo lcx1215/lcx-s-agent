@@ -1535,7 +1535,17 @@ export async function runFinanceDailyCycle(
   }
 
   if (params.place === true) {
-    for (const item of executionDrift) {
+    // A stopped account run also explains why later approved candidates did not
+    // execute. Keep that cause in their original per-instrument feedback so the
+    // next judgment does not see an unexplained approve-without-placement.
+    const recordUnattempted = (from: number, reason: string) => {
+      for (const remaining of executionDrift.slice(from)) {
+        if (remaining.action !== "none") {
+          refusals.push(`${remaining.instrument}: not attempted ${reason}`);
+        }
+      }
+    };
+    for (const [executionIndex, item] of executionDrift.entries()) {
       if (item.action === "none") {
         continue;
       }
@@ -1765,6 +1775,10 @@ export async function runFinanceDailyCycle(
           );
         } catch {
           refusals.push("portfolio plan no longer valid at execution; stopped remaining orders");
+          recordUnattempted(
+            executionIndex,
+            "because portfolio plan was no longer valid before dispatch",
+          );
           break;
         }
       }
@@ -1787,6 +1801,10 @@ export async function runFinanceDailyCycle(
             : {}),
         });
         if ("uncertain" in result && result.uncertain) {
+          recordUnattempted(
+            executionIndex + 1,
+            `after ${item.instrument} execution outcome became uncertain; pending reconciliation`,
+          );
           dataIssues.push(
             "execution outcome uncertain; stopped remaining orders pending reconciliation",
           );
@@ -1811,6 +1829,10 @@ export async function runFinanceDailyCycle(
         });
       }
       if (!record.recorded || !record.marked) {
+        recordUnattempted(
+          executionIndex + 1,
+          `after ${item.instrument} accepted execution projection incomplete; pending reconciliation`,
+        );
         // Acceptance/fill already consumed execution authority. A failed projection
         // must not turn it into an unused order slot or a trustworthy empty book.
         // The original confirmed-execution recovery owns replaying receipts/marks,
