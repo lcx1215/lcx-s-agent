@@ -70,7 +70,7 @@ it("retains scoped prior intent and reported partial placement, excludes foreign
   ]);
   expect(read()).toMatchObject({
     status: "observed",
-    excludedRuns: 3,
+    excludedRuns: 0,
     entries: [
       {
         runId: "accepted",
@@ -150,4 +150,96 @@ it("uses current candidate priority when more instruments compete than the packe
   });
   expect(history.entries.map((entry) => entry.instrument)).toEqual(instruments.slice(0, 8));
   expect(history).toMatchObject({ omittedCandidates: 2 });
+});
+
+// Relevant history must not depend on unrelated accounts' activity.
+it("keeps prior account decisions visible behind unrelated recent runs", () => {
+  commitFinanceSchedulerDatabaseState(directory, "{}", [
+    run("relevant-prior-decision"),
+    ...Array.from({ length: 24 }, (_, i) => run(`other-account-${i}`, "other")),
+  ]);
+  const history = read();
+  expect(history.status).toBe("observed");
+  expect(history.entries.map((entry) => entry.runId)).toContain("relevant-prior-decision");
+});
+
+it("resumes bounded legacy backfill and refuses incomplete history", () => {
+  commitFinanceSchedulerDatabaseState(
+    directory,
+    "{}",
+    Array.from({ length: 130 }, (_, i) => run(`legacy-${i}`)),
+  );
+  const { DatabaseSync } = requireNodeSqlite();
+  const db = new DatabaseSync(path.join(directory, FINANCE_SCHEDULER_DATABASE));
+  db.exec(
+    "DROP TABLE scheduler_decision_index; DROP TABLE scheduler_decision_index_progress; DELETE FROM finance_scheduler_migrations WHERE version=2",
+  );
+  expect(read()).toMatchObject({ status: "unavailable" });
+  commitFinanceSchedulerDatabaseState(directory, "{}", []);
+  expect(
+    db.prepare("SELECT through_sequence FROM scheduler_decision_index_progress").get()
+      ?.through_sequence,
+  ).toBe(64);
+  expect(read()).toMatchObject({ status: "unavailable" });
+  commitFinanceSchedulerDatabaseState(directory, "{}", []);
+  expect(read()).toMatchObject({ status: "unavailable" });
+  commitFinanceSchedulerDatabaseState(directory, "{}", []);
+  expect(read().entries[0]?.runId).toBe("legacy-129");
+  expect(db.prepare("SELECT count(*) AS n FROM scheduler_decision_index").get()?.n).toBe(130);
+  expect(
+    db
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT run_sequence FROM scheduler_decision_index WHERE account_id=? AND instrument=? AND completed_at<? ORDER BY completed_at DESC, run_sequence DESC LIMIT 24",
+      )
+      .all("account", "SPY", Date.parse(cutoff))
+      .map((row) => row.detail)
+      .join(" "),
+  ).toContain("scheduler_decision_scope");
+  db.close();
+});
+
+it.each(["source_digest='wrong'", "completed_at=completed_at-1"])(
+  "rejects selected index drift: %s",
+  (change) => {
+    commitFinanceSchedulerDatabaseState(directory, "{}", [run("accepted")]);
+    const { DatabaseSync } = requireNodeSqlite();
+    const db = new DatabaseSync(path.join(directory, FINANCE_SCHEDULER_DATABASE));
+    db.exec(`UPDATE scheduler_decision_index SET ${change}`);
+    db.close();
+    expect(read()).toMatchObject({ status: "unavailable", entries: [] });
+  },
+);
+
+it("finds rare instrument history beyond frequent same-account runs", () => {
+  const rare = run("old-qqq");
+  rare.stdout = rare.stdout.replaceAll("SPY", "QQQ");
+  commitFinanceSchedulerDatabaseState(directory, "{}", [
+    rare,
+    ...Array.from({ length: 30 }, (_, i) => run(`spy-${i}`)),
+  ]);
+  const history = readFinanceDailyDecisionHistory({
+    directory,
+    accountId: "account",
+    asOf: cutoff,
+    instruments: ["SPY", "QQQ"],
+  });
+  expect(history.entries.slice(0, 2).map((entry) => entry.instrument)).toEqual(["SPY", "QQQ"]);
+  expect(history).toMatchObject({ scannedRuns: 24 });
+});
+
+it("rolls back backfill and state together on a corrupt legacy record", () => {
+  commitFinanceSchedulerDatabaseState(directory, "{}", [run("first"), run("second")]);
+  const { DatabaseSync } = requireNodeSqlite();
+  const db = new DatabaseSync(path.join(directory, FINANCE_SCHEDULER_DATABASE));
+  db.exec(
+    "DELETE FROM scheduler_decision_index; DELETE FROM scheduler_decision_index_progress; UPDATE scheduler_runs SET digest='corrupt' WHERE sequence=2",
+  );
+  expect(() => commitFinanceSchedulerDatabaseState(directory, '{"new":true}', [])).toThrow(
+    /corrupt/,
+  );
+  expect(db.prepare("SELECT count(*) AS n FROM scheduler_decision_index").get()?.n).toBe(0);
+  expect(
+    db.prepare("SELECT body FROM scheduler_states ORDER BY sequence DESC LIMIT 1").get()?.body,
+  ).toBe("{}");
+  db.close();
 });

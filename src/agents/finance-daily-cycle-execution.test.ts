@@ -997,6 +997,18 @@ it.each(["approve", "veto"] as const)(
           }),
         },
       ]);
+      // Unrelated/no-review rounds must not erase the last applicable decision.
+      commitFinanceSchedulerDatabaseState(
+        directory,
+        "{}",
+        Array.from({ length: 24 }, (_, i) => ({
+          runId: `non-decision-${i}`,
+          mode: "day",
+          firedAt: priorAt,
+          completedAt: "2026-09-21T19:32:00.000Z",
+          stdout: "{}",
+        })),
+      );
       const reviewer = vi.fn(
         async (
           request: FinanceTradeDecisionReviewRequest,
