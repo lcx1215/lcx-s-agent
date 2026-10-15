@@ -93,7 +93,9 @@ export function readFinanceDailyDecisionHistory(params: {
   try {
     const rows = readFinanceSchedulerDatabaseDayRuns(params.directory, 24);
     let excludedRuns = 0;
-    let omittedCandidates = 0;
+    let matchingCandidates = 0;
+    const instrumentOrder = [...new Set(params.instruments)];
+    const histories = new Map<string, typeof entries>();
     for (const row of rows.toReversed()) {
       const run = Run.safeParse(row.run);
       if (!run.success) {
@@ -127,10 +129,12 @@ export function readFinanceDailyDecisionHistory(params: {
         if (!params.instruments.includes(candidate.instrument)) {
           continue;
         }
-        if (entries.length >= 8) {
-          omittedCandidates++;
+        matchingCandidates++;
+        const instrumentHistory = histories.get(candidate.instrument) ?? [];
+        if (instrumentHistory.length >= 8) {
           continue;
         }
+        histories.set(candidate.instrument, instrumentHistory);
         const decisions =
           report.tradeDecisionReview.decisions?.filter(
             (d) => d.candidateId === candidate.candidateId,
@@ -141,7 +145,7 @@ export function readFinanceDailyDecisionHistory(params: {
             : undefined;
         const placements = report.placed.filter((p) => p.instrument === candidate.instrument);
         const refusals = report.refusals.filter((r) => r.startsWith(`${candidate.instrument}:`));
-        entries.push({
+        instrumentHistory.push({
           sourceRef: row.ref,
           runId: scheduled.runId,
           asOf: report.asOf,
@@ -166,13 +170,27 @@ export function readFinanceDailyDecisionHistory(params: {
         });
       }
     }
+    // Cover current candidates before spending the packet on repeated history.
+    // Each instrument's queue remains newest-first; the caller's order decides
+    // coverage when more than eight instruments have relevant history.
+    for (let depth = 0; depth < 8 && entries.length < 8; depth++) {
+      for (const instrument of instrumentOrder) {
+        const entry = histories.get(instrument)?.[depth];
+        if (entry) {
+          entries.push(entry);
+        }
+        if (entries.length === 8) {
+          break;
+        }
+      }
+    }
     return {
       ...base,
       status: "observed" as const,
       entries,
       scannedRuns: rows.length,
       excludedRuns,
-      omittedCandidates,
+      omittedCandidates: matchingCandidates - entries.length,
       earlierHistoryMayBeOmitted: rows.length === 24,
     };
   } catch {

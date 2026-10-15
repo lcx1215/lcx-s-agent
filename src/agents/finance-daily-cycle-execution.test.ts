@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as accountEconomicsReader from "./finance-account-economic-feedback.js";
 import { AlpacaExecutionQuoteError } from "./finance-alpaca-execution-quote.js";
+import * as dailyHistoryReader from "./finance-daily-decision-history.js";
 import { FINANCE_EXECUTION_RECEIPT_SCHEMA } from "./finance-execution-adapter.js";
 import { FinanceExecutionSafetyUncertainError } from "./finance-execution-safety.js";
 import { syntheticSafetyContext } from "./finance-execution-safety.test-support.js";
@@ -816,6 +817,7 @@ it.each([
 ])(
   "prioritizes allocation convergence over symbol order ($firstSide/$refusal)",
   async (holding) => {
+    const historyRead = vi.spyOn(dailyHistoryReader, "readFinanceDailyDecisionHistory");
     mocks.order.mockImplementation(async (request) => {
       if (holding.refusal === "gate" && request.conclusion.instrument === "MSFT") {
         return { ok: false, stage: "gate", refusals: ["fixture definite gate rejection"] };
@@ -881,6 +883,7 @@ it.each([
         expect.objectContaining({ instrument: "MSFT", action: holding.firstSide }),
       ]),
     );
+    expect(historyRead.mock.calls[0][0].instruments[0]).toBe("MSFT");
     if (holding.refusal !== "none") {
       expect(report.placed).toEqual([{ instrument: "AAPL", quantity: 4, notional: 1000 }]);
       const accepted = mocks.order.mock.calls.find(

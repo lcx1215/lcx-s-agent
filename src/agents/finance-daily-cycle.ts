@@ -1223,6 +1223,17 @@ export async function runFinanceDailyCycle(
     };
   });
 
+  // Converge toward the approved allocation with scarce order slots: reduce
+  // overweights before adding exposure, then address the largest target gap.
+  // This is execution priority, not a new investment score. Every order still
+  // passes the original review, fresh account/quote, and execution gates.
+  const executionDrift = drift.toSorted(
+    (a, b) =>
+      Number(b.action === "sell") - Number(a.action === "sell") ||
+      Math.abs(b.delta) - Math.abs(a.delta) ||
+      a.instrument.localeCompare(b.instrument),
+  );
+
   // Notional already committed to each instrument *in this run*. Without it every order looks
   // like the first one of the run and both declared caps (`maxOrdersPerRun`,
   // `maxInstrumentNotional`) silently stop being enforced.
@@ -1386,7 +1397,11 @@ export async function runFinanceDailyCycle(
       directory,
       accountId: accountBook?.accountId,
       asOf,
-      instruments: reviewCandidates.map((candidate) => candidate.instrument),
+      instruments: executionDrift
+        .filter((item) =>
+          reviewCandidates.some((candidate) => candidate.instrument === item.instrument),
+        )
+        .map((item) => item.instrument),
     });
     const reviewRequest = {
       decisionHistory,
@@ -1493,16 +1508,6 @@ export async function runFinanceDailyCycle(
   }
 
   if (params.place === true) {
-    // Converge toward the approved allocation with scarce order slots: reduce
-    // overweights before adding exposure, then address the largest target gap.
-    // This is execution priority, not a new investment score. Every order still
-    // passes the original review, fresh account/quote, and execution gates.
-    const executionDrift = drift.toSorted(
-      (a, b) =>
-        Number(b.action === "sell") - Number(a.action === "sell") ||
-        Math.abs(b.delta) - Math.abs(a.delta) ||
-        a.instrument.localeCompare(b.instrument),
-    );
     for (const item of executionDrift) {
       if (item.action === "none") {
         continue;

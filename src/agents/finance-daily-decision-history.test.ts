@@ -110,3 +110,44 @@ it("returns unavailable on corruption, never partial trustworthy history", () =>
     entries: [],
   });
 });
+
+it("reserves history for each current instrument before repeating a frequent instrument", () => {
+  const rare = run("older-qqq");
+  rare.stdout = rare.stdout.replaceAll("SPY", "QQQ");
+  commitFinanceSchedulerDatabaseState(directory, "{}", [
+    rare,
+    ...Array.from({ length: 10 }, (_, i) => run(`frequent-spy-${i}`)),
+  ]);
+  const history = readFinanceDailyDecisionHistory({
+    directory,
+    accountId: "account",
+    asOf: cutoff,
+    instruments: ["SPY", "QQQ"],
+  });
+  expect(history.entries).toHaveLength(8);
+  expect(history.entries.slice(0, 2).map((entry) => entry.instrument)).toEqual(["SPY", "QQQ"]);
+  expect(history.entries[0].runId).toBe("frequent-spy-9");
+  expect(history.entries[1].runId).toBe("older-qqq");
+  expect(history).toMatchObject({ omittedCandidates: 3 });
+});
+
+it("uses current candidate priority when more instruments compete than the packet can hold", () => {
+  const instruments = Array.from({ length: 10 }, (_, i) => `SYMBOL${i}`);
+  commitFinanceSchedulerDatabaseState(
+    directory,
+    "{}",
+    instruments.map((instrument) => {
+      const record = run(instrument);
+      record.stdout = record.stdout.replaceAll("SPY", instrument);
+      return record;
+    }),
+  );
+  const history = readFinanceDailyDecisionHistory({
+    directory,
+    accountId: "account",
+    asOf: cutoff,
+    instruments,
+  });
+  expect(history.entries.map((entry) => entry.instrument)).toEqual(instruments.slice(0, 8));
+  expect(history).toMatchObject({ omittedCandidates: 2 });
+});
