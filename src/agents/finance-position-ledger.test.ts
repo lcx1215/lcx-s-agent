@@ -863,7 +863,7 @@ it("keeps header normalization and fresh payloads when reusing verified byte-ide
     venue: "alpaca:paper",
     query: "activities:proof",
     cursor: "",
-    payload: [{ id: "fill", qty: "1" }],
+    payload: [{ id: "fill", qty: "1", nested: { items: [null, false, 0, { amount: "2" }] } }],
   };
   const first = await appendFinanceBrokerHistory(directory, body);
   const { ref: _ref, ...raw } = first.record;
@@ -895,11 +895,13 @@ it("retains full payload normalization when the original schema transformed a ra
     venue: "alpaca:paper",
     query: "activities:proof",
     cursor: "",
-    payload: [{ id: "fill", qty: "1" }],
+    payload: [{ id: "fill", qty: "1", nested: { items: [null, false, 0, { amount: "2" }] } }],
   };
   const first = await appendFinanceBrokerHistory(directory, body);
   const { ref: _ref, ...raw } = first.record;
-  raw.body.payload[0] = JSON.parse('{"id":"fill","qty":"1","__proto__":{"polluted":true}}');
+  raw.body.payload[0] = JSON.parse(
+    '{"id":"fill","qty":"1","nested":{"items":[null,false,0,{"amount":"2"}]},"__proto__":{"polluted":true}}',
+  );
   const db = openDatabase(directory);
   try {
     db.exec("DROP TRIGGER finance_broker_history_no_update");

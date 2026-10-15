@@ -1061,6 +1061,30 @@ type BrokerHistoryHashProof = {
 const brokerHistoryHashProofs = new Map<string, BrokerHistoryHashProof>();
 let brokerHistoryHeaderProofBytes = 0;
 
+// JSON-decoded payload records contain only data properties. The record schema
+// copies their top level and preserves unknown values by identity. Compare both
+// key order and values: any transformation conservatively retains full parsing.
+function brokerPayloadUnchanged(
+  parsed: BrokerHistoryBody["payload"],
+  raw: BrokerHistoryBody["payload"],
+): boolean {
+  return (
+    parsed.length === raw.length &&
+    parsed.every((record, index) => {
+      const keys = Object.keys(record);
+      const original = raw[index];
+      const originalKeys = Object.keys(original);
+      return (
+        keys.length === originalKeys.length &&
+        keys.every(
+          (key, keyIndex) =>
+            key === originalKeys[keyIndex] && Object.is(record[key], original[key]),
+        )
+      );
+    })
+  );
+}
+
 /** Hash every current row and verify the global chain before lazily decoding selected payloads. */
 function* readVerifiedBrokerHistoryRows(db: PositionDatabase) {
   if (!hasTable(db, "finance_broker_history")) {
@@ -1137,9 +1161,10 @@ function* readVerifiedBrokerHistoryRows(db: PositionDatabase) {
       proof = {
         ref: canonicalRef,
         // A transforming schema must still run on later reads (for example __proto__ keys).
-        payloadUnchanged:
-          JSON.stringify(readRecord().body.payload) ===
-          JSON.stringify((raw as z.infer<typeof BrokerHistoryRecordSchema>).body.payload),
+        payloadUnchanged: brokerPayloadUnchanged(
+          readRecord().body.payload,
+          (raw as z.infer<typeof BrokerHistoryRecordSchema>).body.payload,
+        ),
       };
       brokerHistoryHashProofs.set(encodedHash, proof);
     }
