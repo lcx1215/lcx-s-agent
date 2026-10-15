@@ -152,6 +152,18 @@ export function attributeFinancePaperEconomics(params: {
       return [];
     }
   });
+  const dailyDecisionsByCandidate = new Map<string, typeof dailyDecisions>();
+  for (const daily of dailyDecisions) {
+    // Index each report once per candidate; preserve separate duplicate reports.
+    // Duplicate candidates inside a report remain visible to the original checks.
+    for (const candidateId of new Set(
+      daily.report.tradeDecisionReview.candidateInputs.map((candidate) => candidate.candidateId),
+    )) {
+      const bucket = dailyDecisionsByCandidate.get(candidateId) ?? [];
+      bucket.push(daily);
+      dailyDecisionsByCandidate.set(candidateId, bucket);
+    }
+  }
   const issues = new Set<string>();
   // The sealed reconciliation bounds all activities; explicit fill times must also fit.
   const activities = params.activities.filter((r) => {
@@ -258,35 +270,38 @@ export function attributeFinancePaperEconomics(params: {
     }
     const receipt = receipts[0];
     if (receipt.decisionRef?.source === "daily_cycle_candidate") {
-      const linked = dailyDecisions.filter(({ scheduled, report }) => {
-        const candidateId = `${receipt.runAuthorizationId}:${report.signalAnchor}:${instrument}:${side}`;
-        const candidates = report.tradeDecisionReview.candidateInputs.filter(
-          (candidate) =>
-            candidate.candidateId === candidateId &&
-            candidate.instrument === instrument &&
-            candidate.side === side,
-        );
-        const placed = report.placed.filter(
-          (fill) =>
-            fill.instrument === instrument &&
-            Math.abs(fill.quantity - receipt.fill.filledQuantity) <= 1e-10 &&
-            Math.abs(fill.notional - receipt.fill.filledQuantity * receipt.fill.fillPrice) <= 0.01,
-        );
-        const approvals = report.tradeDecisionReview.decisions?.filter(
-          (decision) => decision.candidateId === candidateId,
-        );
-        return (
-          receipt.decisionRef?.id === candidateId &&
-          receipt.runAuthorizationId === `daily-cycle:${report.asOf.slice(0, 10)}` &&
-          receipt.intentId === `intent:daily_cycle:${report.signalAnchor}:${instrument}` &&
-          Date.parse(report.asOf) <= Date.parse(fillAt) &&
-          Date.parse(scheduled.completedAt) >= Date.parse(fillAt) &&
-          candidates.length === 1 &&
-          placed.length === 1 &&
-          (report.tradeDecisionReview.status === "failed" ||
-            (approvals?.length === 1 && approvals[0].decision === "approve"))
-        );
-      });
+      const linked = (dailyDecisionsByCandidate.get(receipt.decisionRef.id) ?? []).filter(
+        ({ scheduled, report }) => {
+          const candidateId = `${receipt.runAuthorizationId}:${report.signalAnchor}:${instrument}:${side}`;
+          const candidates = report.tradeDecisionReview.candidateInputs.filter(
+            (candidate) =>
+              candidate.candidateId === candidateId &&
+              candidate.instrument === instrument &&
+              candidate.side === side,
+          );
+          const placed = report.placed.filter(
+            (fill) =>
+              fill.instrument === instrument &&
+              Math.abs(fill.quantity - receipt.fill.filledQuantity) <= 1e-10 &&
+              Math.abs(fill.notional - receipt.fill.filledQuantity * receipt.fill.fillPrice) <=
+                0.01,
+          );
+          const approvals = report.tradeDecisionReview.decisions?.filter(
+            (decision) => decision.candidateId === candidateId,
+          );
+          return (
+            receipt.decisionRef?.id === candidateId &&
+            receipt.runAuthorizationId === `daily-cycle:${report.asOf.slice(0, 10)}` &&
+            receipt.intentId === `intent:daily_cycle:${report.signalAnchor}:${instrument}` &&
+            Date.parse(report.asOf) <= Date.parse(fillAt) &&
+            Date.parse(scheduled.completedAt) >= Date.parse(fillAt) &&
+            candidates.length === 1 &&
+            placed.length === 1 &&
+            (report.tradeDecisionReview.status === "failed" ||
+              (approvals?.length === 1 && approvals[0].decision === "approve"))
+          );
+        },
+      );
       if (linked.length !== 1) {
         return null;
       }
