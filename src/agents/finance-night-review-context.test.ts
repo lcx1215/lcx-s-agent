@@ -1129,61 +1129,79 @@ it("preserves numerical inputs while compressing controller history for model co
   }
 });
 
-it("retains the prior calendar-month anchor through the controller-to-research handoff", async () => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "finance-controller-anchor-"));
-  try {
-    await declareFinanceStrategyRule(directory, {
-      kind: "declared",
-      ruleId: "trend",
-      form: "cross_asset_trend",
-      formVersion: "1",
-      instruments: ["SPY"],
-      emits: "target_weights",
-      schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
-      body: { frozenRule: { lookbackMonths: 12 } },
-      observedAt: "2025-09-01T00:00:00.000Z",
-    });
-    await activateFinanceStrategyRule(directory, {
-      kind: "activated",
-      ruleId: "trend",
-      reason: "paper test",
-      observedAt: "2025-09-02T00:00:00.000Z",
-    });
-    await appendFinanceBars(directory, {
-      instrument: "SPY",
-      derivation: "ohlcv",
-      provenance: { origin: "controller-month-anchor-fixture" },
-      observedAt: "2026-09-29T20:00:00.000Z",
-      bars: [
-        { date: "2025-08-29", open: 100, high: 100, low: 100, close: 100 },
-        { date: "2026-08-31", open: 110, high: 110, low: 110, close: 110 },
-        { date: "2026-09-29", open: 120, high: 120, low: 120, close: 120 },
-      ],
-    });
-    const evidence = await buildFinanceActiveStrategyResearchEvidence({
-      directory,
-      asOf: "2026-09-30T07:00:00.000Z",
-    });
-    const history = JSON.parse(
-      evidence.find((item) => item.id === "finance-controller:eod:SPY")!.text,
-    );
-    expect(history.fromDate).toBe("2025-08-01");
-    expect(history.monthlyCloseObservations[0]).toEqual({
-      month: "2025-08",
-      sessionDate: "2025-08-29",
-      closeValues: [100],
-    });
-    expect(history).not.toHaveProperty("closes");
-    const derived = evidence.find(
-      (item) => item.id === "finance-derived:monthly-close-change:trend:SPY",
-    );
-    expect(derived?.text).toContain("anchor close 110 on 2026-08-31");
-    expect(derived?.text).toContain("prior close 100 on 2025-08-29");
-    expect(derived?.text).toContain("formula (anchor/prior - 1) * 100 = +10.0%");
-  } finally {
-    await fs.rm(directory, { recursive: true, force: true });
-  }
-});
+it.each([12, 24, 120])(
+  "retains the %s-month anchor through a dense controller-to-research handoff",
+  async (lookbackMonths) => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "finance-controller-anchor-"));
+    try {
+      await declareFinanceStrategyRule(directory, {
+        kind: "declared",
+        ruleId: "trend",
+        form: "cross_asset_trend",
+        formVersion: "1",
+        instruments: ["SPY"],
+        emits: "target_weights",
+        schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
+        body: { frozenRule: { lookbackMonths } },
+        observedAt: "2025-09-01T00:00:00.000Z",
+      });
+      await activateFinanceStrategyRule(directory, {
+        kind: "activated",
+        ruleId: "trend",
+        reason: "paper test",
+        observedAt: "2025-09-02T00:00:00.000Z",
+      });
+      const priorYear = 2026 - lookbackMonths / 12;
+      const priorDate = `${priorYear}-08-29`;
+      const denseBars = [];
+      for (let time = Date.UTC(priorYear, 8, 1); time < Date.UTC(2026, 7, 31); time += 86400000) {
+        denseBars.push({
+          date: new Date(time).toISOString().slice(0, 10),
+          open: 105,
+          high: 105,
+          low: 105,
+          close: 105,
+        });
+      }
+      await appendFinanceBars(directory, {
+        instrument: "SPY",
+        derivation: "ohlcv",
+        provenance: { origin: "controller-month-anchor-fixture" },
+        observedAt: "2026-09-29T20:00:00.000Z",
+        bars: [
+          { date: priorDate, open: 100, high: 100, low: 100, close: 100 },
+          ...denseBars,
+          { date: "2026-08-31", open: 110, high: 110, low: 110, close: 110 },
+          { date: "2026-09-29", open: 120, high: 120, low: 120, close: 120 },
+        ],
+      });
+      const evidence = await buildFinanceActiveStrategyResearchEvidence({
+        directory,
+        asOf: "2026-09-30T07:00:00.000Z",
+      });
+      const history = JSON.parse(
+        evidence.find((item) => item.id === "finance-controller:eod:SPY")!.text,
+      );
+      expect(history.fromDate).toBe(`${priorYear}-08-01`);
+      expect(history.suppliedBarCount).toBe(denseBars.length + 3);
+      expect(history.omittedByLimit).toBe(0);
+      expect(history.monthlyCloseObservations[0]).toEqual({
+        month: `${priorYear}-08`,
+        sessionDate: priorDate,
+        closeValues: [100],
+      });
+      expect(history).not.toHaveProperty("closes");
+      const derived = evidence.find(
+        (item) => item.id === "finance-derived:monthly-close-change:trend:SPY",
+      );
+      expect(derived?.text).toContain("anchor close 110 on 2026-08-31");
+      expect(derived?.text).toContain(`prior close 100 on ${priorDate}`);
+      expect(derived?.text).toContain("formula (anchor/prior - 1) * 100 = +10.0%");
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  },
+);
 
 it("preserves held crypto identity and unions it with active strategy instruments", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "finance-night-research-scope-"));

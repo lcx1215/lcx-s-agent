@@ -810,7 +810,8 @@ async function readFinanceActiveStrategyResearchEvidenceAndSource(params: {
         ];
         const bars = window.slice(-400);
         const monthEndDates = new Map<string, string>();
-        for (const bar of bars) {
+        // The daily display cap must not shorten the declared method horizon.
+        for (const bar of window) {
           const month = bar.date.slice(0, 7);
           const prior = monthEndDates.get(month);
           if (!prior || bar.date > prior) {
@@ -823,7 +824,7 @@ async function readFinanceActiveStrategyResearchEvidenceAndSource(params: {
             month,
             sessionDate,
             closeValues: [
-              ...new Set(bars.filter((bar) => bar.date === sessionDate).map((bar) => bar.close)),
+              ...new Set(window.filter((bar) => bar.date === sessionDate).map((bar) => bar.close)),
             ].toSorted((left, right) => left - right),
           }));
         const divergentDates = book.divergentDates.filter((key) => {
@@ -855,8 +856,8 @@ async function readFinanceActiveStrategyResearchEvidenceAndSource(params: {
                 rawBarCount: rawWindow.length,
                 collapsedRepeatedCloses: rawWindow.length - window.length,
                 uniqueSessionDates: new Set(window.map((bar) => bar.date)).size,
-                suppliedBarCount: bars.length,
-                omittedByLimit: window.length - bars.length,
+                suppliedBarCount: window.length,
+                omittedByLimit: 0,
                 divergentDates,
                 divergentCloseObservations: divergentDates.map((key) => {
                   const sessionDate = key.slice(key.lastIndexOf("@") + 1);
@@ -870,7 +871,7 @@ async function readFinanceActiveStrategyResearchEvidenceAndSource(params: {
                   };
                 }),
                 boundary:
-                  "stored historical observations summarized to the last supplied session per calendar month; conflicts remain explicit; not a daily-volatility input, execution quote or independently verified adjusted total return series",
+                  "stored historical observations summarized to the last session in the requested window per calendar month; conflicts remain explicit; not a daily-volatility input, execution quote or independently verified adjusted total return series",
                 columns: ["month", "sessionDate", "closeValues"],
                 monthlyCloseObservations,
               };
@@ -889,8 +890,8 @@ async function readFinanceActiveStrategyResearchEvidenceAndSource(params: {
             text: JSON.stringify({
               instrument,
               divergentDates,
-              suppliedBarCount: bars.length,
-              closes: bars.map((bar) => [bar.date, bar.close]),
+              suppliedBarCount: window.length,
+              closes: window.map((bar) => [bar.date, bar.close]),
             }),
           },
         };
