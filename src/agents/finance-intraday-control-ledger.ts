@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
 import { z } from "zod";
 import { applySqliteMigrations, type SqliteMigration } from "../memory/sqlite-migrations.js";
@@ -466,6 +466,16 @@ const MIGRATIONS: readonly SqliteMigration[] = [
       CREATE TRIGGER finance_intraday_outcomes_no_delete BEFORE DELETE ON finance_intraday_outcomes BEGIN SELECT RAISE(ABORT,'intraday outcomes are append-only'); END;
     `,
   },
+  {
+    version: 3,
+    description: "indexed decision scopes without changing immutable history",
+    sql: `
+      CREATE INDEX IF NOT EXISTS finance_intraday_decisions_instrument
+        ON finance_intraday_decisions(trim(json_extract(body,'$.input.instrument')), sequence);
+      CREATE INDEX IF NOT EXISTS finance_intraday_decisions_session
+        ON finance_intraday_decisions(json_extract(body,'$.input.sessionDate'), sequence);
+    `,
+  },
 ];
 
 const FinanceIntradayOutcomeBase = z
@@ -583,7 +593,7 @@ export async function appendFinanceIntradayOutcome(
     ).run(input.signalId, new Date().toISOString(), JSON.stringify(input));
     return Object.freeze({ input, appended: true });
   } finally {
-    db.close();
+    releaseDatabase(db);
   }
 }
 
@@ -618,7 +628,7 @@ export async function readFinanceIntradayOutcome(
     }
     return FinanceIntradayOutcomeRecord.parse(JSON.parse(row.body));
   } finally {
-    db.close();
+    releaseDatabase(db);
   }
 }
 
@@ -672,48 +682,112 @@ export async function readFinanceIntradayOutcomes(
     }
     return outcomes;
   } finally {
-    db.close();
+    releaseDatabase(db);
   }
 }
 
 type Database = InstanceType<ReturnType<typeof requireNodeSqlite>["DatabaseSync"]>;
+type VerifiedHead = { version: number; sequence: number; ref: string | null };
+// Retain only connection-local verification heads, never historical payloads.
+// data_version is comparable only on the SAME connection. An external commit
+// invalidates the proof; reopening/replacing a file starts with a full audit.
+const connections = new Map<string, { db: Database; dev: number; ino: number }>();
+const verifiedHeads = new WeakMap<Database, VerifiedHead>();
+const MAX_CONNECTIONS = 8;
+
+function releaseDatabase(db: Database): void {
+  // All database work is synchronous; never leave a transaction across an await.
+  if (db.isTransaction) {
+    verifiedHeads.delete(db);
+    db.exec("ROLLBACK");
+  }
+}
 
 function open(directory: string): Database {
   const { DatabaseSync } = requireNodeSqlite();
   mkdirSync(directory, { recursive: true });
   chmodSync(directory, 0o700);
   const filename = financeIntradayControlLedgerPath(directory);
+  const cached = connections.get(filename);
+  if (cached) {
+    const stat = statSync(filename, { throwIfNoEntry: false });
+    connections.delete(filename);
+    if (stat && stat.dev === cached.dev && stat.ino === cached.ino) {
+      connections.set(filename, cached);
+      return cached.db;
+    }
+    cached.db.close();
+  }
   const db = new DatabaseSync(filename);
-  chmodSync(filename, 0o600);
-  db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
-  applySqliteMigrations({
-    db,
-    ledgerTable: "finance_intraday_control_migrations",
-    migrations: MIGRATIONS,
-  });
-  return db;
+  try {
+    chmodSync(filename, 0o600);
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+    applySqliteMigrations({
+      db,
+      ledgerTable: "finance_intraday_control_migrations",
+      migrations: MIGRATIONS,
+    });
+    const stat = statSync(filename);
+    connections.set(filename, { db, dev: stat.dev, ino: stat.ino });
+    if (connections.size > MAX_CONNECTIONS) {
+      const oldest = connections.entries().next().value;
+      if (oldest) {
+        connections.delete(oldest[0]);
+        oldest[1].db.close();
+      }
+    }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
-function readRows(db: Database): FinanceIntradayDecisionRecord[] {
-  const rows = db
-    .prepare("SELECT ref, body FROM finance_intraday_decisions ORDER BY sequence")
-    .all() as Array<{ ref?: unknown; body?: unknown }>;
-  let previousRef: string | null = null;
-  return rows.map((row, index) => {
-    if (typeof row.ref !== "string" || typeof row.body !== "string") {
-      throw new Error("invalid intraday decision record");
-    }
-    const raw: unknown = JSON.parse(row.body);
-    if (caseflowFingerprint(raw) !== row.ref) {
-      throw new Error("intraday decision integrity mismatch");
-    }
-    const record = RecordSchema.parse(raw);
-    if (record.sequence !== index + 1 || record.previousRef !== previousRef) {
+function decodeDecision(row: {
+  ref?: unknown;
+  body?: unknown;
+  sequence?: unknown;
+  signal_id?: unknown;
+}): FinanceIntradayDecisionRecord {
+  if (typeof row.ref !== "string" || typeof row.body !== "string") {
+    throw new Error("invalid intraday decision record");
+  }
+  const raw: unknown = JSON.parse(row.body);
+  if (caseflowFingerprint(raw) !== row.ref) {
+    throw new Error("intraday decision integrity mismatch");
+  }
+  const record = RecordSchema.parse(raw);
+  if (record.sequence !== row.sequence || record.input.signalId !== row.signal_id) {
+    throw new Error("intraday decision index binding mismatch");
+  }
+  return { ...record, ref: row.ref };
+}
+
+function verifyDecisionHead(db: Database): VerifiedHead {
+  const version = db.prepare("PRAGMA data_version").get()?.data_version;
+  if (typeof version !== "number") {
+    throw new Error("intraday data version unavailable");
+  }
+  const cached = verifiedHeads.get(db);
+  if (cached?.version === version) {
+    return cached;
+  }
+  let sequence = 0;
+  let ref: string | null = null;
+  for (const row of db
+    .prepare(
+      "SELECT ref, body, sequence, signal_id FROM finance_intraday_decisions ORDER BY sequence",
+    )
+    .iterate()) {
+    const record = decodeDecision(row);
+    if (record.sequence !== ++sequence || record.previousRef !== ref) {
       throw new Error("intraday decision chain mismatch");
     }
-    previousRef = row.ref;
-    return { ...record, ref: row.ref };
-  });
+    ref = record.ref;
+  }
+  const head = { version, sequence, ref };
+  verifiedHeads.set(db, head);
+  return head;
 }
 
 export async function appendFinanceIntradayDecision(
@@ -725,8 +799,13 @@ export async function appendFinanceIntradayDecision(
   try {
     db.exec("BEGIN IMMEDIATE");
     try {
-      const records = readRows(db);
-      const existing = records.find((record) => record.input.signalId === input.signalId);
+      const head = verifyDecisionHead(db);
+      const row = db
+        .prepare(
+          "SELECT ref, body, sequence, signal_id FROM finance_intraday_decisions WHERE signal_id=?",
+        )
+        .get(input.signalId);
+      const existing = row ? decodeDecision(row) : undefined;
       if (existing) {
         if (caseflowFingerprint(existing.input) !== caseflowFingerprint(input)) {
           throw new Error("intraday signalId conflict");
@@ -736,8 +815,8 @@ export async function appendFinanceIntradayDecision(
       }
       const record = RecordSchema.parse({
         schemaVersion: "lcx_finance_intraday_decision_v1",
-        sequence: records.length + 1,
-        previousRef: records.at(-1)?.ref ?? null,
+        sequence: head.sequence + 1,
+        previousRef: head.ref,
         recordedAt: new Date().toISOString(),
         input,
       });
@@ -746,13 +825,14 @@ export async function appendFinanceIntradayDecision(
         "INSERT INTO finance_intraday_decisions(ref,signal_id,sequence,body) VALUES (?,?,?,?)",
       ).run(ref, input.signalId, record.sequence, JSON.stringify(record));
       db.exec("COMMIT");
+      verifiedHeads.set(db, { ...head, sequence: record.sequence, ref });
       return Object.freeze({ record: { ...record, ref }, appended: true });
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;
     }
   } finally {
-    db.close();
+    releaseDatabase(db);
   }
 }
 
@@ -769,16 +849,32 @@ export async function readFinanceIntradayDecisions(
   }
   const db = open(directory);
   try {
-    return Object.freeze(
-      readRows(db).filter(
-        (record) =>
-          (!options.instrument || record.input.instrument === options.instrument) &&
-          (!options.sessionDate || record.input.sessionDate === options.sessionDate) &&
-          (asOf === undefined || record.recordedAt <= asOf),
-      ),
-    );
+    db.exec("BEGIN");
+    verifyDecisionHead(db);
+    const filters: string[] = [];
+    const values: string[] = [];
+    if (options.instrument) {
+      filters.push("trim(json_extract(body,'$.input.instrument'))=?");
+      values.push(options.instrument);
+    }
+    if (options.sessionDate) {
+      filters.push("json_extract(body,'$.input.sessionDate')=?");
+      values.push(options.sessionDate);
+    }
+    if (asOf !== undefined) {
+      filters.push("json_extract(body,'$.recordedAt')<=?");
+      values.push(asOf);
+    }
+    const rows = db
+      .prepare(
+        `SELECT ref, body, sequence, signal_id FROM finance_intraday_decisions${filters.length ? " WHERE " + filters.join(" AND ") : ""} ORDER BY sequence`,
+      )
+      .all(...values);
+    const records = rows.map(decodeDecision);
+    db.exec("COMMIT");
+    return Object.freeze(records);
   } finally {
-    db.close();
+    releaseDatabase(db);
   }
 }
 

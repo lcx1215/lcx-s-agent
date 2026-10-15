@@ -299,6 +299,16 @@ JSON/JSONL receipts own scheduler attempts, research samples/scores, proposals,
 and bounded latest views. No owner may silently introduce another finance state
 root.
 
+The intraday decision ledger keeps a bounded process-local connection pool (eight
+handles) and a verified chain head, not a cache of historical payloads. The first
+read/write after opening audits the complete chain with streaming iteration;
+SQLite `data_version` changes from other connections invalidate that proof.
+Resident appends verify the new record and update the head only after commit.
+Scoped reads use migration-versioned expression indexes and decode fresh selected
+records. Scope filtering never bypasses a required whole-chain audit. Reopening
+or external writes may still require linear recovery work; this is not a claim
+that all finance ledgers or ten-million-record workloads are capacity-verified.
+
 ## Historical handoff snapshot (2026-09-24 source)
 
 This snapshot predates the method/version attribution and whole-account evaluation
