@@ -907,6 +907,43 @@ it.each([
     });
     expect(report.placed).toEqual([{ instrument: "MSFT", quantity: 4, notional: 1000 }]);
     expect(mocks.order.mock.calls[1][0].ordersPlacedThisRun).toBe(1);
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "limited-order-history-"));
+    try {
+      commitFinanceSchedulerDatabaseState(directory, "{}", [
+        {
+          runId: `limited-${holding.firstSide}`,
+          mode: "day",
+          firedAt: report.asOf,
+          completedAt: new Date(Date.parse(report.asOf) + 1000).toISOString(),
+          outputTruncated: false,
+          execution: { placementEnabled: true, venue: "alpaca" },
+          stdout: JSON.stringify({
+            ...report,
+            mode: "day",
+            ruleIds: ["fixture-daily-trend"],
+            positionBook: { source: "controller_account", accountId: "bound-account" },
+          }),
+        },
+      ]);
+      const history = dailyHistoryReader.readFinanceDailyDecisionHistory({
+        directory,
+        accountId: "bound-account",
+        asOf: new Date(Date.parse(report.asOf) + 2000).toISOString(),
+        instruments: ["MSFT", "AAPL"],
+      });
+      expect(history.entries.find((entry) => entry.instrument === "AAPL")).toMatchObject({
+        decision: "approve",
+        reportedPlacement: null,
+        refusals: ["AAPL: fixture order limit"],
+      });
+      expect(history.entries.find((entry) => entry.instrument === "MSFT")).toMatchObject({
+        decision: "approve",
+        reportedPlacement: { quantity: 4, notional: 1000 },
+        refusals: [],
+      });
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   },
 );
 
