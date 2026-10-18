@@ -8,6 +8,7 @@ import { readFinanceBrokerProfitFeedback } from "./finance-broker-profit-feedbac
 import { brokerSymbol } from "./finance-broker-reconciliation.js";
 import { caseflowFingerprint } from "./finance-caseflow.js";
 import { financeEtClock, latestCompletedWeekdaySessionDate } from "./finance-cycle-schedule.js";
+import { readFinanceDailyDecisionHistory } from "./finance-daily-decision-history.js";
 import {
   readFinanceIntradayDecisions,
   readFinanceIntradayOutcomes,
@@ -1338,6 +1339,15 @@ async function buildFinanceBrokerAccountResearchEvidenceSnapshot(params: {
     ? {
         ...projected,
         accountScope: { accountId: params.accountId, venue: params.venue },
+        ...(params.venue === "alpaca:paper"
+          ? {
+              executionHistory: readFinanceDailyDecisionHistory({
+                directory: params.directory,
+                accountId: params.accountId,
+                asOf: params.asOf,
+              }),
+            }
+          : {}),
         currentAccountFactsStatus: usableCurrentAccountFacts ? "observed" : "unknown",
         positionSnapshots: projected.positionSnapshots.map((snapshot) =>
           usableCurrentAccountFacts
@@ -1644,6 +1654,34 @@ export async function buildFinanceNightReviewEvidence(params: {
         ]
       : []),
     ...controllerEodEvidence,
+    ...(params.includeResearchScope
+      ? [
+          {
+            id: `finance-night:execution-history:${params.etDate}`,
+            source: "finance-daily-execution-history",
+            timestamp: params.asOf,
+            text: JSON.stringify({
+              executionAuthority: "none",
+              accounts: [
+                ...new Set(
+                  brokerReconciliations.records
+                    .filter((record) => record.venue === "alpaca:paper")
+                    .map((record) => record.accountId),
+                ),
+              ]
+                .slice(0, 2)
+                .map((accountId) => ({
+                  accountId,
+                  history: readFinanceDailyDecisionHistory({
+                    directory: params.directory,
+                    accountId,
+                    asOf: params.asOf,
+                  }),
+                })),
+            }),
+          },
+        ]
+      : []),
   ]);
   const intradayIndex = evidence.findIndex(
     (item) => item.id === `finance-night:intraday:${params.etDate}`,

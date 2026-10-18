@@ -897,7 +897,7 @@ it.each([
         expect.objectContaining({ instrument: "MSFT", action: holding.firstSide }),
       ]),
     );
-    expect(historyRead.mock.calls[0][0].instruments[0]).toBe("MSFT");
+    expect(historyRead.mock.calls[0][0].instruments?.[0]).toBe("MSFT");
     if (holding.refusal !== "none") {
       expect(report.placed).toEqual([{ instrument: "AAPL", quantity: 4, notional: 1000 }]);
       const accepted = mocks.order.mock.calls.find(

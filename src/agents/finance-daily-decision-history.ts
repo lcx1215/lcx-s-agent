@@ -57,7 +57,8 @@ export function readFinanceDailyDecisionHistory(params: {
   directory: string;
   accountId?: string;
   asOf: string;
-  instruments: readonly string[];
+  /** Omit for whole-account research; an explicit list retains candidate priority. */
+  instruments?: readonly string[];
 }) {
   const base = {
     boundary:
@@ -103,7 +104,7 @@ export function readFinanceDailyDecisionHistory(params: {
     });
     let excludedRuns = 0;
     let matchingCandidates = 0;
-    const instrumentOrder = [...new Set(params.instruments)];
+
     const histories = new Map<string, typeof entries>();
     for (const row of rows.toReversed()) {
       const parsed = parseFinanceDailyDecisionRun(row.run);
@@ -117,7 +118,7 @@ export function readFinanceDailyDecisionHistory(params: {
       }
       const { run: scheduled, report } = parsed;
       for (const candidate of report.tradeDecisionReview.candidateInputs) {
-        if (!params.instruments.includes(candidate.instrument)) {
+        if (params.instruments && !params.instruments.includes(candidate.instrument)) {
           continue;
         }
         matchingCandidates++;
@@ -164,6 +165,9 @@ export function readFinanceDailyDecisionHistory(params: {
     // Cover current candidates before spending the packet on repeated history.
     // Each instrument's queue remains newest-first; the caller's order decides
     // coverage when more than eight instruments have relevant history.
+    const instrumentOrder = params.instruments
+      ? [...new Set(params.instruments)]
+      : [...histories.keys()];
     for (let depth = 0; depth < 8 && entries.length < 8; depth++) {
       for (const instrument of instrumentOrder) {
         const entry = histories.get(instrument)?.[depth];

@@ -8,6 +8,7 @@ import {
   writeResearchCapitalDecision,
 } from "../../scripts/operator/lcx-finance-research-run.js";
 import { caseflowFingerprint } from "./finance-caseflow.js";
+import type { FinanceDailyDecisionHistory } from "./finance-daily-decision-history.js";
 import type { FinanceDataGatewayObservationInput } from "./finance-data-gateway.js";
 import { createDeribitPublicCollectionAdapters } from "./finance-deribit-collection.js";
 import {
@@ -41,6 +42,7 @@ import {
   validateFinanceResearchEquityUniverseSnapshot,
   type FinanceResearchEquityUniverseSnapshot,
 } from "./finance-research-runner.js";
+import { commitFinanceSchedulerDatabaseState } from "./finance-scheduler-ledger.js";
 import { openFinanceThesis } from "./finance-thesis-ledger.js";
 import {
   DEFAULT_UNIVERSE_THRESHOLDS,
@@ -1365,11 +1367,14 @@ describe("finance research runner", () => {
       withholdIntraday = false,
       newDecisionGrossPnl = 100,
       heldMarketValue?: number,
+      priorDecision?: "approve" | "veto",
     ) => {
+      let executionHistory: FinanceDailyDecisionHistory | undefined;
       let accountSnapshot:
         | { positions: { quantity: number; marketValue: number | null }[]; equity: number }
         | undefined;
-      if (heldMarketValue !== undefined) {
+      if (heldMarketValue !== undefined || priorDecision !== undefined) {
+        const holdingValue = heldMarketValue ?? 20_000;
         const directory = await fs.mkdtemp(path.join(os.tmpdir(), "allocation-holdings-"));
         try {
           await appendFinanceBrokerHistory(directory, {
@@ -1381,29 +1386,81 @@ describe("finance research runner", () => {
             payload: [
               {
                 observedAt: AS_OF,
-                brokerCash: 100_000 - heldMarketValue,
-                positions: [{ symbol: "OTHER", qty: "100", market_value: String(heldMarketValue) }],
+                brokerCash: 100_000 - holdingValue,
+                positions: [{ symbol: "OTHER", qty: "100", market_value: String(holdingValue) }],
                 protection: { coverage: [] },
                 accountObservation: {
                   accountId: "paper-account",
                   currency: "USD",
                   observedAt: AS_OF,
                   source: "https://paper-api.alpaca.markets/v2/account",
-                  cash: 100_000 - heldMarketValue,
+                  cash: 100_000 - holdingValue,
                   equity: 100_000,
-                  buyingPower: 100_000 - heldMarketValue,
+                  buyingPower: 100_000 - holdingValue,
                   portfolioValue: 100_000,
                 },
               },
             ],
           });
+          if (priorDecision) {
+            const priorAsOf = new Date(Date.parse(AS_OF) - 120_000).toISOString();
+            commitFinanceSchedulerDatabaseState(directory, "{}", [
+              {
+                runId: `prior-${priorDecision}`,
+                mode: "day",
+                firedAt: priorAsOf,
+                completedAt: new Date(Date.parse(AS_OF) - 60_000).toISOString(),
+                outputTruncated: false,
+                execution: { placementEnabled: true, venue: "alpaca" },
+                stdout: JSON.stringify({
+                  mode: "day",
+                  asOf: priorAsOf,
+                  positionBook: { source: "controller_account", accountId: "paper-account" },
+                  ruleIds: ["trend"],
+                  tradeDecisionReview: {
+                    status: "completed",
+                    candidateInputs: [
+                      {
+                        candidateId: "prior-OTHER",
+                        instrument: "OTHER",
+                        side: "buy",
+                        targetWeight: 0.4,
+                        currentWeight: 0.2,
+                        notional: 1000,
+                      },
+                    ],
+                    decisions: [
+                      {
+                        candidateId: "prior-OTHER",
+                        decision: priorDecision,
+                        rationale:
+                          priorDecision === "veto"
+                            ? "Unsupported incremental exposure"
+                            : "Evidence supports retaining the allocation",
+                      },
+                    ],
+                  },
+                  placed:
+                    priorDecision === "approve"
+                      ? [{ instrument: "OTHER", quantity: 2, notional: 500 }]
+                      : [],
+                  refusals:
+                    priorDecision === "veto"
+                      ? ["OTHER: model vetoed unsupported incremental exposure"]
+                      : [],
+                }),
+              },
+            ]);
+          }
           const evidence = await buildFinanceBrokerAccountResearchEvidence({
             directory,
             asOf: AS_OF,
             accountId: "paper-account",
             venue: "alpaca:paper",
           });
-          accountSnapshot = JSON.parse(evidence.text).positionSnapshots[0];
+          const originalSummary = JSON.parse(evidence.text);
+          accountSnapshot = originalSummary.positionSnapshots[0];
+          executionHistory = originalSummary.executionHistory;
         } finally {
           await fs.rm(directory, { recursive: true, force: true });
         }
@@ -1453,6 +1510,23 @@ describe("finance research runner", () => {
               feedbackBudget,
               Math.round((1 - snapshot.positions[0].marketValue! / snapshot.equity) * 100) / 100,
             );
+          }
+          if (priorDecision) {
+            const history = JSON.parse(
+              requestEvidence.find((entry) => entry.id === "allocation-fixture:supporting")!.text,
+            ).executionHistory as FinanceDailyDecisionHistory;
+            const previous = history.entries[0];
+            expect(history.status).toBe("observed");
+            expect(previous).toMatchObject({
+              instrument: "OTHER",
+              proposedNotional: 1000,
+              decision: priorDecision,
+              sourceRef: expect.stringMatching(/^[a-f0-9]{64}$/u),
+            });
+            expect(previous.reportedPlacement).toEqual(
+              priorDecision === "approve" ? { quantity: 2, notional: 500 } : null,
+            );
+            feedbackBudget = previous.decision === "veto" ? 0.2 : 0.41;
           }
           const [supportingEvidenceId, contextEvidenceId] = controllerEvidenceIds;
           if (!supportingEvidenceId || !contextEvidenceId || !artifact.claims[0]) {
@@ -1526,6 +1600,7 @@ describe("finance research runner", () => {
                 inheritedGrossPnl: 1_000,
                 newDecisionGrossPnl,
                 ...(accountSnapshot ? { accountSnapshot } : {}),
+                ...(executionHistory ? { executionHistory } : {}),
                 pendingFees: "unknown",
                 modelBill: "unknown",
               }),
@@ -1657,6 +1732,18 @@ describe("finance research runner", () => {
         [20_000, 41_000],
       ]) {
         const revised = await runAllocation("supports", false, 100, heldValue);
+        expect(revised.status).toBe("candidate");
+        await publishResearchCapitalOutcome(capitalPath, revised);
+        expect(await available()).toMatchObject({
+          allocatedNotional: allocated,
+          availableNotional: allocated - 10_000,
+        });
+      }
+      for (const [priorDecision, allocated] of [
+        ["veto", 20_000],
+        ["approve", 41_000],
+      ] as const) {
+        const revised = await runAllocation("supports", false, 100, undefined, priorDecision);
         expect(revised.status).toBe("candidate");
         await publishResearchCapitalOutcome(capitalPath, revised);
         expect(await available()).toMatchObject({

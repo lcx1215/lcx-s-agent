@@ -123,6 +123,15 @@ export function isFinanceSchedulerDecisionIndexCurrent(directory: string): boole
     ) {
       return false;
     }
+    if (
+      !db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='index' AND name='scheduler_decision_account_time'",
+        )
+        .get()
+    ) {
+      return false;
+    }
     const row = db
       .prepare(`SELECT through_sequence,
       (SELECT COALESCE(MAX(sequence), 0) FROM scheduler_runs) AS latest
@@ -195,7 +204,7 @@ export function readFinanceSchedulerDecisionRuns(
   scope: {
     accountId: string;
     asOf: string;
-    instruments: readonly string[];
+    instruments?: readonly string[];
     limit: number;
   },
 ): readonly { ref: string; run: unknown }[] {
@@ -225,27 +234,47 @@ export function readFinanceSchedulerDecisionRuns(
     if (!through || through.through_sequence !== latest?.sequence) {
       throw new Error("scheduler decision history indexing incomplete");
     }
-    const query =
-      db.prepare(`SELECT run_sequence, source_digest, completed_at FROM scheduler_decision_index
-      WHERE account_id=? AND instrument=? AND completed_at<?
-      ORDER BY completed_at DESC, run_sequence DESC LIMIT ?`);
-    const queues = [...new Set(scope.instruments)].map((instrument) => ({
-      instrument,
-      rows: query.all(scope.accountId, instrument, Date.parse(scope.asOf), scope.limit),
-    }));
     const selected = new Map<number, { digest: string; instrument: string; completedAt: number }>();
-    for (let depth = 0; depth < scope.limit && selected.size < scope.limit; depth++) {
-      for (const queue of queues) {
-        const row = queue.rows[depth];
-        if (row) {
-          selected.set(Number(row.run_sequence), {
-            digest: String(row.source_digest),
-            instrument: queue.instrument,
-            completedAt: Number(row.completed_at),
-          });
-        }
+    if (scope.instruments === undefined) {
+      // Account configuration needs operations across holdings and candidates. Read
+      // the existing derived index in completion order, stopping after distinct
+      // runs rather than letting a many-candidate run consume the run window.
+      const rows = db.prepare(`SELECT run_sequence, source_digest, completed_at, instrument
+        FROM scheduler_decision_index INDEXED BY scheduler_decision_account_time
+        WHERE account_id=? AND completed_at<?
+        ORDER BY completed_at DESC, run_sequence DESC`);
+      for (const row of rows.iterate(scope.accountId, Date.parse(scope.asOf))) {
+        selected.set(Number(row.run_sequence), {
+          digest: String(row.source_digest),
+          instrument: String(row.instrument),
+          completedAt: Number(row.completed_at),
+        });
         if (selected.size === scope.limit) {
           break;
+        }
+      }
+    } else {
+      const query =
+        db.prepare(`SELECT run_sequence, source_digest, completed_at FROM scheduler_decision_index
+      WHERE account_id=? AND instrument=? AND completed_at<?
+      ORDER BY completed_at DESC, run_sequence DESC LIMIT ?`);
+      const queues = [...new Set(scope.instruments)].map((instrument) => ({
+        instrument,
+        rows: query.all(scope.accountId, instrument, Date.parse(scope.asOf), scope.limit),
+      }));
+      for (let depth = 0; depth < scope.limit && selected.size < scope.limit; depth++) {
+        for (const queue of queues) {
+          const row = queue.rows[depth];
+          if (row) {
+            selected.set(Number(row.run_sequence), {
+              digest: String(row.source_digest),
+              instrument: queue.instrument,
+              completedAt: Number(row.completed_at),
+            });
+          }
+          if (selected.size === scope.limit) {
+            break;
+          }
         }
       }
     }
@@ -328,6 +357,12 @@ export function commitFinanceSchedulerDatabaseState(
               id INTEGER PRIMARY KEY CHECK(id=1), through_sequence INTEGER NOT NULL
             );
           `,
+        },
+        {
+          version: 3,
+          description: "Bounded account-wide execution history for research configuration",
+          sql: `CREATE INDEX IF NOT EXISTS scheduler_decision_account_time
+            ON scheduler_decision_index(account_id, completed_at DESC, run_sequence DESC);`,
         },
       ],
     });

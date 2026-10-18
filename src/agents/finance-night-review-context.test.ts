@@ -29,6 +29,7 @@ import {
   appendFinanceExecutionReceipt,
   readFinanceLatestBrokerReconciliations,
 } from "./finance-position-ledger.js";
+import { commitFinanceSchedulerDatabaseState } from "./finance-scheduler-ledger.js";
 import {
   declareFinanceStrategyRule,
   activateFinanceStrategyRule,
@@ -193,7 +194,17 @@ describe("finance night review context", () => {
         "finance-strategy-rule-ledger",
         "finance-intraday-control-ledger",
         "finance-night-research-scope",
+        "finance-daily-execution-history",
       ]);
+      expect(JSON.parse(evidence.at(-1)!.text)).toMatchObject({
+        executionAuthority: "none",
+        accounts: expect.arrayContaining([
+          expect.objectContaining({
+            accountId: "test-account",
+            history: expect.objectContaining({ status: "unavailable" }),
+          }),
+        ]),
+      });
       expect(evidence[4].text).toContain("risk_gate_blocked");
       expect(
         evidence.reduce((total, item) => total + Buffer.byteLength(item.text, "utf8"), 0),
@@ -1655,7 +1666,7 @@ it("passes active close history to night research using the latest completed mar
         }),
       ]),
     );
-    expect(evidence).toHaveLength(8);
+    expect(evidence).toHaveLength(9);
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
@@ -2373,3 +2384,124 @@ it.each([
     }
   },
 );
+
+it("hands original account execution history to day configuration and night research", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "account-execution-research-"));
+  const asOf = "2026-09-22T22:00:00.000Z";
+  try {
+    await declareFinanceStrategyRule(directory, {
+      kind: "declared",
+      ruleId: "trend",
+      form: "trend",
+      instruments: ["OTHER"],
+      emits: "weights",
+      schedule: { kind: "daily" },
+      body: { frozenRule: { lookbackMonths: 6 } },
+      observedAt: "2026-09-01T00:00:00.000Z",
+    });
+    await activateFinanceStrategyRule(directory, {
+      kind: "activated",
+      ruleId: "trend",
+      reason: "existing strategy fixture",
+      observedAt: "2026-09-02T00:00:00.000Z",
+    });
+    await appendFinanceBrokerHistory(directory, {
+      kind: "broker_history",
+      accountId: "selected",
+      venue: "alpaca:paper",
+      query: "reconciliation:selected",
+      cursor: "",
+      payload: [
+        {
+          observedAt: asOf,
+          brokerCash: 1000,
+          positions: [{ symbol: "OTHER", qty: "2", market_value: "500" }],
+          protection: { coverage: [] },
+        },
+      ],
+    });
+    const priorAsOf = "2026-09-22T19:30:00.000Z";
+    const output = {
+      mode: "day",
+      asOf: priorAsOf,
+      positionBook: { source: "controller_account", accountId: "selected" },
+      ruleIds: ["trend"],
+      tradeDecisionReview: {
+        status: "completed",
+        candidateInputs: [
+          {
+            candidateId: "prior-OTHER",
+            instrument: "OTHER",
+            side: "buy",
+            targetWeight: 0.4,
+            currentWeight: 0.2,
+            notional: 1000,
+          },
+        ],
+        decisions: [
+          {
+            candidateId: "prior-OTHER",
+            decision: "approve",
+            rationale: "Retain supported exposure",
+          },
+        ],
+      },
+      placed: [{ instrument: "OTHER", quantity: 2, notional: 500 }],
+      refusals: [],
+    };
+    commitFinanceSchedulerDatabaseState(directory, "{}", [
+      {
+        runId: "original-day",
+        mode: "day",
+        firedAt: priorAsOf,
+        completedAt: "2026-09-22T19:31:00.000Z",
+        outputTruncated: false,
+        execution: { placementEnabled: true, venue: "alpaca" },
+        stdout: JSON.stringify(output),
+      },
+    ]);
+    const day = JSON.parse(
+      (
+        await buildFinanceBrokerAccountResearchEvidence({
+          directory,
+          asOf,
+          accountId: "selected",
+          venue: "alpaca:paper",
+        })
+      ).text,
+    );
+    expect(day.executionHistory).toMatchObject({
+      status: "observed",
+      entries: [
+        {
+          instrument: "OTHER",
+          proposedNotional: 1000,
+          reportedPlacement: { quantity: 2, notional: 500 },
+          sourceRef: expect.stringMatching(/^[a-f0-9]{64}$/u),
+        },
+      ],
+    });
+    const night = await buildFinanceNightReviewEvidence({
+      directory,
+      asOf,
+      etDate: "2026-09-22",
+      includeResearchScope: true,
+      settlement: {
+        scoredFiled: { appended: 0, skipped: 0 },
+        reflection: {},
+        pending: [],
+        declined: [],
+        issues: [],
+      },
+    });
+    const history = JSON.parse(
+      night.find((item) => item.source === "finance-daily-execution-history")!.text,
+    );
+    expect(history.accounts).toEqual([{ accountId: "selected", history: day.executionHistory }]);
+    expect(
+      night.reduce((bytes, item) => bytes + Buffer.byteLength(item.text), 0),
+    ).toBeLessThanOrEqual(250_000);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});

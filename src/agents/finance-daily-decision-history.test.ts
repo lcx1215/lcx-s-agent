@@ -173,7 +173,7 @@ it("resumes bounded legacy backfill and refuses incomplete history", () => {
   const { DatabaseSync } = requireNodeSqlite();
   const db = new DatabaseSync(path.join(directory, FINANCE_SCHEDULER_DATABASE));
   db.exec(
-    "DROP TABLE scheduler_decision_index; DROP TABLE scheduler_decision_index_progress; DELETE FROM finance_scheduler_migrations WHERE version=2",
+    "DROP TABLE scheduler_decision_index; DROP TABLE scheduler_decision_index_progress; DELETE FROM finance_scheduler_migrations WHERE version>=2",
   );
   expect(read()).toMatchObject({ status: "unavailable" });
   initializeFinanceSchedulerDatabase(directory);
@@ -260,4 +260,76 @@ it("orders recovered decisions by completion time rather than import order", () 
   const history = read();
   expect(history.entries[0]?.runId).toBe("latest");
   expect(history.entries).toHaveLength(8);
+  expect(
+    readFinanceDailyDecisionHistory({ directory, accountId: "account", asOf: cutoff }).entries[0]
+      ?.runId,
+  ).toBe("latest");
+});
+
+it("reads bounded whole-account history without a current symbol list and retains distinct runs", () => {
+  const wide = run("wide");
+  const report = JSON.parse(wide.stdout);
+  report.tradeDecisionReview.candidateInputs = Array.from({ length: 30 }, (_, i) => ({
+    ...report.tradeDecisionReview.candidateInputs[0],
+    candidateId: `candidate-${i}`,
+    instrument: `SYMBOL${i}`,
+  }));
+  wide.stdout = JSON.stringify(report);
+  commitFinanceSchedulerDatabaseState(directory, "{}", [
+    ...Array.from({ length: 30 }, (_, i) => run(`older-${i}`)),
+    wide,
+    run("foreign", "other"),
+    run("future", "account", cutoff),
+  ]);
+  const history = readFinanceDailyDecisionHistory({
+    directory,
+    accountId: "account",
+    asOf: cutoff,
+  });
+  expect(history).toMatchObject({
+    status: "observed",
+    scannedRuns: 24,
+    earlierHistoryMayBeOmitted: true,
+  });
+  expect(history.entries).toHaveLength(8);
+  expect(history.entries[0]).toMatchObject({ instrument: "SYMBOL0", runId: "wide" });
+  expect(
+    history.entries.every((entry) => entry.runId !== "foreign" && entry.runId !== "future"),
+  ).toBe(true);
+  const { DatabaseSync } = requireNodeSqlite();
+  const db = new DatabaseSync(path.join(directory, FINANCE_SCHEDULER_DATABASE));
+  const plan = db
+    .prepare(
+      "EXPLAIN QUERY PLAN SELECT run_sequence,source_digest,completed_at,instrument FROM scheduler_decision_index INDEXED BY scheduler_decision_account_time WHERE account_id=? AND completed_at<? ORDER BY completed_at DESC,run_sequence DESC",
+    )
+    .all("account", Date.parse(cutoff))
+    .map((row) => row.detail)
+    .join(" ");
+  expect(plan).toContain("scheduler_decision_account_time");
+  expect(plan).not.toContain("TEMP B-TREE");
+  db.close();
+});
+
+it("keeps account history unavailable until its original index migration is ready", () => {
+  commitFinanceSchedulerDatabaseState(directory, "{}", [run("accepted")]);
+  const { DatabaseSync } = requireNodeSqlite();
+  const db = new DatabaseSync(path.join(directory, FINANCE_SCHEDULER_DATABASE));
+  db.exec(
+    "DROP INDEX scheduler_decision_account_time; DELETE FROM finance_scheduler_migrations WHERE version=3",
+  );
+  const before = db.prepare("PRAGMA data_version").get();
+  expect(
+    readFinanceDailyDecisionHistory({ directory, accountId: "account", asOf: cutoff }),
+  ).toMatchObject({ status: "unavailable", entries: [] });
+  expect(db.prepare("PRAGMA data_version").get()).toEqual(before);
+  initializeFinanceSchedulerDatabase(directory);
+  expect(
+    readFinanceDailyDecisionHistory({ directory, accountId: "account", asOf: cutoff }).entries[0]
+      ?.runId,
+  ).toBe("accepted");
+  db.exec("UPDATE scheduler_decision_index SET source_digest='wrong'");
+  expect(
+    readFinanceDailyDecisionHistory({ directory, accountId: "account", asOf: cutoff }),
+  ).toMatchObject({ status: "unavailable", entries: [] });
+  db.close();
 });
