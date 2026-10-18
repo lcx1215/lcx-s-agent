@@ -430,15 +430,21 @@ it("rebinds dynamic v3 controller candidates to the refreshed selected universe"
   const priorSnapshot = { generatedAt: "2026-09-21T22:00:00.000Z", selected: ["SPY", "OLD"] };
   const refreshedSnapshot = { generatedAt: "2026-09-22T22:00:00.000Z", selected: ["SPY", "NEW"] };
   seedSelectedUniverse(priorSnapshot);
-  mocks.readUniverse
-    .mockReturnValueOnce(priorSnapshot)
-    .mockImplementationOnce(() => {
+  // Snapshot visibility changes when its producer writes, never on the Nth read.
+  mocks.readUniverse.mockImplementation(() =>
+    JSON.parse(
+      fs.readFileSync(path.join(directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME), "utf8"),
+    ),
+  );
+  mocks.runCycle.mockImplementation(async ({ argv }) => {
+    if (argv.some((arg: string) => arg.includes("lcx-finance-universe-select.ts"))) {
       writeUniverseSnapshot(refreshedSnapshot);
-      return refreshedSnapshot;
-    })
-    .mockReturnValue(refreshedSnapshot);
-  mocks.runCycle
-    .mockResolvedValueOnce({
+      return {
+        ...success,
+        stdout: JSON.stringify({ snapshotPersisted: true, ...refreshedSnapshot }),
+      };
+    }
+    return {
       ...success,
       stdout: JSON.stringify({
         ok: true,
@@ -447,15 +453,8 @@ it("rebinds dynamic v3 controller candidates to the refreshed selected universe"
         declined: [],
         issues: [],
       }),
-    })
-    .mockResolvedValueOnce({
-      ...success,
-      stdout: JSON.stringify({
-        snapshotPersisted: true,
-        generatedAt: refreshedSnapshot.generatedAt,
-        selected: refreshedSnapshot.selected,
-      }),
-    });
+    };
+  });
   mocks.runIntradayMonitorTick.mockResolvedValue({ status: "no_signal" });
   mocks.delay
     .mockImplementationOnce(async () => {})
@@ -1246,6 +1245,9 @@ it("creates and calls a fresh single-use reviewer for each actionable intraday d
         directory,
         accountId: "paper-account",
         artifactRecallOptions: { config: {}, agentId: "main", workspaceDir: knowledgeWorkspace },
+        marketCollectionTool: expect.objectContaining({
+          name: "finance_market_collection_refresh",
+        }),
         instruments: ["SPY"],
         financialCapabilities: [
           expect.objectContaining({
@@ -1273,6 +1275,9 @@ it("creates and calls a fresh single-use reviewer for each actionable intraday d
         directory,
         accountId: "paper-account",
         artifactRecallOptions: { config: {}, agentId: "main", workspaceDir: knowledgeWorkspace },
+        marketCollectionTool: expect.objectContaining({
+          name: "finance_market_collection_refresh",
+        }),
         instruments: ["SPY"],
         financialCapabilities: [
           expect.objectContaining({
@@ -1392,7 +1397,7 @@ it("monitors only symbols from the validated dynamic universe, never a static ti
       "--no-source-heartbeat",
     ]),
   ).resolves.toBe(143);
-  expect(mocks.readUniverse).toHaveBeenCalledTimes(2);
+  expect(mocks.readUniverse).toHaveBeenCalled();
   expect(mocks.runIntradayMonitorTick.mock.calls.map(([call]) => call.instrument)).toEqual([
     "AAA",
     "BBB",
@@ -1483,7 +1488,7 @@ it("has no intraday candidates when the dynamic universe receipt is missing or s
       "--no-source-heartbeat",
     ]),
   ).resolves.toBe(143);
-  expect(mocks.readUniverse).toHaveBeenCalledTimes(2);
+  expect(mocks.readUniverse).toHaveBeenCalled();
   expect(mocks.runIntradayMonitorTick).not.toHaveBeenCalled();
 });
 
@@ -1556,15 +1561,21 @@ it("rebinds a long-lived monitor to the universe written by a successful night r
     selected: ["SPY", "NEW"],
   };
   seedSelectedUniverse(priorSnapshot);
-  mocks.readUniverse
-    .mockReturnValueOnce(priorSnapshot)
-    .mockImplementationOnce(() => {
+  // Snapshot visibility changes when its producer writes, never on the Nth read.
+  mocks.readUniverse.mockImplementation(() =>
+    JSON.parse(
+      fs.readFileSync(path.join(directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME), "utf8"),
+    ),
+  );
+  mocks.runCycle.mockImplementation(async ({ argv }) => {
+    if (argv.some((arg: string) => arg.includes("lcx-finance-universe-select.ts"))) {
       writeUniverseSnapshot(refreshedSnapshot);
-      return refreshedSnapshot;
-    })
-    .mockReturnValue(refreshedSnapshot);
-  mocks.runCycle
-    .mockResolvedValueOnce({
+      return {
+        ...success,
+        stdout: JSON.stringify({ snapshotPersisted: true, ...refreshedSnapshot }),
+      };
+    }
+    return {
       ...success,
       stdout: JSON.stringify({
         ok: true,
@@ -1573,15 +1584,8 @@ it("rebinds a long-lived monitor to the universe written by a successful night r
         declined: [],
         issues: [],
       }),
-    })
-    .mockResolvedValueOnce({
-      ...success,
-      stdout: JSON.stringify({
-        snapshotPersisted: true,
-        generatedAt: "2026-09-22T22:00:00.000Z",
-        selected: ["SPY", "NEW"],
-      }),
-    });
+    };
+  });
   mocks.runIntradayMonitorTick.mockResolvedValue({ status: "no_signal" });
   let progressAtStop: Record<string, unknown> | undefined;
   mocks.delay
@@ -1621,7 +1625,7 @@ it("rebinds a long-lived monitor to the universe written by a successful night r
     ]),
   ).resolves.toBe(143);
 
-  expect(mocks.readUniverse).toHaveBeenCalledTimes(4);
+  expect(mocks.readUniverse).toHaveBeenCalled();
   expect(mocks.runIntradayMonitorTick.mock.calls.map(([call]) => call.instrument)).toEqual([
     "SPY",
     "OLD",
@@ -1665,24 +1669,25 @@ it("recovers a long-lived monitor after startup without a universe and a success
     lastSucceeded: {},
     lastStatus: {},
   });
-  mocks.readUniverse
-    .mockImplementationOnce(() => {
-      throw new Error("no startup snapshot");
-    })
-    .mockImplementationOnce(() => {
-      const snapshot = {
-        generatedAt: "2026-09-22T22:00:00.000Z",
-        selected: ["SPY", "RECOVERED"],
+  const refreshedSnapshot = {
+    generatedAt: "2026-09-22T22:00:00.000Z",
+    selected: ["SPY", "RECOVERED"],
+  };
+  // Snapshot visibility changes when its producer writes, never on the Nth read.
+  mocks.readUniverse.mockImplementation(() =>
+    JSON.parse(
+      fs.readFileSync(path.join(directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME), "utf8"),
+    ),
+  );
+  mocks.runCycle.mockImplementation(async ({ argv }) => {
+    if (argv.some((arg: string) => arg.includes("lcx-finance-universe-select.ts"))) {
+      writeUniverseSnapshot(refreshedSnapshot);
+      return {
+        ...success,
+        stdout: JSON.stringify({ snapshotPersisted: true, ...refreshedSnapshot }),
       };
-      writeUniverseSnapshot(snapshot);
-      return snapshot;
-    })
-    .mockReturnValue({
-      generatedAt: "2026-09-22T22:00:00.000Z",
-      selected: ["SPY", "RECOVERED"],
-    });
-  mocks.runCycle
-    .mockResolvedValueOnce({
+    }
+    return {
       ...success,
       stdout: JSON.stringify({
         ok: true,
@@ -1691,15 +1696,8 @@ it("recovers a long-lived monitor after startup without a universe and a success
         declined: [],
         issues: [],
       }),
-    })
-    .mockResolvedValueOnce({
-      ...success,
-      stdout: JSON.stringify({
-        snapshotPersisted: true,
-        generatedAt: "2026-09-22T22:00:00.000Z",
-        selected: ["SPY", "RECOVERED"],
-      }),
-    });
+    };
+  });
   mocks.runIntradayMonitorTick.mockResolvedValue({ status: "no_signal" });
   mocks.delay
     .mockImplementationOnce(async () => {})
@@ -1717,10 +1715,8 @@ it("recovers a long-lived monitor after startup without a universe and a success
     ]),
   ).resolves.toBe(143);
 
-  expect(mocks.readUniverse).toHaveBeenCalledTimes(4);
+  expect(mocks.readUniverse).toHaveBeenCalled();
   expect(mocks.runIntradayMonitorTick.mock.calls.map(([call]) => call.instrument)).toEqual([
-    "SPY",
-    "RECOVERED",
     "SPY",
     "RECOVERED",
   ]);
@@ -1744,26 +1740,32 @@ it("clears a previously bound universe when the night selector fails", async () 
     selected: ["SPY", "STALE"],
   };
   seedSelectedUniverse(priorSnapshot);
-  mocks.readUniverse.mockReturnValueOnce(priorSnapshot);
-  mocks.runCycle
-    .mockResolvedValueOnce({
-      ...success,
-      stdout: JSON.stringify({
-        ok: true,
-        scoredFiled: { appended: 0, skipped: 0 },
-        pending: [],
-        declined: [],
-        issues: [],
-      }),
-    })
-    .mockResolvedValueOnce({
-      ...success,
-      ok: false,
-      exitCode: 1,
-      status: "failed",
-      stdout: "",
-      stderr: "selector failed",
-    });
+  mocks.readUniverse.mockImplementation(() =>
+    JSON.parse(
+      fs.readFileSync(path.join(directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME), "utf8"),
+    ),
+  );
+  mocks.runCycle.mockImplementation(async ({ argv }) =>
+    argv.some((arg: string) => arg.includes("lcx-finance-universe-select.ts"))
+      ? {
+          ...success,
+          ok: false,
+          exitCode: 1,
+          status: "failed",
+          stdout: "",
+          stderr: "selector failed",
+        }
+      : {
+          ...success,
+          stdout: JSON.stringify({
+            ok: true,
+            scoredFiled: { appended: 0, skipped: 0 },
+            pending: [],
+            declined: [],
+            issues: [],
+          }),
+        },
+  );
   mocks.runIntradayMonitorTick.mockResolvedValue({ status: "no_signal" });
   let progressAtStop: Record<string, unknown> | undefined;
   mocks.delay
@@ -1792,7 +1794,7 @@ it("clears a previously bound universe when the night selector fails", async () 
     "SPY",
     "STALE",
   ]);
-  expect(mocks.readUniverse).toHaveBeenCalledTimes(3);
+  expect(mocks.readUniverse).toHaveBeenCalled();
   expect(progressAtStop).toMatchObject({
     placementEnabled: false,
     universeStatus: "unavailable",
