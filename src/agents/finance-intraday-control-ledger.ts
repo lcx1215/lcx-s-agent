@@ -524,6 +524,16 @@ const FinanceIntradayOutcomeBase = z
             code: z.string().max(512),
             cleanupStatus: z.enum(["confirmed", "unconfirmed"]).optional(),
             elapsedMs: z.number().int().nonnegative(),
+            request: z
+              .object({
+                endpoint: z.enum(["account", "positions", "activities", "orders", "other"]),
+                phase: z.enum(["request", "body"]),
+                code: z.string().refine((code) => isSafeFinanceReadFailure({ code })),
+                elapsedMs: z.number().finite().nonnegative(),
+                cleanupStatus: z.enum(["confirmed", "unconfirmed"]).optional(),
+              })
+              .strict()
+              .optional(),
           })
           .strict()
           .optional(),

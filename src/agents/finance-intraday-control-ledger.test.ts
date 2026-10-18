@@ -816,3 +816,46 @@ it("uses the migrated scope index and preserves schema-normalized legacy instrum
   expect(rows).toHaveLength(1);
   expect(rows[0].input.instrument).toBe("SPY");
 });
+
+it("persists the original account request failure without accepting provider secrets", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "account-request-diagnostic-"));
+  temporary.push(directory);
+  const outcome = {
+    signalId: "account-request-failure",
+    status: "refused" as const,
+    reasons: ["intraday_execution_unexpected_error"],
+    executionFailure: {
+      stage: "account_book" as const,
+      category: "unexpected" as const,
+      elapsedMs: 4000,
+      account: {
+        stage: "broker_reconciliation" as const,
+        code: "ECONNRESET",
+        elapsedMs: 3900,
+        request: {
+          endpoint: "positions" as const,
+          phase: "request" as const,
+          code: "ECONNRESET",
+          elapsedMs: 3000,
+        },
+      },
+    },
+  };
+  await appendFinanceIntradayOutcome(directory, outcome);
+  expect(await readFinanceIntradayOutcome(directory, outcome.signalId)).toEqual(outcome);
+  for (const request of [
+    { ...outcome.executionFailure.account.request, url: "private-provider-content" },
+    { ...outcome.executionFailure.account.request, code: "private-provider-content" },
+  ]) {
+    await expect(
+      appendFinanceIntradayOutcome(directory, {
+        ...outcome,
+        signalId: "unsafe-request",
+        executionFailure: {
+          ...outcome.executionFailure,
+          account: { ...outcome.executionFailure.account, request },
+        },
+      } as never),
+    ).rejects.toThrow();
+  }
+});
