@@ -5,10 +5,12 @@ import type {
 
 // Published exchange calendar; unknown years remain unverified, never guessed.
 // https://www.nyse.com/trade/hours-calendars (verified 2026-09-08)
+// Exceptional 2025-01-09 closure: https://www.nyse.com/publicdocs/nyse/markets/american-options/rule-interpretations/2025/National_Day_of_Mourning_20250102.pdf
 // 2025 dates: https://www.nyse.com/publicdocs/ICE_NYSE_2025_Yearly_Trading_Calendar.pdf
 const holidays: Record<string, readonly string[]> = {
   "2025": [
     "01-01",
+    "01-09",
     "01-20",
     "02-17",
     "04-18",

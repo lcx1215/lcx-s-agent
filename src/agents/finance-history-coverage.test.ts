@@ -96,3 +96,19 @@ it("requires every UTC day for crypto and does not combine fragmented providers"
     ]).status,
   ).toBe("incomplete");
 });
+
+// NYSE's published exceptional closure supplements its regular holiday calendar.
+it("does not require an equity bar on the 2025 national day of mourning", () => {
+  const window = {
+    ...request,
+    fromDate: "2025-01-08",
+    toDate: "2025-01-10",
+    asOf: "2025-01-11T00:00:00Z",
+  };
+  expect(
+    assessFinanceHistoryCoverage(window, [row("2025-01-08"), row("2025-01-10")]),
+  ).toMatchObject({ status: "complete", expectedDays: 2 });
+  expect(assessFinanceHistoryCoverage(window, [row("2025-01-08")]).providers[0].missing).toEqual([
+    "2025-01-10",
+  ]);
+});

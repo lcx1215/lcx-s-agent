@@ -163,6 +163,18 @@ describe("docker-setup.sh", () => {
     sandbox = null;
   });
 
+  it("enables TLS and HTTPS origins for an explicit tailnet bind", async () => {
+    const activeSandbox = requireSandbox(sandbox);
+    const result = runDockerSetup(activeSandbox, { OPENCLAW_GATEWAY_BIND: "tailnet" });
+    expect(result.status).toBe(0);
+    const log = await readFile(activeSandbox.logPath, "utf8");
+    expect(log).toContain("config set gateway.bind tailnet");
+    expect(log).toContain("config set gateway.tls.enabled true");
+    expect(log).toContain(
+      'config set gateway.controlUi.allowedOrigins ["https://127.0.0.1:18789"]',
+    );
+  });
+
   it("handles env defaults, home-volume mounts, and apt build args", async () => {
     const activeSandbox = requireSandbox(sandbox);
 
