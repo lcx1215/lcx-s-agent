@@ -11,6 +11,7 @@ import {
   appendFinanceIntradayDecision,
   appendFinanceIntradayOutcome,
   readFinanceIntradayExecutionCoverage,
+  readFinanceIntradayAccountHistory,
   readFinanceIntradayDecisions,
   readFinanceIntradayOutcome,
   readFinanceIntradayOutcomes,
@@ -858,4 +859,65 @@ it("persists the original account request failure without accepting provider sec
       } as never),
     ).rejects.toThrow();
   }
+});
+
+it("recovers bounded account outcomes across sessions without attributing anonymous or foreign failures", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-account-history-"));
+  temporary.push(directory);
+  vi.useFakeTimers();
+  const start = Date.parse("2026-09-18T18:00:00.000Z");
+  for (let index = 0; index < 30; index++) {
+    vi.setSystemTime(start + index * 1000);
+    const signalId = `history-${index}`;
+    await appendFinanceIntradayDecision(directory, {
+      ...input,
+      signalId,
+      instrument: index === 0 ? "IWM" : "SPY",
+    });
+    await appendFinanceIntradayOutcome(directory, {
+      signalId,
+      status: index === 0 ? "uncertain" : "refused",
+      reasons: ["account_read_failed"],
+      ...(index === 28
+        ? {}
+        : {
+            executionScope: {
+              accountId: index === 29 ? "foreign" : "selected",
+              venue: "alpaca:paper" as const,
+            },
+          }),
+    });
+  }
+  const asOf = "2026-09-21T13:00:00.000Z";
+  const history = await readFinanceIntradayAccountHistory(directory, {
+    accountId: "selected",
+    asOf,
+  });
+  expect(history).toMatchObject({
+    status: "observed",
+    scannedOutcomes: 24,
+    earlierHistoryMayBeOmitted: true,
+    omittedEntries: 16,
+  });
+  expect(history.entries).toHaveLength(8);
+  expect(history.entries[0]).toMatchObject({
+    signalId: "history-27",
+    status: "refused",
+    reviewStatus: "not_observed",
+    decision: "unknown",
+    reasons: ["account_read_failed"],
+    decisionRef: expect.stringMatching(/^[a-f0-9]{64}$/u),
+    outcomeRef: expect.stringMatching(/^[a-f0-9]{64}$/u),
+  });
+  // Reopen the same original book after a weekend; no in-memory feedback cache is needed.
+  expect(
+    await readFinanceIntradayAccountHistory(directory, { accountId: "selected", asOf }),
+  ).toEqual(history);
+  const earlier = await readFinanceIntradayAccountHistory(directory, {
+    accountId: "selected",
+    asOf: "2026-09-18T18:00:02.000Z",
+  });
+  expect(earlier.entries.map((entry) => entry.signalId)).toEqual(["history-1", "history-0"]);
+  expect(earlier.entries.find((entry) => entry.status === "uncertain")?.status).toBe("uncertain");
+  expect(history.scopeLimitation).toContain("without_native_account_identity");
 });

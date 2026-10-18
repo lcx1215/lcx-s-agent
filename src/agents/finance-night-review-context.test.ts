@@ -2460,6 +2460,29 @@ it("hands original account execution history to day configuration and night rese
         stdout: JSON.stringify(output),
       },
     ]);
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-09-22T19:32:00.000Z"));
+      await appendFinanceIntradayDecision(directory, {
+        signalId: "intraday-history",
+        instrument: "OTHER",
+        sessionDate: "2026-09-22",
+        action: "buy",
+        reason: "opening_range_breakout",
+        referencePrice: 100,
+        referencePriceAt: "2026-09-22T19:32:00.000Z",
+        datasetHeadRef: "b".repeat(64),
+        strategyRule: "intraday",
+      });
+      await appendFinanceIntradayOutcome(directory, {
+        signalId: "intraday-history",
+        status: "uncertain",
+        reasons: ["original_unknown_execution"],
+        executionScope: { accountId: "selected", venue: "alpaca:paper" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
     const day = JSON.parse(
       (
         await buildFinanceBrokerAccountResearchEvidence({
@@ -2481,6 +2504,17 @@ it("hands original account execution history to day configuration and night rese
         },
       ],
     });
+    expect(day.intradayExecutionHistory).toMatchObject({
+      status: "observed",
+      entries: [
+        {
+          signalId: "intraday-history",
+          status: "uncertain",
+          reviewStatus: "not_observed",
+          reasons: ["original_unknown_execution"],
+        },
+      ],
+    });
     const night = await buildFinanceNightReviewEvidence({
       directory,
       asOf,
@@ -2497,7 +2531,13 @@ it("hands original account execution history to day configuration and night rese
     const history = JSON.parse(
       night.find((item) => item.source === "finance-daily-execution-history")!.text,
     );
-    expect(history.accounts).toEqual([{ accountId: "selected", history: day.executionHistory }]);
+    expect(history.accounts).toEqual([
+      {
+        accountId: "selected",
+        history: day.executionHistory,
+        intradayHistory: day.intradayExecutionHistory,
+      },
+    ]);
     expect(
       night.reduce((bytes, item) => bytes + Buffer.byteLength(item.text), 0),
     ).toBeLessThanOrEqual(250_000);

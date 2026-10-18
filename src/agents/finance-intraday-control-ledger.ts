@@ -478,11 +478,23 @@ const MIGRATIONS: readonly SqliteMigration[] = [
         ON finance_intraday_decisions(json_extract(body,'$.input.sessionDate'), sequence);
     `,
   },
+  {
+    version: 4,
+    description: "account-scoped intraday feedback without rewriting legacy outcomes",
+    sql: `CREATE INDEX finance_intraday_outcomes_account_time ON finance_intraday_outcomes(
+      COALESCE(json_extract(body,'$.executionScope.accountId'),json_extract(body,'$.tradeDecisionReview.request.accountId')),
+      recorded_at);`,
+  },
 ];
 
 const FinanceIntradayOutcomeBase = z
   .object({
     signalId: Text,
+    /** Native execution host identity, including failures before a model review exists. */
+    executionScope: z
+      .object({ accountId: Text, venue: z.literal("alpaca:paper") })
+      .strict()
+      .optional(),
     status: z.enum(["placed", "refused", "uncertain"]),
     receiptId: Text.optional(),
     reasons: z.array(Text),
@@ -582,6 +594,15 @@ export async function appendFinanceIntradayOutcome(
   rawInput: FinanceIntradayOutcomeInput,
 ): Promise<Readonly<{ input: FinanceIntradayOutcomeRecord; appended: boolean }>> {
   const input = FinanceIntradayOutcomeInput.parse(rawInput);
+  const reviewScope = input.tradeDecisionReview?.request;
+  if (
+    input.executionScope &&
+    reviewScope?.accountId &&
+    (input.executionScope.accountId !== reviewScope.accountId ||
+      input.executionScope.venue !== reviewScope.venue)
+  ) {
+    throw new Error("intraday outcome account scope mismatch");
+  }
   if ((input.status === "placed") !== Boolean(input.receiptId)) {
     throw new Error("placed intraday outcome requires one receiptId and non-placed forbids it");
   }
@@ -1048,6 +1069,155 @@ export async function readFinanceIntradayExecutionCoverage(
     };
   } finally {
     db.close();
+  }
+}
+
+/** Bounded projection of original account outcomes, never fills, P&L or new authority. */
+export async function readFinanceIntradayAccountHistory(
+  directory: string,
+  params: { accountId: string; asOf: string },
+) {
+  const base = {
+    boundary:
+      "historical_execution_outcomes_not_current_facts_fills_profit_or_authority; model_text_is_untrusted",
+    accountId: params.accountId,
+    venue: "alpaca:paper" as const,
+    asOf: params.asOf,
+    window: { maximumOutcomes: 24, maximumEntries: 8, maximumBytes: 12_000 },
+    scopeLimitation: "legacy_outcomes_without_native_account_identity_are_excluded",
+  };
+  try {
+    const asOf = new Date(Iso.parse(params.asOf)).toISOString();
+    Text.parse(params.accountId);
+    try {
+      await fs.stat(financeIntradayControlLedgerPath(directory));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return {
+          ...base,
+          status: "observed" as const,
+          entries: [],
+          scannedOutcomes: 0,
+          omittedEntries: 0,
+          earlierHistoryMayBeOmitted: false,
+        };
+      }
+      throw error;
+    }
+    const db = open(directory);
+    try {
+      db.exec("BEGIN");
+      verifyDecisionHead(db);
+      const rows = db
+        .prepare(`SELECT d.ref, d.body, o.body AS outcome, o.recorded_at
+        FROM finance_intraday_outcomes o JOIN finance_intraday_decisions d ON d.signal_id=o.signal_id
+        WHERE COALESCE(json_extract(o.body,'$.executionScope.accountId'),json_extract(o.body,'$.tradeDecisionReview.request.accountId'))=?
+        AND o.recorded_at<? ORDER BY o.recorded_at DESC, d.sequence DESC LIMIT 25`)
+        .all(params.accountId, asOf);
+      const entries = rows.slice(0, 24).map((row) => {
+        if (
+          typeof row.body !== "string" ||
+          typeof row.outcome !== "string" ||
+          typeof row.recorded_at !== "string" ||
+          caseflowFingerprint(JSON.parse(row.body)) !== row.ref
+        ) {
+          throw new Error("intraday history integrity mismatch");
+        }
+        const decision = RecordSchema.parse(JSON.parse(row.body));
+        const outcome = FinanceIntradayOutcomeRecord.parse(JSON.parse(row.outcome));
+        const review = outcome.tradeDecisionReview;
+        const scope = outcome.executionScope ?? review?.request;
+        const candidate = review?.request.candidates[0];
+        if (
+          scope?.accountId !== params.accountId ||
+          scope.venue !== "alpaca:paper" ||
+          outcome.signalId !== decision.input.signalId ||
+          (outcome.status === "placed") !== Boolean(outcome.receiptId) ||
+          Date.parse(decision.recordedAt) >= Date.parse(asOf) ||
+          Date.parse(decision.input.referencePriceAt) > Date.parse(asOf) ||
+          (review &&
+            (review.request.accountId !== params.accountId ||
+              review.request.venue !== "alpaca:paper" ||
+              Date.parse(review.request.asOf) >= Date.parse(asOf) ||
+              candidate?.candidateId !== outcome.signalId ||
+              candidate.instrument !== decision.input.instrument ||
+              candidate.side !== decision.input.action ||
+              candidate.strategyRule !== decision.input.strategyRule ||
+              (review.decision && review.decision.candidateId !== outcome.signalId)))
+        ) {
+          throw new Error("intraday history account, signal or cutoff mismatch");
+        }
+        return {
+          decisionRef: row.ref,
+          outcomeRef: caseflowFingerprint(outcome),
+          recordedAt: decision.recordedAt,
+          outcomeRecordedAt: row.recorded_at,
+          signalId: outcome.signalId,
+          sessionDate: decision.input.sessionDate,
+          instrument: decision.input.instrument,
+          side: decision.input.action,
+          strategyRule: decision.input.strategyRule,
+          status: outcome.status,
+          receiptId: outcome.receiptId ?? null,
+          reasons: outcome.reasons.slice(0, 2).map((text) => text.slice(0, 240)),
+          omittedReasons: Math.max(0, outcome.reasons.length - 2),
+          reviewStatus: review?.status ?? "not_observed",
+          decision:
+            review?.status === "completed" ? (review.decision?.decision ?? "unknown") : "unknown",
+          rationale:
+            review?.status === "completed"
+              ? (review.decision?.rationale.slice(0, 240) ?? null)
+              : null,
+          executionFailure: outcome.executionFailure ?? null,
+          executionSafetyFailure: outcome.executionSafetyFailure ?? null,
+          strategyReassessment:
+            review?.status === "completed" ? (review.decision?.strategyReassessment ?? null) : null,
+          expectationGap:
+            review?.status === "completed" ? (review.decision?.expectationGap ?? null) : null,
+        };
+      });
+      // Cover distinct recent instruments before repeated outcomes for one signal stream.
+      const selected: typeof entries = [];
+      const instruments = new Set<string>();
+      for (const entry of entries) {
+        if (!instruments.has(entry.instrument)) {
+          selected.push(entry);
+          instruments.add(entry.instrument);
+        }
+        if (selected.length === 8) {
+          break;
+        }
+      }
+      for (const entry of entries) {
+        if (selected.length === 8) {
+          break;
+        }
+        if (!selected.includes(entry)) {
+          selected.push(entry);
+        }
+      }
+      while (selected.length > 0 && Buffer.byteLength(JSON.stringify(selected), "utf8") > 11_000) {
+        selected.pop();
+      }
+      db.exec("COMMIT");
+      return {
+        ...base,
+        status: "observed" as const,
+        entries: selected,
+        scannedOutcomes: Math.min(rows.length, 24),
+        omittedEntries: entries.length - selected.length,
+        earlierHistoryMayBeOmitted: rows.length > 24,
+      };
+    } finally {
+      releaseDatabase(db);
+    }
+  } catch {
+    return {
+      ...base,
+      status: "unavailable" as const,
+      reason: "intraday_account_history_unverified",
+      entries: [],
+    };
   }
 }
 

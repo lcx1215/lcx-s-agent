@@ -492,6 +492,11 @@ export async function executeFinanceIntradayDecision(params: {
   if (prior) {
     return Object.freeze({ status: "already_terminal" as const, outcome: prior });
   }
+  const appendOutcome = (outcome: FinanceIntradayOutcomeInput) =>
+    appendFinanceIntradayOutcome(params.directory, {
+      ...outcome,
+      executionScope: { accountId: params.controller.accountId, venue: "alpaca:paper" },
+    });
   const input = params.decision.input;
   // A supplied caller owns the total budget. Only the legacy default is a total deadline.
   const signal = params.signal ?? AbortSignal.timeout(120_000);
@@ -557,7 +562,7 @@ export async function executeFinanceIntradayDecision(params: {
         receipt.accountId === params.controller.accountId,
     );
     if (recoveredReceipt) {
-      const outcome = await appendFinanceIntradayOutcome(params.directory, {
+      const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "placed",
         receiptId: recoveredReceipt.receiptId,
@@ -579,7 +584,7 @@ export async function executeFinanceIntradayDecision(params: {
       }),
     );
     if (safetyClaims.some((claim) => claim.status === "reserved" || claim.status === "unknown")) {
-      const outcome = await appendFinanceIntradayOutcome(params.directory, {
+      const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "refused",
         reasons: ["account_execution_safety_claim_pending_before_model_review"],
@@ -596,7 +601,7 @@ export async function executeFinanceIntradayDecision(params: {
       ),
     );
     if (typeof strategyIssue === "string") {
-      const outcome = await appendFinanceIntradayOutcome(params.directory, {
+      const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "refused",
         reasons: [strategyIssue],
@@ -620,7 +625,7 @@ export async function executeFinanceIntradayDecision(params: {
       (reconciliation?.status === "restricted" &&
         reconciliation.quarantinedInstruments.includes(input.instrument.toUpperCase()))
     ) {
-      const outcome = await appendFinanceIntradayOutcome(params.directory, {
+      const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "refused",
         reasons: [
@@ -651,7 +656,7 @@ export async function executeFinanceIntradayDecision(params: {
       (input.action === "sell" &&
         (sellQuantity <= 0 || sellQuantity > owned || sellQuantity > brokerHeld));
     if (positionRefused) {
-      const outcome = await appendFinanceIntradayOutcome(params.directory, {
+      const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "refused",
         reasons: [
@@ -724,7 +729,7 @@ export async function executeFinanceIntradayDecision(params: {
           });
           portfolioPlanRef = capitalBudget.planRef;
           if (capitalBudget.availableNotional <= 0) {
-            const outcome = await appendFinanceIntradayOutcome(params.directory, {
+            const outcome = await appendOutcome({
               signalId: input.signalId,
               status: "refused",
               reasons: ["strategy_capital_budget_exhausted", `planRef=${capitalBudget.planRef}`],
@@ -737,7 +742,7 @@ export async function executeFinanceIntradayDecision(params: {
         if (error instanceof PreparationDeadlineError) {
           throw error;
         }
-        const outcome = await appendFinanceIntradayOutcome(params.directory, {
+        const outcome = await appendOutcome({
           signalId: input.signalId,
           status: "refused",
           reasons: ["strategy_capital_budget_unavailable", capitalBudgetFailure],
@@ -791,7 +796,7 @@ export async function executeFinanceIntradayDecision(params: {
     const observedAtMs = now();
     const quoteIssue = executionQuoteIssue(quote, observedAtMs);
     if (quoteIssue !== null) {
-      const outcome = await appendFinanceIntradayOutcome(params.directory, {
+      const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "refused",
         reasons: [`execution quote gate refused model review: ${quoteIssue}`],
@@ -895,7 +900,7 @@ export async function executeFinanceIntradayDecision(params: {
     // The venue path recompiles with the final quote and still owns all safety reservations.
     const preflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
     if (!preflight.ok) {
-      const outcome = await appendFinanceIntradayOutcome(params.directory, {
+      const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "refused",
         reasons: [
@@ -926,7 +931,7 @@ export async function executeFinanceIntradayDecision(params: {
             : undefined;
         const capacityIssue = issue ?? fundingIssue;
         if (capacityIssue) {
-          const outcome = await appendFinanceIntradayOutcome(params.directory, {
+          const outcome = await appendOutcome({
             signalId: input.signalId,
             status: "refused",
             reasons: [
@@ -968,7 +973,7 @@ export async function executeFinanceIntradayDecision(params: {
       const reviewAtMs = now();
       const reviewQuoteIssue = executionQuoteIssue(quote, reviewAtMs);
       if (reviewQuoteIssue !== null) {
-        const outcome = await appendFinanceIntradayOutcome(params.directory, {
+        const outcome = await appendOutcome({
           signalId: input.signalId,
           status: "refused",
           reasons: [
@@ -1162,7 +1167,7 @@ export async function executeFinanceIntradayDecision(params: {
       const reviewResult = tradeDecisionReview!;
       const reviewedDecision = reviewResult.decision;
       if ((strategyFeedback || brokerExitFeedback) && reviewResult.status === "failed") {
-        const outcome = await appendFinanceIntradayOutcome(params.directory, {
+        const outcome = await appendOutcome({
           signalId: input.signalId,
           status: "refused",
           reasons: [
@@ -1186,7 +1191,7 @@ export async function executeFinanceIntradayDecision(params: {
         (reviewResult.status === "completed" && !reviewedDecision) ||
         signal.aborted
       ) {
-        const outcome = await appendFinanceIntradayOutcome(params.directory, {
+        const outcome = await appendOutcome({
           signalId: input.signalId,
           status: "refused",
           reasons: [
@@ -1206,7 +1211,7 @@ export async function executeFinanceIntradayDecision(params: {
         });
       }
       if (reviewedDecision?.decision === "veto") {
-        const outcome = await appendFinanceIntradayOutcome(params.directory, {
+        const outcome = await appendOutcome({
           signalId: input.signalId,
           status: "refused",
           reasons: [`intraday model veto: ${reviewedDecision.rationale}`],
@@ -1260,7 +1265,7 @@ export async function executeFinanceIntradayDecision(params: {
       !Number.isFinite(referencePrice) ||
       referencePrice <= 0
     ) {
-      const outcome = await appendFinanceIntradayOutcome(params.directory, {
+      const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "refused",
         reasons: [`intraday execution quote refused: ${finalQuoteIssue ?? "missing side price"}`],
@@ -1360,7 +1365,7 @@ export async function executeFinanceIntradayDecision(params: {
             }
           }
         }
-        const outcome = await appendFinanceIntradayOutcome(params.directory, {
+        const outcome = await appendOutcome({
           signalId: input.signalId,
           status: "refused",
           reasons: [refusal],
@@ -1383,7 +1388,7 @@ export async function executeFinanceIntradayDecision(params: {
         !finalPreflight.ok ||
         (!protectiveExit && finalPreflight.intent.quantity !== preflight.intent.quantity)
       ) {
-        const outcome = await appendFinanceIntradayOutcome(params.directory, {
+        const outcome = await appendOutcome({
           signalId: input.signalId,
           status: "refused",
           reasons: finalPreflight.ok
@@ -1423,7 +1428,7 @@ export async function executeFinanceIntradayDecision(params: {
       remainingReviewMs,
     );
     if (typeof finalCalendarIssue === "string") {
-      const outcome = await appendFinanceIntradayOutcome(params.directory, {
+      const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "refused",
         reasons: [finalCalendarIssue],
@@ -1461,7 +1466,7 @@ export async function executeFinanceIntradayDecision(params: {
         planIssue = true;
       }
       if (planIssue) {
-        const outcome = await appendFinanceIntradayOutcome(params.directory, {
+        const outcome = await appendOutcome({
           signalId: input.signalId,
           status: "refused",
           reasons: ["strategy_capital_budget_changed_or_unavailable"],
@@ -1479,7 +1484,7 @@ export async function executeFinanceIntradayDecision(params: {
     setStage("order_dispatch");
     const result = await (params.runOrder ?? runFinanceAlpacaOrder)(orderRequest(referencePrice));
     if (!result.ok) {
-      const outcome = await appendFinanceIntradayOutcome(params.directory, {
+      const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "refused",
         reasons: [...result.refusals],
@@ -1500,7 +1505,7 @@ export async function executeFinanceIntradayDecision(params: {
       receipt: result.receipt,
     });
     if (!recorded.recorded || !recorded.marked || recorded.refusal) {
-      const outcome = await appendFinanceIntradayOutcome(params.directory, {
+      const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "uncertain",
         reasons: [recorded.refusal ?? "fill did not reach a complete local ledger projection"],
@@ -1514,7 +1519,7 @@ export async function executeFinanceIntradayDecision(params: {
         ...reviewHistory(),
       });
     }
-    const outcome = await appendFinanceIntradayOutcome(params.directory, {
+    const outcome = await appendOutcome({
       signalId: input.signalId,
       status: "placed",
       receiptId: result.receipt.receiptId,
@@ -1552,7 +1557,7 @@ export async function executeFinanceIntradayDecision(params: {
         : undefined;
     const preparationFailure = !factsFailure && !attempt ? executionFailure(error) : undefined;
     const quoteFailure = preparationFailure?.quote;
-    const outcome = await appendFinanceIntradayOutcome(params.directory, {
+    const outcome = await appendOutcome({
       signalId: input.signalId,
       status: uncertain ? "uncertain" : "refused",
       reasons: [

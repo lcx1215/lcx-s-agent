@@ -145,6 +145,17 @@ direction before ranking operation time. Label the historical side and any
 opposite-direction fallback; a search-summary match is not proof of direction.
 This is prior context for judgment, not a new execution gate or automatic veto.
 
+Day account research and scheduled night research also project bounded execution
+history directly from the original intraday decision/outcome ledger. New outcomes
+retain the execution host's account and Paper venue even when preparation fails
+before model review. Legacy outcomes need their original review account identity;
+anonymous failures are excluded rather than assigned to the current account.
+The projection scans at most 24 account outcomes and returns at most eight entries
+within its byte budget, retaining native decision/outcome hashes, cutoff times,
+refusals, uncertainty and labelled model hypotheses. It does not infer fills,
+costs, profit or automatic strategy invalidation. The original research, Quality,
+portfolio compiler and capital-budget consumers still own any configuration change.
+
 ## Account capital decisions across execution phases
 
 Quality-accepted research allocations use the existing portfolio-plan file and
@@ -317,6 +328,13 @@ ledgers own positions, outcomes, strategy rules, bars, and intraday decisions;
 JSON/JSONL receipts own scheduler attempts, research samples/scores, proposals,
 and bounded latest views. No owner may silently introduce another finance state
 root.
+
+Source calls, batch dispatch, whole-run acceptance and scheduler child completion
+check elapsed wall deadlines as well as cancellation timers. After host suspension,
+expired work cannot receive a fresh request budget or publish a late portfolio plan.
+Completed source evidence remains retained; successful transport with incomplete
+evidence still requires review, and uncertain dispatch is never assumed retryable.
+These checks support recovery after wake; they cannot execute while a host sleeps.
 
 The intraday decision ledger keeps a bounded process-local connection pool (eight
 handles) and a verified chain head, not a cache of historical payloads. The first

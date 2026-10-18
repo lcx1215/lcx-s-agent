@@ -508,3 +508,48 @@ it("preserves the caller's one-attempt limit when a source sets its own retry de
   ).rejects.toMatchObject({ httpStatus: 429 });
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+
+it.each(["rate_queue", "preparation", "body"] as const)(
+  "rejects expired %s work after wall-clock suspension before timer callbacks resume",
+  async (stage) => {
+    vi.useFakeTimers();
+    const receipts: ApiCallReceipt[] = [];
+    const start = Date.now();
+    const jump = () => vi.setSystemTime(start + 60_000);
+    const dispatch = vi.fn<ApiFetch>(async () => ({
+      ...response(),
+      text: async () => {
+        if (stage === "body") {
+          jump();
+        }
+        return "late evidence";
+      },
+    }));
+    const fetch = Object.assign(dispatch, {
+      prepare: async () => {
+        if (stage === "preparation") {
+          jump();
+        }
+        return dispatch;
+      },
+    });
+    const rateLimiter =
+      stage === "rate_queue"
+        ? {
+            acquire: async () => {
+              jump();
+              return { waitMs: 60_000, release: () => {} };
+            },
+          }
+        : undefined;
+    await expect(
+      governApiFetch(fetch, {
+        timeoutMs: 1000,
+        rateLimiter,
+        onReceipt: (receipt) => receipts.push(receipt),
+      })("https://fixture.test/source"),
+    ).rejects.toMatchObject({ kind: "timeout" });
+    expect(dispatch).toHaveBeenCalledTimes(stage === "body" ? 1 : 0);
+    expect(receipts.some((receipt) => receipt.status === "timed_out")).toBe(true);
+  },
+);

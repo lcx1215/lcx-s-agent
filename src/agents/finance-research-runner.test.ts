@@ -15,6 +15,11 @@ import {
   FINANCE_EXECUTION_RECEIPT_SCHEMA,
   type FinanceExecutionReceipt,
 } from "./finance-execution-adapter.js";
+import {
+  appendFinanceIntradayDecision,
+  appendFinanceIntradayOutcome,
+  readFinanceIntradayAccountHistory,
+} from "./finance-intraday-control-ledger.js";
 import { resolveFinanceFetch } from "./finance-live-market-source.js";
 import type {
   FinanceMarketCollectionAdapter,
@@ -1368,12 +1373,20 @@ describe("finance research runner", () => {
       newDecisionGrossPnl = 100,
       heldMarketValue?: number,
       priorDecision?: "approve" | "veto",
+      priorIntradayOutcome?: "refused" | "uncertain",
     ) => {
       let executionHistory: FinanceDailyDecisionHistory | undefined;
+      let intradayExecutionHistory:
+        | Awaited<ReturnType<typeof readFinanceIntradayAccountHistory>>
+        | undefined;
       let accountSnapshot:
         | { positions: { quantity: number; marketValue: number | null }[]; equity: number }
         | undefined;
-      if (heldMarketValue !== undefined || priorDecision !== undefined) {
+      if (
+        heldMarketValue !== undefined ||
+        priorDecision !== undefined ||
+        priorIntradayOutcome !== undefined
+      ) {
         const holdingValue = heldMarketValue ?? 20_000;
         const directory = await fs.mkdtemp(path.join(os.tmpdir(), "allocation-holdings-"));
         try {
@@ -1452,6 +1465,32 @@ describe("finance research runner", () => {
               },
             ]);
           }
+          if (priorIntradayOutcome) {
+            vi.useFakeTimers();
+            try {
+              const priorTime = new Date(Date.parse(AS_OF) - 120_000);
+              vi.setSystemTime(priorTime);
+              await appendFinanceIntradayDecision(directory, {
+                signalId: "prior-intraday",
+                instrument: "OTHER",
+                sessionDate: priorTime.toISOString().slice(0, 10),
+                action: "buy",
+                reason: "opening_range_breakout",
+                referencePrice: 100,
+                referencePriceAt: priorTime.toISOString(),
+                datasetHeadRef: "a".repeat(64),
+                strategyRule: "intraday",
+              });
+              await appendFinanceIntradayOutcome(directory, {
+                signalId: "prior-intraday",
+                status: priorIntradayOutcome,
+                reasons: ["original_execution_feedback"],
+                executionScope: { accountId: "paper-account", venue: "alpaca:paper" },
+              });
+            } finally {
+              vi.useRealTimers();
+            }
+          }
           const evidence = await buildFinanceBrokerAccountResearchEvidence({
             directory,
             asOf: AS_OF,
@@ -1461,6 +1500,7 @@ describe("finance research runner", () => {
           const originalSummary = JSON.parse(evidence.text);
           accountSnapshot = originalSummary.positionSnapshots[0];
           executionHistory = originalSummary.executionHistory;
+          intradayExecutionHistory = originalSummary.intradayExecutionHistory;
         } finally {
           await fs.rm(directory, { recursive: true, force: true });
         }
@@ -1529,6 +1569,21 @@ describe("finance research runner", () => {
             feedbackBudget = previous.decision === "veto" ? 0.2 : 0.41;
           }
           const [supportingEvidenceId, contextEvidenceId] = controllerEvidenceIds;
+          if (priorIntradayOutcome) {
+            const history = JSON.parse(
+              requestEvidence.find((entry) => entry.id === "allocation-fixture:supporting")!.text,
+            ).intradayExecutionHistory as NonNullable<typeof intradayExecutionHistory>;
+            expect(history.status).toBe("observed");
+            expect(history.entries[0]).toMatchObject({
+              signalId: "prior-intraday",
+              status: priorIntradayOutcome,
+              reasons: ["original_execution_feedback"],
+              reviewStatus: "not_observed",
+              outcomeRef: expect.stringMatching(/^[a-f0-9]{64}$/u),
+            });
+            // Scripted fixture proves the original consumer can use the feedback, not a new allocation policy.
+            feedbackBudget = history.entries[0].status === "uncertain" ? 0.15 : 0.2;
+          }
           if (!supportingEvidenceId || !contextEvidenceId || !artifact.claims[0]) {
             throw new Error("fixture artifact is missing its two controller evidence items");
           }
@@ -1601,6 +1656,7 @@ describe("finance research runner", () => {
                 newDecisionGrossPnl,
                 ...(accountSnapshot ? { accountSnapshot } : {}),
                 ...(executionHistory ? { executionHistory } : {}),
+                ...(intradayExecutionHistory ? { intradayExecutionHistory } : {}),
                 pendingFees: "unknown",
                 modelBill: "unknown",
               }),
@@ -1744,6 +1800,18 @@ describe("finance research runner", () => {
         ["approve", 41_000],
       ] as const) {
         const revised = await runAllocation("supports", false, 100, undefined, priorDecision);
+        expect(revised.status).toBe("candidate");
+        await publishResearchCapitalOutcome(capitalPath, revised);
+        expect(await available()).toMatchObject({
+          allocatedNotional: allocated,
+          availableNotional: allocated - 10_000,
+        });
+      }
+      for (const [prior, allocated] of [
+        ["refused", 20_000],
+        ["uncertain", 15_000],
+      ] as const) {
+        const revised = await runAllocation("supports", false, 100, undefined, undefined, prior);
         expect(revised.status).toBe("candidate");
         await publishResearchCapitalOutcome(capitalPath, revised);
         expect(await available()).toMatchObject({

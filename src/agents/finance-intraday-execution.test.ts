@@ -438,6 +438,7 @@ describe("intraday decision execution bridge", () => {
       });
       const stored = await readFinanceIntradayOutcome(directory, decision.input.signalId);
       expect(stored).toEqual(result.outcome);
+      expect(stored?.executionScope).toEqual({ accountId: "paper-account", venue: "alpaca:paper" });
       expect(contextReader).toHaveBeenCalledOnce();
       expect(quoteProvider).toHaveBeenCalledOnce();
       expect(reviewer).toHaveBeenCalledTimes(review ? 1 : 0);

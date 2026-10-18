@@ -11,6 +11,7 @@ import { financeEtClock, latestCompletedWeekdaySessionDate } from "./finance-cyc
 import { readFinanceDailyDecisionHistory } from "./finance-daily-decision-history.js";
 import {
   readFinanceIntradayDecisions,
+  readFinanceIntradayAccountHistory,
   readFinanceIntradayOutcomes,
   type FinanceIntradayOutcomeRecord,
 } from "./finance-intraday-control-ledger.js";
@@ -1346,6 +1347,10 @@ async function buildFinanceBrokerAccountResearchEvidenceSnapshot(params: {
                 accountId: params.accountId,
                 asOf: params.asOf,
               }),
+              intradayExecutionHistory: await readFinanceIntradayAccountHistory(params.directory, {
+                accountId: params.accountId ?? "",
+                asOf: params.asOf,
+              }),
             }
           : {}),
         currentAccountFactsStatus: usableCurrentAccountFacts ? "observed" : "unknown",
@@ -1662,22 +1667,28 @@ export async function buildFinanceNightReviewEvidence(params: {
             timestamp: params.asOf,
             text: JSON.stringify({
               executionAuthority: "none",
-              accounts: [
-                ...new Set(
-                  brokerReconciliations.records
-                    .filter((record) => record.venue === "alpaca:paper")
-                    .map((record) => record.accountId),
-                ),
-              ]
-                .slice(0, 2)
-                .map((accountId) => ({
-                  accountId,
-                  history: readFinanceDailyDecisionHistory({
-                    directory: params.directory,
+              accounts: await Promise.all(
+                [
+                  ...new Set(
+                    brokerReconciliations.records
+                      .filter((record) => record.venue === "alpaca:paper")
+                      .map((record) => record.accountId),
+                  ),
+                ]
+                  .slice(0, 2)
+                  .map(async (accountId) => ({
                     accountId,
-                    asOf: params.asOf,
-                  }),
-                })),
+                    intradayHistory: await readFinanceIntradayAccountHistory(params.directory, {
+                      accountId,
+                      asOf: params.asOf,
+                    }),
+                    history: readFinanceDailyDecisionHistory({
+                      directory: params.directory,
+                      accountId,
+                      asOf: params.asOf,
+                    }),
+                  })),
+              ),
             }),
           },
         ]
