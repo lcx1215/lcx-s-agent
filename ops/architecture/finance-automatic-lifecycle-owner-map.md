@@ -37,6 +37,25 @@ An arrow exists only when the downstream owner consumes an upstream durable
 receipt. A Flow Graph edge, imported module, configured connector, tool name,
 or successful model call is not proof of that handoff.
 
+## Resident scheduling and recovery
+
+The original scheduler keeps account operations serialized. When a scheduled phase
+becomes due, or a research child finishes and requests execution handoff, a monitor
+sweep yields between completed instrument operations. It retains pending discovery
+for the next sweep, filters it against the refreshed universe and still prioritizes
+owned-position monitoring. An in-flight operation must finish before handoff; yielding
+does not cancel an order, discard an unknown outcome or create parallel account authority.
+Due phases run before optional universe recovery, so recovery work cannot consume the
+entire remaining phase window before dispatch.
+
+Free universe recovery reuses the existing durable attempt journal. A verified terminal
+failure becomes retryable after a bounded cooldown even when the latest completed
+market session has not changed. This permits recovery across a weekend or after a
+transient outage without a per-tick retry loop. A started or unverifiable attempt
+remains blocked for reconciliation. Every recovered snapshot still passes the original
+source, freshness and runtime binding checks; selecting a universe grants no new
+strategy or execution authority.
+
 ## Open method development and immediate adaptation
 
 Research may retain, revise or propose competing mechanisms whenever relevant evidence

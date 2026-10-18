@@ -488,7 +488,6 @@ it("rebinds dynamic v3 controller candidates to the refreshed selected universe"
 
   expect(mocks.runIntradayMonitorTick.mock.calls.map(([call]) => call.instrument)).toEqual([
     "SPY",
-    "OLD",
     "SPY",
     "NEW",
   ]);
@@ -1628,12 +1627,11 @@ it("rebinds a long-lived monitor to the universe written by a successful night r
   expect(mocks.readUniverse).toHaveBeenCalled();
   expect(mocks.runIntradayMonitorTick.mock.calls.map(([call]) => call.instrument)).toEqual([
     "SPY",
-    "OLD",
     "SPY",
     "NEW",
   ]);
   const firstScope = mocks.runIntradayMonitorTick.mock.calls[0]?.[0].scope;
-  const refreshedScope = mocks.runIntradayMonitorTick.mock.calls[2]?.[0].scope;
+  const refreshedScope = mocks.runIntradayMonitorTick.mock.calls[1]?.[0].scope;
   expect(firstScope).toMatchObject({
     kind: "system_universe",
     selectedInstruments: ["SPY", "OLD"],
@@ -1792,7 +1790,6 @@ it("clears a previously bound universe when the night selector fails", async () 
     "SPY",
     "STALE",
     "SPY",
-    "STALE",
   ]);
   expect(mocks.readUniverse).toHaveBeenCalled();
   expect(progressAtStop).toMatchObject({
@@ -1885,7 +1882,6 @@ it("keeps failed receipt appends fail-closed across restart and preserves snapsh
     "SPY",
     "PRIOR",
     "SPY",
-    "PRIOR",
   ]);
   expect(fs.existsSync(path.join(directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME))).toBe(
     false,
@@ -1981,7 +1977,6 @@ it("does not run selector when the started receipt append fails", async () => {
     "SPY",
     "PRIOR",
     "SPY",
-    "PRIOR",
   ]);
   expect(fs.readFileSync(canonicalPath, "utf8").trim()).toBe(JSON.stringify(priorSnapshot));
   expect(canonicalRenameAttempts).toEqual([]);
@@ -2043,7 +2038,6 @@ it("rejects the old snapshot when rename and failed receipt writes fail after st
     "SPY",
     "OLD",
     "SPY",
-    "OLD",
   ]);
   const latestReceipt = fs
     .readFileSync(path.join(directory, "finance-universe-selection-runs.jsonl"), "utf8")
@@ -2130,7 +2124,6 @@ it("does not re-arm a same-millisecond failed snapshot receipt, then recovers on
     "SPY",
     "RECOVERED",
     "SPY",
-    "RECOVERED",
   ]);
   const receipts = fs
     .readFileSync(path.join(directory, "finance-universe-selection-runs.jsonl"), "utf8")
@@ -3997,7 +3990,23 @@ it.each([false, true])(
   async (cancel) => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     vi.setSystemTime(new Date("2026-09-21T19:30:00Z"));
-    await activateIntradayRule({ paperExecutionEligibility: "paper_execution_eligible" });
+    await activateIntradayRule(
+      {
+        measuredResult: { status: "paper_contract_only", executionAuthority: "none" },
+        paperExecutionEligibility: "paper_execution_eligible",
+        paperUniverseScope: "fresh_us_equity_selection_v1",
+      },
+      FINANCE_INTRADAY_OPENING_RANGE_RULE_V3,
+      directory,
+      FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V3,
+    );
+    const snapshot = { generatedAt: new Date().toISOString(), selected: ["SPY", "QQQ"] };
+    seedSelectedUniverse(snapshot);
+    mocks.readUniverse.mockImplementation(() =>
+      JSON.parse(
+        fs.readFileSync(path.join(directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME), "utf8"),
+      ),
+    );
     const policy = path.join(directory, "policy.json");
     const context = path.join(directory, "context.json");
     fs.writeFileSync(policy, "{}");
@@ -4041,7 +4050,6 @@ it.each([false, true])(
       directory,
       "--no-source-heartbeat",
       "--intraday-monitor",
-      "--intraday-active-rule",
       "--intraday-place",
       "--place",
       "--venue",
@@ -4077,6 +4085,10 @@ it.each([false, true])(
       await entered;
       await vi.advanceTimersByTimeAsync(180_000);
       expect(mocks.runIntradayMonitorTick).toHaveBeenCalledTimes(2);
+      expect(mocks.runIntradayMonitorTick.mock.calls.map(([call]) => call.instrument)).toEqual([
+        "SPY",
+        "QQQ",
+      ]);
       expect(mocks.executeIntradayDecision).toHaveBeenCalledTimes(1);
       expect(mocks.runCycle).toHaveBeenCalledTimes(1);
       if (cancel) {
@@ -4104,6 +4116,9 @@ it.each([false, true])(
       expect(mocks.executeIntradayDecision).toHaveBeenCalledTimes(1);
       finishIntraday();
       await expect(running).resolves.toBe(143);
+      // SPY remains queued after the in-flight QQQ operation closes: do not start
+      // another discretionary review after research has requested execution handoff.
+      expect(mocks.runIntradayMonitorTick).toHaveBeenCalledTimes(2);
       expect(mocks.runCycle).toHaveBeenCalledTimes(cancel ? 1 : 2);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
@@ -5809,5 +5824,113 @@ it("loads a newly identified method's native parameters into the original reside
       feed: "sip",
     }),
   ).rejects.toThrow("incompatible");
+  expect(mocks.executeIntradayDecision).not.toHaveBeenCalled();
+});
+
+it.each([3, 100])(
+  "dispatches a due cycle between slow monitor operations and resumes deferred discovery (%s candidates)",
+  async (candidateCount) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-22T19:29:00.000Z"));
+    await activateIntradayRule();
+    const snapshot = {
+      generatedAt: "2026-09-22T19:00:00.000Z",
+      selected: [
+        "SPY",
+        ...Array.from({ length: candidateCount - 1 }, (_, index) => `SYMBOL${index}`),
+      ],
+    };
+    seedSelectedUniverse(snapshot);
+    mocks.readUniverse.mockImplementation(() =>
+      JSON.parse(
+        fs.readFileSync(path.join(directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME), "utf8"),
+      ),
+    );
+    const events: string[] = [];
+    mocks.runIntradayMonitorTick.mockImplementation(async ({ instrument }) => {
+      events.push(`monitor:${instrument}`);
+      if (events.length === 1) {
+        vi.setSystemTime(new Date("2026-09-22T19:30:01.000Z"));
+      }
+      return { status: "no_signal" };
+    });
+    mocks.runCycle.mockImplementation(async () => {
+      events.push("cycle");
+      return success;
+    });
+    mocks.delay
+      .mockImplementationOnce(async () => {})
+      .mockImplementationOnce(async () => {
+        emitSchedulerSignal("SIGTERM");
+      });
+    await expect(
+      runFinanceScheduler([
+        "--loop",
+        "--dir",
+        directory,
+        "--intraday-monitor",
+        "--no-source-heartbeat",
+      ]),
+    ).resolves.toBe(143);
+    expect(events.slice(0, 2)).toEqual(["monitor:SPY", "cycle"]);
+    expect(events.slice(2, 4)).toEqual(["monitor:SYMBOL0", "monitor:SYMBOL1"]);
+    expect(mocks.runCycle).toHaveBeenCalledOnce();
+    expect(mocks.executeIntradayDecision).not.toHaveBeenCalled();
+  },
+);
+
+it("recovers terminal universe failures before the completed session changes without a retry storm", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  // Friday's close remains the latest completed session at Monday's open.
+  vi.setSystemTime(new Date("2026-09-21T13:30:00.000Z"));
+  mocks.readUniverse.mockImplementation(() => {
+    throw new Error("snapshot unavailable");
+  });
+  fs.mkdirSync(path.join(directory, FINANCE_SCHEDULER_LOCK));
+  const filename = path.join(directory, "finance-universe-selection-runs.jsonl");
+  fs.appendFileSync(
+    filename,
+    JSON.stringify({
+      schemaVersion: "lcx_finance_universe_selection_attempt_v1",
+      runId: "friday-outage",
+      attemptedAt: "2026-09-18T21:00:00.000Z",
+      completedAt: "2026-09-18T21:01:00.000Z",
+      status: "failed",
+      processStatus: "failed",
+      exitCode: 1,
+    }) + "\n",
+  );
+  const context = {
+    root: { directory, source: "explicit" as const },
+    options: parseFinanceSchedulerArgs(["--loop", "--intraday-monitor", "--dir", directory]),
+    signal: new AbortController().signal,
+  };
+  mocks.runCycle.mockResolvedValueOnce({
+    ...success,
+    ok: false,
+    status: "failed",
+    exitCode: 1,
+    stdout: "",
+  });
+  expect(await recoverFinanceUniverseIfNeeded(context)).toMatchObject({ status: "failed" });
+  expect(mocks.runCycle).toHaveBeenCalledOnce();
+  // Recreating the in-memory context must retain the original durable cooldown.
+  vi.setSystemTime(new Date("2026-09-21T14:29:59.000Z"));
+  expect(await recoverFinanceUniverseIfNeeded({ ...context })).toBeUndefined();
+  expect(mocks.runCycle).toHaveBeenCalledOnce();
+  vi.setSystemTime(new Date("2026-09-21T14:30:00.000Z"));
+  mocks.runCycle.mockImplementationOnce(async () => {
+    const snapshot = { generatedAt: new Date().toISOString(), selected: ["SPY"] };
+    writeUniverseSnapshot(snapshot);
+    mocks.readUniverse.mockReturnValue(snapshot);
+    return { ...success, stdout: JSON.stringify({ snapshotPersisted: true, ...snapshot }) };
+  });
+  expect(await recoverFinanceUniverseIfNeeded(context)).toMatchObject({
+    status: "selected",
+    selectedCount: 1,
+  });
+  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
+  expect(await recoverFinanceUniverseIfNeeded({ ...context })).toBeUndefined();
+  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
   expect(mocks.executeIntradayDecision).not.toHaveBeenCalled();
 });

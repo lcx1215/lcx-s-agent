@@ -1292,6 +1292,7 @@ type CycleContext = {
   observeAccountReconciliation?: (observation: AccountReconciliationObservation) => void;
   sourceHeartbeatInFlight?: boolean;
   lastIntradayTick?: FinanceSchedulerIntradayLastTick | null;
+  pendingIntradayInstruments?: readonly string[];
   progressPhase?: "idle" | "cycle";
   progressCycleStage?: FinanceSchedulerCycleStage;
   progressObservedAt?: string;
@@ -1690,13 +1691,30 @@ export async function recoverFinanceUniverseIfNeeded(
       ) {
         throw new Error("latest universe recovery attempt receipt is invalid");
       }
-      // An interrupted child requires reconciliation; a failed selection is not a
-      // license for a per-minute retry storm. Reuse the existing durable attempt log.
-      if (
-        last.status === "started" ||
-        Date.parse(last.attemptedAt) > Date.parse(now) ||
+      // Unknown children still require reconciliation. A terminal failure may
+      // recover on the same data session after a durable one-hour cooldown:
+      // completed-session identity can remain unchanged all weekend and must not
+      // suppress recovery when a network outage ends before Monday's close.
+      if (last.status === "started" || Date.parse(last.attemptedAt) > Date.parse(now)) {
+        return undefined;
+      }
+      if (last.status === "failed") {
+        if (
+          typeof last.completedAt !== "string" ||
+          !Number.isFinite(Date.parse(last.completedAt)) ||
+          Date.parse(last.completedAt) < Date.parse(last.attemptedAt) ||
+          !["succeeded", "failed", "timed_out", "cancelled", "spawn_error"].includes(
+            String(last.processStatus),
+          )
+        ) {
+          throw new Error("terminal universe failure cannot be verified");
+        }
+        if (Date.parse(now) - Date.parse(last.completedAt) < 60 * 60_000) {
+          return undefined;
+        }
+      } else if (
         latestCompletedWeekdaySessionDate(last.attemptedAt) ===
-          latestCompletedWeekdaySessionDate(now)
+        latestCompletedWeekdaySessionDate(now)
       ) {
         return undefined;
       }
@@ -1909,11 +1927,12 @@ async function runScheduledCycleProcess(
   // alive while it waits, with at most one trading tick in flight. Before handing
   // off to any next stage (especially daily execution), join that tick completely.
   let tradingTick: Promise<void> | undefined;
+  let handoffRequested = false;
   const timer = setInterval(() => {
     if (tradingTick || context.signal.aborted) {
       return;
     }
-    tradingTick = runTradingTick(context)
+    tradingTick = runTradingTick(context, () => handoffRequested)
       .catch((error: unknown) => {
         process.stderr.write(
           `intraday tick during ${stage} failed: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -1927,6 +1946,8 @@ async function runScheduledCycleProcess(
     return await runFinanceCycleProcess(options);
   } finally {
     clearInterval(timer);
+    // Join the current operation before execution, not unstarted discovery work.
+    handoffRequested = true;
     await tradingTick;
   }
 }
@@ -2933,8 +2954,8 @@ async function runHistoricalMaintenanceAfterReconciliation(context: CycleContext
   };
 }
 
-async function runTradingTick(context: CycleContext): Promise<void> {
-  const work = () => runTradingTickOnAccountLane(context);
+async function runTradingTick(context: CycleContext, shouldYield?: () => boolean): Promise<void> {
+  const work = () => runTradingTickOnAccountLane(context, shouldYield);
   return context.reconciliationWake ? context.reconciliationWake.run(work) : work();
 }
 
@@ -2974,10 +2995,14 @@ export async function* financeIntradayMonitorOrder(options: {
   onBarChange?: () => Promise<void>;
   signal: AbortSignal;
   now?: () => number;
+  /** Yield only between completed operations; the caller retains the queue. */
+  shouldYield?: () => boolean;
+  onYield?: (pending: readonly string[]) => void;
 }): AsyncGenerator<string> {
   const allowed = new Set(options.instruments);
   let pending = [...allowed];
   let observedBar: number | undefined;
+  let dispatched = 0;
   const now = options.now ?? Date.now;
   while (pending.length && !options.signal.aborted) {
     const bar = Math.floor(now() / (options.intervalSeconds * 1_000));
@@ -2998,14 +3023,24 @@ export async function* financeIntradayMonitorOrder(options: {
       pending = [...new Set([...owned.filter((symbol) => allowed.has(symbol)), ...pending])];
       observedBar = bar;
     }
+    // Keep one initial operation for owned-position monitoring. A due phase or
+    // finished research child can then reclaim scheduling without aborting a trade.
+    if (dispatched > 0 && options.shouldYield?.()) {
+      options.onYield?.([...pending]);
+      return;
+    }
     const instrument = pending.shift();
     if (instrument !== undefined) {
+      dispatched++;
       yield instrument;
     }
   }
 }
 
-async function runTradingTickOnAccountLane(context: CycleContext): Promise<void> {
+async function runTradingTickOnAccountLane(
+  context: CycleContext,
+  shouldYield?: () => boolean,
+): Promise<void> {
   await refreshActiveIntradayBinding(context);
   await reconcileIdleAccountIfDue(context);
   await runFinanceRetiredIntradayExitTick(context);
@@ -3016,8 +3051,18 @@ async function runTradingTickOnAccountLane(context: CycleContext): Promise<void>
       (left, right) =>
         Number(executionInstruments.has(right)) - Number(executionInstruments.has(left)),
     );
+    // Resume deferred discovery before starting a new sweep; the generator still
+    // places current owned positions first and the refreshed universe remains binding.
+    const remaining =
+      context.pendingIntradayInstruments?.filter((symbol) => instruments.includes(symbol)) ?? [];
+    let yielded = false;
     const monitorOrder = financeIntradayMonitorOrder({
-      instruments,
+      instruments: [...new Set([...remaining, ...instruments])],
+      shouldYield,
+      onYield: (pending) => {
+        yielded = true;
+        context.pendingIntradayInstruments = pending;
+      },
       intervalSeconds: context.options.intraday.intervalSeconds,
       signal: context.signal,
       onBarChange: () => runFinanceRetiredIntradayExitTick(context),
@@ -3210,12 +3255,26 @@ async function runTradingTickOnAccountLane(context: CycleContext): Promise<void>
         }
       }
     }
+    if (!yielded) {
+      context.pendingIntradayInstruments = undefined;
+    }
   }
 }
 
+function scheduledCycleDue(context: CycleContext): boolean {
+  const clock = financeEtClock(new Date());
+  const state = readFinanceSchedulerState(context.root.directory);
+  return DEFAULT_FINANCE_CYCLE_SLOTS.some(
+    (slot) =>
+      isFinanceCycleSlotDue(slot, clock, state.lastFired) ||
+      (slot.mode === "day" &&
+        Boolean(context.options.researchPlan) &&
+        financeResearchPreflightRetryDue(state, new Date())),
+  );
+}
+
 async function tick(context: CycleContext): Promise<void> {
-  await runTradingTick(context);
-  await recoverFinanceUniverseIfNeeded(context);
+  await runTradingTick(context, () => scheduledCycleDue(context));
   for (const slot of DEFAULT_FINANCE_CYCLE_SLOTS) {
     if (context.signal.aborted) {
       break;
@@ -3232,6 +3291,8 @@ async function tick(context: CycleContext): Promise<void> {
       await fire(context, slot.mode);
     }
   }
+  // Recovery has its existing bounded child and must not delay an already-due phase.
+  await recoverFinanceUniverseIfNeeded(context);
   // Diagnostic provider probes must not hold the resident scheduling loop open. A
   // degraded source may take several bounded timeout batches, but that work is independent
   // of the next scheduler tick and trading decision.
