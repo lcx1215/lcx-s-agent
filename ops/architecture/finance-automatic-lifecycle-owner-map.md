@@ -332,6 +332,12 @@ root.
 Source calls, batch dispatch, whole-run acceptance and scheduler child completion
 check elapsed wall deadlines as well as cancellation timers. After host suspension,
 expired work cannot receive a fresh request budget or publish a late portfolio plan.
+Logical tasks enforce the same boundary around input/output guards and executor
+completion. Routed model calls inherit the earlier task deadline, recheck before
+physical dispatch and output acceptance, and pass it to the configured finance
+adapter. Direct adapter invocations also enforce their own wall deadline. Final
+budget admission is followed by another cancellation/deadline check;
+an expired task cannot obtain a fresh role timeout or launch a fallback.
 Completed source evidence remains retained; successful transport with incomplete
 evidence still requires review, and uncertain dispatch is never assumed retryable.
 These checks support recovery after wake; they cannot execute while a host sleeps.

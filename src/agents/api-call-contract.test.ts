@@ -553,3 +553,41 @@ it.each(["rate_queue", "preparation", "body"] as const)(
     expect(receipts.some((receipt) => receipt.status === "timed_out")).toBe(true);
   },
 );
+
+it.each(["cancelled", "timeout"] as const)(
+  "does not invoke prepared HTTP when final budget admission becomes %s",
+  async (kind) => {
+    vi.useFakeTimers();
+    const parent = new AbortController();
+    const receipts: ApiCallReceipt[] = [];
+    const dispatch = Object.assign(
+      vi.fn<ApiFetch>(async () => response()),
+      {
+        cancelPreparation: vi.fn(async () => {}),
+      },
+    );
+    const fetch = Object.assign(
+      vi.fn<ApiFetch>(async () => response()),
+      {
+        prepare: async () => dispatch,
+      },
+    );
+    await expect(
+      governApiFetch(fetch, {
+        signal: parent.signal,
+        timeoutMs: 1000,
+        beforeHttpDispatch: () => {
+          if (kind === "cancelled") {
+            parent.abort();
+          } else {
+            vi.setSystemTime(Date.now() + 60_000);
+          }
+        },
+        onReceipt: (receipt) => receipts.push(receipt),
+      })("https://fixture.test/source"),
+    ).rejects.toMatchObject({ kind });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(dispatch.cancelPreparation).toHaveBeenCalledOnce();
+    expect(receipts.every((receipt) => receipt.dispatchedAt === undefined)).toBe(true);
+  },
+);

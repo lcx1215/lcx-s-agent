@@ -643,6 +643,7 @@ export function governApiFetch(fetchImpl: ApiFetch, options: ApiTransportOptions
                         }
                         assertApiCallActive(attemptSignal);
                         scope.beforeHttpDispatch?.();
+                        assertApiCallActive(attemptSignal);
                       }
                     } catch (error) {
                       await dispatch.cancelPreparation?.();
