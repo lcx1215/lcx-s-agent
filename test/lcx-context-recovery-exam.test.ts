@@ -296,10 +296,15 @@ describeRecovery("LCX compressed context recovery exam", () => {
       expect(localOperator).toContain("NODE_CONTEXT_RECOVERY_FILE");
       expect(localOperator).toContain("NODE_FLOW_FILE");
       expect(localOperator).toContain("NODE_GOVERNANCE_FILE");
-      expect(localOperator).toContain("governanceAutopilot");
-      expect(localOperator).toContain("volatileOwner");
-      expect(localOperator).toContain("learningSedimentationBridge");
-      expect(localOperator).toContain("compressedContextRecovered");
+      expect(localOperator).toContain("scripts/operator/lcx-local-operator-receipt-writer.cjs");
+      const receiptWriter = await fs.readFile(
+        path.join(repoRoot, "scripts/operator/lcx-local-operator-receipt-writer.cjs"),
+        "utf8",
+      );
+      expect(receiptWriter).toContain("governanceAutopilot");
+      expect(receiptWriter).toContain("volatileOwner");
+      expect(receiptWriter).toContain("learningSedimentationBridge");
+      expect(receiptWriter).toContain("compressedContextRecovered");
     }
   });
 });

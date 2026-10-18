@@ -730,6 +730,8 @@ describe("LCX flow graph exam", () => {
             "skillopt-autocue",
           ]),
           allowedPaths: expect.arrayContaining([
+            "src/agents/commercial-answer-pipeline.ts",
+            "scripts/operator/lcx-commercial-answer-pipeline.ts",
             "src/agents/visible-answer-adoption-gate.ts",
             "src/agents/visible-answer-adoption-gate.test.ts",
             "src/auto-reply/reply/skill-autocue.ts",

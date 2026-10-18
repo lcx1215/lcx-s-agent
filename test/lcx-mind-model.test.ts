@@ -270,10 +270,18 @@ describe("LCX mind model god-view architecture check", () => {
     if (localOperator) {
       expect(localOperator).toContain("mind_file");
       expect(localOperator).toContain("governance_file");
-      expect(localOperator).toContain("governanceAutopilot");
       expect(localOperator).toContain("context_recovery_file");
-      expect(localOperator).toContain("mindModel");
-      expect(localOperator).toContain("contextRecovery");
+      expect(localOperator).toContain("scripts/operator/lcx-local-operator-receipt-writer.cjs");
+      expect(localOperator).toContain('NODE_GOVERNANCE_FILE="$governance_file"');
+      expect(localOperator).toContain('NODE_MIND_FILE="$mind_file"');
+      expect(localOperator).toContain('NODE_CONTEXT_RECOVERY_FILE="$context_recovery_file"');
+      const receiptWriter = await fs.readFile(
+        path.join(repoRoot, "scripts/operator/lcx-local-operator-receipt-writer.cjs"),
+        "utf8",
+      );
+      expect(receiptWriter).toContain("governanceAutopilot");
+      expect(receiptWriter).toContain("mindModel");
+      expect(receiptWriter).toContain("contextRecovery");
       expect(localOperator).toContain("scripts/operator/lcx-system-doctor.ts");
       expect(localOperator).toContain("scripts/operator/lcx-governance-autopilot.ts");
       expect(localOperator).toContain("LCX_LOCAL_OPERATOR_SKIP_CLEANUP");
