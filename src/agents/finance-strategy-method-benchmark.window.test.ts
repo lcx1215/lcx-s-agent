@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { __test as allMethods } from "../../scripts/operator/finance-strategy-all-methods.ts";
 import { __test, runBenchmark } from "../../scripts/operator/finance-strategy-method-benchmark.ts";
 import * as collection from "./finance-market-collection-registry.js";
 
@@ -61,6 +62,62 @@ describe("benchmark evaluation window after warmup", () => {
     ]);
   });
   afterAll(() => vi.restoreAllMocks());
+
+  it("binds native benchmark receipts to the evaluated instruments and window", () => {
+    expect(allMethods.localBenchmarkSourcesReady(receipt.data)).toBe(true);
+    const changes = [
+      (data: typeof receipt.data) => {
+        data.sourceReceipts[0].symbol = "WRONG";
+      },
+      (data: typeof receipt.data) => {
+        data.sourceReceipts.pop();
+      },
+      (data: typeof receipt.data) => {
+        data.sourceReceipts[0].chunks = [];
+      },
+      (data: typeof receipt.data) => {
+        data.sourceReceipts[0].lastSourceTimestamp = "2020-01-01T00:00:00Z";
+      },
+      (data: typeof receipt.data) => {
+        data.sourceReceipts[0].chunks[0].toDate = "2020-01-01";
+      },
+    ];
+    changes.push(
+      (data) => {
+        for (const chunk of data.sourceReceipts[0].chunks) {
+          chunk.recordCount = 0;
+        }
+      },
+      (data) => {
+        for (const chunk of data.sourceReceipts[0].chunks) {
+          chunk.recordCount = 1;
+        }
+      },
+      (data) => {
+        data.sourceReceipts[1].symbol = data.sourceReceipts[0].symbol;
+      },
+      (data) => {
+        data.sourceReceipts[0].lastSourceTimestamp = "2099-01-01T00:00:00Z";
+      },
+      (data) => {
+        const chunk = data.sourceReceipts[0].chunks[0];
+        data.sourceReceipts[0].chunks = [
+          { ...chunk, fromDate: data.fromDate, toDate: data.fromDate },
+          { ...chunk, fromDate: data.toDate, toDate: data.toDate },
+        ];
+      },
+    );
+    const reversed = structuredClone(receipt.data);
+    for (const source of reversed.sourceReceipts) {
+      source.chunks.reverse();
+    }
+    expect(allMethods.localBenchmarkSourcesReady(reversed)).toBe(true);
+    for (const change of changes) {
+      const data = structuredClone(receipt.data);
+      change(data);
+      expect(allMethods.localBenchmarkSourcesReady(data)).toBe(false);
+    }
+  });
 
   it("charges both entry and liquidation after warmup even when prices are flat", () => {
     const cost = 15 / 10_000;

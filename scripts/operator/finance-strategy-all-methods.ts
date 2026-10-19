@@ -242,6 +242,99 @@ function sourceRequestCovers(receipt: JsonObject, expected: SourcePeriod): boole
   );
 }
 
+function localBenchmarkSourcesReady(benchmarkData: JsonObject): boolean {
+  const period = sourcePeriod(benchmarkData);
+  const symbols = benchmarkData.symbols;
+  const receipts = benchmarkData.sourceReceipts;
+  const observations = benchmarkData.alignedObservations;
+  const asOf = typeof benchmarkData.asOf === "string" ? Date.parse(benchmarkData.asOf) : NaN;
+  if (
+    !period ||
+    !Array.isArray(symbols) ||
+    symbols.length === 0 ||
+    symbols.some((symbol) => typeof symbol !== "string" || !symbol.trim()) ||
+    new Set(symbols).size !== symbols.length ||
+    !Array.isArray(receipts) ||
+    receipts.length !== symbols.length ||
+    typeof observations !== "number" ||
+    !Number.isInteger(observations) ||
+    observations < 2 ||
+    !Number.isFinite(asOf)
+  ) {
+    return false;
+  }
+  const seen = new Set<string>();
+  return receipts.every((value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return false;
+    }
+    const receipt = value as JsonObject;
+    const symbol = receipt.symbol;
+    const first =
+      typeof receipt.firstSourceTimestamp === "string"
+        ? Date.parse(receipt.firstSourceTimestamp)
+        : NaN;
+    const last =
+      typeof receipt.lastSourceTimestamp === "string"
+        ? Date.parse(receipt.lastSourceTimestamp)
+        : NaN;
+    if (
+      typeof symbol !== "string" ||
+      !symbols.includes(symbol) ||
+      seen.has(symbol) ||
+      receipt.status !== "ready" ||
+      typeof receipt.recordCount !== "number" ||
+      !Number.isInteger(receipt.recordCount) ||
+      receipt.recordCount < observations ||
+      !Number.isFinite(first) ||
+      !Number.isFinite(last) ||
+      first > last ||
+      last > asOf ||
+      new Date(first).toISOString().slice(0, 10) > period.fromDate ||
+      new Date(last).toISOString().slice(0, 10) < period.toDate ||
+      !Array.isArray(receipt.chunks) ||
+      receipt.chunks.length === 0
+    ) {
+      return false;
+    }
+    seen.add(symbol);
+    const chunks: SourcePeriod[] = [];
+    let chunkRecordCount = 0;
+    for (const value of receipt.chunks) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        return false;
+      }
+      const chunk = value as JsonObject;
+      const window = sourcePeriod(chunk);
+      if (
+        !window ||
+        chunk.status !== "ready" ||
+        typeof chunk.recordCount !== "number" ||
+        !Number.isInteger(chunk.recordCount) ||
+        chunk.recordCount < 0
+      ) {
+        return false;
+      }
+      chunkRecordCount += chunk.recordCount;
+      chunks.push(window);
+    }
+    if (chunkRecordCount < receipt.recordCount) {
+      return false;
+    }
+    // Requests include warmup and arrive newest first. Check their union, not array order.
+    chunks.sort((a, b) => a.fromDate.localeCompare(b.fromDate));
+    let coveredThrough = Date.parse(period.fromDate) - 86_400_000;
+    for (const chunk of chunks) {
+      const start = Date.parse(chunk.fromDate);
+      if (start > coveredThrough + 86_400_000) {
+        break;
+      }
+      coveredThrough = Math.max(coveredThrough, Date.parse(chunk.toDate));
+    }
+    return coveredThrough >= Date.parse(period.toDate);
+  });
+}
+
 function sourceGroupReadyForResult(receipts: JsonObject, result: JsonObject): boolean {
   const period = sourcePeriod(result.sample);
   return period !== undefined && sourceGroupReady(receipts, period);
@@ -464,16 +557,7 @@ function buildMethods(
   );
   const strategySourcesReady = (result: JsonObject) =>
     sourceGroupReadyForResult(strategyManifestReceipts, result);
-  const localSources = benchmarkData.sourceReceipts;
-  const localSourcesReady =
-    Array.isArray(localSources) &&
-    localSources.length > 0 &&
-    localSources.every(
-      (receipt) =>
-        typeof receipt === "object" &&
-        receipt !== null &&
-        (receipt as JsonObject).status === "ready",
-    );
+  const localSourcesReady = localBenchmarkSourcesReady(benchmarkData);
   const realSources = requiredObject(realSummary.sources, "real_market_summary.sources");
   const realYahooSources = requiredObject(
     realSources.yahoo_symbols,
@@ -906,6 +990,7 @@ export const __test = {
   requiredText,
   sourceGroupReady,
   sourceGroupReadyForResult,
+  localBenchmarkSourcesReady,
   parseOutputPath,
   parseCliOptions,
 };
