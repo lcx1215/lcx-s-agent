@@ -16,6 +16,39 @@ function bars(count: number) {
 }
 
 describe("finance chart analysis", () => {
+  it.each([
+    { label: "boolean", value: true },
+    { label: "array", value: [100] },
+  ])("does not accept $label values as an OHLC candle", ({ value }) => {
+    const normalized = normalizeFinanceChartBars([
+      { date: "2026-01-01", open: value, high: value, low: value, close: value },
+    ]);
+    expect(normalized.bars).toEqual([]);
+    expect(normalized.droppedCount).toBe(1);
+  });
+
+  it.each([
+    { volume: null, expected: undefined },
+    { volume: "", expected: undefined },
+    { volume: 0, expected: 0 },
+    { volume: "0", expected: 0 },
+  ])("keeps missing volume distinct from observed zero: $volume", ({ volume, expected }) => {
+    const rows = Array.from({ length: 40 }, (_, index) => ({
+      date: new Date(Date.UTC(2026, 0, index + 1)).toISOString().slice(0, 10),
+      open: "100",
+      high: "101",
+      low: "99",
+      close: "100",
+      volume: index < 20 ? 10 : volume,
+    }));
+    const normalized = normalizeFinanceChartBars(rows);
+    expect(normalized.bars).toHaveLength(40);
+    expect(normalized.bars.at(-1)?.volume).toBe(expected === undefined ? undefined : 0);
+    expect(analyzeFinanceChartBars("AAPL", normalized.bars).features.recentVolumeRatio).toBe(
+      expected,
+    );
+  });
+
   it("normalizes, sorts, deduplicates, and drops invalid OHLC rows", () => {
     const normalized = normalizeFinanceChartBars([
       bars(2)[1],
