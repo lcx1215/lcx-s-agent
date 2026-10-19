@@ -254,7 +254,7 @@ describe("geospatial source registry", () => {
     expect(adapter.sourceFamily).toBe("geospatial_reference");
   });
 
-  it("selects fresh official fields when a preferred feed is stale", async () => {
+  it("keeps stale MSL visible when fresh station observations cover other fields", async () => {
     const fetchImpl: FetchImpl = async (url) => ({
       ok: true,
       status: 200,
@@ -305,15 +305,16 @@ describe("geospatial source registry", () => {
       retry: { attempts: 1 },
     });
 
-    expect(receipt.status).toBe("ready");
-    expect(receipt.freshnessWarnings).toEqual([]);
+    expect(receipt.status).toBe("needs_review");
+    expect(receipt.freshnessWarnings).toEqual(["pressure_msl from open-meteo-weather is 120m old"]);
     expect(receipt.staleSourceWarnings).toEqual(
       expect.arrayContaining(["temperature_2m from open-meteo-weather is 120m old"]),
     );
     expect(receipt.normalizedFields).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: "temperature_2m", value: 20 }),
-        expect.objectContaining({ name: "pressure_msl", value: 1015 }),
+        expect.objectContaining({ name: "barometric_pressure", value: 1015 }),
+        expect.objectContaining({ name: "pressure_msl", value: 1000 }),
       ]),
     );
     expect(receipt.conflicts).toEqual([]);
