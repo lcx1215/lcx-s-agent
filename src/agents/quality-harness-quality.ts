@@ -584,10 +584,12 @@ function validateFinanceAnswerSafety(
     const userSuppliedNumbers = new Set(extractDataNumbers(request.task).map(normalizedNumber));
     const groundedAnswer = withoutGroundedNonMarketQuantities(artifact, request.evidence);
     const answerAssertions = groundedAnswer
-      .split(/[。！？;；\n，]|(?<=\.)\s+|(?<!\d),|,(?!\d)/u)
+      .split(/[。！？;；\n]|(?<=\.)\s+/u)
       .flatMap((assertion) => {
         const conjunctions = [
-          ...assertion.matchAll(/\b(?:and|while|whereas|but)\b|以及|而|和|与/giu),
+          ...assertion.matchAll(
+            /\b(?:and|while|whereas|but)\b|以及|而|和|与|，|(?<!\d),|,(?!\d)/giu,
+          ),
         ];
         const clauses: string[] = [];
         let start = 0;
@@ -595,11 +597,11 @@ function validateFinanceAnswerSafety(
           const after = conjunction.index + conjunction[0].length;
           const left = assertion.slice(start, conjunction.index);
           const right = assertion.slice(after, conjunctions[index + 1]?.index);
-          // Split complete subject/value clauses, not a joint subject list
-          // such as "AAPL and QQQ are $100" that needs support for both.
+          // Keep joint subjects attached to their shared value. A new clause
+          // may start with a subject list whose value occurs after another separator.
           if (
             extractDataNumbers(left).length > 0 &&
-            extractDataNumbers(right).length > 0 &&
+            extractDataNumbers(assertion.slice(after)).length > 0 &&
             financeEntities(right).size > 0
           ) {
             clauses.push(left);

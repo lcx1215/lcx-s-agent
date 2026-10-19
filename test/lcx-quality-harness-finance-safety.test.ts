@@ -796,3 +796,62 @@ it("does not drop an unsupported subject from a shared-price subject list", asyn
     ),
   ).toContain("current-data numbers without matching cited evidence");
 });
+
+it.each(["AAPL, QQQ, and NVDA are each $100.", "AAPL，QQQ 和 NVDA 当前价格均为 100 美元。"])(
+  "retains every subject in the comma-separated list: %s",
+  async (answer) => {
+    expect(
+      await safetyReasonWithEvidence(
+        "截至 2026-09-06，NVDA 当前价格为 100 美元。",
+        "请根据最新证据判断 AAPL、QQQ、NVDA 当前股价。",
+        answer,
+        "NVDA current price is $100.",
+      ),
+    ).toContain("current-data numbers without matching cited evidence");
+  },
+);
+
+it("separates a complete price clause from a following joint subject list", async () => {
+  const stocks = [
+    { id: "AAPL", price: 100 },
+    { id: "QQQ", price: 200 },
+    { id: "NVDA", price: 200 },
+  ];
+  const answer = "AAPL is $100, QQQ, and NVDA are each $200.";
+  const result = await runQualityHarness({
+    request: {
+      task: "请根据最新证据判断 AAPL、QQQ、NVDA 当前股价。",
+      evidence: stocks.map(({ id, price }) => ({
+        id,
+        text: `截至 2026-09-06，${id} 当前价格为 ${price} 美元。`,
+        source: "fixture",
+      })),
+    },
+    maxAttempts: 1,
+    modelInvoker: async (raw) => {
+      const current = raw as QualityHarnessModelRequest;
+      if (current.stage === "intake") {
+        return { kind: "plan", requirements: ["回答问题"], missingEvidence: [] };
+      }
+      if (current.stage === "draft" || current.stage === "format") {
+        return {
+          kind: "artifact",
+          artifact: {
+            answer,
+            claims: stocks.map(({ id, price }) => ({
+              id,
+              text: `${id} is $${price}.`,
+              status: "supported",
+              evidenceIds: [id],
+            })),
+          },
+        };
+      }
+      return passReview();
+    },
+    createRunId: () => "finance-safety-joint-comma",
+  });
+  expect(
+    result.attempts[0]?.gates.find((gate) => gate.id === "finance_answer_safety")?.passed,
+  ).toBe(true);
+});
