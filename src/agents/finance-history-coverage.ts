@@ -58,6 +58,15 @@ function dateMs(value: string | undefined) {
     : NaN;
 }
 
+function isUsHistorySymbol(instrument: string): boolean {
+  const symbol = instrument.trim().toUpperCase();
+  if (symbol.startsWith("US.")) {
+    return /^[A-Z][A-Z0-9]*(?:[.-][A-Z])?$/u.test(symbol.slice(3));
+  }
+  // Keep native tickers and common US share classes; a global suffix is no US calendar authority.
+  return /^[A-Z][A-Z0-9]*(?:-[A-Z]|\.[AB])?$/u.test(symbol);
+}
+
 /** Calendar completeness is separate from freshness and cross-source price agreement. */
 export function assessFinanceHistoryCoverage(
   request: FinanceMarketCollectionRequest,
@@ -66,9 +75,9 @@ export function assessFinanceHistoryCoverage(
   const from = dateMs(request.fromDate);
   const to = dateMs(request.toDate);
   const crypto = ["crypto", "cryptocurrency"].includes(request.assetClass.toLowerCase());
-  const equity = ["common_stock", "equity", "stock", "us_equity"].includes(
-    request.assetClass.toLowerCase(),
-  );
+  const equity =
+    ["common_stock", "equity", "stock", "us_equity"].includes(request.assetClass.toLowerCase()) &&
+    isUsHistorySymbol(request.instrument);
   if (
     !Number.isFinite(from) ||
     !Number.isFinite(to) ||

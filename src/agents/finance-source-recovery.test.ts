@@ -33,10 +33,23 @@ function batch<T>(jobs: T[]) {
 }
 
 describe("finance source recovery", () => {
+  it("keeps unknown dispatch reconciliation ahead of a reported payment denial", () => {
+    const source = batch([
+      {
+        ...job("unknown-payment", "http_error", 402),
+        missingEvidence: ["checkpoint_dispatch_outcome_unknown"],
+      },
+    ]);
+    expect(buildFinanceSourceRecoveryPlan(source, AS_OF).entries[0].action).toBe(
+      "reconcile_dispatch",
+    );
+  });
+
   it.each([
     { transportError: "network_error", networkCode: "ECONNRESET", action: "retry" },
     { transportError: "timeout", action: "retry" },
     { transportError: "http_error", httpStatus: 503, action: "retry" },
+    { transportError: "http_error", httpStatus: 402, action: "resolve_access" },
     { transportError: "forbidden", httpStatus: 403, action: "resolve_access" },
     { transportError: "network_error", networkCode: "CERT_HAS_EXPIRED", action: "review_evidence" },
   ])(

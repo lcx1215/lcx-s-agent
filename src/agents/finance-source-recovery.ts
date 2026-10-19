@@ -89,7 +89,10 @@ function classify(job: RecoveryJob, nowMs: number) {
   if (
     failures.some(
       (call) =>
-        call.httpStatus === 401 || call.httpStatus === 403 || call.transportError === "forbidden",
+        call.httpStatus === 401 ||
+        call.httpStatus === 402 ||
+        call.httpStatus === 403 ||
+        call.transportError === "forbidden",
     )
   ) {
     return result("resolve_access", "access_denied");

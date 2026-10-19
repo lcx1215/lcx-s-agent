@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  ApiCallError,
   apiSourceErrorText,
   runApiSourceCall,
   type ApiSourceGovernanceRegistry,
@@ -111,6 +112,8 @@ export type FinanceMarketCollectionAdapter = Readonly<{
     FinanceMarketCollectionRequest,
     "instrument" | "assetClass" | "collection" | "seriesId"
   >;
+  /** Opaque identity of the actual read endpoint, query and authorization; no raw material. */
+  accessScopeForRequest?: (request: FinanceMarketCollectionRequest) => string;
   supports: (request: FinanceMarketCollectionRequest) => boolean;
   collect: (
     request: FinanceMarketCollectionRequest,
@@ -319,7 +322,41 @@ function collectionRecordInRequestWindow(
   ) {
     return false;
   }
-  const date = new Date(sourceTimestamp).toISOString().slice(0, 10);
+  let date = new Date(sourceTimestamp).toISOString().slice(0, 10);
+  if (request.collection === "eod_history" && record.data.date !== undefined) {
+    // A daily bar's trading-session date can differ from its UTC timestamp day.
+    // Keep timestamp authenticity/cutoff checks above independent of this window.
+    const sessionDate = record.data.date;
+    if (typeof sessionDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(sessionDate)) {
+      return false;
+    }
+    const parsedDate = Date.parse(sessionDate);
+    if (
+      !Number.isFinite(parsedDate) ||
+      new Date(parsedDate).toISOString().slice(0, 10) !== sessionDate
+    ) {
+      return false;
+    }
+    const offsetMinutes =
+      record.data.timezoneOffsetMinutes === undefined ? 0 : record.data.timezoneOffsetMinutes;
+    if (
+      typeof offsetMinutes !== "number" ||
+      !Number.isInteger(offsetMinutes) ||
+      Math.abs(offsetMinutes) > 14 * 60
+    ) {
+      return false;
+    }
+    // A declared session day must belong to the already cutoff-checked source
+    // instant. Without a declared offset, only its UTC day is proven.
+    const sourceLocalTime = new Date(sourceTimestamp + offsetMinutes * 60_000);
+    if (
+      !Number.isFinite(sourceLocalTime.getTime()) ||
+      sourceLocalTime.toISOString().slice(0, 10) !== sessionDate
+    ) {
+      return false;
+    }
+    date = sessionDate;
+  }
   return (
     (request.fromDate === undefined || date >= request.fromDate) &&
     (request.toDate === undefined || date <= request.toDate)
@@ -396,6 +433,9 @@ async function fetchJson(
   try {
     response = await fetchImpl(url, { headers });
   } catch (error) {
+    if (error instanceof ApiCallError) {
+      throw error;
+    }
     throw new FinanceMarketCollectionAdapterError(
       `source request failed: ${error instanceof Error ? error.message : String(error)}`,
     );
