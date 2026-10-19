@@ -740,3 +740,59 @@ describe("answer statement entity binding", () => {
     },
   );
 });
+
+it("grounds separately cited values in a conjoined multi-asset answer", async () => {
+  const answer = "AAPL current price is $100 and QQQ current price is $200.";
+  const original = invoker(answer);
+  const result = await runQualityHarness({
+    request: {
+      task: "请根据最新证据判断 AAPL 和 QQQ 当前股价。",
+      evidence: [
+        { id: "apple", text: "截至 2026-09-06，AAPL 当前价格为 100 美元。", source: "fixture" },
+        { id: "qqq", text: "截至 2026-09-06，QQQ 当前价格为 200 美元。", source: "fixture" },
+      ],
+    },
+    maxAttempts: 1,
+    modelInvoker: async (raw) => {
+      const current = raw as QualityHarnessModelRequest;
+      if (current.stage !== "format" && current.stage !== "draft") {
+        return original(raw);
+      }
+      return {
+        kind: "artifact",
+        artifact: {
+          answer,
+          claims: [
+            {
+              id: "apple",
+              text: "AAPL current price is $100.",
+              status: "supported",
+              evidenceIds: ["apple"],
+            },
+            {
+              id: "qqq",
+              text: "QQQ current price is $200.",
+              status: "supported",
+              evidenceIds: ["qqq"],
+            },
+          ],
+        },
+      };
+    },
+    createRunId: () => "finance-safety-conjoined",
+  });
+  expect(
+    result.attempts[0]?.gates.find((gate) => gate.id === "finance_answer_safety")?.passed,
+  ).toBe(true);
+});
+
+it("does not drop an unsupported subject from a shared-price subject list", async () => {
+  expect(
+    await safetyReasonWithEvidence(
+      "截至 2026-09-06，QQQ 当前价格为 100 美元。",
+      "请根据最新证据判断 AAPL 和 QQQ 当前股价。",
+      "AAPL and QQQ current price is $100.",
+      "QQQ current price is $100.",
+    ),
+  ).toContain("current-data numbers without matching cited evidence");
+});

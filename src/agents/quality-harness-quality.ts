@@ -585,6 +585,29 @@ function validateFinanceAnswerSafety(
     const groundedAnswer = withoutGroundedNonMarketQuantities(artifact, request.evidence);
     const answerAssertions = groundedAnswer
       .split(/[。！？;；\n，]|(?<=\.)\s+|(?<!\d),|,(?!\d)/u)
+      .flatMap((assertion) => {
+        const conjunctions = [
+          ...assertion.matchAll(/\b(?:and|while|whereas|but)\b|以及|而|和|与/giu),
+        ];
+        const clauses: string[] = [];
+        let start = 0;
+        for (const [index, conjunction] of conjunctions.entries()) {
+          const after = conjunction.index + conjunction[0].length;
+          const left = assertion.slice(start, conjunction.index);
+          const right = assertion.slice(after, conjunctions[index + 1]?.index);
+          // Split complete subject/value clauses, not a joint subject list
+          // such as "AAPL and QQQ are $100" that needs support for both.
+          if (
+            extractDataNumbers(left).length > 0 &&
+            extractDataNumbers(right).length > 0 &&
+            financeEntities(right).size > 0
+          ) {
+            clauses.push(left);
+            start = after;
+          }
+        }
+        return [...clauses, assertion.slice(start)];
+      })
       .map((text) => ({
         entities: [...financeEntities(text)],
         numbers: new Set(extractDataNumbers(text).map(normalizedNumber)),
