@@ -1,5 +1,7 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   describeSubagentRegistryLoadStatus,
+  getSubagentRegistryLoadStatus,
   loadSubagentRegistryFromDisk,
   saveSubagentRegistryToDisk,
 } from "./subagent-registry.store.js";
@@ -86,17 +88,26 @@ export function getSubagentRunsSnapshotForRead(
 ): Map<string, SubagentRunRecord> {
   const merged = new Map<string, SubagentRunRecord>();
   const shouldReadDisk = !(process.env.VITEST || process.env.NODE_ENV === "test");
+  let readableSnapshot = false;
   if (shouldReadDisk) {
     try {
       // Persisted state lets other worker processes observe active runs.
       for (const [runId, entry] of loadSubagentRegistryFromDisk().entries()) {
         merged.set(runId, entry);
       }
+      readableSnapshot = getSubagentRegistryLoadStatus().state === "ok";
     } catch {
       // Ignore disk read failures and fall back to local memory.
     }
   }
+  const baseline = writeBaselines.get(inMemoryRuns);
   for (const [runId, entry] of inMemoryRuns.entries()) {
+    // A read must not resurrect a peer's completed/deleted run from unchanged
+    // memory. Keep unsaved local changes and fall back to memory on read failure.
+    // Do not advance the write baseline: concurrent write conflicts still matter.
+    if (readableSnapshot && baseline?.has(runId) && isDeepStrictEqual(entry, baseline.get(runId))) {
+      continue;
+    }
     merged.set(runId, entry);
   }
   return merged;

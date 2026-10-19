@@ -95,6 +95,88 @@ afterEach(() => {
 });
 
 describe("subagent registry cross-process persistence", () => {
+  it.each(["absent", "corrupt"])(
+    "retains known in-memory runs when the read snapshot becomes %s",
+    async (fault) => {
+      const { directory, pathname } = fixture();
+      const reader = start(
+        directory,
+        `${storeImports}
+        import { getSubagentRunsSnapshotForRead } from './src/agents/subagent-registry-state.ts';
+        process.send('ready'); process.once('message', () => {
+          delete process.env.VITEST; process.env.NODE_ENV = 'production';
+          process.send([...getSubagentRunsSnapshotForRead(runs).keys()].sort());
+          process.exit(0);
+        });
+      `,
+      );
+      expect(await reader.receive()).toBe("ready");
+      if (fault === "absent") {
+        fs.unlinkSync(pathname);
+      } else {
+        fs.writeFileSync(pathname, "{broken");
+      }
+      reader.child.send("read");
+      expect(await reader.receive()).toEqual(["old", "retired"]);
+      if (fault === "absent") {
+        expect(fs.existsSync(pathname)).toBe(false);
+      } else {
+        expect(fs.readFileSync(pathname, "utf8")).toBe("{broken");
+      }
+    },
+  );
+
+  it.each(["terminal", "deleted"])(
+    "reads a concurrent %s receipt instead of an unchanged in-memory snapshot",
+    async (change) => {
+      const { directory, pathname } = fixture();
+      const reader = start(
+        directory,
+        `${storeImports}
+        import { getSubagentRunsSnapshotForRead } from './src/agents/subagent-registry-state.ts';
+        import { countActiveRunsForSessionFromRuns } from './src/agents/subagent-registry-queries.ts';
+        process.send('ready'); process.once('message', () => {
+          delete process.env.VITEST; process.env.NODE_ENV = 'production';
+          const snapshot = getSubagentRunsSnapshotForRead(runs);
+          process.send({
+            hasOld: snapshot.has('old'),
+            oldEndedAt: snapshot.get('old')?.endedAt ?? null,
+            active: countActiveRunsForSessionFromRuns(snapshot, 'agent:main:main'),
+            memoryUnchanged: runs.get('old')?.endedAt === undefined,
+          });
+          runs.get('retired').task = 'unpersisted local edit';
+          runs.set('memory-only', {...runs.get('retired'), runId: 'memory-only'});
+          const localSnapshot = getSubagentRunsSnapshotForRead(runs);
+          process.send({localTask: localSnapshot.get('retired')?.task, hasMemoryOnly: localSnapshot.has('memory-only')});
+          process.exit(0);
+        });
+      `,
+      );
+      expect(await reader.receive()).toBe("ready");
+      const writer = start(
+        directory,
+        `${storeImports}
+        ${change === "terminal" ? "runs.get('old').endedAt = 5; runs.get('old').outcome = {status: 'ok'};" : "runs.delete('old');"}
+        process.send(persistSubagentRunsToDisk(runs)); process.exit(0);
+      `,
+      );
+      expect(await writer.receive()).toBe(true);
+      const before = fs.readFileSync(pathname, "utf8");
+      reader.child.send("read");
+      expect(await reader.receive()).toEqual({
+        hasOld: change === "terminal",
+        oldEndedAt: change === "terminal" ? 5 : null,
+        active: 1,
+        memoryUnchanged: true,
+      });
+      expect(await reader.receive()).toEqual({
+        localTask: "unpersisted local edit",
+        hasMemoryOnly: true,
+      });
+      expect(fs.readFileSync(pathname, "utf8")).toBe(before);
+    },
+  );
+
   it("preserves concurrent gateway additions, terminal updates and deletions when a local run completes", async () => {
     const { directory, pathname } = fixture();
     const local = start(
