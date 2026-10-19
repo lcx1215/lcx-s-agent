@@ -1383,6 +1383,53 @@ export async function retireFinancePaperExecutionClaim(params: {
   }
 }
 
+/** Durable JSON must be checked before any resolver can infer unreserved size. */
+function validRecoveryProtection(binding: NonNullable<FinanceExecutionSafetyClaim["binding"]>) {
+  const { protectiveOrders, positionQuantity } = binding;
+  if (
+    positionQuantity !== undefined &&
+    (!Number.isFinite(positionQuantity) || positionQuantity < 0)
+  ) {
+    return false;
+  }
+  if (protectiveOrders === undefined) {
+    return true;
+  }
+  if (!Array.isArray(protectiveOrders)) {
+    return false;
+  }
+  if (!protectiveOrders.length) {
+    return true;
+  }
+  if (positionQuantity === undefined || positionQuantity <= 0) {
+    return false;
+  }
+  if (
+    !protectiveOrders.every((order) => {
+      if (!order || typeof order !== "object") {
+        return false;
+      }
+      const type = order.orderType === undefined ? "stop" : order.orderType;
+      return (
+        text(order.id) &&
+        positive(order.quantity) &&
+        positive(order.stopPrice) &&
+        (type === "stop"
+          ? order.limitPrice === undefined
+          : type === "stop_limit" &&
+            positive(order.limitPrice) &&
+            order.limitPrice <= order.stopPrice)
+      );
+    })
+  ) {
+    return false;
+  }
+  return (
+    new Set(protectiveOrders.map((order) => order.id)).size === protectiveOrders.length &&
+    protectiveOrders.reduce((sum, order) => sum + order.quantity, 0) <= positionQuantity
+  );
+}
+
 /** Controller-only broker reconciliation under the same lock as order dispatch.
  * No callback result means unresolved, never permission to resend the order. */
 export async function reconcileFinanceExecutionClaims(params: {
@@ -1440,6 +1487,7 @@ export async function reconcileFinanceExecutionClaims(params: {
           !binding ||
           binding.accountId !== params.accountId ||
           binding.venue !== params.venue ||
+          !validRecoveryProtection(binding) ||
           claim.id !==
             digest([
               binding.accountId,

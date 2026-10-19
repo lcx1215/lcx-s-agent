@@ -17,6 +17,11 @@ export type SubagentRegistryPersistFailure = Readonly<{
 }>;
 
 let lastPersistFailure: SubagentRegistryPersistFailure | null = null;
+let writeBaselines = new WeakMap<Map<string, SubagentRunRecord>, Map<string, SubagentRunRecord>>();
+
+function copyRuns(runs: Map<string, SubagentRunRecord>): Map<string, SubagentRunRecord> {
+  return new Map([...runs].map(([id, entry]) => [id, structuredClone(entry)]));
+}
 
 export function getSubagentRegistryPersistFailure(): SubagentRegistryPersistFailure | null {
   return lastPersistFailure;
@@ -24,11 +29,12 @@ export function getSubagentRegistryPersistFailure(): SubagentRegistryPersistFail
 
 export function resetSubagentRegistryStateForTests(): void {
   lastPersistFailure = null;
+  writeBaselines = new WeakMap();
 }
 
 export function persistSubagentRunsToDisk(runs: Map<string, SubagentRunRecord>): boolean {
   try {
-    const written = saveSubagentRegistryToDisk(runs);
+    const written = saveSubagentRegistryToDisk(runs, writeBaselines.get(runs) ?? new Map());
     if (!written) {
       lastPersistFailure = {
         at: Date.now(),
@@ -46,6 +52,7 @@ export function persistSubagentRunsToDisk(runs: Map<string, SubagentRunRecord>):
     return false;
   }
   lastPersistFailure = null;
+  writeBaselines.set(runs, copyRuns(runs));
   return true;
 }
 
@@ -57,6 +64,7 @@ export function restoreSubagentRunsFromDisk(params: {
   if (restored.size === 0) {
     return 0;
   }
+  const baseline = writeBaselines.get(params.runs) ?? new Map<string, SubagentRunRecord>();
   let added = 0;
   for (const [runId, entry] of restored.entries()) {
     if (!runId || !entry) {
@@ -66,8 +74,10 @@ export function restoreSubagentRunsFromDisk(params: {
       continue;
     }
     params.runs.set(runId, entry);
+    baseline.set(runId, structuredClone(entry));
     added += 1;
   }
+  writeBaselines.set(params.runs, baseline);
   return added;
 }
 
