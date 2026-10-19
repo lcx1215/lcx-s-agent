@@ -376,7 +376,7 @@ it("carries a snapshot-only holdings cursor through backlog into the next decisi
     registry: new Map([[spec.ownerId, spec]]),
     brain: {
       propose: async (seen: CentralPerception) => {
-        expect(seen.backlog[0].outcomes[0].outcome?.brokerSnapshot).toEqual(brokerSnapshot);
+        expect(seen.backlog[0]).toHaveProperty("outcomes.0.outcome.brokerSnapshot", brokerSnapshot);
         return {
           kind: "proposed",
           provider: "fixture",

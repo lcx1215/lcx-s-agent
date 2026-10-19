@@ -271,7 +271,11 @@ describe("image tool implicit imageModel config", () => {
           tool.execute("cancel-load", { images: ["/first.png", "/second.png"] }, controller.signal),
         ).rejects.toBe(reason);
         expect(loader).toHaveBeenCalledOnce();
-        expect(loader.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+        const loaderOptions = loader.mock.calls[0]?.[1];
+        if (!loaderOptions || typeof loaderOptions === "number") {
+          throw new Error("fixture expected image loader options");
+        }
+        expect(loaderOptions.signal).toBe(controller.signal);
         expect(fetch).not.toHaveBeenCalled();
       });
     } finally {

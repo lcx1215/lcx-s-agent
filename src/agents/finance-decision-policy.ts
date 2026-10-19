@@ -124,7 +124,7 @@ export function parseFinanceDecisionCandidateContext(
         "Candidate context claims require supported/uncertain status and string evidenceIds",
       );
     }
-    return { status: row.status, evidenceIds: row.evidenceIds as string[] };
+    return { status: row.status, evidenceIds: row.evidenceIds as string[] } as const;
   });
   const supportingAnalysis =
     context.supportingAnalysis === undefined
