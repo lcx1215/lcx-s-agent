@@ -227,6 +227,61 @@ describe("research_web_autopilot tool", () => {
     );
   });
 
+  it.each([
+    "https://investor.apple.attacker.com/report",
+    "https://ir.apple.attacker.com/report",
+    "https://apple.investors.attacker.com/report",
+    "https://apple.annualreports.attacker.com/report",
+  ])("keeps a query-matching investor-shaped host review-only: %s", async (url) => {
+    const tool = createResearchWebAutopilotTool({
+      searchTool: stubTool("web_search", async () => jsonResult({ results: [{ url }] })),
+      fetchTool: stubTool("web_fetch", async () =>
+        jsonResult({ status: 200, finalUrl: url, text: "Opened report content" }),
+      ),
+    });
+    const result = await tool.execute("issuer-suffix", {
+      query: "Apple latest filing",
+      requirePrimary: true,
+      openTop: 1,
+    });
+    expect(result.details).toEqual(
+      expect.objectContaining({
+        status: "needs_review",
+        crossCheck: expect.objectContaining({ hasPrimary: false }),
+        openedDocuments: [
+          expect.objectContaining({
+            finalUrl: url,
+            text: "Opened report content",
+            isLikelyPrimary: false,
+          }),
+        ],
+        missingEvidence: ["primary_or_official_reference"],
+      }),
+    );
+  });
+
+  it("retains an unverified issuer lead without requiring it to satisfy the primary-source gate", async () => {
+    const url = "https://investor.apple.com/report";
+    const tool = createResearchWebAutopilotTool({
+      searchTool: stubTool("web_search", async () => jsonResult({ results: [{ url }] })),
+      fetchTool: stubTool("web_fetch", async () =>
+        jsonResult({ status: 200, finalUrl: url, text: "Issuer lead" }),
+      ),
+    });
+    const result = await tool.execute("issuer-lead", {
+      query: "Apple latest filing",
+      requirePrimary: false,
+      openTop: 1,
+    });
+    expect(result.details).toEqual(
+      expect.objectContaining({
+        status: "ready",
+        crossCheck: expect.objectContaining({ hasPrimary: false }),
+        openedDocuments: [expect.objectContaining({ text: "Issuer lead" })],
+      }),
+    );
+  });
+
   it("passes the caller cancellation signal through search and fetch", async () => {
     const controller = new AbortController();
     let seenSignal: AbortSignal | undefined;

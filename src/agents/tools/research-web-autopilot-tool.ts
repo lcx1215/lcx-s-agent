@@ -136,15 +136,13 @@ function likelyPrimaryReference(url: string, query = ""): boolean {
   if (hostname === "sec.gov" || hostname.endsWith(".sec.gov")) {
     return true;
   }
-  const issuerHostMatches = hostnameMatchesQuery(hostname, query);
+  // Investor/IR-shaped hosts and query tokens are leads, not issuer-ownership proof.
+  // Keep their opened evidence, but they cannot satisfy requirePrimary without a
+  // separately verified issuer-domain binding. Government namespaces retain their
+  // existing official-reference classification and query binding.
   return (
-    issuerHostMatches &&
-    (hostname.endsWith(".gov") ||
-      hostname.endsWith(".mil") ||
-      hostname.startsWith("investor.") ||
-      hostname.startsWith("ir.") ||
-      hostname.includes(".investors.") ||
-      hostname.includes("annualreports."))
+    hostnameMatchesQuery(hostname, query) &&
+    (hostname.endsWith(".gov") || hostname.endsWith(".mil"))
   );
 }
 
