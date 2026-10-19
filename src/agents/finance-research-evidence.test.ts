@@ -1012,6 +1012,36 @@ describe("finance price arithmetic before model prompting", () => {
     expect(text).toContain("previous=3.1 (2026-07-31)");
   });
 
+  it.each(["overlapping", "disjoint"] as const)(
+    "keeps %s provider observations out of another macro series history",
+    (periods) => {
+      const first = [
+        macroRecord("2026-07-31", undefined, "3.1", "CPI"),
+        macroRecord("2026-08-31", undefined, "3.2", "CPI"),
+      ].map((record) => ({ ...record, providerName: "provider-a" }));
+      const second = [
+        macroRecord("2026-06-30", undefined, "90", "CPI"),
+        macroRecord(
+          periods === "overlapping" ? "2026-08-31" : "2026-07-15",
+          undefined,
+          "99",
+          "CPI",
+        ),
+      ].map((record) => ({ ...record, providerName: "provider-b" }));
+      const text =
+        buildFinanceResearchModelEvidence(macroPacket([...first, ...second])).at(-1)?.text ?? "";
+      expect(text).not.toContain("same observation date has conflicting values");
+      expect(text).toContain(
+        "latest value=3.2, observation period=2026-08-31; previous=3.1 (2026-07-31)",
+      );
+      expect(text).toContain(
+        `latest value=99, observation period=${periods === "overlapping" ? "2026-08-31" : "2026-07-15"}; previous=90 (2026-06-30)`,
+      );
+      expect(text).toContain("provider-a");
+      expect(text).toContain("provider-b");
+    },
+  );
+
   it("reports conflicting values for one macro series on the same date", () => {
     const packet = macroPacket([
       macroRecord("2026-08-31", "United States Savings Securities", "3.145"),
