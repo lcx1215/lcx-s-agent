@@ -313,6 +313,91 @@ function openDatabase(directory: string) {
   return new DatabaseSync(financePositionLedgerPath(directory));
 }
 
+describe("position reader cancellation", () => {
+  it.each(["raw", "projection", "account", "latest"])(
+    "rejects an already cancelled %s read",
+    async (kind) => {
+      const directory = await storeDirectory();
+      const controller = new AbortController();
+      const reason = new Error("cancelled position reader");
+      controller.abort(reason);
+      const options = { signal: controller.signal };
+      const reading =
+        kind === "raw"
+          ? readFinancePositionRecords(directory, options)
+          : kind === "projection"
+            ? readFinancePositionLedger(directory, options)
+            : kind === "account"
+              ? readFinanceAccountPositionLedger(
+                  directory,
+                  { accountId: "fixture", venue: "alpaca:paper" },
+                  options,
+                )
+              : readFinanceLatestBrokerReconciliations(directory, options);
+      await expect(reading).rejects.toBe(reason);
+    },
+  );
+
+  it("cancels a yielding latest reconciliation scan and releases its database", async () => {
+    const directory = await storeDirectory();
+    for (let index = 0; index < 65; index++) {
+      await appendFinanceBrokerHistory(directory, {
+        kind: "broker_history",
+        accountId: "fixture",
+        venue: "alpaca:paper",
+        query: "orders",
+        cursor: String(index),
+        payload: [],
+      });
+    }
+    const controller = new AbortController();
+    const reason = new Error("cancelled latest reconciliation scan");
+    const immediate = globalThis.setImmediate;
+    const spy = vi.spyOn(globalThis, "setImmediate").mockImplementationOnce((callback) => {
+      controller.abort(reason);
+      return immediate(callback);
+    });
+    try {
+      await expect(
+        readFinanceLatestBrokerReconciliations(directory, { signal: controller.signal }),
+      ).rejects.toBe(reason);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await readFinanceLatestBrokerReconciliations(directory)).toEqual({
+      records: [],
+      omittedAccounts: 0,
+    });
+  });
+
+  it("settles a raw stream cancellation without leaving its read transaction open", async () => {
+    const directory = await storeDirectory();
+    for (let index = 0; index < 70; index++) {
+      await appendFinancePositionMark(directory, {
+        instrument: `FIX${index}`,
+        at: PAST,
+        price: 100,
+      });
+    }
+    const controller = new AbortController();
+    const reason = new Error("cancelled raw stream");
+    const fingerprint = caseflow.caseflowFingerprint;
+    const spy = vi.spyOn(caseflow, "caseflowFingerprint").mockImplementation((value) => {
+      const result = fingerprint(value);
+      controller.abort(reason);
+      return result;
+    });
+    try {
+      await expect(
+        readFinancePositionRecords(directory, { signal: controller.signal }),
+      ).rejects.toBe(reason);
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await readFinancePositionRecords(directory)).records).toHaveLength(70);
+  });
+});
+
 describe("finance position ledger store", () => {
   it("appends a receipt produced by the real execution seam and re-derives the position", async () => {
     const directory = await storeDirectory();

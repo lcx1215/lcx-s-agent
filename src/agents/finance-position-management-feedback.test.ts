@@ -16,6 +16,27 @@ beforeEach(async () => {
 afterEach(async () => {
   await fs.rm(directory, { recursive: true, force: true });
 });
+it("propagates observation cancellation instead of reporting unavailable evidence", async () => {
+  const controller = new AbortController();
+  const reason = new Error("feedback read cancelled");
+  await expect(
+    readFinancePositionManagementFeedback({
+      directory,
+      observedAt: at,
+      rules: [],
+      signal: controller.signal,
+      reconciliationObservation: {
+        directory,
+        asOf: at,
+        read: async () => {
+          controller.abort(reason);
+          return { records: [], omittedAccounts: 0 };
+        },
+      },
+    }),
+  ).rejects.toBe(reason);
+});
+
 const stop = {
   id: "stop",
   symbol: "SPY",

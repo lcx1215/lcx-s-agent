@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FINANCE_EXECUTION_RECEIPT_SCHEMA,
   type FinanceExecutionReceipt,
@@ -12,6 +12,7 @@ import {
   appendFinancePositionMark,
   readFinancePositionLedger,
 } from "../finance-position-ledger.js";
+import * as positionStore from "../finance-position-ledger.js";
 import {
   FINANCE_STATE_DIR_ENV,
   financeBehaviourThresholdsPath,
@@ -38,6 +39,40 @@ async function storeDirectory(): Promise<string> {
   directories.push(directory);
   return directory;
 }
+
+it("rejects a cancelled ledger read before touching the filesystem", async () => {
+  const controller = new AbortController();
+  const reason = new Error("ledger cancelled before access");
+  controller.abort(reason);
+  const access = vi.spyOn(fs, "access");
+  try {
+    await expect(
+      createFinancePositionLedgerReadTool({ workspaceDir: "/unused-fixture" }).execute(
+        "cancel",
+        {},
+        controller.signal,
+      ),
+    ).rejects.toBe(reason);
+    expect(access).not.toHaveBeenCalled();
+  } finally {
+    access.mockRestore();
+  }
+});
+
+it("skips the duplicate raw-record scan when curve and receipt history are not requested", async () => {
+  const directory = await storeDirectory();
+  await appendFinancePositionMark(directory, { instrument: "SPY", at: PAST, price: 100 });
+  const raw = vi.spyOn(positionStore, "readFinancePositionRecords");
+  try {
+    const result = await createFinancePositionLedgerReadTool().execute("default-read", {
+      directory,
+    });
+    expect(result.details).toMatchObject({ ok: true, recordCount: 1 });
+    expect(raw).not.toHaveBeenCalled();
+  } finally {
+    raw.mockRestore();
+  }
+});
 
 let sequence = 0;
 

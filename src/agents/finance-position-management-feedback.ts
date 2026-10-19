@@ -27,14 +27,20 @@ export async function readFinancePositionManagementFeedback(params: {
   rules: readonly { ruleId: string; state: string; instruments: readonly string[] }[];
   reconciliationObservation?: FinanceBrokerReconciliationObservation;
   scope?: { accountId: string; venue: string };
+  signal?: AbortSignal;
 }) {
+  params.signal?.throwIfAborted();
   try {
     const read =
       params.scope === undefined &&
       params.reconciliationObservation?.directory === params.directory &&
       params.reconciliationObservation.asOf === params.observedAt
         ? await params.reconciliationObservation.read()
-        : await readFinanceLatestBrokerReconciliations(params.directory, { scope: params.scope });
+        : await readFinanceLatestBrokerReconciliations(params.directory, {
+            scope: params.scope,
+            signal: params.signal,
+          });
+    params.signal?.throwIfAborted();
     const accounts = read.records.map((record) => {
       const snapshot = snapshotSchema.parse(record.snapshot);
       const age = Date.parse(params.observedAt) - Date.parse(snapshot.observedAt);
@@ -110,6 +116,7 @@ export async function readFinancePositionManagementFeedback(params: {
       boundary: "observed_stop_and_rule_scope_not_exit_ownership_or_execution_authority",
     };
   } catch (error) {
+    params.signal?.throwIfAborted();
     return {
       status: "unavailable",
       reason: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),

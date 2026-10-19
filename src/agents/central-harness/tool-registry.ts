@@ -700,8 +700,8 @@ function createCapabilityTools(
         const escalation = escalationReason(args);
         return escalation ? { ok: false, reason: `capability gate: ${escalation}` } : { ok: true };
       },
-      execute: async (args) => {
-        const result = await ledgerRead.execute(`central-capability-${randomUUID()}`, args);
+      execute: async (args, signal) => {
+        const result = await ledgerRead.execute(`central-capability-${randomUUID()}`, args, signal);
         const details = (result as { details?: unknown } | undefined)?.details;
         return details !== null && typeof details === "object" && !Array.isArray(details)
           ? (details as Record<string, unknown>)

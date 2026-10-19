@@ -590,11 +590,12 @@ async function readBehaviourSection(params: {
   directory: string;
   receipts: readonly FinanceExecutionReceipt[];
   marks: readonly FinancePositionMark[];
+  signal?: AbortSignal;
 }) {
   const thresholdsFile = financeBehaviourThresholdsPath(params.directory);
   let raw: string | null = null;
   try {
-    raw = await fs.readFile(thresholdsFile, "utf8");
+    raw = await fs.readFile(thresholdsFile, { encoding: "utf8", signal: params.signal });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw error;
@@ -660,7 +661,8 @@ export function createFinancePositionLedgerReadTool(options?: {
     description:
       "Read the durable position book and optional bounded history. For history pass historyKind=receipt|order|fill|fee, historyAccountId, historyVenue, optional instrument/time filters, historyLimit (1-25), then the returned opaque historyCursor. Receipts are LCX execution records; fills/fees use normalized reconciled Alpaca paper facts; orders are deduplicated raw observations with a fixed safe-field projection and are not reconciled. The page is bounded for model context, while existing owners still validate/read the underlying history stream. Read-only: no append, network call, or venue access.",
     parameters: FinancePositionLedgerReadSchema,
-    execute: async (_toolCallId, args) => {
+    execute: async (_toolCallId, args, signal) => {
+      signal?.throwIfAborted();
       const params = args as Record<string, unknown>;
       const directory = readStringParam(params, "directory");
       const asOf = readStringParam(params, "asOf");
@@ -801,6 +803,7 @@ export function createFinancePositionLedgerReadTool(options?: {
           throw error;
         });
 
+      signal?.throwIfAborted();
       if (!databasePresent) {
         return jsonResult({
           ok: false,
@@ -823,11 +826,14 @@ export function createFinancePositionLedgerReadTool(options?: {
         });
       }
 
-      const read = await readFinancePositionRecords(location.directory);
-      const ledgerRead = await readFinancePositionLedger(
-        location.directory,
-        asOf === undefined ? {} : { asOf },
-      );
+      const read =
+        initialCapital !== undefined || historyKind === "receipt"
+          ? await readFinancePositionRecords(location.directory, { signal })
+          : undefined;
+      const ledgerRead = await readFinancePositionLedger(location.directory, {
+        ...(asOf === undefined ? {} : { asOf }),
+        signal,
+      });
       const { ledger } = ledgerRead;
       const accountTradingBook =
         brokerAccountId === undefined
@@ -836,6 +842,7 @@ export function createFinancePositionLedgerReadTool(options?: {
               directory: location.directory,
               accountId: brokerAccountId,
               venue: "alpaca:paper",
+              signal,
             });
       const brokerReadAt = new Date().toISOString();
       const nativeFeedback =
@@ -846,6 +853,7 @@ export function createFinancePositionLedgerReadTool(options?: {
               observedAt: brokerReadAt,
               rules: [],
               scope: { accountId: brokerAccountId, venue: "alpaca:paper" },
+              signal,
             });
       const brokerSnapshot = nativeFeedback
         ? {
@@ -884,6 +892,7 @@ export function createFinancePositionLedgerReadTool(options?: {
                 directory: location.directory,
                 accountId: historyAccountId!,
                 venue: "alpaca:paper",
+                signal,
               })
           : null;
       const historyHead = historyBook?.brokerHistory.sourceHeadRef;
@@ -891,14 +900,15 @@ export function createFinancePositionLedgerReadTool(options?: {
         historyKind === "order"
           ? await readFinanceBrokerHistory(location.directory, historyAccountId!, {
               streams: ["orders"],
+              signal,
             })
           : null;
       const orderRows = orderHistory ? projectBrokerOrderFacts(orderHistory.facts) : null;
       const history =
         historyKind === "receipt"
           ? receiptHistoryPage({
-              records: read.records,
-              headRef: read.headRef,
+              records: read!.records,
+              headRef: read!.headRef,
               accountId: historyAccountId!,
               venue: historyVenue!,
               kind: "receipt",
@@ -973,10 +983,10 @@ export function createFinancePositionLedgerReadTool(options?: {
           ? { status: "not_requested" as const }
           : (() => {
               const asOfMs = asOf === undefined ? Number.POSITIVE_INFINITY : Date.parse(asOf);
-              const curveReceipts = read.receipts.filter(
+              const curveReceipts = read!.receipts.filter(
                 (receipt) => Date.parse(receipt.recordedAt) <= asOfMs,
               );
-              const curveMarks = read.marks.filter((mark) => Date.parse(mark.at) <= asOfMs);
+              const curveMarks = read!.marks.filter((mark) => Date.parse(mark.at) <= asOfMs);
               const curve = buildFinanceEquityCurve({
                 receipts: curveReceipts,
                 marks: curveMarks,
@@ -1007,9 +1017,11 @@ export function createFinancePositionLedgerReadTool(options?: {
             directory: location.directory,
             receipts: ledgerRead.receipts,
             marks: ledgerRead.marks,
+            signal,
           })
         : ({ status: "not_requested" as const } as const);
 
+      signal?.throwIfAborted();
       return jsonResult({
         ok: true,
         schemaVersion: FINANCE_POSITION_LEDGER_READ_SCHEMA_VERSION,

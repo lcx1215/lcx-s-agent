@@ -512,10 +512,6 @@ function* readVerifiedPositionRecords(db: PositionDatabase) {
   }
 }
 
-function readStoredRecords(db: PositionDatabase): FinancePositionRecord[] {
-  return [...readVerifiedPositionRecords(db)];
-}
-
 type PositionHead = { sequence: number; ref: string | null };
 async function readVerifiedPositionHead(db: PositionDatabase): Promise<PositionHead> {
   let head: PositionHead = { sequence: 0, ref: null };
@@ -698,42 +694,37 @@ function hasTable(db: PositionDatabase, name: string): boolean {
 /** Read the stored stream. An absent database is an empty ledger, not an error. */
 export async function readFinancePositionRecords(
   directory: string,
+  options: { signal?: AbortSignal } = {},
 ): Promise<FinancePositionRecordsRead> {
-  const empty: FinancePositionRecordsRead = Object.freeze({
-    records: Object.freeze([] as FinancePositionRecord[]),
-    receipts: Object.freeze([] as FinanceExecutionReceipt[]),
-    marks: Object.freeze([] as FinancePositionMark[]),
-    headRef: null,
+  const read = await reduceVerifiedPositionRecords(
+    directory,
+    [] as FinancePositionRecord[],
+    (records, record) => {
+      records.push(record);
+      return records;
+    },
+    options,
+  );
+  const records = read.value;
+  return Object.freeze({
+    records: Object.freeze(records),
+    receipts: Object.freeze(
+      records.flatMap((item) => (item.body.kind === "receipt" ? [item.body.receipt] : [])),
+    ),
+    marks: Object.freeze(
+      records.flatMap((item) => (item.body.kind === "mark" ? [item.body.mark] : [])),
+    ),
+    headRef: read.headRef,
   });
-  const db = await openReadOnly(directory);
-  if (!db) {
-    return empty;
-  }
-  try {
-    if (!hasTable(db, "finance_position_records")) {
-      return empty;
-    }
-    const records = readStoredRecords(db);
-    return Object.freeze({
-      records: Object.freeze(records),
-      receipts: Object.freeze(
-        records.flatMap((item) => (item.body.kind === "receipt" ? [item.body.receipt] : [])),
-      ),
-      marks: Object.freeze(
-        records.flatMap((item) => (item.body.kind === "mark" ? [item.body.mark] : [])),
-      ),
-      headRef: records.at(-1)?.ref ?? null,
-    });
-  } finally {
-    db.close();
-  }
 }
 
 async function reduceVerifiedPositionRecords<T>(
   directory: string,
   initial: T,
   reduce: (state: T, record: FinancePositionRecord) => T,
+  options: { signal?: AbortSignal } = {},
 ) {
+  options.signal?.throwIfAborted();
   let value = initial;
   let recordCount = 0;
   let receiptRecordCount = 0;
@@ -741,9 +732,12 @@ async function reduceVerifiedPositionRecords<T>(
   let headRef: string | null = null;
   const db = await openReadOnly(directory);
   try {
+    options.signal?.throwIfAborted();
     if (db && hasTable(db, "finance_position_records")) {
       db.exec("BEGIN");
+      let lastYieldAt = performance.now();
       for (const record of readVerifiedPositionRecords(db)) {
+        options.signal?.throwIfAborted();
         recordCount += 1;
         if (record.body.kind === "receipt") {
           receiptRecordCount += 1;
@@ -752,11 +746,14 @@ async function reduceVerifiedPositionRecords<T>(
         }
         headRef = record.ref;
         value = reduce(value, record);
-        if (record.sequence % 64 === 0) {
+        if (record.sequence % 64 === 0 || performance.now() - lastYieldAt >= 8) {
           await new Promise<void>((resolve) => setImmediate(resolve));
+          lastYieldAt = performance.now();
+          options.signal?.throwIfAborted();
         }
       }
     }
+    options.signal?.throwIfAborted();
     return { value, recordCount, receiptRecordCount, markRecordCount, headRef };
   } finally {
     if (db?.isTransaction) {
@@ -772,7 +769,7 @@ async function reduceVerifiedPositionRecords<T>(
  */
 export async function readFinancePositionLedger(
   directory: string,
-  options: { asOf?: string } = {},
+  options: { asOf?: string; signal?: AbortSignal } = {},
 ): Promise<FinancePositionLedgerRead> {
   const asOf = options.asOf?.trim() ?? "";
   if (asOf.length > 0 && !Number.isFinite(Date.parse(asOf))) {
@@ -796,6 +793,7 @@ export async function readFinancePositionLedger(
       }
       return state;
     },
+    options,
   );
   const { receipts: consideredReceipts, marks: consideredMarks } = read.value;
   // The projection lets the last mark per instrument win, so sorting by time makes "last"
@@ -980,6 +978,7 @@ async function advancePositionProjectionOnTurn(
 export async function readFinanceAccountPositionLedger(
   directory: string,
   scope: { accountId: string; venue: string },
+  options: { signal?: AbortSignal } = {},
 ) {
   if (!scope.accountId.trim() || !scope.venue.trim()) {
     throw new Error("explicit account and venue scope required");
@@ -999,6 +998,7 @@ export async function readFinanceAccountPositionLedger(
       }
       return state;
     },
+    options,
   );
   const { receipts, unassignedReceiptCount } = read.value;
   return Object.freeze({
@@ -1586,8 +1586,13 @@ export async function readFinanceBrokerHistoryActivities(
 /** Latest reconciliations per book, with chain validation and no migration or writes. */
 export async function readFinanceLatestBrokerReconciliations(
   directory: string,
-  options: { asOf?: string; scope?: { accountId: string; venue: string } } = {},
+  options: {
+    asOf?: string;
+    scope?: { accountId: string; venue: string };
+    signal?: AbortSignal;
+  } = {},
 ) {
+  options.signal?.throwIfAborted();
   if (options.scope && (!options.scope.accountId.trim() || !options.scope.venue.trim())) {
     throw new Error("broker reconciliation scope requires account and venue");
   }
@@ -1599,21 +1604,25 @@ export async function readFinanceLatestBrokerReconciliations(
   const snapshot = active?.filename === databasePath(directory) ? active : undefined;
   const db = snapshot?.db ?? (await openReadOnly(directory));
   if (!db) {
+    options.signal?.throwIfAborted();
     return { records: [], omittedAccounts: 0 };
   }
   try {
+    options.signal?.throwIfAborted();
     const latest = new Map<string, BrokerHistoryRecord>();
     const heads = new Map<string, string>();
     let lastYieldAt = performance.now();
     for (const verified of snapshot
       ? readSnapshotBrokerHistoryRows(snapshot)
       : readVerifiedBrokerHistoryRows(db)) {
+      options.signal?.throwIfAborted();
       const header = verified.header;
       // This latest-only projection still audits the whole history. Keep its
       // pinned SQLite iterator responsive just like the other history readers.
       if (header.sequence % 64 === 0 || performance.now() - lastYieldAt >= 8) {
         await new Promise<void>((resolve) => setImmediate(resolve));
         lastYieldAt = performance.now();
+        options.signal?.throwIfAborted();
       }
       // Scope retention, not validation: the generator still verifies every tail row.
       if (
@@ -1637,6 +1646,7 @@ export async function readFinanceLatestBrokerReconciliations(
         latest.set(key, row);
       }
     }
+    options.signal?.throwIfAborted();
     const selected = [...latest.entries()].toSorted((a, b) => b[1].sequence - a[1].sequence);
     return {
       records: selected.slice(0, 3).map(([key, row]) => ({
