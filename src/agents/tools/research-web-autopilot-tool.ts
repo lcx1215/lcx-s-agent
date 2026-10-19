@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Type } from "@sinclair/typebox";
@@ -264,23 +265,38 @@ function safeReceiptStem(value: string): string {
       .replace(/[^a-z0-9._-]+/gu, "-")
       .replace(/-+/gu, "-")
       .replace(/^-|-$/gu, "") || "web-research"
-  );
+  ).slice(0, 80);
 }
 
 async function writeWebReceipt(
   workspaceDir: string,
   query: string,
   payload: unknown,
+  signal?: AbortSignal,
 ): Promise<string> {
   const now = new Date().toISOString();
   const relativePath = path.join(
     "memory",
     "web-research-autopilot",
-    `${now.slice(0, 10)}-${safeReceiptStem(query)}-${now.replace(/[:.]/gu, "-")}.json`,
+    `${now.slice(0, 10)}-${safeReceiptStem(query)}-${now.replace(/[:.]/gu, "-")}-${randomUUID()}.json`,
   );
   const absolutePath = path.join(workspaceDir, relativePath);
-  await fs.mkdir(path.dirname(absolutePath), { recursive: true });
-  await fs.writeFile(absolutePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  signal?.throwIfAborted();
+  await fs.mkdir(path.dirname(absolutePath), { recursive: true, mode: 0o700 });
+  signal?.throwIfAborted();
+  const temporary = `${absolutePath}.tmp`;
+  try {
+    await fs.writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+      signal,
+    });
+    signal?.throwIfAborted();
+    await fs.rename(temporary, absolutePath);
+  } finally {
+    await fs.rm(temporary, { force: true });
+  }
   return relativePath;
 }
 
@@ -557,9 +573,16 @@ export function createResearchWebAutopilotTool(options?: {
         ],
       };
       callerSignal?.throwIfAborted();
-      const receiptPath = params.writeReceipt
-        ? await writeWebReceipt(workspaceDir, query, payload)
-        : undefined;
+      let receiptPath: string | undefined;
+      try {
+        receiptPath = params.writeReceipt
+          ? await writeWebReceipt(workspaceDir, query, payload, callerSignal)
+          : undefined;
+      } catch (error) {
+        callerSignal?.throwIfAborted();
+        throw error;
+      }
+      callerSignal?.throwIfAborted();
       return jsonResult({ ...payload, receiptPath });
     },
   };
