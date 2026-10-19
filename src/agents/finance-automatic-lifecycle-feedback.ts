@@ -730,6 +730,7 @@ async function buildLifecycleObservation(
                         historicalCashFees: economic.historicalCashFees,
                         historicalAssetFeeValue: economic.historicalAssetFeeValue,
                         periodConfirmedCashFees: economic.periodConfirmedCashFees,
+                        periodFeeTimingUnknownCount: economic.periodFeeTimingUnknownCount,
                         pendingFees: economic.pendingFees,
                         modelBill: economic.modelBill,
                         reconciliationRef: economic.reconciliationRef,
@@ -758,10 +759,10 @@ async function buildLifecycleObservation(
                           unattributedFillCount: summary.strategyAttribution.unattributedFillCount,
                           omittedStrategies: strategyAttribution.strategies.length,
                         },
+                        netMatchedPnl: summary.netMatchedPnl,
+                        omittedMethods: account.methodPerformance.methods.length,
                       }),
                   accountEconomics: compactEconomics,
-                  netMatchedPnl: summary.netMatchedPnl,
-                  omittedMethods: account.methodPerformance.methods.length,
                   omittedAccountDetails: true,
                 };
               }
