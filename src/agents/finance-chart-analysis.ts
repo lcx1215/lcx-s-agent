@@ -49,6 +49,7 @@ export type FinanceChartRecord = Readonly<{
 export type FinanceChartBarNormalization = Readonly<{
   bars: readonly FinanceChartBar[];
   droppedCount: number;
+  windowDroppedCount?: number;
 }>;
 
 function finiteNumber(value: unknown): number | undefined {
@@ -146,7 +147,24 @@ function sourceKey(record: FinanceChartRecord): string {
 
 export function normalizeFinanceChartBars(
   records: readonly FinanceChartRecord[],
+  window: Readonly<{ asOf?: string; fromDate?: string; toDate?: string }> = {},
 ): FinanceChartBarNormalization {
+  const cutoff = window.asOf === undefined ? undefined : Date.parse(window.asOf);
+  if (cutoff !== undefined && !Number.isFinite(cutoff)) {
+    throw new Error("chart asOf must be a valid timestamp");
+  }
+  for (const [label, date] of [
+    ["fromDate", window.fromDate],
+    ["toDate", window.toDate],
+  ] as const) {
+    if (date !== undefined && financeEodSessionDate(Date.parse(date), date) === undefined) {
+      throw new Error(`chart ${label} must be YYYY-MM-DD`);
+    }
+  }
+  if (window.fromDate && window.toDate && window.fromDate > window.toDate) {
+    throw new Error("chart fromDate must not be after toDate");
+  }
+  let windowDroppedCount = 0;
   const byDate = new Map<string, FinanceChartBar>();
   const conflictingDates = new Set<string>();
   let droppedCount = 0;
@@ -154,6 +172,15 @@ export function normalizeFinanceChartBars(
   for (const record of records) {
     const normalized = normalizeRecord(record);
     if (!normalized) {
+      droppedCount += 1;
+      continue;
+    }
+    if (
+      (cutoff !== undefined && Date.parse(normalized.timestamp) > cutoff) ||
+      (window.fromDate !== undefined && normalized.date < window.fromDate) ||
+      (window.toDate !== undefined && normalized.date > window.toDate)
+    ) {
+      windowDroppedCount += 1;
       droppedCount += 1;
       continue;
     }
@@ -191,7 +218,7 @@ export function normalizeFinanceChartBars(
   const bars = [...byDate.values()].toSorted((left, right) =>
     left.timestamp.localeCompare(right.timestamp),
   );
-  return { bars, droppedCount };
+  return { bars, droppedCount, ...(windowDroppedCount > 0 ? { windowDroppedCount } : {}) };
 }
 
 function mean(values: readonly number[]): number {
