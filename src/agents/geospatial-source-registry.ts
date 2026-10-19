@@ -455,14 +455,14 @@ export function createOpenMeteoWeatherAdapter(
   };
 }
 
-function timestampFromMilliseconds(value: unknown, fallback: string): string {
+function timestampFromMilliseconds(value: unknown): string | undefined {
   if (typeof value === "number" && Number.isFinite(value)) {
-    const timestamp = new Date(value).toISOString();
-    if (Number.isFinite(Date.parse(timestamp))) {
-      return timestamp;
+    const timestamp = new Date(value);
+    if (Number.isFinite(timestamp.getTime())) {
+      return timestamp.toISOString();
     }
   }
-  return fallback;
+  return undefined;
 }
 
 export function createUsGSEarthquakeAdapter(
@@ -490,10 +490,29 @@ export function createUsGSEarthquakeAdapter(
           properties?: { mag?: number; time?: number; title?: string };
         }>;
       };
-      const features = payload.features ?? [];
-      const generatedAt = timestampFromMilliseconds(payload.metadata?.generated, request.asOf);
+      const observedAt = new Date().toISOString();
+      const features = payload.features;
+      if (
+        !Array.isArray(features) ||
+        !features.every(
+          (feature) =>
+            feature !== null &&
+            typeof feature === "object" &&
+            !Array.isArray(feature) &&
+            feature.properties !== null &&
+            typeof feature.properties === "object" &&
+            !Array.isArray(feature.properties),
+        )
+      ) {
+        throw new GeospatialSourceError("USGS returned no valid feature collection");
+      }
+      const generatedAt = timestampFromMilliseconds(payload.metadata?.generated);
+      const snapshotTimestamp = generatedAt ?? observedAt;
+      const timestampDefinition = generatedAt
+        ? ""
+        : "; feed generation timestamp unavailable; timestamp is retrieval time";
       const latest = features
-        .filter((feature) => typeof feature.properties?.time === "number")
+        .filter((feature) => timestampFromMilliseconds(feature.properties?.time) !== undefined)
         .toSorted((left, right) => (right.properties?.time ?? 0) - (left.properties?.time ?? 0))[0];
       const magnitudes = features
         .map((feature) => feature.properties?.mag)
@@ -505,8 +524,8 @@ export function createUsGSEarthquakeAdapter(
         {
           name: "earthquake_count",
           value: features.length,
-          sourceTimestamp: generatedAt,
-          fieldDefinition: `USGS count of earthquake features in the ${window} feed`,
+          sourceTimestamp: snapshotTimestamp,
+          fieldDefinition: `USGS count of earthquake features in the ${window} feed${timestampDefinition}`,
           sourceUrlOrArtifact,
         },
       ];
@@ -514,8 +533,8 @@ export function createUsGSEarthquakeAdapter(
         fields.push({
           name: "max_magnitude",
           value: Math.max(...magnitudes),
-          sourceTimestamp: generatedAt,
-          fieldDefinition: `USGS maximum reported magnitude in the ${window} feed`,
+          sourceTimestamp: snapshotTimestamp,
+          fieldDefinition: `USGS maximum reported magnitude in the ${window} feed${timestampDefinition}`,
           sourceUrlOrArtifact,
         });
       }
@@ -523,7 +542,7 @@ export function createUsGSEarthquakeAdapter(
         fields.push({
           name: "latest_event_title",
           value: latest.properties.title,
-          sourceTimestamp: timestampFromMilliseconds(latest.properties.time, generatedAt),
+          sourceTimestamp: timestampFromMilliseconds(latest.properties.time) ?? snapshotTimestamp,
           fieldDefinition: "USGS latest event title in the selected feed",
           sourceUrlOrArtifact,
         });
@@ -532,7 +551,7 @@ export function createUsGSEarthquakeAdapter(
         providerName: "usgs-earthquake-feed",
         providerRole: "official_reference",
         sourceFamily: "seismic_event_feed",
-        observedAt: request.asOf,
+        observedAt,
         timezone: "UTC",
         fields,
       };
