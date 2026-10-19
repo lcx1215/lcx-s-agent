@@ -66,6 +66,37 @@ function directBars() {
 }
 
 describe("finance_chart_analysis tool", () => {
+  it("does not report a currency switch as investment return", async () => {
+    const tool = createFinanceChartAnalysisTool({ workspaceDir: "/tmp/lcx-chart-tool" });
+    const records = directBars()
+      .slice(0, 6)
+      .map((row, index) => {
+        const close = index < 3 ? 100 + index : 800 + index;
+        return {
+          providerName: "same-provider",
+          data: {
+            ...row,
+            currency: index < 3 ? "USD" : "HKD",
+            open: close - 1,
+            high: close + 1,
+            low: close - 2,
+            close,
+          },
+        };
+      });
+    const result = await tool.execute("currency-boundary", {
+      instrument: "AAPL",
+      bars: records,
+      writeReceipt: false,
+    });
+    expect(result.details).toMatchObject({
+      status: "needs_review",
+      normalizedBarCount: 3,
+      droppedBarCount: 3,
+      analysis: { features: { totalReturnPct: expect.closeTo(2, 6) } },
+    });
+  });
+
   it("analyzes provided bars and writes an inspectable receipt", async () => {
     const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "lcx-chart-tool-"));
     const tool = createFinanceChartAnalysisTool({ workspaceDir });

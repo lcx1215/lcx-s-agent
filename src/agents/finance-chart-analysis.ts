@@ -1,3 +1,5 @@
+import { financeEodSessionDate } from "./finance-eod-session-date.js";
+
 export const FINANCE_CHART_ANALYSIS_SCHEMA_VERSION = "lcx_finance_chart_analysis_v1" as const;
 
 export type FinanceChartBar = Readonly<{
@@ -78,7 +80,13 @@ function normalizeRecord(record: FinanceChartRecord): FinanceChartBar | undefine
   const timestamp = normalizeTimestamp(
     record.sourceTimestamp ?? readField(record, "timestamp") ?? readField(record, "date"),
   );
-  const date = timestamp?.slice(0, 10);
+  const date = timestamp
+    ? financeEodSessionDate(
+        Date.parse(timestamp),
+        readField(record, "date"),
+        readField(record, "timezoneOffsetMinutes"),
+      )
+    : undefined;
   const open = finiteNumber(readField(record, "open"));
   const high = finiteNumber(readField(record, "high"));
   const low = finiteNumber(readField(record, "low"));
@@ -114,14 +122,26 @@ function normalizeRecord(record: FinanceChartRecord): FinanceChartBar | undefine
 
 function sourceKey(record: FinanceChartRecord): string {
   const providerName = record.providerName;
+  let attribution = "unattributed";
   if (typeof providerName === "string" && providerName.trim()) {
-    return `provider:${providerName.trim().toLowerCase()}`;
+    attribution = `provider:${providerName.trim().toLowerCase()}`;
+  } else {
+    const sourceUrlOrArtifact = record.sourceUrlOrArtifact;
+    if (typeof sourceUrlOrArtifact === "string" && sourceUrlOrArtifact.trim()) {
+      attribution = `source:${sourceUrlOrArtifact.trim()}`;
+    }
   }
-  const sourceUrlOrArtifact = record.sourceUrlOrArtifact;
-  if (typeof sourceUrlOrArtifact === "string" && sourceUrlOrArtifact.trim()) {
-    return `source:${sourceUrlOrArtifact.trim()}`;
-  }
-  return "unattributed";
+  // A provider can publish multiple instruments, feeds, currencies and adjustment bases.
+  return JSON.stringify([
+    attribution,
+    readField(record, "symbol") ?? readField(record, "instrument"),
+    readField(record, "currency"),
+    readField(record, "feed"),
+    readField(record, "adjusted"),
+    readField(record, "adjustment"),
+    readField(record, "instrumentType"),
+    readField(record, "unit"),
+  ]);
 }
 
 export function normalizeFinanceChartBars(
@@ -141,7 +161,7 @@ export function normalizeFinanceChartBars(
     if (selectedSourceKey === undefined) {
       selectedSourceKey = currentSourceKey;
     } else if (currentSourceKey !== selectedSourceKey) {
-      // Do not silently stitch overlapping bars from different providers.
+      // Keep the selected provider and series definition intact.
       droppedCount += 1;
       continue;
     }

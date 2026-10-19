@@ -46,6 +46,39 @@ describe("finance chart analysis", () => {
     expect(normalized.droppedCount).toBe(2);
   });
 
+  it("preserves the verified local session date without rewriting its source timestamp", () => {
+    const normalized = normalizeFinanceChartBars([
+      {
+        providerName: "futunn-quote-read",
+        sourceTimestamp: "2026-10-15T16:00:00Z",
+        data: { ...bars(1)[0], date: "2026-10-16", timezoneOffsetMinutes: 480 },
+      },
+    ]);
+    expect(normalized.bars[0]).toMatchObject({
+      date: "2026-10-16",
+      timestamp: "2026-10-15T16:00:00.000Z",
+    });
+  });
+
+  it.each([
+    ["currency", "USD", "HKD"],
+    ["feed", "iex", "sip"],
+    ["adjusted", false, true],
+    ["adjustment", 1, 2],
+    ["symbol", "AAPL", "MSFT"],
+    ["unit", "GBX", "GBP"],
+  ] as const)(
+    "keeps different %s definitions separate within one provider",
+    (field, left, right) => {
+      const normalized = normalizeFinanceChartBars([
+        { providerName: "same-provider", data: { ...bars(2)[0], [field]: left } },
+        { providerName: "same-provider", data: { ...bars(2)[1], [field]: right } },
+      ]);
+      expect(normalized.bars).toHaveLength(1);
+      expect(normalized.droppedCount).toBe(1);
+    },
+  );
+
   it("drops OHLC rows whose open or close falls outside the high-low range", () => {
     const normalized = normalizeFinanceChartBars([
       { date: "2026-01-01", open: 10, high: 9, low: 1, close: 8 },
