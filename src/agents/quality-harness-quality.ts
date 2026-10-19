@@ -296,12 +296,12 @@ function extractDataNumbers(text: string): string[] {
  *   - a unit conversion -- 480 美元 is not 480 元, and 480 港元 is not 480 元;
  *   - dropping a `-` sign -- `+3%` is `3%`, but `-3%` is the opposite direction.
  *
- * So: strip a leading `+` and trailing zeros after the point, and nothing else. Anything beyond
+ * So: strip a leading `+`, integer padding zeros and trailing fractional zeros. Anything beyond
  * this is a claim about the quantity, not about how it was written, and belongs to whoever decides
  * what counts as the same number -- not to a formatter.
  */
 function canonicalNumber(raw: string): string {
-  const unsigned = raw.startsWith("+") ? raw.slice(1) : raw;
+  const unsigned = (raw.startsWith("+") ? raw.slice(1) : raw).replace(/^(-?)0+(?=\d)/u, "$1");
   const point = unsigned.indexOf(".");
   if (point < 0) {
     return unsigned;

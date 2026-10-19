@@ -531,6 +531,21 @@ describe("a number written in a different notation is the same number", () => {
 
   const sameNumber = [
     {
+      label: "leading-zero price 000480.00 / 480",
+      evidence: "As of 2026-09-06 NVDA price is $000480.00.",
+      answer: "NVDA current price is $480.",
+    },
+    {
+      label: "leading-zero negative change -0003.00% / -3%",
+      evidence: "As of 2026-09-06 NVDA change is -0003.00%.",
+      answer: "NVDA current change is -3%.",
+    },
+    {
+      label: "leading-zero fraction 000.500 / 0.5",
+      evidence: "As of 2026-09-06 NVDA price is $000.500.",
+      answer: "NVDA current price is $0.5.",
+    },
+    {
       label: "evidence 480.00 美元 / answer 480 美元",
       evidence: "截至 2026-09-06，公开行情材料记录 NVDA 的价格为 480.00 美元。",
       answer: "NVDA 当前价格是 480 美元。",
@@ -564,6 +579,11 @@ describe("a number written in a different notation is the same number", () => {
    * value, a different unit, and a real difference in the last decimal all have to stay flagged.
    */
   const differentNumber = [
+    {
+      label: "leading-zero integer retains precision beyond JS safe integers",
+      evidence: "As of 2026-09-06 NVDA market cap is $0009007199254740992.",
+      answer: "NVDA current market cap is $9007199254740993.",
+    },
     {
       label: "evidence 480 美元 / answer 999 美元",
       evidence: "截至 2026-09-06，公开行情材料记录 NVDA 的价格为 480 美元。",
