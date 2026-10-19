@@ -4415,74 +4415,83 @@ it.each([
   );
 });
 
-it("consumes the indexed latest day archive under the writer host root, including a legitimate 5MB receipt", () => {
-  const workspace = path.join(directory, "workspace");
-  vi.stubEnv("OPENCLAW_WORKSPACE_DIR", workspace);
-  const archive = path.join(workspace, "state", "finance-research-runs", "2026-10-03");
-  fs.mkdirSync(archive, { recursive: true });
-  const filename = path.join(archive, "2026-10-03T01-00-00-000Z__finance-research-run.json");
-  const scope = {
-    accountId: "account-a",
-    venue: "alpaca",
-    activeStrategyIds: ["trend"],
-    requiredInstruments: ["SPY"],
-  };
-  const sourceAt = "2026-10-03T01:00:00.000Z";
-  const receipt = {
-    plan: { asOf: sourceAt, ask: "profit objective", portfolioContext: scope },
-    moduleExecution: { nodes: [], replanFeedback: { status: "completed", nextAction: "none" } },
-    gates: [{ id: "quality", passed: false, reason: "fees_unknown" }],
-    padding: "x".repeat(5_000_000),
-  };
-  const bytes = JSON.stringify(receipt) + "\n";
-  fs.writeFileSync(filename, bytes);
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const day = {
-    runId: "day-feedback",
-    mode: "day",
-    firedAt: sourceAt,
-    researchPlanRefresh: {
-      processResult: { stdout: JSON.stringify({ written: { datedPath: filename, sha256 } }) },
-    },
-  };
-  commitFinanceSchedulerDatabaseState(directory, "{}", [
-    day,
-    { runId: "night-later", mode: "night", firedAt: "2026-10-03T22:00:00Z" },
-  ]);
-  const request = {
-    directory,
-    asOf: "2026-10-04T01:00:00Z",
-    ask: "profit objective",
-    portfolioContext: scope,
-    signal: new AbortController().signal,
-  };
-  expect(readFinanceScheduledResearchFeedback(request)).toMatchObject({
-    status: "present",
-    replanStatus: "completed",
-    nextAction: "none",
-    failedGates: [{ id: "quality", reason: "fees_unknown" }],
-    sourceSha256: sha256,
-  });
-  expect(
-    readFinanceScheduledResearchFeedback({
-      ...request,
-      portfolioContext: { ...scope, accountId: "account-b" },
-    }),
-  ).toMatchObject({ status: "omitted", reason: "prior_receipt_task_or_portfolio_scope_mismatch" });
-  expect(
-    readFinanceScheduledResearchFeedback({ ...request, asOf: "2026-10-10T00:00:00Z" }),
-  ).toMatchObject({ status: "omitted", reason: "prior_receipt_time_mismatch_or_stale" });
-  fs.appendFileSync(filename, " ");
-  expect(readFinanceScheduledResearchFeedback(request)).toMatchObject({
-    status: "omitted",
-    reason: "prior_receipt_hash_mismatch",
-  });
-  const abort = new AbortController();
-  abort.abort();
-  expect(() =>
-    readFinanceScheduledResearchFeedback({ ...request, signal: abort.signal }),
-  ).toThrow();
-});
+it.each(["", "__12345678-1234-4567-8123-123456789abc"])(
+  "consumes the indexed latest day archive under the writer host root, including a legitimate 5MB receipt %s",
+  (suffix) => {
+    const workspace = path.join(directory, "workspace");
+    vi.stubEnv("OPENCLAW_WORKSPACE_DIR", workspace);
+    const archive = path.join(workspace, "state", "finance-research-runs", "2026-10-03");
+    fs.mkdirSync(archive, { recursive: true });
+    const filename = path.join(
+      archive,
+      `2026-10-03T01-00-00-000Z${suffix}__finance-research-run.json`,
+    );
+    const scope = {
+      accountId: "account-a",
+      venue: "alpaca",
+      activeStrategyIds: ["trend"],
+      requiredInstruments: ["SPY"],
+    };
+    const sourceAt = "2026-10-03T01:00:00.000Z";
+    const receipt = {
+      plan: { asOf: sourceAt, ask: "profit objective", portfolioContext: scope },
+      moduleExecution: { nodes: [], replanFeedback: { status: "completed", nextAction: "none" } },
+      gates: [{ id: "quality", passed: false, reason: "fees_unknown" }],
+      padding: "x".repeat(5_000_000),
+    };
+    const bytes = JSON.stringify(receipt) + "\n";
+    fs.writeFileSync(filename, bytes);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const day = {
+      runId: "day-feedback",
+      mode: "day",
+      firedAt: sourceAt,
+      researchPlanRefresh: {
+        processResult: { stdout: JSON.stringify({ written: { datedPath: filename, sha256 } }) },
+      },
+    };
+    commitFinanceSchedulerDatabaseState(directory, "{}", [
+      day,
+      { runId: "night-later", mode: "night", firedAt: "2026-10-03T22:00:00Z" },
+    ]);
+    const request = {
+      directory,
+      asOf: "2026-10-04T01:00:00Z",
+      ask: "profit objective",
+      portfolioContext: scope,
+      signal: new AbortController().signal,
+    };
+    expect(readFinanceScheduledResearchFeedback(request)).toMatchObject({
+      status: "present",
+      replanStatus: "completed",
+      nextAction: "none",
+      failedGates: [{ id: "quality", reason: "fees_unknown" }],
+      sourceSha256: sha256,
+    });
+    expect(
+      readFinanceScheduledResearchFeedback({
+        ...request,
+        portfolioContext: { ...scope, accountId: "account-b" },
+      }),
+    ).toMatchObject({
+      status: "omitted",
+      reason: "prior_receipt_task_or_portfolio_scope_mismatch",
+    });
+    expect(
+      readFinanceScheduledResearchFeedback({ ...request, asOf: "2026-10-10T00:00:00Z" }),
+    ).toMatchObject({ status: "omitted", reason: "prior_receipt_time_mismatch_or_stale" });
+    fs.appendFileSync(filename, " ");
+    expect(readFinanceScheduledResearchFeedback(request)).toMatchObject({
+      status: "omitted",
+      reason: "prior_receipt_hash_mismatch",
+    });
+    const abort = new AbortController();
+    abort.abort();
+    expect(() =>
+      readFinanceScheduledResearchFeedback({ ...request, signal: abort.signal }),
+    ).toThrow();
+  },
+);
 
 it.each(["absent", "present"] as const)(
   "passes original prior Quality failure through the actual next scheduled feedback file without trading (%s history)",

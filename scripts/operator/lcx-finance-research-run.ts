@@ -810,8 +810,20 @@ function summarizeReceipt(receipt: FinanceResearchRunReceipt, options: Options) 
 }
 
 async function writePrivateReceipt(filePath: string, serialized: string): Promise<void> {
-  await fs.writeFile(filePath, serialized, { encoding: "utf8", mode: 0o600 });
-  await fs.chmod(filePath, 0o600);
+  const temporary = path.join(path.dirname(filePath), `.lcx-receipt-${randomUUID()}.tmp`);
+  const handle = await fs.open(temporary, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(serialized, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    // Replace the path itself, never truncate/chmod a pre-existing link target.
+    await fs.rename(temporary, filePath);
+  } finally {
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
+  }
 }
 
 async function probePrivateReceiptPath(filePath: string): Promise<void> {
@@ -821,7 +833,6 @@ async function probePrivateReceiptPath(filePath: string): Promise<void> {
   } finally {
     await handle.close();
   }
-  await fs.chmod(filePath, 0o600);
 }
 
 export async function preflightFinanceResearchReceiptDestination(
@@ -835,8 +846,10 @@ export async function preflightFinanceResearchReceiptDestination(
   await fs.mkdir(runDir, { recursive: true });
   await fs.mkdir(stateDir, { recursive: true });
   try {
-    const handle = await fs.open(latestPath, "r+");
-    await handle.close();
+    const stat = await fs.lstat(latestPath);
+    if (!stat.isFile() && !stat.isSymbolicLink()) {
+      throw new Error("research receipt destination is not a replaceable file");
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw error;
@@ -881,7 +894,7 @@ export async function writeReceipt(
   // `memory/` is tracked, so a run archive dropped there becomes repository content.
   const runDir = path.join(root, "state", "finance-research-runs", asOf.slice(0, 10));
   const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
-  const datedPath = path.join(runDir, `${stamp}__finance-research-run.json`);
+  const datedPath = path.join(runDir, `${stamp}__${randomUUID()}__finance-research-run.json`);
   const latestPath = path.join(stateDir, "lcx-finance-research-run-latest.json");
   await fs.mkdir(runDir, { recursive: true });
   await fs.mkdir(stateDir, { recursive: true });

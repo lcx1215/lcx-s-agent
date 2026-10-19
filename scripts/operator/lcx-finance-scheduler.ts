@@ -890,7 +890,7 @@ export function readFinanceScheduledResearchFeedback(params: {
       !relative ||
       relative.startsWith(`..${path.sep}`) ||
       path.isAbsolute(relative) ||
-      !/^\d{4}-\d{2}-\d{2}[/\\]\d{4}-\d{2}-\d{2}T[\d-]+Z__finance-research-run\.json$/u.test(
+      !/^\d{4}-\d{2}-\d{2}[/\\]\d{4}-\d{2}-\d{2}T[\d-]+Z(?:__[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})?__finance-research-run\.json$/u.test(
         relative,
       )
     ) {
