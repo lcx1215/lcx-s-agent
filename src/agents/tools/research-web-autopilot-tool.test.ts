@@ -83,6 +83,7 @@ describe("research_web_autopilot tool", () => {
         url,
         status: 200,
         text: "healthy evidence",
+        finalUrl: url,
         fetchedAt: "2026-09-07T14:00:00Z",
       });
     });
@@ -171,6 +172,7 @@ describe("research_web_autopilot tool", () => {
         status: 200,
         fetchedAt: "2026-09-07T14:00:00.000Z",
         text: "opened public source",
+        finalUrl: url,
       });
     });
     const tool = createResearchWebAutopilotTool({
@@ -204,7 +206,11 @@ describe("research_web_autopilot tool", () => {
         }),
       ),
       fetchTool: stubTool("web_fetch", async () =>
-        jsonResult({ status: 200, text: "unrelated evidence" }),
+        jsonResult({
+          status: 200,
+          finalUrl: "https://investor.attacker.example/filing",
+          text: "unrelated evidence",
+        }),
       ),
     });
     const result = await tool.execute("web-primary-binding", {

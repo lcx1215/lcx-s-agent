@@ -43,6 +43,7 @@ type SearchDetails = {
 type FetchDetails = {
   url?: unknown;
   finalUrl?: unknown;
+  finalUrlSource?: unknown;
   status?: unknown;
   title?: unknown;
   text?: unknown;
@@ -467,16 +468,26 @@ export function createResearchWebAutopilotTool(options?: {
               });
               return undefined;
             }
-            const finalUrl = httpUrl(details.finalUrl) ?? candidate.url;
+            const observedFinalUrl = httpUrl(details.finalUrl);
+            const finalUrl = observedFinalUrl ?? candidate.url;
+            const sourceProvenanceGaps =
+              !observedFinalUrl || details.finalUrlSource === "requested_url_fallback"
+                ? ["opened_document_final_url_unobserved"]
+                : [];
             return {
               url: candidate.url,
               finalUrl,
+              finalUrlSource:
+                textValue(details.finalUrlSource) ||
+                (observedFinalUrl ? "fetch_tool_metadata" : "search_candidate_fallback"),
+              sourceProvenanceGaps,
               title: textValue(details.title) || candidate.title,
               contentType: textValue(details.contentType),
               extractor: textValue(details.extractor),
               text: text.slice(0, maxChars),
               fetchedAt: textValue(details.fetchedAt) || observedAt,
-              isLikelyPrimary: likelyPrimaryReference(finalUrl, query),
+              isLikelyPrimary:
+                sourceProvenanceGaps.length === 0 && likelyPrimaryReference(finalUrl, query),
             };
           } catch (error) {
             if (callerSignal?.aborted) {
@@ -494,6 +505,7 @@ export function createResearchWebAutopilotTool(options?: {
       const hasPrimary = openedDocuments.some((document) => document.isLikelyPrimary);
       const missingEvidence = [
         ...(openedDocuments.length === 0 ? ["opened_original_web_document"] : []),
+        ...new Set(openedDocuments.flatMap((document) => document.sourceProvenanceGaps)),
         ...(params.requirePrimary && !hasPrimary ? ["primary_or_official_reference"] : []),
       ];
       const status =
@@ -528,7 +540,14 @@ export function createResearchWebAutopilotTool(options?: {
             ? ["configure_or_repair_web_search_and_web_fetch", "retry_current_query"]
             : failures.length > 0
               ? ["inspect_failed_web_source_attempts", "retry_or_add_another_source"]
-              : [],
+              : [
+                  ...(missingEvidence.includes("opened_document_final_url_unobserved")
+                    ? ["verify_opened_document_final_url"]
+                    : []),
+                  ...(params.requirePrimary && !hasPrimary
+                    ? ["find_primary_or_official_reference"]
+                    : []),
+                ],
         notTouched: [
           "provider_config",
           "external_channel_sender",

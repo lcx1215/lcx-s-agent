@@ -311,13 +311,23 @@ function buildFirecrawlWebFetchPayload(params: {
   maxChars: number;
   tookMs: number;
 }): Record<string, unknown> {
+  let observedFinalUrl: string | undefined;
+  try {
+    const parsed = new URL(params.firecrawl.finalUrl ?? "");
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      observedFinalUrl = parsed.toString();
+    }
+  } catch {
+    // The requested URL remains a reference, not proof of the extractor's destination.
+  }
   const wrapped = wrapWebFetchContent(params.firecrawl.text, params.maxChars);
   const wrappedTitle = params.firecrawl.title
     ? wrapWebFetchField(params.firecrawl.title)
     : undefined;
   return {
     url: params.rawUrl, // Keep raw for tool chaining
-    finalUrl: params.firecrawl.finalUrl || params.finalUrlFallback, // Keep raw
+    finalUrl: observedFinalUrl ?? params.finalUrlFallback, // Keep raw
+    finalUrlSource: observedFinalUrl ? "extractor_metadata" : "requested_url_fallback",
     status: params.firecrawl.status ?? params.statusFallback,
     contentType: "text/markdown", // Protocol metadata, don't wrap
     title: wrappedTitle,
@@ -626,9 +636,17 @@ async function runWebFetch(params: WebFetchRuntimeParams): Promise<Record<string
         } else {
           const firecrawl = await tryFirecrawlFallback({ ...params, url: finalUrl });
           if (firecrawl) {
-            text = firecrawl.text;
-            title = firecrawl.title;
-            extractor = "firecrawl";
+            const payload = buildFirecrawlWebFetchPayload({
+              firecrawl,
+              rawUrl: params.url,
+              finalUrlFallback: finalUrl,
+              statusFallback: res.status,
+              extractMode: params.extractMode,
+              maxChars: params.maxChars,
+              tookMs: Date.now() - start,
+            });
+            writeCache(FETCH_CACHE, cacheKey, payload, params.cacheTtlMs);
+            return payload;
           } else {
             throw new Error(
               "Web fetch extraction failed: Readability and Firecrawl returned no content.",
@@ -686,14 +704,13 @@ async function runWebFetch(params: WebFetchRuntimeParams): Promise<Record<string
 
 async function tryFirecrawlFallback(
   params: FirecrawlRuntimeParams & { url: string; extractMode: ExtractMode },
-): Promise<{ text: string; title?: string } | null> {
+): Promise<Awaited<ReturnType<typeof fetchFirecrawlContent>> | null> {
   const firecrawlParams = toFirecrawlContentParams(params);
   if (!firecrawlParams) {
     return null;
   }
   try {
-    const firecrawl = await fetchFirecrawlContent(firecrawlParams);
-    return { text: firecrawl.text, title: firecrawl.title };
+    return await fetchFirecrawlContent(firecrawlParams);
   } catch {
     return null;
   }
