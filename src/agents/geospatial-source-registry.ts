@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   apiSourceErrorText,
+  createApiRateLimiter,
   runApiSourceCall,
   type ApiSourceGovernanceRegistry,
   type ApiCallReceipt,
@@ -309,8 +310,10 @@ export function createOpenMeteoGeocodingAdapter(
 export function createNominatimGeocodingAdapter(
   options: { fetchImpl?: FetchImpl; minIntervalMs?: number } = {},
 ): GeospatialSourceAdapter {
-  let lastRequestAt = 0;
-  const minIntervalMs = options.minIntervalMs ?? 1_100;
+  const rateLimiter = createApiRateLimiter({
+    minIntervalMs: options.minIntervalMs ?? 1_100,
+    maxConcurrent: 1,
+  });
   return {
     id: "nominatim_osm_geocoding",
     providerName: "nominatim-openstreetmap",
@@ -318,15 +321,10 @@ export function createNominatimGeocodingAdapter(
     sourceFamily: "geospatial_reference",
     priority: 15,
     supports: (request) => request.kind === "geocode",
-    collect: async (request) => {
-      const waitMs = Math.max(0, minIntervalMs - (Date.now() - lastRequestAt));
-      if (waitMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
-      }
-      lastRequestAt = Date.now();
+    collect: async (request, signal) => {
       const sourceUrlOrArtifact = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(request.query)}&format=jsonv2&limit=1&addressdetails=1`;
       const payload = (await fetchJson(
-        resolveFinanceFetch(options.fetchImpl),
+        resolveFinanceFetch(options.fetchImpl, { additionalRateLimiter: rateLimiter, signal }),
         sourceUrlOrArtifact,
         { "User-Agent": "LCX Agent research-only geocoder/1.0" },
       )) as Array<{
