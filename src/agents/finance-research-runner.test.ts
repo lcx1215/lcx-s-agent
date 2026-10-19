@@ -1022,8 +1022,9 @@ describe("finance research runner", () => {
       expect(result.status).toBe("candidate");
       expect(result.answerDecision).toBe("candidate_for_review");
       expect(result.batch?.status).toBe("completed");
-      expect(result.committee?.coverage.equivalenceStatus).toBe("committee_candidate");
-      expect(result.committee?.model.modelCallCount).toBe(10);
+      expect(result.committee?.model.purpose).toBe("producer_preparation");
+      expect(result.committee?.coverage.equivalenceStatus).toBe("not_ready");
+      expect(result.committee?.model.roleCount).toBe(2);
       expect(result.quality?.status).toBe("verified");
       expect(result.quality?.quality.passed).toBe(true);
       expect(result.quarterlyOutput.checkpoints).toHaveLength(2);

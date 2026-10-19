@@ -2758,7 +2758,7 @@ function committeeGate(
     passed,
     reason: passed
       ? preparation
-        ? "producer preparation completed; full post-module quality review remains required"
+        ? "research preparation completed; full quality review remains required"
         : "all required logical-agent committee lanes completed"
       : `committee status=${committee.execution.status}; missing=${committee.coverage.missingLanes.join(",") || "none"}`,
   };
@@ -3059,8 +3059,9 @@ export async function runFinanceResearchRun(
 
   const strategyMethodKit = buildFinanceStrategyMethodKit(ask);
   const strategyMethodKitModelContext = toFinanceStrategyMethodKitModelContext(strategyMethodKit);
+  // Produce the initial research/ledger/module inputs once, then let the full
+  // Quality DAG own review and repair within the same caller-supplied budget.
   const committeePurpose =
-    options.input.executeModules === true &&
     options.qualityEnabled !== false &&
     (options.qualityModelRouting !== undefined || options.qualityModelInvoker !== undefined)
       ? ("producer_preparation" as const)
@@ -3289,7 +3290,10 @@ export async function runFinanceResearchRun(
         ? {
             id: "quality" as const,
             passed: false,
-            reason: "not_run:module_producer_prerequisites_failed",
+            reason:
+              options.input.executeModules === true
+                ? "not_run:module_producer_prerequisites_failed"
+                : "not_run:research_preparation_failed",
           }
         : qualityGate(quality);
     moduleExecution = finalizeModuleExecution(
