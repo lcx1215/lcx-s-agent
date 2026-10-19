@@ -9,6 +9,7 @@
  * blocked methods blocked. It never turns a diagnostic into a trade signal.
  */
 
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -335,6 +336,147 @@ function localBenchmarkSourcesReady(benchmarkData: JsonObject): boolean {
   });
 }
 
+function cboeSourceReady(receipt: JsonObject, result: JsonObject, raw?: Uint8Array): boolean {
+  if (
+    !raw ||
+    typeof receipt.raw_sha256 !== "string" ||
+    createHash("sha256").update(raw).digest("hex") !== receipt.raw_sha256
+  ) {
+    return false;
+  }
+  let snapshot: JsonObject;
+  try {
+    snapshot = asObject(JSON.parse(Buffer.from(raw).toString("utf8")), "Cboe snapshot");
+  } catch {
+    return false;
+  }
+  const symbol = nonEmptyReceiptText(snapshot.symbol);
+  const timestamp = nonEmptyReceiptText(snapshot.timestamp);
+  const data = snapshot.data;
+  const clock = timestamp && /^(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2}):(\d{2})$/u.exec(timestamp);
+  const validQuoteTime =
+    clock &&
+    receiptDay(clock[1]) &&
+    Number(clock[2]) < 24 &&
+    Number(clock[3]) < 60 &&
+    Number(clock[4]) < 60;
+  if (
+    !symbol ||
+    !validQuoteTime ||
+    result.quote_timestamp !== timestamp ||
+    receipt.observed_as_of !== timestamp ||
+    receipt.source_url !==
+      `https://cdn.cboe.com/api/global/delayed_quotes/options/${symbol}.json` ||
+    !sourceReceiptReady("cboe", {
+      ...receipt,
+      finished_at: receipt.fetched_at,
+      request: { symbol },
+    }) ||
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data)
+  ) {
+    return false;
+  }
+  const chain = data as JsonObject;
+  if (
+    chain.symbol !== symbol ||
+    typeof chain.current_price !== "number" ||
+    !Number.isFinite(chain.current_price) ||
+    chain.current_price <= 0 ||
+    result.spot !== chain.current_price ||
+    !Array.isArray(chain.options)
+  ) {
+    return false;
+  }
+  const contracts = new Map<string, JsonObject>();
+  for (const value of chain.options) {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const option = value as JsonObject;
+      if (typeof option.option === "string") {
+        if (contracts.has(option.option)) {
+          return false;
+        }
+        contracts.set(option.option, option);
+      }
+    }
+  }
+  const quote = (code: unknown, expiry: unknown, strike: unknown, side: "C" | "P") => {
+    if (
+      typeof code !== "string" ||
+      !receiptDay(expiry) ||
+      typeof strike !== "number" ||
+      !Number.isFinite(strike) ||
+      strike <= 0
+    ) {
+      return undefined;
+    }
+    const suffix = code.slice(symbol.length);
+    const match = /^(\d{6})([CP])(\d{8})$/u.exec(suffix);
+    if (
+      !code.startsWith(symbol) ||
+      !match ||
+      match[1] !== String(expiry).slice(2).replaceAll("-", "") ||
+      match[2] !== side ||
+      Number(match[3]) / 1000 !== strike
+    ) {
+      return undefined;
+    }
+    const option = contracts.get(code);
+    return option &&
+      typeof option.bid === "number" &&
+      Number.isFinite(option.bid) &&
+      option.bid >= 0 &&
+      typeof option.ask === "number" &&
+      Number.isFinite(option.ask) &&
+      option.ask >= option.bid
+      ? option
+      : undefined;
+  };
+  if (result.module === "M10") {
+    if (!result.put || typeof result.put !== "object" || Array.isArray(result.put)) {
+      return false;
+    }
+    const put = result.put as JsonObject;
+    const option = quote(put.contract, put.expiry, put.strike, "P");
+    return Boolean(
+      option &&
+      typeof option.iv === "number" &&
+      Number.isFinite(option.iv) &&
+      option.iv > 0 &&
+      typeof option.bid === "number" &&
+      option.bid > 0 &&
+      put.bid === option.bid &&
+      put.ask === option.ask &&
+      put.iv === option.iv,
+    );
+  }
+  if (result.module === "M11") {
+    if (
+      !result.contract_pair ||
+      typeof result.contract_pair !== "object" ||
+      Array.isArray(result.contract_pair)
+    ) {
+      return false;
+    }
+    const pair = result.contract_pair as JsonObject;
+    const call = quote(pair.call, pair.expiry, pair.strike, "C");
+    const put = quote(pair.put, pair.expiry, pair.strike, "P");
+    return Boolean(call && put);
+  }
+  return false;
+}
+
+async function readCboeSnapshot(researchRoot: string): Promise<Uint8Array | undefined> {
+  try {
+    return await fs.readFile(
+      path.join(researchRoot, "experiments/real_market/raw/cboe_spy_options.json"),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 function sourceGroupReadyForResult(receipts: JsonObject, result: JsonObject): boolean {
   const period = sourcePeriod(result.sample);
   return period !== undefined && sourceGroupReady(receipts, period);
@@ -499,6 +641,7 @@ function buildMethods(
   realResults: Readonly<Record<string, JsonObject>>,
   researchRoot: string = CONFIGURED_RESEARCH_ROOT ?? REPO_ROOT,
   inputRoot: string = REPO_ROOT,
+  cboeSnapshot?: Uint8Array,
 ): readonly MethodReceipt[] {
   const benchmarkChecks = requiredObject(benchmark.checks, "benchmark.checks");
   const benchmarkPortfolio = requiredObject(benchmark.portfolio, "benchmark.portfolio");
@@ -566,7 +709,7 @@ function buildMethods(
   const realYahooReady = (result: JsonObject) =>
     sourceGroupReadyForResult(realYahooSources, result);
   const cboeSource = requiredObject(realSources.cboe, "real_market_summary.sources.cboe");
-  const cboeReady = sourceReceiptReady("cboe", cboeSource);
+  const cboeReady = (result: JsonObject) => cboeSourceReady(cboeSource, result, cboeSnapshot);
   const eventSources = requiredObject(
     realSources.event_sources,
     "real_market_summary.sources.event_sources",
@@ -794,7 +937,7 @@ function buildMethods(
       ],
       ["Cboe delayed options quote API"],
       requiredText(real("M10").stage, "M10.stage"),
-      cboeReady,
+      cboeReady(real("M10")),
       checkBooleans(real("M10").checks, "M10.checks"),
       realGate("M10"),
       { put: real("M10").put, scenarios: real("M10").scenarios },
@@ -809,7 +952,7 @@ function buildMethods(
       ],
       ["Cboe delayed options quote API"],
       requiredText(real("M11").stage, "M11.stage"),
-      cboeReady,
+      cboeReady(real("M11")),
       checkBooleans(real("M11").checks, "M11.checks"),
       realGate("M11"),
       {
@@ -900,6 +1043,7 @@ export async function buildAllMethodsReceipt(
     realById,
     researchRoot,
     inputRoot,
+    await readCboeSnapshot(researchRoot),
   );
   const checks = Object.freeze({
     completeCatalog:
@@ -991,6 +1135,8 @@ export const __test = {
   sourceGroupReady,
   sourceGroupReadyForResult,
   localBenchmarkSourcesReady,
+  cboeSourceReady,
+  readCboeSnapshot,
   parseOutputPath,
   parseCliOptions,
 };
