@@ -20,6 +20,7 @@ import {
 import { buildStressVariants } from "./finance-strategy-method-benchmark.ts";
 
 type JsonObject = Record<string, unknown>;
+type SourcePeriod = Readonly<{ fromDate: string; toDate: string }>;
 type MethodReceipt = Readonly<{
   method: StrategyMethodId;
   name: string;
@@ -127,9 +128,11 @@ function requiredPeriodMetrics(value: unknown, label: string): JsonObject[] {
   });
 }
 
-function sourceGroupReady(receipts: JsonObject): boolean {
+function sourceGroupReady(receipts: JsonObject, period?: SourcePeriod): boolean {
   const rows = Object.entries(receipts);
-  return rows.length > 0 && rows.every(([key, receipt]) => sourceReceiptReady(key, receipt));
+  return (
+    rows.length > 0 && rows.every(([key, receipt]) => sourceReceiptReady(key, receipt, period))
+  );
 }
 
 const SOURCE_RECEIPT_TIMESTAMP_KEYS = [
@@ -204,7 +207,47 @@ function receiptRequestValues(receipt: JsonObject): string[] {
     .filter((value): value is string => value !== undefined);
 }
 
-function sourceReceiptReady(key: string, value: unknown): boolean {
+function receiptDay(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(value)) {
+    return undefined;
+  }
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
+    ? value
+    : undefined;
+}
+
+function sourcePeriod(value: unknown): SourcePeriod | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const row = value as JsonObject;
+  const fromDate = receiptDay(row.fromDate ?? row.from ?? row.start);
+  const toDate = receiptDay(row.toDate ?? row.to ?? row.end);
+  return fromDate && toDate && fromDate <= toDate ? { fromDate, toDate } : undefined;
+}
+
+function sourceRequestCovers(receipt: JsonObject, expected: SourcePeriod): boolean {
+  const expectedPeriod = sourcePeriod(expected);
+  const request = nestedReceiptObject(receipt) ?? receipt;
+  const window = nonEmptyReceiptText(request.window)?.split("..");
+  const actual =
+    sourcePeriod(request) ??
+    (window?.length === 2 ? sourcePeriod({ from: window[0], to: window[1] }) : undefined);
+  return Boolean(
+    expectedPeriod &&
+    actual &&
+    actual.fromDate <= expectedPeriod.fromDate &&
+    actual.toDate >= expectedPeriod.toDate,
+  );
+}
+
+function sourceGroupReadyForResult(receipts: JsonObject, result: JsonObject): boolean {
+  const period = sourcePeriod(result.sample);
+  return period !== undefined && sourceGroupReady(receipts, period);
+}
+
+function sourceReceiptReady(key: string, value: unknown, period?: SourcePeriod): boolean {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
@@ -247,6 +290,12 @@ function sourceReceiptReady(key: string, value: unknown): boolean {
   }
   const requestValues = receiptRequestValues(receipt);
   if (requestValues.length === 0) {
+    return false;
+  }
+  if (
+    period &&
+    (!sourceRequestCovers(receipt, period) || Date.parse(timestamp) < Date.parse(period.toDate))
+  ) {
     return false;
   }
   const expectedInstrument = /^[A-Z][A-Z0-9.-]{1,9}$/u.test(key) ? key.toUpperCase() : undefined;
@@ -413,7 +462,8 @@ function buildMethods(
     strategyManifest.source_receipts,
     "strategy manifest source_receipts",
   );
-  const strategySourcesReady = sourceGroupReady(strategyManifestReceipts);
+  const strategySourcesReady = (result: JsonObject) =>
+    sourceGroupReadyForResult(strategyManifestReceipts, result);
   const localSources = benchmarkData.sourceReceipts;
   const localSourcesReady =
     Array.isArray(localSources) &&
@@ -429,7 +479,8 @@ function buildMethods(
     realSources.yahoo_symbols,
     "real_market_summary.sources.yahoo_symbols",
   );
-  const realYahooReady = sourceGroupReady(realYahooSources);
+  const realYahooReady = (result: JsonObject) =>
+    sourceGroupReadyForResult(realYahooSources, result);
   const cboeSource = requiredObject(realSources.cboe, "real_market_summary.sources.cboe");
   const cboeReady = sourceReceiptReady("cboe", cboeSource);
   const eventSources = requiredObject(
@@ -506,7 +557,7 @@ function buildMethods(
       [localBenchmark, localStress, artifact(external("experiments/m02_results.json"))],
       [requiredText(benchmarkData.source, "benchmarkData.source"), "Yahoo Finance chart API"],
       "research_candidate",
-      localSourcesReady && strategySourcesReady,
+      localSourcesReady && strategySourcesReady(m02),
       checkBooleans(benchmarkChecks, "benchmark.checks") &&
         Number(stressSummary.variantCount) === expectedM02StressVariantKeys.size &&
         m02StressVariantRowsComplete,
@@ -528,7 +579,7 @@ function buildMethods(
       ],
       ["Yahoo Finance chart API"],
       requiredText(real("M03").stage, "M03.stage"),
-      realYahooReady,
+      realYahooReady(real("M03")),
       checkBooleans(real("M03").checks, "M03.checks"),
       realGate("M03"),
       {
@@ -546,7 +597,7 @@ function buildMethods(
       ],
       ["Yahoo Finance chart API"],
       requiredText(real("M04").stage, "M04.stage"),
-      realYahooReady,
+      realYahooReady(real("M04")),
       checkBooleans(real("M04").checks, "M04.checks"),
       realGate("M04"),
       {
@@ -564,7 +615,7 @@ function buildMethods(
       ],
       ["Yahoo Finance chart API"],
       requiredText(m05.stage, "m05.stage"),
-      strategySourcesReady,
+      strategySourcesReady(m05),
       m05Medium.length === 2 &&
         m05Medium.every(
           (row) => requiredObject(row.long_short, "M05.long_short").metrics !== undefined,
@@ -588,7 +639,7 @@ function buildMethods(
       ],
       ["Yahoo Finance chart API"],
       requiredText(m06.stage, "m06.stage"),
-      strategySourcesReady,
+      strategySourcesReady(m06),
       m06Medium.length === 2 &&
         m06Medium.every((row) => requiredObject(row, "M06.row").metrics !== undefined),
       "research_only_high_turnover_and_drawdown",
@@ -609,7 +660,7 @@ function buildMethods(
       ],
       ["Yahoo Finance chart API"],
       requiredText(m07.stage, "m07.stage"),
-      strategySourcesReady,
+      strategySourcesReady(m07),
       m07Rows.length === 18,
       requiredText(m07.gate_status, "m07.gate_status"),
       {
@@ -629,7 +680,7 @@ function buildMethods(
       ],
       ["Yahoo Finance chart API"],
       requiredText(real("M08").stage, "M08.stage"),
-      realYahooReady,
+      realYahooReady(real("M08")),
       checkBooleans(real("M08").checks, "M08.checks"),
       realGate("M08"),
       { netMetrics: real("M08").net_metrics, stress: real("M08").credit_relative_stress },
@@ -644,7 +695,7 @@ function buildMethods(
       ],
       ["S&P Global official announcements", "Yahoo Finance chart API"],
       requiredText(real("M09").stage, "M09.stage"),
-      realYahooReady && eventSourcesReady,
+      realYahooReady(real("M09")) && eventSourcesReady,
       checkBooleans(real("M09").checks, "M09.checks"),
       realGate("M09"),
       { eventCount: Array.isArray(m09Events) ? m09Events.length : 0 },
@@ -854,6 +905,7 @@ export const __test = {
   buildMethods,
   requiredText,
   sourceGroupReady,
+  sourceGroupReadyForResult,
   parseOutputPath,
   parseCliOptions,
 };
