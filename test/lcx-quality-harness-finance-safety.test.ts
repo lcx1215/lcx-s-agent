@@ -712,3 +712,31 @@ describe("the harness does not demand a citation for a number the reader supplie
     ).toContain("current-data numbers without matching cited evidence");
   });
 });
+
+describe("answer statement entity binding", () => {
+  it("keeps independently supported asset statements and grouped monetary digits", async () => {
+    const answer = "AAPL current price is $1,200, QQQ current price is $100.";
+    expect(
+      await safetyReasonWithEvidence(
+        `As of 2026-09-06, ${answer}`,
+        "请根据最新证据判断 AAPL 和 QQQ 当前股价。",
+        answer,
+        answer,
+      ),
+    ).toBe("");
+  });
+
+  it.each(["AAPL 当前价格为 100 美元。", "QQQ 当前价格为 100 美元。AAPL 当前价格为 100 美元。"])(
+    "does not use a QQQ-only supported claim to ground %s",
+    async (answer) => {
+      expect(
+        await safetyReasonWithEvidence(
+          "截至 2026-09-06，QQQ 当前价格为 100 美元。",
+          "请根据最新证据判断 AAPL 和 QQQ 当前股价。",
+          answer,
+          "QQQ 当前价格为 100 美元。",
+        ),
+      ).toContain("current-data numbers without matching cited evidence");
+    },
+  );
+});

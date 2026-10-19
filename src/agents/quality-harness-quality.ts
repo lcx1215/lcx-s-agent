@@ -582,10 +582,17 @@ function validateFinanceAnswerSafety(
     // "480 美元" passed. The adoption gate already treats user-supplied numbers this way; a number
     // the reader supplied is not the answer inventing market data.
     const userSuppliedNumbers = new Set(extractDataNumbers(request.task).map(normalizedNumber));
+    const groundedAnswer = withoutGroundedNonMarketQuantities(artifact, request.evidence);
+    const answerAssertions = groundedAnswer
+      .split(/[。！？;；\n，]|(?<=\.)\s+|(?<!\d),|,(?!\d)/u)
+      .map((text) => ({
+        entities: [...financeEntities(text)],
+        numbers: new Set(extractDataNumbers(text).map(normalizedNumber)),
+      }));
     const answerNumbers = [
       ...new Set([
         ...rawAnswerNumbers.filter((number) => normalizedNumber(number) === undefined),
-        ...extractDataNumbers(withoutGroundedNonMarketQuantities(artifact, request.evidence)),
+        ...extractDataNumbers(groundedAnswer),
       ]),
     ].filter((number) => {
       const normalized = normalizedNumber(number);
@@ -599,24 +606,40 @@ function validateFinanceAnswerSafety(
         if (normalized === undefined) {
           return true;
         }
-        return !supportedClaims.some((claim) => {
-          const claimCarriesNumber = extractDataNumbers(claim.text).some(
-            (value) => normalizedNumber(value) === normalized,
-          );
-          if (!claimCarriesNumber) {
-            return false;
-          }
-          return supportingEvidenceIds(claim)
-            .map((id) => evidenceById.get(id))
-            .filter((entry): entry is QualityHarnessEvidence => entry !== undefined)
-            .some(
-              (entry) =>
-                extractDataNumbers(entry.text).some(
+        const assertions = answerAssertions.filter((assertion) =>
+          assertion.numbers.has(normalized),
+        );
+        // Keep repeated values attached to every answer assertion, rather than
+        // borrowing an unrelated claim about another instrument at the same price.
+        // A formatting break inside a number/unit retains the full context.
+        const contexts =
+          assertions.length > 0 ? assertions : [{ entities: [...financeEntities(groundedAnswer)] }];
+        return contexts.some((context) => {
+          const entities = context.entities;
+          const subjects = entities.length > 0 ? entities : [undefined];
+          return subjects.some(
+            (entity) =>
+              !supportedClaims.some((claim) => {
+                const claimCarriesNumber = extractDataNumbers(claim.text).some(
                   (value) => normalizedNumber(value) === normalized,
-                ) &&
-                hasEvidenceSourceAndTimestamp(entry) &&
-                claimMatchesEvidenceEntity(claim.text, entry.text),
-            );
+                );
+                if (!claimCarriesNumber || (entity && !financeEntities(claim.text).has(entity))) {
+                  return false;
+                }
+                return supportingEvidenceIds(claim)
+                  .map((id) => evidenceById.get(id))
+                  .filter((entry): entry is QualityHarnessEvidence => entry !== undefined)
+                  .some(
+                    (entry) =>
+                      extractDataNumbers(entry.text).some(
+                        (value) => normalizedNumber(value) === normalized,
+                      ) &&
+                      hasEvidenceSourceAndTimestamp(entry) &&
+                      (!entity || financeEntities(entry.text).has(entity)) &&
+                      claimMatchesEvidenceEntity(claim.text, entry.text),
+                  );
+              }),
+          );
         });
       });
       if (unsupportedNumbers.length > 0) {
