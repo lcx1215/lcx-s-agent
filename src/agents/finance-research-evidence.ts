@@ -814,17 +814,37 @@ const MACRO_SERIES_IDENTITY_FIELDS = [
   "seasonal_adjustment",
 ] as const;
 
-function macroSeriesIdentity(data: Readonly<Record<string, unknown>>): string {
+function macroSeriesIdentity(record: FinanceMarketCollectionItem): string {
+  const data = record.data;
   const dimensions = Object.fromEntries(
     MACRO_SERIES_IDENTITY_FIELDS.flatMap((field) => {
       const value = data[field];
       return typeof value === "string" || typeof value === "number" ? [[field, value]] : [];
     }),
   );
+  if (record.providerName === "bls-public-macro-series") {
+    const period = data.period;
+    const frequency =
+      period === "M13"
+        ? "annual_average"
+        : typeof period === "string" && /^M(?:0[1-9]|1[0-2])$/u.test(period)
+          ? "monthly"
+          : typeof period === "string" && /^Q0[1-4]$/u.test(period)
+            ? "quarterly"
+            : undefined;
+    if (frequency) {
+      dimensions.observationFrequency = frequency;
+    }
+  }
   return JSON.stringify(dimensions);
 }
 
 function macroObservationDate(record: FinanceMarketCollectionItem): string {
+  if (record.providerName === "bls-public-macro-series") {
+    // The BLS adapter already anchors year + native period in UTC. M01 repeats
+    // every year and M13 is an annual average, not an observation date.
+    return record.sourceTimestamp.slice(0, 10);
+  }
   for (const field of ["date", "observation_date", "observationDate", "record_date", "period"]) {
     const value = record.data[field];
     if (typeof value === "string" && value.length > 0) {
@@ -841,14 +861,14 @@ function summarizeMacroSeries(
 ): string[] {
   const series = new Map<string, FinanceMarketCollectionItem[]>();
   for (const record of records) {
-    const key = JSON.stringify([record.providerName, macroSeriesIdentity(record.data)]);
+    const key = JSON.stringify([record.providerName, macroSeriesIdentity(record)]);
     const grouped = series.get(key) ?? [];
     grouped.push(record);
     series.set(key, grouped);
   }
 
   return [...series.values()].map((observations) => {
-    const dimensions = JSON.parse(macroSeriesIdentity(observations[0].data)) as Record<
+    const dimensions = JSON.parse(macroSeriesIdentity(observations[0])) as Record<
       string,
       string | number
     >;

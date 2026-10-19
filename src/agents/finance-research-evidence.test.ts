@@ -4,7 +4,10 @@ import {
   annualisedVol,
   FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES,
 } from "./finance-daily-strategy.js";
-import type { FinanceMarketCollectionItem } from "./finance-market-collection-registry.js";
+import {
+  createBlsMacroSeriesCollectionAdapter,
+  type FinanceMarketCollectionItem,
+} from "./finance-market-collection-registry.js";
 import { summarizeFinanceOptionsChain } from "./finance-options-evidence.js";
 import type { FinanceResearchBatchEvidencePacket } from "./finance-research-batch-runner.js";
 import {
@@ -1088,6 +1091,75 @@ describe("finance price arithmetic before model prompting", () => {
     expect(text).not.toContain("observation period=2026-09-09");
     expect(text).toContain("publication time=unverified");
   });
+
+  it.each([false, true])(
+    "orders captured BLS periods across years and separates frequencies (mixed=%s)",
+    async (mixed) => {
+      const adapter = createBlsMacroSeriesCollectionAdapter({
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              status: "REQUEST_SUCCEEDED",
+              Results: {
+                series: [
+                  {
+                    seriesID: "CUUR0000SA0",
+                    data: [
+                      { year: "2026", period: "M01", value: "310" },
+                      { year: "2025", period: "M12", value: "300" },
+                      { year: "2025", period: "M01", value: "290" },
+                      ...(mixed
+                        ? [
+                            { year: "2025", period: "M13", value: "250" },
+                            { year: "2025", period: "Q04", value: "280" },
+                            { year: "2026", period: "Q01", value: "320" },
+                          ]
+                        : []),
+                    ],
+                  },
+                ],
+              },
+            }),
+        }),
+      });
+      const records = await adapter.collect(
+        {
+          instrument: "CPI",
+          assetClass: "macro",
+          collection: "macro_series",
+          seriesId: "CUUR0000SA0",
+          asOf: "2026-09-10T00:00:00Z",
+          limit: 100,
+        },
+        new AbortController().signal,
+      );
+      const text = buildFinanceResearchModelEvidence(macroPacket([...records])).at(-1)?.text ?? "";
+      expect(text).toContain(
+        "latest value=310, observation period=2026-01-01; previous=300 (2025-12-01)",
+      );
+      expect(text).not.toContain("same observation date has conflicting values");
+      expect(text).not.toContain("observation period=M");
+      if (mixed) {
+        const lines = text.split("\n");
+        expect(lines).toEqual(
+          expect.arrayContaining([
+            expect.stringContaining('"observationFrequency":"monthly"'),
+            expect.stringContaining('"observationFrequency":"quarterly"'),
+            expect.stringContaining('"observationFrequency":"annual_average"'),
+            expect.stringContaining(
+              "latest value=250, observation period=2025-12-31; previous=unknown (unknown)",
+            ),
+            expect.stringContaining(
+              "latest value=320, observation period=2026-01-01; previous=280 (2025-10-01)",
+            ),
+          ]),
+        );
+      }
+      expect(records.find((record) => record.data.period === "M12")?.data.year).toBe("2025");
+    },
+  );
 
   function macroPacket(records: FinanceMarketCollectionItem[]): FinanceResearchBatchEvidencePacket {
     return {
