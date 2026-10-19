@@ -112,17 +112,30 @@ function terminateChild(child: ChildProcess): void {
 }
 
 export function parseLocalModelJson(raw: string): Record<string, unknown> {
+  if (raw.length > 2_000_000) {
+    throw new ModelAdapterError("output_limit");
+  }
   const trimmed = raw.trim();
   const candidates: Record<string, unknown>[] = [];
-  for (let searchFrom = 0; searchFrom < trimmed.length; searchFrom += 1) {
+  let inspectedCharacters = 0;
+  // Preserve bounded nested-envelope recovery without rescanning every offset
+  // before the same opening brace or allowing malformed output to monopolize JS.
+  for (let searchFrom = 0, candidateCount = 0; searchFrom < trimmed.length; ) {
     const start = trimmed.indexOf("{", searchFrom);
     if (start < 0) {
       break;
     }
+    if (++candidateCount > 64) {
+      throw new ModelAdapterError("output_limit");
+    }
+    searchFrom = start + 1;
     let depth = 0;
     let inString = false;
     let escaped = false;
     for (let index = start; index < trimmed.length; index += 1) {
+      if (++inspectedCharacters > 4_000_000) {
+        throw new ModelAdapterError("output_limit");
+      }
       const char = trimmed[index];
       if (escaped) {
         escaped = false;
@@ -147,7 +160,11 @@ export function parseLocalModelJson(raw: string): Record<string, unknown> {
           try {
             const parsed = JSON.parse(trimmed.slice(start, index + 1)) as unknown;
             if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              candidates.push(parsed as Record<string, unknown>);
+              const candidate = parsed as Record<string, unknown>;
+              if (typeof candidate.kind === "string") {
+                return candidate;
+              }
+              candidates.push(candidate);
             }
           } catch {
             // Keep searching; model runtimes may emit a short prefix before JSON.
@@ -156,10 +173,6 @@ export function parseLocalModelJson(raw: string): Record<string, unknown> {
         }
       }
     }
-  }
-  const withKind = candidates.find((candidate) => typeof candidate.kind === "string");
-  if (withKind) {
-    return withKind;
   }
   const declaredKind = trimmed.match(/"kind"\s*:\s*"(plan|review|artifact)"/u)?.[1];
   if (declaredKind === "plan") {
