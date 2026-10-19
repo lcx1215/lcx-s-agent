@@ -413,6 +413,53 @@ describe("API call governance", () => {
     );
   });
 
+  it.each(["client_error", "cancelled", "local_budget"] as const)(
+    "releases a half-open source probe after %s without pretending recovery",
+    async (outcome) => {
+      vi.useFakeTimers();
+      const breaker = createApiCircuitBreaker({ failureThreshold: 1, resetAfterMs: 1000 });
+      const fetch = vi
+        .fn<ApiFetch>()
+        .mockResolvedValueOnce(response(503))
+        .mockResolvedValueOnce(response(outcome === "client_error" ? 404 : 200))
+        .mockResolvedValue(response());
+      const governed = governApiFetch(fetch, { circuitBreaker: breaker, retry: { attempts: 1 } });
+      await expect(governed("https://example.test/fault")).rejects.toMatchObject({
+        httpStatus: 503,
+      });
+      await vi.advanceTimersByTimeAsync(1001);
+      const controller = new AbortController();
+      if (outcome === "cancelled") {
+        controller.abort();
+      }
+      const probe = governApiFetch(fetch, {
+        circuitBreaker: breaker,
+        retry: { attempts: 1 },
+        signal: controller.signal,
+        beforeHttpDispatch: () => {
+          if (outcome === "local_budget") {
+            throw new ApiCallError("budget_exhausted");
+          }
+        },
+      });
+      await expect(probe("https://example.test/probe")).rejects.toMatchObject(
+        outcome === "client_error"
+          ? { httpStatus: 404 }
+          : { kind: outcome === "cancelled" ? "cancelled" : "budget_exhausted" },
+      );
+      // A locally interrupted or request-specific probe supplies no recovery proof.
+      expect(breaker.beforeRequest()).toBe("half_open");
+      breaker.recordFailure();
+      expect(breaker.beforeRequest()).toBe("open");
+      await vi.advanceTimersByTimeAsync(1001);
+      await expect(governed("https://example.test/recovered")).resolves.toMatchObject({
+        status: 200,
+      });
+      expect(breaker.beforeRequest()).toBe("closed");
+      expect(fetch).toHaveBeenCalledTimes(outcome === "client_error" ? 3 : 2);
+    },
+  );
+
   it("does not open a source circuit for permanent client HTTP errors", async () => {
     const breaker = createApiCircuitBreaker({ failureThreshold: 1, resetAfterMs: 60_000 });
     const fetch = vi

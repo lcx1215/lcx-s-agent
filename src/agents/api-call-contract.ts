@@ -98,6 +98,8 @@ export type ApiCircuitBreaker = Readonly<{
   beforeRequest: () => ApiCircuitState;
   recordSuccess: () => void;
   recordFailure: () => void;
+  /** Release an inconclusive half-open probe without marking the source healthy. */
+  releaseProbe?: () => void;
 }>;
 
 export function createApiCircuitBreaker(
@@ -134,6 +136,9 @@ export function createApiCircuitBreaker(
     recordSuccess: () => {
       failures = 0;
       openedAt = undefined;
+      halfOpen = false;
+    },
+    releaseProbe: () => {
       halfOpen = false;
     },
     recordFailure: () => {
@@ -563,6 +568,7 @@ export function governApiFetch(fetchImpl: ApiFetch, options: ApiTransportOptions
     };
     let circuitState: ApiCircuitState = "closed";
     let circuitChecked = false;
+    let circuitSettled = false;
     if (!fetchImpl.hasCachedResponse?.(url, { ...init, cacheMaxAgeMs: scope.cacheMaxAgeMs })) {
       circuitState = scope.circuitBreaker?.beforeRequest() ?? "closed";
       circuitChecked = true;
@@ -743,6 +749,7 @@ export function governApiFetch(fetchImpl: ApiFetch, options: ApiTransportOptions
           );
           if (response.dataAccess?.kind !== "cache") {
             scope.circuitBreaker?.recordSuccess();
+            circuitSettled = true;
           }
           return response;
         } catch (error) {
@@ -753,12 +760,17 @@ export function governApiFetch(fetchImpl: ApiFetch, options: ApiTransportOptions
                 [408, 429, 500, 502, 503, 504].includes(error.httpStatus ?? 0)))
           ) {
             scope.circuitBreaker?.recordFailure();
+            circuitSettled = true;
           }
           throw error;
         }
       },
       { circuitState },
     );
-    return result;
+    return result.finally(() => {
+      if (circuitState === "half_open" && !circuitSettled) {
+        scope.circuitBreaker?.releaseProbe?.();
+      }
+    });
   };
 }
