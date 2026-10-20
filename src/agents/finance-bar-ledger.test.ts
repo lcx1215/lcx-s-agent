@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { requireNodeSqlite } from "../memory/sqlite.js";
 import {
   appendFinanceBars,
+  closeFinanceBarLedger,
   collapseRepeatedBars,
   FINANCE_BAR_DERIVATIONS,
   FINANCE_BAR_RECORD_SCHEMA,
@@ -114,12 +115,32 @@ function corruptStoredRecord(directory: string, record: FinanceBarRecord, corrup
 }
 
 afterAll(async () => {
+  for (const directory of directories) {
+    closeFinanceBarLedger(directory);
+  }
   await Promise.all(
     directories.map((directory) => fs.rm(directory, { recursive: true, force: true })),
   );
 });
 
 describe("finance-bar-ledger", () => {
+  it("closes an idle cached writer and reopens the unchanged durable ledger", async () => {
+    const directory = await storeDirectory();
+    const first = await appendFinanceBars(directory, ohlcvInput());
+    const { DatabaseSync } = requireNodeSqlite();
+    const close = vi.spyOn(DatabaseSync.prototype, "close");
+    try {
+      closeFinanceBarLedger(directory);
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      close.mockRestore();
+    }
+    const replay = await appendFinanceBars(directory, ohlcvInput());
+    expect(replay.appended).toBe(false);
+    expect(replay.headRef).toBe(first.headRef);
+    expect((await readFinanceBarLedger(directory)).bars).toHaveLength(1);
+  });
+
   it("exposes both derivations and no others", () => {
     expect([...FINANCE_BAR_DERIVATIONS]).toEqual(["ohlcv", "point_derived"]);
   });

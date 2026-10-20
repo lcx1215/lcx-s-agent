@@ -283,6 +283,29 @@ function acquireBarWriter(directory: string): BarWriter {
 }
 
 const barWriteTurns = new Map<string, Promise<void>>();
+
+/** Release this directory's cached connection after its appends have finished. */
+export function closeFinanceBarLedger(directory: string): void {
+  let filename: string;
+  try {
+    filename = financeBarLedgerPath(realpathSync(directory));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+  const writer = barWriters.get(filename);
+  if (!writer) {
+    return;
+  }
+  if (writer.busy || barWriteTurns.has(filename)) {
+    throw new Error("bar ledger writer still in use");
+  }
+  writer.db.close();
+  barWriters.delete(filename);
+}
+
 async function withBarWriteTurn<T>(directory: string, write: () => Promise<T>): Promise<T> {
   mkdirSync(directory, { recursive: true });
   const filename = financeBarLedgerPath(realpathSync(directory));
