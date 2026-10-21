@@ -25,6 +25,10 @@ import {
   FINANCE_TRADING_WEEKDAYS,
   financeEtClock,
 } from "./finance-cycle-schedule.js";
+import {
+  readFinanceDynamicIntradayExitTargets,
+  readFinanceRetiredIntradayExitTargets,
+} from "./finance-intraday-position.js";
 import { DEFAULT_OUTCOME_HORIZON_DAYS } from "./finance-outcome-backfill.js";
 import {
   readFinanceAccountPositionLedger,
@@ -285,8 +289,8 @@ export async function readFinanceLinkHealth(
     summary:
       orphanHoldings.length === 0
         ? "every open position is inside the rule universe"
-        : `${orphanHoldings.join(", ")} held but no active rule covers it: it will never be rebalanced or re-priced by a cycle`,
-    detail: { orphanHoldings, heldCount: held.length },
+        : `${orphanHoldings.join(", ")} appear outside active rule declarations in the receipt projection; current account and managed-exit coverage must be checked`,
+    detail: { orphanHoldings, heldCount: held.length, scope: "unscoped_receipt_projection" },
   });
   checks.push({
     id: "unpriceable_holdings",
@@ -654,6 +658,55 @@ export async function readFinanceLinkHealth(
         detail: { checked: false, reason: venuePositions.reason },
       });
     } else {
+      // Raw receipts include internal Paper and positions already closed by broker-native exits.
+      // Entry membership also differs from an owned dynamic/retired rule's exit authority.
+      const currentOutside = [...venuePositions.bySymbol].filter(
+        ([symbol]) => !universe.has(symbol),
+      );
+      let managedExitReadFailed = false;
+      let managedTargets: Awaited<ReturnType<typeof readFinanceDynamicIntradayExitTargets>> = [];
+      if (currentOutside.length) {
+        try {
+          const [dynamic, retired] = await Promise.all([
+            readFinanceDynamicIntradayExitTargets(directory, venuePositions.accountId, []),
+            readFinanceRetiredIntradayExitTargets(directory, venuePositions.accountId),
+          ]);
+          managedTargets = [...dynamic, ...retired];
+        } catch {
+          managedExitReadFailed = true;
+        }
+      }
+      const managed = currentOutside
+        .filter(([symbol, quantity]) =>
+          managedTargets.some(
+            (target) =>
+              target.instrument === symbol && Math.abs(target.quantity - quantity) <= 1e-6,
+          ),
+        )
+        .map(([symbol]) => symbol);
+      const unmanaged = currentOutside
+        .filter(([symbol]) => !managed.includes(symbol))
+        .map(([symbol]) => symbol);
+      const orphanIndex = checks.findIndex((check) => check.id === "orphan_holdings");
+      checks[orphanIndex] = {
+        id: "orphan_holdings",
+        severity: unmanaged.length ? "error" : "info",
+        ok: unmanaged.length === 0,
+        summary: unmanaged.length
+          ? `${unmanaged.join(", ")} current account holding(s) lack verified rule or owned-exit coverage`
+          : managed.length
+            ? `current account holdings are covered; ${managed.join(", ")} retain their original owned exit outside entry declarations`
+            : "every current account holding is inside the active rule universe",
+        detail: {
+          scope: "verified_venue_account",
+          heldCount: venuePositions.bySymbol.size,
+          orphanHoldings: unmanaged,
+          managedExitInstruments: managed,
+          managedExitReadFailed,
+          unscopedReceiptOrphanHoldings: orphanHoldings,
+          unscopedReceiptHeldCount: held.length,
+        },
+      };
       const economic = await readFinanceBrokerReconciliation(directory, venuePositions.accountId);
       checks.push({
         id: "broker_economic_reconciliation",

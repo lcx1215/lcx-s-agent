@@ -7,6 +7,7 @@ import {
   buildFinanceExecutionReceipt,
   createPaperExecutionAdapter,
 } from "./finance-execution-adapter.js";
+import * as intradayPositions from "./finance-intraday-position.js";
 /**
  * These tests exist because this check was wrong in the direction that is hardest to notice.
  * It called a recorded call with no result a broken loop, when a call inside its horizon has no
@@ -34,6 +35,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await fs.rm(dir, { recursive: true, force: true });
 });
@@ -255,6 +257,60 @@ function venueRead(positions: unknown = []) {
   }));
 }
 const fakeEnv = { ALPACA_API_KEY_ID: "FAKE", ALPACA_API_SECRET_KEY: "FAKE" };
+it("does not call a closed or other-account receipt projection a current orphan holding", async () => {
+  await storeReceipt("account-b", "alpaca:paper");
+  const report = await readFinanceLinkHealth({ directory: dir, env: fakeEnv, read: venueRead([]) });
+  expect(report.checks.find((c) => c.id === "orphan_holdings")).toMatchObject({
+    ok: true,
+    detail: { scope: "verified_venue_account", heldCount: 0, unscopedReceiptHeldCount: 1 },
+  });
+});
+it.each([1, 0.5, null] as const)(
+  "recognizes only native owned-exit coverage matching the current holding (quantity=%s)",
+  async (quantity) => {
+    vi.spyOn(intradayPositions, "readFinanceRetiredIntradayExitTargets").mockResolvedValue([]);
+    const dynamic = vi.spyOn(intradayPositions, "readFinanceDynamicIntradayExitTargets");
+    if (quantity === null) {
+      dynamic.mockRejectedValue(new Error("ownership unavailable"));
+    } else {
+      dynamic.mockResolvedValue([
+        {
+          instrument: "SPY",
+          quantity,
+          contract: {
+            ruleId: "fixture-dynamic-rule",
+            formVersion: "3",
+            preCloseExitEnabled: true,
+            declarationRef: "a".repeat(64),
+            activationRef: "b".repeat(64),
+            instruments: [],
+            paperUniverseScope: "fresh_us_equity_selection_v1",
+            openingRangeBars: 6,
+            rewardRisk: 2,
+            intervalSeconds: 300,
+            feed: "iex",
+            eligibility: { status: "paper_contract_only", automatedPaperPlacementAllowed: true },
+          },
+        },
+      ]);
+    }
+    const report = await readFinanceLinkHealth({
+      directory: dir,
+      env: fakeEnv,
+      read: venueRead([{ symbol: "SPY", qty: "1" }]),
+    });
+    expect(report.checks.find((c) => c.id === "orphan_holdings")).toMatchObject({
+      ok: quantity === 1,
+      severity: quantity === 1 ? "info" : "error",
+      detail: {
+        heldCount: 1,
+        managedExitInstruments: quantity === 1 ? ["SPY"] : [],
+        orphanHoldings: quantity === 1 ? [] : ["SPY"],
+        managedExitReadFailed: quantity === null,
+      },
+    });
+  },
+);
 async function storeReceipt(accountId?: string, venue = "paper") {
   const at = "2026-09-20T00:00:00Z";
   const receipt = buildFinanceExecutionReceipt({
