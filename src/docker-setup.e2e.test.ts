@@ -163,18 +163,6 @@ describe("docker-setup.sh", () => {
     sandbox = null;
   });
 
-  it("enables TLS and HTTPS origins for an explicit tailnet bind", async () => {
-    const activeSandbox = requireSandbox(sandbox);
-    const result = runDockerSetup(activeSandbox, { OPENCLAW_GATEWAY_BIND: "tailnet" });
-    expect(result.status).toBe(0);
-    const log = await readFile(activeSandbox.logPath, "utf8");
-    expect(log).toContain("config set gateway.bind tailnet");
-    expect(log).toContain("config set gateway.tls.enabled true");
-    expect(log).toContain(
-      'config set gateway.controlUi.allowedOrigins ["https://127.0.0.1:18789"]',
-    );
-  });
-
   it("handles env defaults, home-volume mounts, and apt build args", async () => {
     const activeSandbox = requireSandbox(sandbox);
 
@@ -201,6 +189,25 @@ describe("docker-setup.sh", () => {
     expect(log).toContain("run --rm lcx-cli config set gateway.mode local");
     expect(log).toContain("run --rm lcx-cli config set gateway.bind lan");
   });
+
+  it.each(["lan", "tailnet", "custom"])(
+    "enables TLS and HTTPS origins for %s binds",
+    async (bind) => {
+      const isolated = await createDockerSetupSandbox();
+      try {
+        const result = runDockerSetup(isolated, { OPENCLAW_GATEWAY_BIND: bind });
+        expect(result.status).toBe(0);
+        const log = await readFile(isolated.logPath, "utf8");
+        expect(log).toContain(`config set gateway.bind ${bind}`);
+        expect(log).toContain("config set gateway.tls.enabled true");
+        expect(log).toContain(
+          'config set gateway.controlUi.allowedOrigins ["https://127.0.0.1:18789"] --strict-json',
+        );
+      } finally {
+        await rm(isolated.rootDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("precreates config identity dir for CLI device auth writes", async () => {
     const activeSandbox = requireSandbox(sandbox);

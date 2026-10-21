@@ -49,24 +49,28 @@ describe("LCX cloud preflight", () => {
     });
   });
 
-  it("rejects a different backing workspace despite sharing the same device", async () => {
-    await withCloudState(async (stateDir, configPath) => {
-      const canonical = await fs.realpath(stateDir);
-      const escaped = canonical.replaceAll(" ", "\\040");
-      const mountInfo = `1 0 0:1 / / rw - overlay overlay rw\n2 1 8:1 /volume/state ${escaped} rw - ext4 /dev/vda rw\n3 2 8:1 /volume/other ${escaped}/workspace rw - ext4 /dev/vda rw`;
-      const result = await buildCloudPreflight(
-        {
-          LCX_CLOUD_RUNTIME: "1",
-          LCX_CLOUD_MOUNT_LAYOUT: "state-workspace-child-v1",
-          OPENCLAW_STATE_DIR: stateDir,
-          OPENCLAW_CONFIG_PATH: configPath,
-          OPENCLAW_GATEWAY_TOKEN: "fixture",
-        },
-        { mountInfo },
-      );
-      expect(result.status).toBe("blocked");
-    });
-  });
+  // These mountinfo fixtures use real POSIX temporary paths, not Windows drive paths.
+  it.skipIf(path.sep === "\\")(
+    "rejects a different backing workspace despite sharing the same device",
+    async () => {
+      await withCloudState(async (stateDir, configPath) => {
+        const canonical = await fs.realpath(stateDir);
+        const escaped = canonical.replaceAll(" ", "\\040");
+        const mountInfo = `1 0 0:1 / / rw - overlay overlay rw\n2 1 8:1 /volume/state ${escaped} rw - ext4 /dev/vda rw\n3 2 8:1 /volume/other ${escaped}/workspace rw - ext4 /dev/vda rw`;
+        const result = await buildCloudPreflight(
+          {
+            LCX_CLOUD_RUNTIME: "1",
+            LCX_CLOUD_MOUNT_LAYOUT: "state-workspace-child-v1",
+            OPENCLAW_STATE_DIR: stateDir,
+            OPENCLAW_CONFIG_PATH: configPath,
+            OPENCLAW_GATEWAY_TOKEN: "fixture",
+          },
+          { mountInfo },
+        );
+        expect(result.status).toBe("blocked");
+      });
+    },
+  );
 
   it("does not treat a container overlay root as an observed persistent state mount", async () => {
     await withCloudState(async (stateDir, configPath) => {
@@ -84,7 +88,7 @@ describe("LCX cloud preflight", () => {
     });
   });
 
-  it.each([
+  it.skipIf(path.sep === "\\").each([
     ["single-state-mount", "ready"],
     ["matching-child-mount", "ready"],
     ["different-device", "blocked"],

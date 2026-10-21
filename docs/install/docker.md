@@ -436,12 +436,13 @@ URL you land on and paste it back into the wizard to finish auth.
 
 ### Health checks
 
-Container probe endpoints (no auth required). For the default TLS listener, use the
-configured Gateway public certificate as the CA file:
+Container probe endpoints (no auth required):
 
 ```bash
-curl --cacert /path/to/gateway-certificate.pem -fsS https://127.0.0.1:18789/healthz
-curl --cacert /path/to/gateway-certificate.pem -fsS https://127.0.0.1:18789/readyz
+# Use the certificate generated in the mounted Gateway configuration directory.
+GATEWAY_CA="${OPENCLAW_CONFIG_DIR:-$HOME/.openclaw}/gateway/tls/gateway-cert.pem"
+curl --cacert "$GATEWAY_CA" -fsS https://127.0.0.1:18789/healthz
+curl --cacert "$GATEWAY_CA" -fsS https://127.0.0.1:18789/readyz
 ```
 
 Aliases: `/health` and `/ready`.
@@ -476,7 +477,7 @@ pnpm test:docker:qr
 Docker port publishing. Because this is a non-loopback listener, configure
 `gateway.tls.enabled: true` before startup; use HTTPS/WSS and trust the Gateway
 certificate in browsers (CLI clients can pin it). The
-setup script enables TLS automatically for `lan`/`custom`/`tailnet` binds. A plain
+setup script enables TLS automatically for `lan`/`tailnet`/`custom` binds. A plain
 HTTP/WS host-published connection is not accepted.
 
 - `lan` (default): host browser + host CLI can reach the published gateway port over TLS.

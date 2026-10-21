@@ -237,7 +237,7 @@ export async function runFinanceCommittee<TResult>(params: {
   const fullPlan = buildDefaultLogicalAgentPlan(request);
   const finalTaskId = purpose === "producer_preparation" ? "research_draft" : "final_precheck";
   // Producer preparation is a provisional schema-building step, not a second
-  // review committee. The runner enables it only with a full subsequent Quality review.
+  // review committee. The runner enables it only with full post-module quality.
   const tasks =
     purpose === "producer_preparation"
       ? fullPlan
