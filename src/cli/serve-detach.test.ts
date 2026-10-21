@@ -1,5 +1,12 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildDetachedServeEnv, routeStandaloneServeArgs } from "./serve-detach.js";
+import {
+  buildDetachedServeEnv,
+  routeStandaloneServeArgs,
+  writeServeRuntimeIdentity,
+} from "./serve-detach.js";
 
 describe("routeStandaloneServeArgs", () => {
   it("routes option-only argv through the serve subcommand", () => {
@@ -77,5 +84,31 @@ describe("buildDetachedServeEnv", () => {
       HTTP_PROXY: "http://127.0.0.1:63998",
     } as NodeJS.ProcessEnv);
     expect(env.HTTP_PROXY).toBe("http://127.0.0.1:63998");
+  });
+});
+
+describe("writeServeRuntimeIdentity", () => {
+  it("records pid, port and commit next to the pidfile", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-serve-identity-"));
+    const paths = {
+      stateDir,
+      pidPath: path.join(stateDir, "serve.pid"),
+      stdoutPath: path.join(stateDir, "serve.out.log"),
+      stderrPath: path.join(stateDir, "serve.err.log"),
+    };
+    await writeServeRuntimeIdentity(paths, { port: 8788, bind: "loopback" });
+    const identity = JSON.parse(
+      fs.readFileSync(path.join(stateDir, "runtime-identity.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(identity).toMatchObject({
+      schemaVersion: "lcx_serve_runtime_identity_v1",
+      service: "serve",
+      pid: process.pid,
+      port: 8788,
+      bind: "loopback",
+    });
+    expect(typeof identity.startedAt).toBe("string");
+    // An absent git worktree yields null rather than a fabricated commit.
+    expect(identity.gitHead === null || typeof identity.gitHead === "string").toBe(true);
   });
 });

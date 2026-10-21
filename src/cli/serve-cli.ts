@@ -23,6 +23,7 @@ import {
   spawnDetachedServe,
   stopDetachedServe,
   writeServePidFile,
+  writeServeRuntimeIdentity,
 } from "./serve-detach.js";
 import {
   SERVE_LAUNCH_AGENT_LABEL,
@@ -895,6 +896,10 @@ export function registerServeCli(program: Command): void {
         // connections, so `serve stop`/`status` never see a half-started agent.
         const detachPaths = resolveServeDetachPaths();
         await writeServePidFile(detachPaths);
+        await writeServeRuntimeIdentity(detachPaths, {
+          port: config.port,
+          bind: config.bind,
+        });
 
         const shutdown = () => {
           void cron?.dispose().catch(() => {});

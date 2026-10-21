@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -89,6 +89,52 @@ export async function writeServePidFile(
 
 export async function clearServePidFile(paths: ServeDetachPaths): Promise<void> {
   await fs.rm(paths.pidPath, { force: true });
+}
+
+export const SERVE_RUNTIME_IDENTITY_FILENAME = "runtime-identity.json";
+
+/**
+ * Record what this process actually loaded, next to the pidfile. "Committed" and
+ * "running" are separate evidence layers; without this record the only way to
+ * compare them is to guess from process start times. Best effort: a missing git
+ * worktree or an unwritable state dir must not stop serve.
+ */
+export async function writeServeRuntimeIdentity(
+  paths: ServeDetachPaths,
+  meta: { port: number; bind: string },
+): Promise<void> {
+  let gitHead: string | null = null;
+  try {
+    gitHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    // A deployment without a git worktree keeps the commit unknown.
+  }
+  const identity = {
+    schemaVersion: "lcx_serve_runtime_identity_v1",
+    service: "serve",
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    gitHead,
+    port: meta.port,
+    bind: meta.bind,
+  };
+  try {
+    await fs.mkdir(paths.stateDir, { recursive: true });
+    await fs.writeFile(
+      path.join(paths.stateDir, SERVE_RUNTIME_IDENTITY_FILENAME),
+      `${JSON.stringify(identity, null, 2)}\n`,
+      "utf8",
+    );
+  } catch (error) {
+    process.stderr.write(
+      `serve runtime identity not recorded: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
 }
 
 /**
