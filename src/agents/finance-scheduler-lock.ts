@@ -228,7 +228,16 @@ export function acquireFinanceSchedulerLock(directory: string): () => void {
       pidWritten = true;
     } finally {
       if (guardPath && guardStat && sameDirectory(guardPath, guardStat)) {
-        fs.rmdirSync(guardPath);
+        try {
+          fs.rmdirSync(guardPath);
+        } catch {
+          // Some environments deny unlink while allowing rename. Releasing the guard
+          // must not depend on delete permission, or the process exits with a live
+          // guard and every later start is blocked by it.
+          const archivePath = path.join(directory, FINANCE_SCHEDULER_LOCK_ARCHIVE);
+          fs.mkdirSync(archivePath, { recursive: true });
+          fs.renameSync(guardPath, path.join(archivePath, `guard-${randomUUID()}`));
+        }
       }
     }
   } catch (error) {
@@ -237,9 +246,17 @@ export function acquireFinanceSchedulerLock(directory: string): () => void {
     if (ownedStat && sameDirectory(lockPath, ownedStat)) {
       if (!ownerBytes || fs.readFileSync(path.join(lockPath, "owner.json")).equals(ownerBytes)) {
         if (pidWritten && readFinanceSchedulerPid(directory) === process.pid) {
-          fs.rmSync(path.join(directory, FINANCE_SCHEDULER_PID), { force: true });
+          try {
+            fs.rmSync(path.join(directory, FINANCE_SCHEDULER_PID), { force: true });
+          } catch {
+            // Best effort: a failed start must not mask its original error.
+          }
         }
-        fs.rmSync(lockPath, { recursive: true });
+        try {
+          fs.rmSync(lockPath, { recursive: true });
+        } catch {
+          // Best effort, same reason.
+        }
       }
     }
     throw error;
@@ -261,8 +278,23 @@ export function acquireFinanceSchedulerLock(directory: string): () => void {
       return;
     }
     if (readFinanceSchedulerPid(directory) === process.pid) {
-      fs.rmSync(path.join(directory, FINANCE_SCHEDULER_PID), { force: true });
+      try {
+        fs.rmSync(path.join(directory, FINANCE_SCHEDULER_PID), { force: true });
+      } catch {
+        // A denied delete must not leave a stale pid that blocks the next start.
+        fs.renameSync(
+          path.join(directory, FINANCE_SCHEDULER_PID),
+          path.join(directory, `${FINANCE_SCHEDULER_PID}.released`),
+        );
+      }
     }
-    fs.rmSync(lockPath, { recursive: true });
+    try {
+      fs.rmSync(lockPath, { recursive: true });
+    } catch {
+      // Same reason as the guard: release must work without delete permission.
+      const archivePath = path.join(directory, FINANCE_SCHEDULER_LOCK_ARCHIVE);
+      fs.mkdirSync(archivePath, { recursive: true });
+      fs.renameSync(lockPath, path.join(archivePath, `released-${randomUUID()}`));
+    }
   };
 }
