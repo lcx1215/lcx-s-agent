@@ -31,6 +31,14 @@ adds project contracts. Keep volatile commands, models and incidents in runbooks
   and unchanged waits in task evidence; do not repeatedly scan, test or manufacture
   patches without new evidence. This never permits hiding a material failure,
   claiming unverified completion or bypassing execution gates or authority.
+- Wait against real events: confirm the original process/job is alive, retain its
+  handle, next due time, expected receipt and reasonable completion window. Use
+  bounded foreground waits and continue independent work. Do not manufacture
+  multiple no-progress rounds by polling seconds apart; a not-yet-due event,
+  cooldown or observation timeout alone is not a failure or grounds for `blocked`.
+  After the window, recheck the same owner and consumer receipts before applying
+  mandatory goal-blocking rules. Waiting grants no automation, restart, replay,
+  model-call or trading authority, and no promise of monitoring after the chat ends.
 
 ## Finance authority and outcomes
 
