@@ -3546,7 +3546,6 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
     "--workflow-models",
     "--write",
     "--persist-theses",
-    "--allow-model-network",
     ...(plan.contextPath ? ["--portfolio-context", plan.contextPath] : []),
   ];
   try {
