@@ -422,13 +422,32 @@ async function observeMigrationSources(
     if (root === canonical) {
       continue;
     }
-    try {
-      await fs.promises.lstat(root);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        continue;
+    const rootStat = await fs.promises.lstat(root).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") {
+        return null;
       }
       throw error;
+    });
+    if (!rootStat) {
+      continue;
+    }
+    if (rootStat.isSymbolicLink()) {
+      const resolved = await Promise.all([
+        fs.promises.realpath(root),
+        fs.promises.realpath(canonical),
+      ]).catch(() => {
+        throw new LcxIdentityWriterContractError(
+          "Identity migration root link cannot be verified as a canonical mirror",
+          "LCX_IDENTITY_COMPLETION_SOURCE_UNSUPPORTED",
+        );
+      });
+      if (resolved[0] === resolved[1]) {
+        continue;
+      }
+      throw new LcxIdentityWriterContractError(
+        "Identity migration root link is not a verified canonical mirror",
+        "LCX_IDENTITY_COMPLETION_SOURCE_UNSUPPORTED",
+      );
     }
     await visit(root, 0);
   }

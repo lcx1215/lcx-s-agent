@@ -65,6 +65,29 @@ function migrationPlan(root: string) {
   });
 }
 
+async function rawMigrationFixture(root: string) {
+  const plan = migrationPlan(root);
+  const receipts = await Promise.all(
+    LCX_IDENTITY_WRITER_NAMES.map(async (writer) => {
+      const contract = createLcxIdentityWriterPathContract({
+        writer,
+        migrationPlan: plan,
+        readPath: path.join(root, ".openclaw", `${writer}.state`),
+        writePath: path.join(root, ".lcx", `${writer}.state`),
+      });
+      await writeRaw(contract.readPath, `${writer}: source`);
+      return writeLcxIdentityWriterRawWithReceipt(contract, `${writer}: source`);
+    }),
+  );
+  return {
+    plan,
+    receipts,
+    requiredTargets: receipts.map(({ pathContract }) =>
+      createLcxIdentityMigrationTarget(pathContract),
+    ),
+  };
+}
+
 describe("LCX identity migration writer contract", () => {
   it("activates the canonical root after genuine receipts cover the registered inventory", async () => {
     await withTempRoot(async (root) => {
@@ -544,6 +567,43 @@ describe("LCX identity migration writer contract", () => {
       await expect(fs.access(contract.writePath)).rejects.toMatchObject({ code: "ENOENT" });
     });
   });
+
+  it.each(["canonical-mirrors", "outside-root", "nested-link", "dangling-root"] as const)(
+    "validates legacy links: %s",
+    async (kind) => {
+      await withTempRoot(async (root) => {
+        const { plan, receipts, requiredTargets } = await rawMigrationFixture(root);
+        const linkType = process.platform === "win32" ? "junction" : "dir";
+        if (kind === "canonical-mirrors") {
+          for (const legacy of [".clawdbot", ".moltbot"]) {
+            await fs.symlink(plan.canonicalStateDir, path.join(root, legacy), linkType);
+          }
+        } else if (kind === "outside-root") {
+          const outside = path.join(root, "outside");
+          await fs.mkdir(outside);
+          await fs.symlink(outside, path.join(root, ".moltbot"), linkType);
+        } else {
+          await fs.symlink(
+            plan.canonicalStateDir,
+            path.join(root, ".openclaw", "nested-link"),
+            linkType,
+          );
+        }
+        const completion = writeLcxIdentityMigrationCompletionMarker({
+          migrationPlan: plan,
+          requiredTargets,
+          writerReceipts: receipts,
+        });
+        if (kind === "canonical-mirrors") {
+          await expect(completion).resolves.toMatchObject({ schemaVersion: 2 });
+        } else {
+          await expect(completion).rejects.toMatchObject({
+            code: "LCX_IDENTITY_COMPLETION_SOURCE_UNSUPPORTED",
+          });
+        }
+      });
+    },
+  );
 
   it("refuses to activate the canonical root without every durable writer receipt", async () => {
     await withTempRoot(async (root) => {
