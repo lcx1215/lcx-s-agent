@@ -22,6 +22,15 @@ adds project contracts. Keep volatile commands, models and incidents in runbooks
 - Prioritize verified system bottlenecks and user value. Counts of fixes, tests,
   agents or review comments do not establish product quality or value. Preserve
   existing authorization boundaries and financial execution gates.
+- Own verified failures through repair, related-state cleanup, sufficient validation
+  and authorized integration. Use the existing owner and fallback/recovery path;
+  reporting an error, classifying a gap or repeating a disclaimer is not delivery.
+  Verify activation and actual consumption separately from source integration.
+- Report substantive repairs, delivery and acceptance, or a blocker requiring the
+  user's information, authorization or action. Keep repeated errors, normal cooldowns
+  and unchanged waits in task evidence; do not repeatedly scan, test or manufacture
+  patches without new evidence. This never permits hiding a material failure,
+  claiming unverified completion or bypassing execution gates or authority.
 
 ## Finance authority and outcomes
 
