@@ -13,6 +13,7 @@ import {
   financeUsEquityLocalTimeInstant,
   FINANCE_TRADING_WEEKDAYS,
 } from "./finance-cycle-schedule.js";
+import { readFinanceExecutionSafetyClaims } from "./finance-execution-safety.js";
 import {
   appendFinanceIntradayDecision,
   readFinanceIntradayDecisions,
@@ -65,6 +66,45 @@ function decisionForOpenIntradayPosition(params: {
   }
   const signalId = openLots[0].intentId.slice("intent:".length);
   return params.decisions.find((record) => record.input.signalId === signalId) ?? null;
+}
+
+/** A user-retired intent stays retired; it is never a fill, cancellation or replay.
+ * Only a new bar may produce a different decision, under the ordinary execution gates.
+ */
+async function priorSellWasExplicitlyRetired(
+  options: FinanceIntradayMonitorOptions,
+  decision: Awaited<ReturnType<typeof readFinanceIntradayDecisions>>[number],
+  now: Date,
+): Promise<boolean> {
+  if (!options.accountId?.trim()) {
+    return false;
+  }
+  try {
+    const claims = await readFinanceExecutionSafetyClaims({
+      stateDir: options.directory,
+      accountId: options.accountId,
+      venue: "alpaca:paper",
+      signal: options.signal,
+    });
+    return claims.some(
+      (claim) =>
+        claim.status === "operator_retired" &&
+        claim.operatorRetirement?.authorizedBy === "user" &&
+        Date.parse(claim.operatorRetirement.retiredAt) <= now.getTime() &&
+        claim.binding !== undefined &&
+        claim.binding.accountId === options.accountId &&
+        claim.binding.venue === "alpaca:paper" &&
+        claim.instrument === decision.input.instrument &&
+        claim.binding.intent.instrument === decision.input.instrument &&
+        claim.binding.intent.side === "sell" &&
+        claim.binding.intent.intentId === `intent:${decision.input.signalId}` &&
+        claim.binding.intent.decisionRef?.source === "intraday_signal" &&
+        claim.binding.intent.decisionRef.id === decision.input.signalId,
+    );
+  } catch {
+    options.signal?.throwIfAborted();
+    return false;
+  }
 }
 
 export type FinanceIntradayMonitorOptions = Readonly<{
@@ -469,7 +509,13 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
         recoveredSellReceipt !== undefined &&
         (outcome?.status === "uncertain" ||
           (outcome?.status === "placed" && recoveredSellReceipt.receiptId === outcome.receiptId));
-      if (!outcome || (outcome.status !== "refused" && !completedPartialExit)) {
+      const explicitlyRetiredSell =
+        outcome?.status === "uncertain" &&
+        (await priorSellWasExplicitlyRetired(options, priorOpenSell, now));
+      if (
+        !outcome ||
+        (outcome.status !== "refused" && !completedPartialExit && !explicitlyRetiredSell)
+      ) {
         return Object.freeze({
           status: outcome
             ? ("sell_already_terminal" as const)

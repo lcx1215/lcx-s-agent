@@ -11,6 +11,7 @@ import {
 import { caseflowFingerprint } from "./finance-caseflow.js";
 import { financeUsEquityLocalTimeInstant } from "./finance-cycle-schedule.js";
 import { buildFinanceExecutionReceipt } from "./finance-execution-adapter.js";
+import * as safetyClaims from "./finance-execution-safety.js";
 import {
   appendFinanceIntradayDecision,
   appendFinanceIntradayOutcome,
@@ -917,6 +918,110 @@ describe("resident intraday monitor tick", () => {
       );
     },
   );
+
+  it.each([
+    "retired",
+    "unknown",
+    "wrong_account",
+    "wrong_signal",
+    "future",
+    "same_bar",
+    "unreadable",
+  ] as const)("resumes owned exits only after exact explicit retirement: %s", async (scenario) => {
+    const f = await seedUncertainPartialSell();
+    const old = f.sellDecision.input;
+    const retiredAt =
+      scenario === "future" ? "2026-09-22T13:00:00.000Z" : "2026-09-18T19:54:59.000Z";
+    const claim: safetyClaims.FinanceExecutionSafetyClaim = {
+      id: "c".repeat(64),
+      run: "retired-fixture",
+      instrument: "SPY",
+      notional: 100,
+      snapshotId: "snapshot",
+      at: retiredAt,
+      status: scenario === "unknown" ? "unknown" : "operator_retired",
+      operatorRetirement: {
+        authorizedBy: "user",
+        authorizationRef: "fixture-authorization",
+        reason: "Abandon this exact legacy intent; never resend it.",
+        brokerObservationRef: "b".repeat(64),
+        retiredAt,
+        originalStatus: "unknown",
+      },
+      binding: {
+        accountId: scenario === "wrong_account" ? "other" : "paper-account",
+        adapterId: "alpaca-venue",
+        venue: "alpaca:paper",
+        intent: {
+          intentId: scenario === "wrong_signal" ? "intent:other" : `intent:${old.signalId}`,
+          decisionRef: { source: "intraday_signal", id: old.signalId },
+          instrument: "SPY",
+          side: "sell",
+          orderType: "market",
+          quantity: 1,
+          referencePrice: 100,
+          referencePriceAt: old.referencePriceAt,
+          runAuthorizationId: "retired-fixture",
+          rationale: "fixture",
+        },
+        policy: {
+          planId: "fixture",
+          revision: "1",
+          riskModel: "fully_funded_unhedged_spot",
+          authorizedSide: "sell",
+          authorizedQuantity: 1,
+          expiresAt: "2026-09-18T20:00:00.000Z",
+          maxPortfolioDrawdownFraction: 0.2,
+          maxGrossExposure: 1000,
+          maxAccountAgeMs: 30000,
+          maxQuoteAgeMs: 30000,
+          maxInstrumentEvidenceAgeMs: 30000,
+        },
+        budget: {
+          automation: "unattended",
+          allowedInstruments: ["SPY"],
+          maxOrderNotional: 100,
+          maxInstrumentNotional: 1000,
+          maxOrdersPerRun: 1,
+        },
+      },
+    };
+    const read = vi.spyOn(safetyClaims, "readFinanceExecutionSafetyClaims");
+    if (scenario === "unreadable") {
+      read.mockRejectedValue(new Error("unreadable"));
+    } else {
+      read.mockResolvedValue([claim]);
+    }
+    if (scenario !== "same_bar") {
+      await appendSession(
+        f.directory,
+        "2026-09-21",
+        regularSessionBars("2026-09-21", 5, { lastLow: 98 }),
+      );
+    }
+    const result = await monitorTickWithFixtureCalendar({
+      ...f.baseOptions,
+      now: new Date(
+        scenario === "same_bar" ? "2026-09-18T19:55:00.000Z" : "2026-09-21T13:55:00.000Z",
+      ),
+    });
+    if (scenario === "retired") {
+      expect(result).toMatchObject({
+        status: "decision_recorded",
+        signal: { action: "sell", reason: "opening_range_stop" },
+      });
+      if ("decision" in result) {
+        expect(result.decision.input.signalId).not.toBe(old.signalId);
+      }
+    } else {
+      expect(result.status).toBe(
+        scenario === "same_bar" ? "sell_refused_waiting_for_new_bar" : "sell_already_terminal",
+      );
+    }
+    expect(await readFinanceIntradayDecisions(f.directory)).toHaveLength(
+      scenario === "retired" ? 3 : 2,
+    );
+  });
 
   it("records one durable buy decision and does not repeat it after restart", async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-monitor-"));
