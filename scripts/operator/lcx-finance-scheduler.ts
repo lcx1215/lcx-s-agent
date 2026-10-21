@@ -3476,6 +3476,38 @@ function readCurrentGitHead(): string | null {
   }
 }
 
+/**
+ * Paths whose changes require restarting the scheduler. Unrelated commits must not
+ * report drift: a check that always fires is a check nobody reads.
+ */
+const SCHEDULER_RELEVANT_PATHS = [
+  "scripts/operator/lcx-finance-scheduler.ts",
+  "scripts/operator/lcx-finance-daily-cycle.ts",
+  "src/agents",
+  "src/infra",
+  "ops/prompts",
+] as const;
+
+/** Commits since `from` that touched scheduler-relevant paths; null when unknown. */
+function countRelevantCommits(from: string): number | null {
+  try {
+    const out = execFileSync(
+      "git",
+      ["rev-list", "--count", `${from}..HEAD`, "--", ...SCHEDULER_RELEVANT_PATHS],
+      {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        timeout: 4000,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    ).trim();
+    const count = Number(out);
+    return Number.isSafeInteger(count) ? count : null;
+  } catch {
+    return null;
+  }
+}
+
 function writeFinanceRuntimeIdentity(directory: string, options: SchedulerOptions): void {
   const gitHead = readCurrentGitHead();
   const plan = options.researchPlan;
@@ -3521,10 +3553,14 @@ function inspectFinanceRuntimeIdentity(directory: string) {
       recorded: null,
       summary: null,
       currentGitHead,
+      relevantCommits: null,
       commitDrift: "unrecorded" as const,
     };
   }
   const recordedHead = recorded && typeof recorded.gitHead === "string" ? recorded.gitHead : null;
+  // Drift means "a change that needs a restart", not "HEAD moved": commits that
+  // never touched this service must stay silent.
+  const relevantCommits = recordedHead ? countRelevantCommits(recordedHead) : null;
   return {
     recorded,
     // Typed projection for human-readable output: the raw record is `unknown`
@@ -3537,10 +3573,11 @@ function inspectFinanceRuntimeIdentity(directory: string) {
         }
       : null,
     currentGitHead,
+    relevantCommits,
     commitDrift:
-      recordedHead === null || currentGitHead === null
+      recordedHead === null || currentGitHead === null || relevantCommits === null
         ? ("unknown" as const)
-        : recordedHead === currentGitHead
+        : relevantCommits === 0
           ? ("none" as const)
           : ("behind" as const),
   };
@@ -3622,7 +3659,7 @@ function status(root: FinanceStateDir, configError: string | null, json: boolean
             report.runtimeIdentity.summary
               ? `pid=${report.runtimeIdentity.summary.pid ?? "unknown"} startedAt=${report.runtimeIdentity.summary.startedAt ?? "unknown"} git=${report.runtimeIdentity.summary.gitHead ?? "unknown"}`
               : "unrecorded"
-          }; current git=${report.runtimeIdentity.currentGitHead ?? "unknown"}; drift=${report.runtimeIdentity.commitDrift}`,
+          }; current git=${report.runtimeIdentity.currentGitHead ?? "unknown"}; relevantCommits=${report.runtimeIdentity.relevantCommits ?? "unknown"}; drift=${report.runtimeIdentity.commitDrift}`,
           ...(configError ? [`config unavailable: ${configError}`] : []),
           ...report.slots.map(
             (slot) =>
