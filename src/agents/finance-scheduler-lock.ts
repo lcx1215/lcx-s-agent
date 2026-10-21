@@ -131,7 +131,6 @@ function readLockSnapshot(lockPath: string): LockSnapshot | null {
 function recoverPreviousBootLock(
   directory: string,
   lockPath: string,
-  bootId: string,
   expected: LockSnapshot | null,
 ): void {
   // Called only while holding this boot's acquisition/recovery guard.
@@ -140,7 +139,6 @@ function recoverPreviousBootLock(
     !expected ||
     !current ||
     !current.bootId ||
-    current.bootId === bootId ||
     current.stat.dev !== expected.stat.dev ||
     current.stat.ino !== expected.stat.ino ||
     !current.bytes.equals(expected.bytes)
@@ -148,6 +146,10 @@ function recoverPreviousBootLock(
     throw lockBlocked(lockPath);
   }
   const legacyPid = readFinanceSchedulerPid(directory);
+  // A dead owner is a crash, not a live writer. KeepAlive restarts the process with no
+  // human present, so requiring an operator to archive a same-boot crash leaves the
+  // book stopped until someone notices. The archive keeps every original byte and the
+  // execution/research state untouched, so recovery stays fully inspectable.
   if (
     financeSchedulerPidPresent(current.pid) ||
     (legacyPid !== null && financeSchedulerPidPresent(legacyPid))
@@ -194,7 +196,7 @@ export function acquireFinanceSchedulerLock(directory: string): () => void {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !bootId) {
           throw lockBlocked(lockPath, error);
         }
-        recoverPreviousBootLock(directory, lockPath, bootId, expected);
+        recoverPreviousBootLock(directory, lockPath, expected);
         fs.mkdirSync(lockPath);
       }
       ownedStat = fs.lstatSync(lockPath);

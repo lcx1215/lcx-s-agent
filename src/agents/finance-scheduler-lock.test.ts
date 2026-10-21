@@ -153,11 +153,20 @@ it.each(["unreadable", "malformed", "unsupported"])(
   },
 );
 
-it("preserves a same-boot dead owner for operator inspection", () => {
+it("archives a same-boot dead owner so a supervised restart can continue", () => {
   const lock = writeOldLock({ bootId: CURRENT_BOOT });
-  expect(() => acquireFinanceSchedulerLock(directory)).toThrow("lock exists");
-  expect(fs.existsSync(lock)).toBe(true);
-  expect(fs.existsSync(recoveryGuard())).toBe(false);
+  const ownerBytes = fs.readFileSync(path.join(lock, "owner.json"));
+  const release = acquireFinanceSchedulerLock(directory);
+  const archiveRoot = path.join(directory, FINANCE_SCHEDULER_LOCK_ARCHIVE);
+  const entries = fs.readdirSync(archiveRoot);
+  expect(entries).toHaveLength(1);
+  // The crashed owner stays inspectable byte-for-byte; only ownership moves.
+  expect(fs.readFileSync(path.join(archiveRoot, entries[0], "owner.json"))).toEqual(ownerBytes);
+  expect(JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8"))).toMatchObject({
+    pid: process.pid,
+    bootId: CURRENT_BOOT,
+  });
+  release();
 });
 
 it("archives a dead previous-boot lock with all original bytes and creates the new owner", () => {
