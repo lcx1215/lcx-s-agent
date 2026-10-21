@@ -550,6 +550,9 @@ async function appendRecord(
   );
 }
 
+/** Broker clocks can run slightly ahead; only an implausible gap is a future record. */
+const POSITION_OBSERVATION_FUTURE_TOLERANCE_MS = 5 * 60_000;
+
 async function appendPositionRecordOnTurn(
   directory: string,
   body: FinancePositionRecordBody,
@@ -560,7 +563,11 @@ async function appendPositionRecordOnTurn(
   if (!Number.isFinite(observed)) {
     throw new Error("position record requires an ISO observation timestamp");
   }
-  if (observed > Date.now()) {
+  // A broker timestamp is authoritative but its clock is not this host's clock. A
+  // strict `> Date.now()` turns a sub-second skew into a lost fill: the trade did
+  // happen, and refusing to record it hides real exposure. Only a timestamp beyond
+  // any plausible skew is rejected.
+  if (observed > Date.now() + POSITION_OBSERVATION_FUTURE_TOLERANCE_MS) {
     // A fill or a mark dated in the future is not an observation, and admitting one would
     // price today's position with a number from tomorrow.
     throw new Error("position record observation cannot be dated in the future");
