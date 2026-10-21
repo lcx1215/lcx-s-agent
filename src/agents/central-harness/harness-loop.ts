@@ -1887,6 +1887,26 @@ export function boundPerception(
   const originalBytes = jsonBytes(controlRoom);
   const value: Record<string, unknown> = {};
   const dropped: { key: string; bytes: number }[] = [];
+  // The fixed backlog can leave only a few KB. Reserve the existing critical
+  // finance projection before optional management summaries spend that space.
+  const finance = controlRoom.financeAutomaticLifecycle;
+  const projectedFinance = isPlainRecord(finance)
+    ? projectFinanceBudgetFacts(
+        finance,
+        Math.min(
+          2048,
+          budget -
+            jsonBytes({ ...perception, controlRoom: { financeAutomaticLifecycle: null } }) +
+            jsonBytes(null),
+        ),
+      )
+    : undefined;
+  const reservedFinance =
+    projectedFinance && isPlainRecord(finance)
+      ? jsonBytes(projectedFinance) < jsonBytes(finance)
+        ? projectedFinance
+        : finance
+      : undefined;
   // Small decision projections are reserved before finance uses the remaining
   // flexible budget. Keep whole values, including UTF-8 and enclosing JSON costs.
   const priorityKeys = [
@@ -1944,9 +1964,15 @@ export function boundPerception(
     }
     const bytes = jsonBytes(item);
     const candidate = { ...value, [key]: item };
+    const reservedCandidate =
+      key !== "financeAutomaticLifecycle" &&
+      !Object.hasOwn(value, "financeAutomaticLifecycle") &&
+      reservedFinance
+        ? { ...candidate, financeAutomaticLifecycle: reservedFinance }
+        : candidate;
     if (
       (key !== "financeAutomaticLifecycle" && bytes > CENTRAL_PERCEPTION_KEY_BUDGET_BYTES) ||
-      jsonBytes({ ...perception, controlRoom: candidate }) > budget
+      jsonBytes({ ...perception, controlRoom: reservedCandidate }) > budget
     ) {
       const financeFacts =
         key === "financeAutomaticLifecycle" && isPlainRecord(item)

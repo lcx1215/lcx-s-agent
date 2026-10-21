@@ -5,6 +5,77 @@ import {
   runCentralHarnessCycle,
 } from "./harness-loop.js";
 import { buildCentralBrainPrompt } from "./model-brain.js";
+it("reserves critical finance facts when fixed history and management summaries crowd the total budget", () => {
+  const input = {
+    observedAt: "2026-10-21T12:20:00Z",
+    ownerTotals: {},
+    backlog: [],
+    boundaries: ["x".repeat(8750)],
+    controlRoom: {
+      runtimeFreshness: { status: "observed", detail: "x".repeat(1450) },
+      governanceDigest: { status: "pre_decision", nextAction: "x".repeat(700), ownerResults: [] },
+      learningWorkflow: { status: "needs_review", detail: "x".repeat(700) },
+      financeAutomaticLifecycle: {
+        status: "present",
+        observedAt: "2026-10-21T12:20:00Z",
+        nextTask: "inspect_finance_position_management",
+        scheduler: {
+          runtime: {
+            reconciliation: {
+              status: "present",
+              needsInspection: true,
+              lastErrorCode: "execution_recovery_incomplete",
+            },
+          },
+        },
+        intradayExecution: {
+          scope: "latest_100_recorded_signals",
+          uncertain: 1,
+          missingOutcome: 0,
+          needsExecutionInspection: true,
+        },
+        history: "x".repeat(8000),
+      },
+    },
+  };
+  const bounded = boundPerception(input);
+  expect(projectFinancePerceptionEvidence(bounded)).toMatchObject({
+    status: "present",
+    summary: {
+      nextTask: "inspect_finance_position_management",
+      intradayExecution: { uncertain: 1, needsExecutionInspection: true },
+    },
+  });
+  expect(bounded.report.overBudget).toBe(false);
+  expect(bounded.report.injectedBytes).toBeLessThanOrEqual(12000);
+  expect(bounded.report.droppedSections?.flatMap((s) => s.droppedKeys).map((k) => k.key)).toContain(
+    "learningWorkflow",
+  );
+  expect(boundPerception(bounded.perception).perception).toEqual(bounded.perception);
+});
+it("budgets later optional fields against the finance value actually retained", () => {
+  const input = {
+    observedAt: "2026-10-21T12:20:00Z",
+    ownerTotals: {},
+    backlog: [],
+    boundaries: ["x".repeat(7000)],
+    controlRoom: {
+      financeAutomaticLifecycle: {
+        status: "present",
+        nextTask: "inspect_finance_position_management",
+        history: "x".repeat(3900),
+      },
+      optionalDetail: { detail: "x".repeat(1500) },
+    },
+  };
+  const bounded = boundPerception(input);
+  expect(bounded.perception.controlRoom.financeAutomaticLifecycle).toEqual(
+    input.controlRoom.financeAutomaticLifecycle,
+  );
+  expect(bounded.perception.controlRoom).not.toHaveProperty("optionalDetail");
+  expect(bounded.report.injectedBytes).toBeLessThanOrEqual(12000);
+  expect(bounded.report.overBudget).toBe(false);
+});
 it("retains a multilingual strategy doubt and recheck condition through the existing shared budget", () => {
   const observedAt = "2026-10-10T05:00:00Z";
   const finance = {
