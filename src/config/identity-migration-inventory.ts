@@ -9,7 +9,13 @@ export type LcxIdentityMigrationCompletionMarker = Readonly<{
   targetKeys: readonly string[];
   sourceInventory: Readonly<{
     schemaVersion: 1;
-    sources: readonly Readonly<{ readPath: string; targetKey: string }>[];
+    sources: readonly Readonly<{
+      readPath: string;
+      targetKey: string;
+      identity: string;
+      contentHash: string;
+      bytes: number;
+    }>[];
   }>;
 }>;
 

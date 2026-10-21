@@ -165,45 +165,47 @@ describe("state + config path candidates", () => {
     });
   });
 
-  it.each(["old-version", "missing-source-inventory", "invalid-source-target"])(
-    "rejects activation for %s markers",
-    async (kind) => {
-      await withTempRoot("lcx-marker-object-coverage-", async (root) => {
-        const canonicalStateDir = path.join(root, ".lcx");
-        const marker = {
-          schemaVersion: kind === "old-version" ? 1 : 2,
-          canonicalStateDir,
-          completedAt: "2026-10-21T00:00:00Z",
-          inventory:
-            kind === "old-version"
-              ? "lcx-identity-writer-inventory-v1"
-              : "lcx-identity-writer-inventory-v2",
-          targetKeys: completeTargetKeys,
-          sourceInventory:
-            kind === "missing-source-inventory"
-              ? undefined
-              : {
-                  schemaVersion: 1,
-                  sources:
-                    kind === "invalid-source-target"
-                      ? [
-                          {
-                            readPath: path.join(root, ".openclaw", "missed"),
-                            targetKey: "not-covered",
-                          },
-                        ]
-                      : [],
-                },
-        };
-        await fs.mkdir(canonicalStateDir);
-        await fs.writeFile(
-          resolveLcxIdentityMigrationCompletionPath(canonicalStateDir),
-          JSON.stringify(marker),
-        );
-        expect(isLcxIdentityMigrationComplete({ env: {}, homedir: () => root })).toBe(false);
-      });
-    },
-  );
+  it.each([
+    "old-version",
+    "missing-source-inventory",
+    "invalid-source-target",
+    "missing-source-digest",
+  ])("rejects activation for %s markers", async (kind) => {
+    await withTempRoot("lcx-marker-object-coverage-", async (root) => {
+      const canonicalStateDir = path.join(root, ".lcx");
+      const marker = {
+        schemaVersion: kind === "old-version" ? 1 : 2,
+        canonicalStateDir,
+        completedAt: "2026-10-21T00:00:00Z",
+        inventory:
+          kind === "old-version"
+            ? "lcx-identity-writer-inventory-v1"
+            : "lcx-identity-writer-inventory-v2",
+        targetKeys: completeTargetKeys,
+        sourceInventory:
+          kind === "missing-source-inventory"
+            ? undefined
+            : {
+                schemaVersion: 1,
+                sources: ["invalid-source-target", "missing-source-digest"].includes(kind)
+                  ? [
+                      {
+                        readPath: path.join(root, ".openclaw", "missed"),
+                        targetKey:
+                          kind === "invalid-source-target" ? "not-covered" : completeTargetKeys[0],
+                      },
+                    ]
+                  : [],
+              },
+      };
+      await fs.mkdir(canonicalStateDir);
+      await fs.writeFile(
+        resolveLcxIdentityMigrationCompletionPath(canonicalStateDir),
+        JSON.stringify(marker),
+      );
+      expect(isLcxIdentityMigrationComplete({ env: {}, homedir: () => root })).toBe(false);
+    });
+  });
 
   it("keeps profile state canonical when only config is explicitly overridden", async () => {
     await withTempRoot("lcx-profile-config-only-", async (root) => {

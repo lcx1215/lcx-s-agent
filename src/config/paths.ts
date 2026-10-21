@@ -297,12 +297,25 @@ export function isLcxIdentityMigrationComplete(
         if (!source || typeof source !== "object") {
           return false;
         }
-        const entry = source as { readPath?: unknown; targetKey?: unknown };
+        const entry = source as {
+          readPath?: unknown;
+          targetKey?: unknown;
+          identity?: unknown;
+          contentHash?: unknown;
+          bytes?: unknown;
+        };
         return (
           typeof entry.readPath === "string" &&
           path.isAbsolute(entry.readPath) &&
           typeof entry.targetKey === "string" &&
-          (marker.targetKeys as unknown[]).includes(entry.targetKey)
+          (marker.targetKeys as unknown[]).includes(entry.targetKey) &&
+          typeof entry.contentHash === "string" &&
+          /^[a-f0-9]{64}$/i.test(entry.contentHash) &&
+          typeof entry.identity === "string" &&
+          entry.identity.endsWith(`:${entry.contentHash}`) &&
+          typeof entry.bytes === "number" &&
+          Number.isSafeInteger(entry.bytes) &&
+          entry.bytes >= 0
         );
       })
     );

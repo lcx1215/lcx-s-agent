@@ -152,10 +152,23 @@ describe("LCX identity migration writer contract", () => {
         writerReceipts,
       });
       expect(marker.targetKeys).toHaveLength(LCX_IDENTITY_WRITER_NAMES.length + 1);
-      expect(marker.sourceInventory?.sources).toContainEqual({
+      const covered = marker.sourceInventory.sources.find(
+        (entry) => entry.readPath === extraSource,
+      );
+      expect(covered).toMatchObject({
         readPath: extraSource,
         targetKey: "agents/second/sessions/keep.jsonl",
+        contentHash: crypto.createHash("sha256").update("second agent history\n").digest("hex"),
+        bytes: Buffer.byteLength("second agent history\n"),
       });
+      expect(covered?.identity).toMatch(new RegExp(`:${covered?.contentHash}$`));
+      const persisted = JSON.parse(
+        await fs.readFile(
+          path.join(plan.canonicalStateDir, "identity-migration.complete.json"),
+          "utf8",
+        ),
+      ) as typeof marker;
+      expect(persisted.sourceInventory.sources).toContainEqual(covered);
       expect(isLcxIdentityMigrationComplete({ env: {}, homedir: () => root })).toBe(true);
       expect(resolveStateDir({}, () => root)).toBe(plan.canonicalStateDir);
     });

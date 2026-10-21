@@ -374,8 +374,10 @@ async function writeRawAtomically(filePath: string, raw: string): Promise<void> 
 
 async function observeMigrationSources(
   plan: LcxIdentityMigrationPlan,
-): Promise<readonly Readonly<{ readPath: string; identity: string }>[]> {
-  const sources: { readPath: string; identity: string }[] = [];
+): Promise<
+  readonly Readonly<{ readPath: string; identity: string; contentHash: string; bytes: number }>[]
+> {
+  const sources: { readPath: string; identity: string; contentHash: string; bytes: number }[] = [];
   let visited = 0;
   const visit = async (readPath: string, depth: number): Promise<void> => {
     if (++visited > 100_000 || depth > 128) {
@@ -410,9 +412,12 @@ async function observeMigrationSources(
     for await (const chunk of fs.createReadStream(readPath)) {
       content.update(chunk);
     }
+    const contentHash = content.digest("hex");
     sources.push({
       readPath,
-      identity: `${stat.dev}:${stat.ino}:${stat.mode}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${content.digest("hex")}`,
+      contentHash,
+      bytes: stat.size,
+      identity: `${stat.dev}:${stat.ino}:${stat.mode}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${contentHash}`,
     });
   };
   const canonical = path.resolve(plan.canonicalStateDir);
@@ -571,7 +576,7 @@ export async function writeLcxIdentityMigrationCompletionMarker(params: {
   }
   // Family presence is not object coverage. Derive the actual remaining source
   // set from disk so a caller cannot omit a second agent, transcript or queue.
-  const sourceInventory = observedSources.map(({ readPath }) => {
+  const sourceInventory = observedSources.map(({ readPath, identity, contentHash, bytes }) => {
     const receipt = [...receiptsByTarget.values()].find(
       (entry) =>
         isRawMigrationReceipt(entry) &&
@@ -584,7 +589,13 @@ export async function writeLcxIdentityMigrationCompletionMarker(params: {
         "LCX_IDENTITY_COMPLETION_SOURCE_UNCOVERED",
       );
     }
-    return Object.freeze({ readPath, targetKey: receipt.pathContract.targetKey });
+    return Object.freeze({
+      readPath,
+      identity,
+      contentHash,
+      bytes,
+      targetKey: receipt.pathContract.targetKey,
+    });
   });
   if (!isDeepStrictEqual(observedSources, await observeMigrationSources(migrationPlan))) {
     throw new LcxIdentityWriterContractError(
