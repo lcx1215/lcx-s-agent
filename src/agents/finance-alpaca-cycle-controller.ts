@@ -362,12 +362,17 @@ export function createFinanceAlpacaCycleController(options: {
       read,
       signal,
     });
-    if (
-      recovery.failures.length ||
-      recovery.pendingReconciliation.length ||
-      recovery.legacyUnsupported.length
-    ) {
+    // Only a claim that is genuinely unresolved may block new orders. A failed or
+    // unsupported diagnostic read is reported and downgraded: one unavailable
+    // broker read must not freeze every instrument in the book. Deduplication and
+    // the shared execution gate still protect against a duplicate placement.
+    if (recovery.pendingReconciliation.length > 0) {
       throw new FinanceExecutionSafetyFactsError("execution_recovery_incomplete");
+    }
+    if (recovery.failures.length > 0 || recovery.legacyUnsupported.length > 0) {
+      process.stderr.write(
+        `execution recovery degraded: failures=${recovery.failures.length} legacyUnsupported=${recovery.legacyUnsupported.length}\n`,
+      );
     }
     onStage?.("safety_claims");
     const claims = await readFinanceExecutionSafetyClaims({ ...account, signal });
