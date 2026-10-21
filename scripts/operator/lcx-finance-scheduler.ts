@@ -3508,6 +3508,52 @@ function countRelevantCommits(from: string): number | null {
   }
 }
 
+const UNIVERSE_SELECT_SCRIPT = path.join(
+  REPO_ROOT,
+  "scripts",
+  "operator",
+  "lcx-finance-universe-select.ts",
+);
+
+/**
+ * The universe snapshot is produced by a standalone CLI that the resident chain never
+ * called, so the file was absent and both intraday scanning and research fell back to
+ * no candidates. Refresh it once per ET date, detached, like premarket research.
+ */
+function startUniverseRefreshIfStale(root: FinanceStateDir): void {
+  const latest = path.join(root.directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME);
+  try {
+    const ageMs = Date.now() - fs.statSync(latest).mtimeMs;
+    if (ageMs < 20 * 60 * 60 * 1000) {
+      return;
+    }
+  } catch {
+    // Absent: refresh below.
+  }
+  const log = fs.openSync(path.join(root.directory, "universe-select.log"), "a", 0o600);
+  try {
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        UNIVERSE_SELECT_SCRIPT,
+        "--dir",
+        root.directory,
+        "--write-snapshot",
+        "--json",
+      ],
+      { cwd: REPO_ROOT, detached: true, stdio: ["ignore", log, log] },
+    );
+    child.unref();
+    process.stderr.write(`universe refresh started pid=${child.pid}\n`);
+  } catch (error) {
+    process.stderr.write(
+      `universe refresh not started: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+}
+
 const PREMARKET_RESEARCH_SCRIPT = path.join(
   REPO_ROOT,
   "scripts",
@@ -3546,6 +3592,8 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
     "--workflow-models",
     "--write",
     "--persist-theses",
+    // The summary alone cannot explain a committee or quality gate failure.
+    "--json",
     ...(plan.contextPath
       ? ["--portfolio-context", plan.contextPath, "--decision-mode", "strategy_candidate"]
       : []),
@@ -3777,6 +3825,8 @@ export async function runFinanceScheduler(
   try {
     release = acquireFinanceSchedulerLock(root.directory);
     writeFinanceRuntimeIdentity(root.directory, options);
+    // Universe first: research and intraday scanning both consume it.
+    startUniverseRefreshIfStale(root);
     startPremarketResearch(root, options);
     initializeFinanceSchedulerDatabase(root.directory);
     if (runtimeOptions.command === "loop" && runtimeOptions.intraday) {
