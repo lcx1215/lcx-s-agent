@@ -40,6 +40,37 @@ adds project contracts. Keep volatile commands, models and incidents in runbooks
   mandatory goal-blocking rules. Waiting grants no automation, restart, replay,
   model-call or trading authority, and no promise of monitoring after the chat ends.
 
+## Structural failure modes
+
+Both this assistant and prior agents have reported "verified" work that never ran.
+These are recurring shapes, recorded so the next pass recognises them early. They are
+not a request for more caution; each names a concrete check.
+
+- **Reporting is not delivery.** "I committed to main" or "I did not restart" describes
+  an action taken, not an outcome reached. A repair is delivered only when the resident
+  process demonstrably uses it: compare process start time against commit time.
+- **Code-layer evidence is not runtime evidence.** Passing tests, type checks and lint
+  prove the source compiles and behaves under fixtures. They say nothing about a
+  resident process, the arguments it loaded, or the state it holds.
+- **A reported error is not a repaired error.** Naming a failure, classifying it or
+  repeating a disclaimer leaves the defect in place. Trace it to the owning layer and
+  fix that layer, or state plainly that it is unfixed.
+- **Inaction is not the same as care.** Declining to touch a running system preserves
+  the appearance of safety while the defect stays live. Choosing not to act is a
+  decision that needs the same evidence as acting.
+- **One observation is not a global conclusion.** A single process loading a stale
+  argument says nothing about the other process, the code layer, or the parameter
+  layer. Enumerate the surfaces before generalising.
+- **Relaxing a gate is not the same as removing a false block.** Prove which branch is
+  wrong before widening it. A degraded path that also admits a real risk is worse than
+  the block it replaced; regression tests exist to catch exactly this.
+- **Restarting is not a fix.** A restart clears in-memory state and interrupts live
+  work. Use it to load verified code, never to make a symptom disappear, and never
+  several times in one session without a stated reason.
+- **Substantive judgement is not a defect.** When a domain module refuses a trade for a
+  concrete economic reason, that is the capability working as designed. Do not
+  "fix" a correct refusal.
+
 ## Failure isolation
 
 - A diagnostic gap is not a trading halt. A missing, slow or unsupported auxiliary
