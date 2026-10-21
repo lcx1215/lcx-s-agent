@@ -23,6 +23,7 @@ import {
   inspectFinanceMarketCollectionRegistry,
   resolveFinanceMarketCollectionRegistryOptionsFromEnv,
   runFinanceMarketCollectionRefresh,
+  type FinanceMarketCollectionAdapter,
   type FinanceMarketCollectionRequest,
 } from "./finance-market-collection-registry.js";
 
@@ -44,6 +45,65 @@ const MACRO_REQUEST: FinanceMarketCollectionRequest = {
   asOf: "2026-09-07T14:00:00.000Z",
   limit: 3,
 };
+
+it.each(["financial_statements", "market_reference"] as const)(
+  "keeps an independent %s source inside the existing endpoint budget",
+  async (collection) => {
+    const request = { ...EQUITY_REQUEST, collection };
+    const calls: string[] = [];
+    const denied: FinanceMarketCollectionAdapter[] = [1, 2, 3].map((index) => ({
+      id: `fmp_endpoint_${index}`,
+      providerName: `FMP endpoint ${index}`,
+      providerRole: "cross_check_market_data",
+      priority: index,
+      supports: () => true,
+      collect: async () => {
+        calls.push(`fmp_endpoint_${index}`);
+        throw new ApiCallError("http_error", 402);
+      },
+    }));
+    const backup: FinanceMarketCollectionAdapter = {
+      id: "sec_edgar_backup",
+      providerName: "SEC",
+      providerRole: "official_or_issuer_reference",
+      priority: 100,
+      supports: () => true,
+      collect: async () => {
+        calls.push("sec_edgar_backup");
+        return [
+          {
+            itemId: "official-record",
+            collection,
+            providerName: "SEC",
+            providerRole: "official_or_issuer_reference",
+            sourceFamily: "official_filing",
+            sourceTimestamp: request.asOf,
+            observedAt: request.asOf,
+            delayStatus: "delayed",
+            sourceUrlOrArtifact: "fixture://sec/official-record",
+            data: { revenue: 100 },
+          },
+        ];
+      },
+    };
+    const receipt = await runFinanceMarketCollectionRefresh({
+      request,
+      adapters: [...denied, backup],
+      maxSources: 3,
+      retry: { attempts: 1 },
+    });
+    expect(receipt.status).toBe("ready");
+    expect(receipt.selectedSourceIds).toEqual([
+      "fmp_endpoint_1",
+      "sec_edgar_backup",
+      "fmp_endpoint_2",
+    ]);
+    expect(calls).toHaveLength(3);
+    expect(calls).not.toContain("fmp_endpoint_3");
+    expect(receipt.records[0].sourceUrlOrArtifact).toBe("fixture://sec/official-record");
+    expect(receipt.sourceAttempts.filter((attempt) => attempt.status === "failed")).toHaveLength(2);
+  },
+);
 
 function fakeFetch(url: string): ReturnType<FetchImpl> {
   if (url.includes("massive.com/v2/reference/news")) {

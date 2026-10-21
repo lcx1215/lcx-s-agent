@@ -33,6 +33,7 @@ import { createGdeltNewsTitlesAdapter } from "./finance-gdelt-news-titles.js";
 import { resolveFinanceFetch, type FetchImpl } from "./finance-live-market-source.js";
 import { assessFinanceNewsEntity } from "./finance-news-entity.js";
 import {
+  financeProviderId,
   financeSourceQuotaRejectedBeforeDispatch,
   mapFinanceSourceLanes,
 } from "./finance-source-scheduler.js";
@@ -1217,7 +1218,26 @@ export async function runFinanceMarketCollectionRefresh(options: {
   const excluded = new Set<string>();
   const select = () => {
     const available = candidates.filter((adapter) => !excluded.has(adapter.id));
-    return options.maxSources === undefined ? available : available.slice(0, options.maxSources);
+    if (options.maxSources === undefined) {
+      return available;
+    }
+    // A provider's endpoint aliases must not occupy every bounded source slot:
+    // one entitlement/quota failure would otherwise hide an available independent
+    // provider. Keep the best-ranked endpoint first, then diversify before adding
+    // further endpoints from that provider. Roles and evidence checks stay intact.
+    const providers = new Set<string>();
+    const first: FinanceMarketCollectionAdapter[] = [];
+    const remaining: FinanceMarketCollectionAdapter[] = [];
+    for (const adapter of available) {
+      const provider = financeProviderId(adapter.id);
+      if (providers.has(provider)) {
+        remaining.push(adapter);
+      } else {
+        providers.add(provider);
+        first.push(adapter);
+      }
+    }
+    return [...first, ...remaining].slice(0, options.maxSources);
   };
   let selected = select();
   const sourceAttempts: FinanceMarketCollectionAttempt[] = [];

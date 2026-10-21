@@ -367,24 +367,36 @@ function persistValidatedCollectionSnapshot(input: {
     return;
   }
   const job = input.job;
+  const contributors = input.receipt.sourceAttempts.filter(
+    (attempt) =>
+      attempt.status === "succeeded" &&
+      attempt.recordCount > 0 &&
+      input.receipt.selectedSourceIds.includes(attempt.adapterId),
+  );
+  const source = contributors.length === 1 ? contributors[0] : undefined;
   if (
     !["macro_series", "financial_statements"].includes(job.request.collection) ||
     input.receipt.status !== "ready" ||
     input.receipt.records.length === 0 ||
-    input.receipt.selectedSourceIds.length !== 1 ||
-    input.receipt.sourceAttempts.length === 0 ||
+    !source ||
+    source.recordCount !== input.receipt.records.length ||
     input.conflicts.length > 0 ||
-    input.receipt.sourceAttempts.some(
-      (attempt) =>
-        attempt.adapterId !== input.receipt.selectedSourceIds[0] ||
-        attempt.providerName !== input.receipt.sourceAttempts[0]?.providerName ||
-        attempt.providerRole !== input.receipt.sourceAttempts[0]?.providerRole ||
-        attempt.status !== "succeeded",
-    )
+    // Macro reuse keeps its original all-success, single-selection contract.
+    // A financial fallback may retain denied peers, but only one source can
+    // contribute records; preserve the original full receipt rather than hide them.
+    (job.request.collection === "macro_series" &&
+      (input.receipt.selectedSourceIds.length !== 1 ||
+        input.receipt.sourceAttempts.some(
+          (attempt) =>
+            attempt.adapterId !== source.adapterId ||
+            attempt.providerName !== source.providerName ||
+            attempt.providerRole !== source.providerRole ||
+            attempt.status !== "succeeded",
+        )))
   ) {
     return;
   }
-  const sourceId = input.receipt.selectedSourceIds[0];
+  const sourceId = source.adapterId;
   const observedTimes = input.receipt.records.map((record) => Date.parse(record.observedAt));
   if (
     !sourceId ||
@@ -393,8 +405,8 @@ function persistValidatedCollectionSnapshot(input: {
         record.collection !== job.request.collection ||
         (job.request.collection === "macro_series" &&
           record.data.seriesId !== job.request.seriesId) ||
-        record.providerName !== input.receipt.sourceAttempts[0]?.providerName ||
-        record.providerRole !== input.receipt.sourceAttempts[0]?.providerRole ||
+        record.providerName !== source.providerName ||
+        record.providerRole !== source.providerRole ||
         !Number.isFinite(Date.parse(record.sourceTimestamp)) ||
         !Number.isFinite(Date.parse(record.observedAt)) ||
         Date.parse(record.sourceTimestamp) > Date.parse(record.observedAt) ||

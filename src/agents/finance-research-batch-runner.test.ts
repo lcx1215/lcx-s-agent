@@ -788,63 +788,83 @@ function macroBatchOptions(input: {
 }
 
 describe("durable macro collection reuse", () => {
-  it("retains an already requested company statement in the existing finance store for later decisions", async () => {
-    const directory = macroDirectory();
-    const now = new Date().toISOString();
-    const adapter: FinanceMarketCollectionAdapter = {
-      id: "sec_edgar_annual_operating",
-      providerName: "sec-fixture",
-      providerRole: "official_or_issuer_reference",
-      priority: 0,
-      supports: (request) => request.collection === "financial_statements",
-      collect: async () => [
-        {
-          itemId: "meta-annual",
-          collection: "financial_statements",
-          providerName: "sec-fixture",
-          providerRole: "official_or_issuer_reference",
-          sourceFamily: "official_filing",
-          sourceTimestamp: new Date(Date.now() - 86400000).toISOString(),
-          observedAt: now,
-          delayStatus: "official_lagged",
-          sourceUrlOrArtifact: "fixture://meta-filing",
-          data: { symbol: "META", revenue: 123 },
+  it.each([false, true])(
+    "retains a company statement with a denied peer=%s for later decisions",
+    async (deniedPeer) => {
+      const directory = macroDirectory();
+      const now = new Date().toISOString();
+      const adapter: FinanceMarketCollectionAdapter = {
+        id: "sec_edgar_annual_operating",
+        providerName: "sec-fixture",
+        providerRole: "official_or_issuer_reference",
+        priority: 0,
+        supports: (request) => request.collection === "financial_statements",
+        collect: async () => [
+          {
+            itemId: "meta-annual",
+            collection: "financial_statements",
+            providerName: "sec-fixture",
+            providerRole: "official_or_issuer_reference",
+            sourceFamily: "official_filing",
+            sourceTimestamp: new Date(Date.now() - 86400000).toISOString(),
+            observedAt: now,
+            delayStatus: "official_lagged",
+            sourceUrlOrArtifact: "fixture://meta-filing",
+            data: { symbol: "META", revenue: 123 },
+          },
+        ],
+      };
+      const denied: FinanceMarketCollectionAdapter = {
+        ...adapter,
+        id: "fmp_income_statement_annual",
+        providerName: "FMP",
+        providerRole: "cross_check_market_data",
+        collect: async () => {
+          throw new ApiCallError("http_error", 402);
         },
-      ],
-    };
-    const result = await runFinanceResearchBatch({
-      asOf: now,
-      asOfMode: "live_now",
-      useCase: "retained-company-statements",
-      macroSnapshotDirectory: directory,
-      targets: [
-        {
-          id: "meta",
-          instrument: "META",
-          assetClass: "us_equity",
-          realtime: false,
-          sourceAdapterIds: [adapter.id],
-          collections: [
-            { collection: "financial_statements", limit: 2, freshnessMaxMinutes: 366 * 1440 },
-          ],
-        },
-      ],
-      collectionAdapters: [adapter],
-    });
-    expect(result.jobs[0].status).toBe("ready");
-    const later = new Date().toISOString();
-    const saved = readFinanceFundamentalSnapshot({
-      directory,
-      instrument: "META",
-      assetClass: "us_equity",
-      collection: "financial_statements",
-      sourceId: adapter.id,
-      asOf: later,
-      knownBy: later,
-      maxAgeMs: 60000,
-    });
-    expect(saved?.receipt.records[0].data).toMatchObject({ symbol: "META", revenue: 123 });
-  });
+      };
+      const result = await runFinanceResearchBatch({
+        asOf: now,
+        asOfMode: "live_now",
+        useCase: "retained-company-statements",
+        macroSnapshotDirectory: directory,
+        targets: [
+          {
+            id: "meta",
+            instrument: "META",
+            assetClass: "us_equity",
+            realtime: false,
+            sourceAdapterIds: deniedPeer ? [denied.id, adapter.id] : [adapter.id],
+            collections: [
+              { collection: "financial_statements", limit: 2, freshnessMaxMinutes: 366 * 1440 },
+            ],
+          },
+        ],
+        collectionAdapters: deniedPeer ? [denied, adapter] : [adapter],
+      });
+      expect(result.jobs[0].status).toBe("ready");
+      const later = new Date().toISOString();
+      const saved = readFinanceFundamentalSnapshot({
+        directory,
+        instrument: "META",
+        assetClass: "us_equity",
+        collection: "financial_statements",
+        sourceId: adapter.id,
+        asOf: later,
+        knownBy: later,
+        maxAgeMs: 60000,
+      });
+      expect(saved?.receipt.records[0].data).toMatchObject({ symbol: "META", revenue: 123 });
+      if (deniedPeer) {
+        expect(saved?.receipt.sourceAttempts).toContainEqual(
+          expect.objectContaining({
+            adapterId: denied.id,
+            status: "failed",
+          }),
+        );
+      }
+    },
+  );
   it("persists successful macro evidence and reuses it in a later batch without a fetch", async () => {
     const directory = macroDirectory();
     const firstCollect = vi.fn();
