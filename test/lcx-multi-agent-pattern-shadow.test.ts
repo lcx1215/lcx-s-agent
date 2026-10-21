@@ -23,6 +23,7 @@ import {
   auditShadowPermissions,
   executorFingerprint,
   invokeExecutor,
+  isShadowProcessGroupGone,
   mergeResponseParts,
   preserveShadowRetryHistory,
   buildIsolatedExecutorExperiment,
@@ -593,6 +594,117 @@ describe("shadow recovery and evidence boundaries", () => {
     ).toBe(11);
   });
 
+  it("preserves complete token fields while omitting partial fields and mixed-currency fees", () => {
+    const normalized = normalizeExecutorResponse({
+      schemaVersion: EXECUTOR_SCHEMA_VERSION,
+      status: "completed",
+    });
+    if (!normalized.ok) {
+      throw new Error("fixture normalization failed");
+    }
+    const base = normalized.response;
+    const partial = mergeResponseParts(
+      [
+        { ...base, usage: { totalTokens: 8 } },
+        { ...base, usage: { promptTokens: 3 } },
+      ],
+      [1, 1],
+      "manager",
+    );
+    expect(partial.usage?.totalTokens).toBeUndefined();
+    expect(partial.usage?.promptTokens).toBeUndefined();
+    expect(partial.usage?.billedAmount).toBeUndefined();
+    const tokens = mergeResponseParts(
+      [
+        { ...base, usage: { totalTokens: 8, billedAmount: 1, currency: "USD" } },
+        { ...base, usage: { totalTokens: 3, promptTokens: 3, billedAmount: 2, currency: "CNY" } },
+      ],
+      [1, 1],
+      "manager",
+    );
+    expect(tokens.usage).toMatchObject({ totalTokens: 11, estimated: false });
+    expect(tokens.usage?.promptTokens).toBeUndefined();
+    expect(tokens.usage?.billedAmount).toBeUndefined();
+    expect(tokens.usage?.currency).toBeUndefined();
+    const fees = mergeResponseParts(
+      [
+        { ...base, usage: { billedAmount: 1, currency: "USD" } },
+        { ...base, usage: { billedAmount: 2, currency: "USD" } },
+      ],
+      [1, 1],
+      "manager",
+    );
+    expect(fees.usage).toMatchObject({ billedAmount: 3, currency: "USD" });
+    expect(fees.usage?.totalTokens).toBeUndefined();
+    const cleanup = mergeResponseParts(
+      [
+        { ...base, status: "timed_out", error: { code: "executor_timeout", message: "timeout" } },
+        {
+          ...base,
+          status: "blocked",
+          error: { code: "executor_cleanup_unconfirmed", message: "unconfirmed" },
+        },
+      ],
+      [1, 1],
+      "parallel_worker",
+    );
+    expect(cleanup.status).toBe("blocked");
+    expect(cleanup.error?.code).toBe("executor_cleanup_unconfirmed");
+  });
+
+  it.each(["alive", "EPERM", "open-child"])(
+    "blocks bounded cleanup when %s prevents confirmation",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const fake = Object.assign(new EventEmitter(), {
+        pid: 424242,
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+      });
+      vi.mocked(spawn).mockReturnValueOnce(fake as unknown as ChildProcessWithoutNullStreams);
+      const probe = vi.spyOn(process, "kill").mockImplementation(() => {
+        if (scenario === "alive") {
+          return true;
+        }
+        throw Object.assign(new Error("fixture"), {
+          code: scenario === "EPERM" ? "EPERM" : "ESRCH",
+        });
+      });
+      try {
+        const pending = invokeExecutor('"node" fixture.js', {} as ShadowExecutorRequest, 10);
+        let finished = false;
+        void pending.then(() => {
+          finished = true;
+        });
+        await vi.advanceTimersByTimeAsync(10);
+        if (scenario !== "open-child") {
+          fake.emit("close", null);
+        }
+        await vi.advanceTimersByTimeAsync(1499);
+        expect(finished).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect((await pending).error?.code).toBe("executor_cleanup_unconfirmed");
+      } finally {
+        probe.mockRestore();
+        vi.useRealTimers();
+        vi.mocked(spawn).mockRestore();
+      }
+    },
+  );
+
+  it("does not mistake a Windows parent exit for confirmed descendant cleanup", () => {
+    const probe = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw new Error("not a group proof");
+    });
+    try {
+      expect(isShadowProcessGroupGone(424242, "win32")).toBe(false);
+      expect(probe).not.toHaveBeenCalled();
+    } finally {
+      probe.mockRestore();
+    }
+  });
+
   it("retains a failed retry across a later retry-required receipt", () => {
     const prior = buildReplayExperiment().runs[0];
     const retried = {
@@ -603,37 +715,44 @@ describe("shadow recovery and evidence boundaries", () => {
     expect(preserveShadowRetryHistory(blocked, retried).retry).toEqual(retried.retry);
   });
 
-  it("waits for child close and canonical tree escalation without inheriting secrets", async () => {
-    vi.useFakeTimers();
-    const fake = Object.assign(new EventEmitter(), {
-      pid: 424242,
-      stdin: new PassThrough(),
-      stdout: new PassThrough(),
-      stderr: new PassThrough(),
-    });
-    vi.mocked(spawn).mockReturnValueOnce(fake as unknown as ChildProcessWithoutNullStreams);
-    vi.stubEnv("OPENAI_API_KEY", "private-fixture");
-    try {
-      const pending = invokeExecutor('"node" fixture.js', {} as ShadowExecutorRequest, 10);
-      let finished = false;
-      void pending.then(() => {
-        finished = true;
+  it.skipIf(process.platform === "win32")(
+    "waits for child close and canonical tree escalation without inheriting secrets",
+    async () => {
+      vi.useFakeTimers();
+      const fake = Object.assign(new EventEmitter(), {
+        pid: 424242,
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
       });
-      await vi.advanceTimersByTimeAsync(10);
-      expect(killProcessTree).toHaveBeenCalledWith(424242, { graceMs: 750 });
-      expect(finished).toBe(false);
-      const options = vi.mocked(spawn).mock.calls.at(-1)?.[2];
-      expect(options?.env?.OPENAI_API_KEY).toBeUndefined();
-      expect(options?.env?.LCX_MULTI_AGENT_SHADOW).toBe("1");
-      fake.emit("close", null);
-      await vi.advanceTimersByTimeAsync(799);
-      expect(finished).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
-      expect((await pending).error?.code).toBe("executor_timeout");
-    } finally {
-      vi.useRealTimers();
-      vi.unstubAllEnvs();
-      vi.mocked(spawn).mockRestore();
-    }
-  });
+      vi.mocked(spawn).mockReturnValueOnce(fake as unknown as ChildProcessWithoutNullStreams);
+      vi.stubEnv("OPENAI_API_KEY", "private-fixture");
+      const probe = vi.spyOn(process, "kill").mockImplementation(() => {
+        throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      });
+      try {
+        const pending = invokeExecutor('"node" fixture.js', {} as ShadowExecutorRequest, 10);
+        let finished = false;
+        void pending.then(() => {
+          finished = true;
+        });
+        await vi.advanceTimersByTimeAsync(10);
+        expect(killProcessTree).toHaveBeenCalledWith(424242, { graceMs: 750 });
+        expect(finished).toBe(false);
+        const options = vi.mocked(spawn).mock.calls.at(-1)?.[2];
+        expect(options?.env?.OPENAI_API_KEY).toBeUndefined();
+        expect(options?.env?.LCX_MULTI_AGENT_SHADOW).toBe("1");
+        fake.emit("close", null);
+        await vi.advanceTimersByTimeAsync(749);
+        expect(finished).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect((await pending).error?.code).toBe("executor_timeout");
+      } finally {
+        probe.mockRestore();
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+        vi.mocked(spawn).mockRestore();
+      }
+    },
+  );
 });

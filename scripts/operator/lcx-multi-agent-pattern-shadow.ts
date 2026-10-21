@@ -1805,6 +1805,20 @@ type ExecutorInvocation = {
   durationMs: number;
 };
 
+/** ESRCH is the only portable proof that our detached POSIX process group is gone. */
+export function isShadowProcessGroupGone(pid: number, platform = process.platform): boolean {
+  if (platform === "win32") {
+    // A parent exit/taskkill launch cannot prove that Windows descendants exited.
+    return false;
+  }
+  try {
+    process.kill(-pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
 export async function invokeExecutor(
   command: string,
   request: ShadowExecutorRequest,
@@ -1842,19 +1856,41 @@ export async function invokeExecutor(
       resolve({ ...result, durationMs: Date.now() - startedAt });
     };
     let terminationError: ExecutorInvocation["error"];
-    let termination: Promise<void> | undefined;
+    let closed = false;
     const terminate = (error: NonNullable<ExecutorInvocation["error"]>) => {
       if (terminationError || settled) {
         return;
       }
       terminationError = error;
       clearTimeout(timer);
+      const terminatedAt = Date.now();
       if (child.pid) {
         killProcessTree(child.pid, { graceMs: 750 });
-        // The canonical owner escalates for descendants even after the parent exits.
-        // Wait for both close and escalation before writing a terminal receipt.
-        termination = new Promise((done) => setTimeout(done, 800));
       }
+      const confirmCleanup = () => {
+        const elapsed = Date.now() - terminatedAt;
+        // Wait until the original owner's escalation has run, then require an
+        // actual closed child and absent group. Elapsed time alone proves nothing.
+        if (elapsed >= 750 && closed && child.pid && isShadowProcessGroupGone(child.pid)) {
+          finish({ error, durationMs: 0 });
+          return;
+        }
+        if (elapsed >= 1500) {
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish({
+            error: {
+              code: "executor_cleanup_unconfirmed",
+              message: `${error.code}: executor tree cleanup could not be confirmed; further execution is blocked`,
+            },
+            durationMs: 0,
+          });
+          return;
+        }
+        setTimeout(confirmCleanup, 25);
+      };
+      confirmCleanup();
     };
     const timer = setTimeout(() => {
       terminate({ code: "executor_timeout", message: `executor exceeded ${timeoutMs}ms` });
@@ -1881,10 +1917,9 @@ export async function invokeExecutor(
       clearTimeout(timer);
       finish({ error: { code: "executor_spawn_failed", message: error.message }, durationMs: 0 });
     });
-    child.on("close", async (code) => {
-      await termination;
+    child.on("close", (code) => {
+      closed = true;
       if (terminationError) {
-        finish({ error: terminationError, durationMs: 0 });
         return;
       }
       clearTimeout(timer);
@@ -1967,33 +2002,55 @@ export function mergeResponseParts(
   const usages = responses
     .map((response) => response.usage)
     .filter((usage): usage is ShadowUsage => usage !== undefined);
+  const sumUsageField = (
+    field: "promptTokens" | "completionTokens" | "totalTokens" | "billedAmount",
+  ) => {
+    if (
+      usages.length !== responses.length ||
+      usages.length === 0 ||
+      !usages.every((item) => typeof item[field] === "number" && Number.isFinite(item[field]))
+    ) {
+      return undefined;
+    }
+    const total = usages.reduce((sum, item) => sum + (item[field] ?? 0), 0);
+    return Number.isFinite(total) ? total : undefined;
+  };
+  const currency = usages[0]?.currency;
+  const sameCurrency =
+    Boolean(currency?.trim()) && usages.every((item) => item.currency === currency);
+  const billedAmount = sameCurrency ? sumUsageField("billedAmount") : undefined;
   const usage =
     usages.length === responses.length && usages.length > 0
       ? {
-          promptTokens: usages.reduce((sum, item) => sum + (item.promptTokens ?? 0), 0),
-          completionTokens: usages.reduce((sum, item) => sum + (item.completionTokens ?? 0), 0),
-          totalTokens: usages.reduce((sum, item) => sum + (item.totalTokens ?? 0), 0),
-          billedAmount: usages.reduce((sum, item) => sum + (item.billedAmount ?? 0), 0),
-          currency: usages.find((item) => item.currency)?.currency,
+          promptTokens: sumUsageField("promptTokens"),
+          completionTokens: sumUsageField("completionTokens"),
+          totalTokens: sumUsageField("totalTokens"),
+          billedAmount,
+          currency: billedAmount === undefined ? undefined : currency,
           estimated: usages.some((item) => item.estimated === true),
         }
       : undefined;
+  const cleanupUnconfirmed = responses.some(
+    (response) => response.error?.code === "executor_cleanup_unconfirmed",
+  );
   const timedOut = responses.some((response) => response.status === "timed_out");
   const failed = responses.some((response) => response.status === "failed");
   const blocked = responses.some((response) => response.status === "blocked");
   const resumed = responses.some((response) => response.status === "resumed");
   const interrupted = responses.some((response) => response.status === "interrupted");
-  const status: ShadowStatus = timedOut
-    ? "timed_out"
-    : failed
-      ? "failed"
-      : blocked
-        ? "blocked"
-        : resumed
-          ? "resumed"
-          : interrupted
-            ? "interrupted"
-            : "completed";
+  const status: ShadowStatus = cleanupUnconfirmed
+    ? "blocked"
+    : timedOut
+      ? "timed_out"
+      : failed
+        ? "failed"
+        : blocked
+          ? "blocked"
+          : resumed
+            ? "resumed"
+            : interrupted
+              ? "interrupted"
+              : "completed";
   return {
     schemaVersion: EXECUTOR_SCHEMA_VERSION,
     status,
@@ -2004,7 +2061,9 @@ export function mergeResponseParts(
     usage,
     capabilities: responseCapabilities(responses),
     report: { childCount: responses.length, durationMs: durations },
-    error: responses.find((response) => response.error)?.error,
+    error:
+      responses.find((response) => response.error?.code === "executor_cleanup_unconfirmed")
+        ?.error ?? responses.find((response) => response.error)?.error,
   };
 }
 
@@ -3113,7 +3172,12 @@ async function isolatedExecutorPattern(
     } else {
       const failed: ShadowExecutorResponse = {
         schemaVersion: EXECUTOR_SCHEMA_VERSION,
-        status: invocation.error?.code === "executor_timeout" ? "timed_out" : "failed",
+        status:
+          invocation.error?.code === "executor_cleanup_unconfirmed"
+            ? "blocked"
+            : invocation.error?.code === "executor_timeout"
+              ? "timed_out"
+              : "failed",
         capabilities: unknownCapabilities(),
         error: invocation.error,
       };
@@ -3776,7 +3840,8 @@ export async function buildIsolatedExecutorExperiment(
   const existing = await readExistingReceipts();
   const appendRuns: ShadowRunReceipt[] = [];
   const runs: ShadowRunReceipt[] = [];
-  for (const pattern of patterns) {
+  let cleanupUnconfirmed = false;
+  normalRuns: for (const pattern of patterns) {
     for (let repetition = 1; repetition <= repetitions; repetition += 1) {
       const key = idempotencyKey({
         experimentId,
@@ -3870,11 +3935,18 @@ export async function buildIsolatedExecutorExperiment(
           : result;
       runs.push(withRetry);
       appendRuns.push(withRetry);
+      if (withRetry.error?.code === "executor_cleanup_unconfirmed") {
+        cleanupUnconfirmed = true;
+        break normalRuns;
+      }
     }
   }
   observeShadow(params.observer, { stage: "isolated", experimentId, input: replay, output: runs });
   const recoveryRuns: ShadowRunReceipt[] = [];
   for (const pattern of patterns) {
+    if (cleanupUnconfirmed) {
+      break;
+    }
     const faultInjectionSupported = runs.some(
       (run) => run.pattern === pattern && run.capabilities.faultInjection === "supported",
     );
@@ -3962,6 +4034,7 @@ export async function buildIsolatedExecutorExperiment(
       continue;
     }
     const probe = await isolatedExecutorPattern(recoveryExecution, fingerprint);
+    cleanupUnconfirmed = probe.error?.code === "executor_cleanup_unconfirmed";
     const recoveryReceipt = {
       ...probe,
       fixture: "interruption" as const,
