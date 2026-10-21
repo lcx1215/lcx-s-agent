@@ -3508,6 +3508,66 @@ function countRelevantCommits(from: string): number | null {
   }
 }
 
+const PREMARKET_RESEARCH_SCRIPT = path.join(
+  REPO_ROOT,
+  "scripts",
+  "operator",
+  "lcx-finance-research-run.ts",
+);
+
+/**
+ * Research is the input the intraday chain was missing: with an empty thesis ledger
+ * the reviewer can only see price structure. Run it once per ET date, detached, so a
+ * long research cycle never blocks or delays a trading tick. A failed start is
+ * reported and does not affect scheduling.
+ */
+function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions): void {
+  const plan = options.researchPlan;
+  if (!plan?.ask) {
+    return;
+  }
+  const etDate = financeEtClock(new Date()).date;
+  const marker = path.join(root.directory, `premarket-research-${etDate}.json`);
+  if (fs.existsSync(marker)) {
+    return;
+  }
+  const log = fs.openSync(path.join(root.directory, "premarket-research.log"), "a", 0o600);
+  const args = [
+    "--import",
+    "tsx",
+    PREMARKET_RESEARCH_SCRIPT,
+    "--ask",
+    plan.ask,
+    "--as-of",
+    new Date().toISOString(),
+    "--finance-state-dir",
+    root.directory,
+    "--live",
+    "--workflow-models",
+    "--write",
+    "--persist-theses",
+    "--allow-model-network",
+    ...(plan.contextPath ? ["--portfolio-context", plan.contextPath] : []),
+  ];
+  try {
+    const child = spawn(process.execPath, args, {
+      cwd: REPO_ROOT,
+      detached: true,
+      stdio: ["ignore", log, log],
+    });
+    child.unref();
+    fs.writeFileSync(
+      marker,
+      `${JSON.stringify({ startedAt: new Date().toISOString(), pid: child.pid, etDate })}\n`,
+    );
+    process.stderr.write(`premarket research started pid=${child.pid} etDate=${etDate}\n`);
+  } catch (error) {
+    process.stderr.write(
+      `premarket research not started: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+}
+
 function writeFinanceRuntimeIdentity(directory: string, options: SchedulerOptions): void {
   const gitHead = readCurrentGitHead();
   const plan = options.researchPlan;
@@ -3716,6 +3776,7 @@ export async function runFinanceScheduler(
   try {
     release = acquireFinanceSchedulerLock(root.directory);
     writeFinanceRuntimeIdentity(root.directory, options);
+    startPremarketResearch(root, options);
     initializeFinanceSchedulerDatabase(root.directory);
     if (runtimeOptions.command === "loop" && runtimeOptions.intraday) {
       // The writer may start outside market hours, before its first outcome is recorded.
