@@ -40,6 +40,22 @@ adds project contracts. Keep volatile commands, models and incidents in runbooks
   mandatory goal-blocking rules. Waiting grants no automation, restart, replay,
   model-call or trading authority, and no promise of monitoring after the chat ends.
 
+## Failure isolation
+
+- A diagnostic gap is not a trading halt. A missing, slow or unsupported auxiliary
+  read (source heartbeat, calendar lookup, recovery snapshot, model latency)
+  degrades the decision and is recorded; it must not block an otherwise supported
+  order.
+- Only a fact about this order blocks it: no executable quote, no funds, no owned
+  position, a duplicate, or a claim that is genuinely unresolved. Everything else
+  is context.
+- Prefer the smallest sufficient evidence. A trader holding a live quote, a funded
+  account and a clear invalidation acts; the same standard applies here. Requiring
+  a complete evidence set before any decision converts every partial outage into a
+  total one.
+- When a gate degrades, say so in the receipt with the concrete cause. A refusal
+  whose reason is only "unavailable" cannot be diagnosed and will recur.
+
 ## Finance authority and outcomes
 
 - `research_only` is the compatibility default; `strategy_candidate` and
