@@ -7,6 +7,7 @@ export type LcxIdentityMigrationCompletionMarker = Readonly<{
   completedAt: string;
   inventory: typeof LCX_IDENTITY_MIGRATION_INVENTORY;
   targetKeys: readonly string[];
+  publication: Readonly<{ kind: "caller-held-legacy-writer-quiescence"; owner: string }>;
   sourceInventory: Readonly<{
     schemaVersion: 1;
     sources: readonly Readonly<{

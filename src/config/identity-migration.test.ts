@@ -3,7 +3,7 @@ import nodeFs from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createLcxIdentityCronStoreMigration,
   readCronStoreForIdentityMigration,
@@ -16,7 +16,8 @@ import {
   moveLcxIdentityPathWithReceipt,
   resolveLcxIdentityStateWriterPathContract,
   rollbackLcxIdentityWriter,
-  writeLcxIdentityMigrationCompletionMarker,
+  writeLcxIdentityMigrationCompletionMarker as publishCompletion,
+  type LcxIdentityMigrationQuiescence,
   writeLcxIdentityWriterRawWithReceipt,
 } from "./identity-migration.js";
 import { createLcxIdentityMigrationConfigIO } from "./io.js";
@@ -33,6 +34,28 @@ import {
   writeSessionStoreForIdentityMigration,
 } from "./sessions/identity-migration.js";
 import { saveSessionStore } from "./sessions/store.js";
+
+// This scope contains only temp fixture roots and no external writer/process.
+const offlineQuiescence: LcxIdentityMigrationQuiescence = async (_scope, publish) => {
+  let held = true;
+  try {
+    return await publish({
+      owner: "offline-fixture",
+      assertHeld: () => {
+        if (!held) {
+          throw new Error("fixture lease lost");
+        }
+      },
+    });
+  } finally {
+    held = false;
+  }
+};
+function writeLcxIdentityMigrationCompletionMarker(
+  params: Parameters<typeof publishCompletion>[0],
+) {
+  return publishCompletion({ withLegacyWritesQuiesced: offlineQuiescence, ...params });
+}
 
 async function withTempRoot(run: (root: string) => Promise<void>): Promise<void> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "lcx-state-writer-"));
@@ -617,6 +640,97 @@ describe("LCX identity migration writer contract", () => {
       });
     },
   );
+
+  it("fails closed without a maintenance quiescence owner", async () => {
+    await withTempRoot(async (root) => {
+      const { plan, receipts, requiredTargets } = await rawMigrationFixture(root);
+      await expect(
+        publishCompletion({ migrationPlan: plan, requiredTargets, writerReceipts: receipts }),
+      ).rejects.toMatchObject({ code: "LCX_IDENTITY_COMPLETION_QUIESCENCE_REQUIRED" });
+      await expect(
+        fs.access(path.join(plan.canonicalStateDir, "identity-migration.complete.json")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+    });
+  });
+
+  it("refuses publication if the held lease is revoked while the temporary marker is written", async () => {
+    await withTempRoot(async (root) => {
+      const { plan, receipts, requiredTargets } = await rawMigrationFixture(root);
+      let held = true;
+      const writeFile = fs.writeFile.bind(fs);
+      const spy = vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
+        await writeFile(...args);
+        if (typeof args[0] === "string" && args[0].includes("identity-migration.complete.json.")) {
+          held = false;
+        }
+      });
+      try {
+        await expect(
+          publishCompletion({
+            migrationPlan: plan,
+            requiredTargets,
+            writerReceipts: receipts,
+            withLegacyWritesQuiesced: async (scope, publish) => {
+              expect(scope.canonicalStateDir).toBe(plan.canonicalStateDir);
+              expect(scope.legacyStateDirs).toContain(path.join(root, ".openclaw"));
+              return publish({
+                owner: "offline-fixture",
+                assertHeld: () => {
+                  if (!held) {
+                    throw new Error("lease revoked");
+                  }
+                },
+              });
+            },
+          }),
+        ).rejects.toThrow("lease revoked");
+        await expect(
+          fs.access(path.join(plan.canonicalStateDir, "identity-migration.complete.json")),
+        ).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  it("holds this owner's cooperating writes until the marker is published", async () => {
+    await withTempRoot(async (root) => {
+      const { plan, receipts, requiredTargets } = await rawMigrationFixture(root);
+      const markerPath = path.join(plan.canonicalStateDir, "identity-migration.complete.json");
+      const latePath = path.join(plan.canonicalStateDir, "late-cooperating-write");
+      const contract = createLcxIdentityWriterPathContract({
+        writer: "sessions",
+        migrationPlan: plan,
+        readPath: latePath,
+        writePath: latePath,
+      });
+      let late: ReturnType<typeof writeLcxIdentityWriterRawWithReceipt> | undefined;
+      let markerVisible = false;
+      const writeFile = fs.writeFile.bind(fs);
+      const spy = vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
+        if (typeof args[0] === "string" && args[0].includes("identity-migration.complete.json.")) {
+          late = writeLcxIdentityWriterRawWithReceipt(contract, "new canonical write");
+          await expect(fs.access(latePath)).rejects.toMatchObject({ code: "ENOENT" });
+        } else if (typeof args[0] === "string" && args[0].includes(".late-cooperating-write.")) {
+          await fs.access(markerPath);
+          markerVisible = true;
+        }
+        await writeFile(...args);
+      });
+      try {
+        await writeLcxIdentityMigrationCompletionMarker({
+          migrationPlan: plan,
+          requiredTargets,
+          writerReceipts: receipts,
+        });
+        expect(late).toBeDefined();
+        await late;
+        expect(markerVisible).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
 
   it("refuses to activate the canonical root without every durable writer receipt", async () => {
     await withTempRoot(async (root) => {

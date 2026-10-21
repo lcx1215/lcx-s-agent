@@ -347,7 +347,11 @@ async function readOptionalRaw(filePath: string): Promise<string | null> {
   }
 }
 
-async function writeRawAtomically(filePath: string, raw: string): Promise<void> {
+async function writeRawAtomically(
+  filePath: string,
+  raw: string,
+  assertPublishAllowed?: () => void,
+): Promise<void> {
   const dir = path.dirname(filePath);
   await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
   const tempPath = path.join(
@@ -357,12 +361,14 @@ async function writeRawAtomically(filePath: string, raw: string): Promise<void> 
   try {
     await fs.promises.writeFile(tempPath, raw, { encoding: "utf8", mode: 0o600 });
     try {
+      assertPublishAllowed?.();
       await fs.promises.rename(tempPath, filePath);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== "EPERM" && code !== "EEXIST") {
         throw err;
       }
+      assertPublishAllowed?.();
       await fs.promises.copyFile(tempPath, filePath);
       await fs.promises.unlink(tempPath).catch(() => undefined);
     }
@@ -459,12 +465,124 @@ async function observeMigrationSources(
   return sources;
 }
 
-export async function writeLcxIdentityMigrationCompletionMarker(params: {
+export type LcxIdentityMigrationQuiescence = (
+  scope: Readonly<{ canonicalStateDir: string; legacyStateDirs: readonly string[] }>,
+  publish: (
+    lease: Readonly<{ owner: string; assertHeld: () => void }>,
+  ) => Promise<LcxIdentityMigrationCompletionMarker>,
+) => Promise<LcxIdentityMigrationCompletionMarker>;
+
+type CompletionParams = {
   migrationPlan: LcxIdentityMigrationPlan;
   requiredTargets: readonly LcxIdentityMigrationTarget[];
   writerReceipts: readonly LcxIdentityMigrationWriterReceipt[];
   now?: () => string;
-}): Promise<LcxIdentityMigrationCompletionMarker> {
+  withLegacyWritesQuiesced?: LcxIdentityMigrationQuiescence;
+};
+
+const identityWriteExclusions = new Map<string, Promise<void>>();
+
+async function withIdentityWriteExclusion<T>(root: string, run: () => Promise<T>): Promise<T> {
+  const key = path.resolve(root);
+  const previous = identityWriteExclusions.get(key) ?? Promise.resolve();
+  let release: () => void = () => {};
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  identityWriteExclusions.set(key, next);
+  await previous;
+  try {
+    return await run();
+  } finally {
+    release();
+    if (identityWriteExclusions.get(key) === next) {
+      identityWriteExclusions.delete(key);
+    }
+  }
+}
+
+function identityExclusionRoot(contract: LcxIdentityWriterPathContract): string {
+  return contract.migrationPlan?.canonicalStateDir ?? path.dirname(contract.writePath);
+}
+
+/**
+ * Maintenance-only activation. The caller's existing supervisory owner must stop
+ * all legacy writers (including other processes) before entering this callback,
+ * hold that quiescence through publication, and rebind writers before resuming.
+ * The local exclusion below covers only this owner's cooperating APIs; it cannot
+ * constrain cached legacy runtime writers or arbitrary third-party filesystem I/O.
+ * No production caller or host quiescence is inferred from a double scan.
+ */
+export async function writeLcxIdentityMigrationCompletionMarker(
+  params: CompletionParams,
+): Promise<LcxIdentityMigrationCompletionMarker> {
+  if (!params.withLegacyWritesQuiesced) {
+    throw new LcxIdentityWriterContractError(
+      "Identity completion requires a caller-held legacy-writer quiescence lease",
+      "LCX_IDENTITY_COMPLETION_QUIESCENCE_REQUIRED",
+    );
+  }
+  let active = true;
+  let entered = false;
+  let completed: LcxIdentityMigrationCompletionMarker | undefined;
+  try {
+    const result = await params.withLegacyWritesQuiesced(
+      {
+        canonicalStateDir: params.migrationPlan.canonicalStateDir,
+        legacyStateDirs: params.migrationPlan.readStateDirs.filter(
+          (root) => path.resolve(root) !== path.resolve(params.migrationPlan.canonicalStateDir),
+        ),
+      },
+      async (lease) => {
+        if (
+          entered ||
+          !active ||
+          !lease ||
+          typeof lease.owner !== "string" ||
+          !lease.owner.trim() ||
+          typeof lease.assertHeld !== "function"
+        ) {
+          throw new LcxIdentityWriterContractError(
+            "Invalid identity migration quiescence lease",
+            "LCX_IDENTITY_COMPLETION_QUIESCENCE_REQUIRED",
+          );
+        }
+        entered = true;
+        const assertHeld = () => {
+          if (!active) {
+            throw new LcxIdentityWriterContractError(
+              "Identity migration quiescence ended before publication",
+              "LCX_IDENTITY_COMPLETION_QUIESCENCE_LOST",
+            );
+          }
+          lease.assertHeld();
+        };
+        completed = await withIdentityWriteExclusion(
+          params.migrationPlan.canonicalStateDir,
+          async () => {
+            assertHeld();
+            return writeCompletionWithQuiescence(params, { owner: lease.owner, assertHeld });
+          },
+        );
+        return completed;
+      },
+    );
+    if (!completed || result !== completed) {
+      throw new LcxIdentityWriterContractError(
+        "Quiescence owner did not await verified marker publication",
+        "LCX_IDENTITY_COMPLETION_QUIESCENCE_LOST",
+      );
+    }
+    return result;
+  } finally {
+    active = false;
+  }
+}
+
+async function writeCompletionWithQuiescence(
+  params: CompletionParams,
+  lease: Readonly<{ owner: string; assertHeld: () => void }>,
+): Promise<LcxIdentityMigrationCompletionMarker> {
   const { migrationPlan } = params;
   if (
     migrationPlan.mode !== "canonical-default" ||
@@ -615,6 +733,10 @@ export async function writeLcxIdentityMigrationCompletionMarker(params: {
     canonicalStateDir: path.resolve(migrationPlan.canonicalStateDir),
     completedAt: (params.now ?? (() => new Date().toISOString()))(),
     inventory: LCX_IDENTITY_MIGRATION_INVENTORY,
+    publication: Object.freeze({
+      kind: "caller-held-legacy-writer-quiescence" as const,
+      owner: lease.owner,
+    }),
     targetKeys: Object.freeze([...requiredTargetsByKey.keys()]),
     sourceInventory: Object.freeze({
       schemaVersion: 1 as const,
@@ -624,6 +746,7 @@ export async function writeLcxIdentityMigrationCompletionMarker(params: {
   await writeRawAtomically(
     resolveLcxIdentityMigrationCompletionPath(migrationPlan.canonicalStateDir),
     `${JSON.stringify(marker)}\n`,
+    lease.assertHeld,
   );
   return marker;
 }
@@ -1030,7 +1153,7 @@ export async function readLcxIdentityWriterRaw(
   return await readOptionalRaw(contract.readPath);
 }
 
-export async function writeLcxIdentityWriterRawWithReceipt(
+async function writeLcxIdentityWriterRawWithReceiptUnlocked(
   contract: LcxIdentityWriterPathContract,
   raw: string,
   options?: {
@@ -1097,7 +1220,7 @@ export async function writeLcxIdentityWriterRawWithReceipt(
   return Object.freeze({ ...receipt, audit });
 }
 
-export async function rollbackLcxIdentityWriter(receipt: LcxIdentityWriteReceipt): Promise<void> {
+async function rollbackLcxIdentityWriterUnlocked(receipt: LcxIdentityWriteReceipt): Promise<void> {
   const { pathContract } = receipt;
   const currentRaw = await readOptionalRaw(pathContract.writePath);
   if (currentRaw === null || hashRaw(currentRaw) !== receipt.next.hash) {
@@ -1142,7 +1265,7 @@ export async function rollbackLcxIdentityWriter(receipt: LcxIdentityWriteReceipt
   });
 }
 
-export async function removeLcxIdentityWriterWithReceipt(
+async function removeLcxIdentityWriterWithReceiptUnlocked(
   contract: LcxIdentityWriterPathContract,
   options?: { expectedReadPath?: string; expectedWritePath?: string },
 ): Promise<LcxIdentityRemovalReceipt> {
@@ -1187,7 +1310,7 @@ export async function removeLcxIdentityWriterWithReceipt(
   return Object.freeze({ ...receipt, audit });
 }
 
-export async function rollbackLcxIdentityRemoval(
+async function rollbackLcxIdentityRemovalUnlocked(
   receipt: LcxIdentityRemovalReceipt,
 ): Promise<void> {
   const { pathContract } = receipt;
@@ -1227,7 +1350,7 @@ export async function rollbackLcxIdentityRemoval(
   });
 }
 
-export async function moveLcxIdentityPathWithReceipt(
+async function moveLcxIdentityPathWithReceiptUnlocked(
   contract: LcxIdentityWriterPathContract,
 ): Promise<LcxIdentityPathMoveReceipt> {
   assertLcxIdentityWriterPathContract(contract);
@@ -1309,7 +1432,7 @@ export async function moveLcxIdentityPathWithReceipt(
   return Object.freeze({ ...receipt, audit });
 }
 
-export async function rollbackLcxIdentityPathMove(
+async function rollbackLcxIdentityPathMoveUnlocked(
   receipt: LcxIdentityPathMoveReceipt,
 ): Promise<void> {
   const { pathContract } = receipt;
@@ -1359,4 +1482,52 @@ export async function rollbackLcxIdentityPathMove(
     result: "restored",
     restoredKind: receipt.previous.kind,
   });
+}
+
+export function writeLcxIdentityWriterRawWithReceipt(
+  ...args: Parameters<typeof writeLcxIdentityWriterRawWithReceiptUnlocked>
+): ReturnType<typeof writeLcxIdentityWriterRawWithReceiptUnlocked> {
+  return withIdentityWriteExclusion(identityExclusionRoot(args[0]), () =>
+    writeLcxIdentityWriterRawWithReceiptUnlocked(...args),
+  );
+}
+
+export function rollbackLcxIdentityWriter(
+  ...args: Parameters<typeof rollbackLcxIdentityWriterUnlocked>
+): ReturnType<typeof rollbackLcxIdentityWriterUnlocked> {
+  return withIdentityWriteExclusion(identityExclusionRoot(args[0].pathContract), () =>
+    rollbackLcxIdentityWriterUnlocked(...args),
+  );
+}
+
+export function removeLcxIdentityWriterWithReceipt(
+  ...args: Parameters<typeof removeLcxIdentityWriterWithReceiptUnlocked>
+): ReturnType<typeof removeLcxIdentityWriterWithReceiptUnlocked> {
+  return withIdentityWriteExclusion(identityExclusionRoot(args[0]), () =>
+    removeLcxIdentityWriterWithReceiptUnlocked(...args),
+  );
+}
+
+export function rollbackLcxIdentityRemoval(
+  ...args: Parameters<typeof rollbackLcxIdentityRemovalUnlocked>
+): ReturnType<typeof rollbackLcxIdentityRemovalUnlocked> {
+  return withIdentityWriteExclusion(identityExclusionRoot(args[0].pathContract), () =>
+    rollbackLcxIdentityRemovalUnlocked(...args),
+  );
+}
+
+export function moveLcxIdentityPathWithReceipt(
+  ...args: Parameters<typeof moveLcxIdentityPathWithReceiptUnlocked>
+): ReturnType<typeof moveLcxIdentityPathWithReceiptUnlocked> {
+  return withIdentityWriteExclusion(identityExclusionRoot(args[0]), () =>
+    moveLcxIdentityPathWithReceiptUnlocked(...args),
+  );
+}
+
+export function rollbackLcxIdentityPathMove(
+  ...args: Parameters<typeof rollbackLcxIdentityPathMoveUnlocked>
+): ReturnType<typeof rollbackLcxIdentityPathMoveUnlocked> {
+  return withIdentityWriteExclusion(identityExclusionRoot(args[0].pathContract), () =>
+    rollbackLcxIdentityPathMoveUnlocked(...args),
+  );
 }

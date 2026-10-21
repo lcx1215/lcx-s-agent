@@ -130,6 +130,7 @@ describe("state + config path candidates", () => {
           canonicalStateDir,
           completedAt: "2026-09-07T00:00:00.000Z",
           inventory: "lcx-identity-writer-inventory-v2",
+          publication: { kind: "caller-held-legacy-writer-quiescence", owner: "offline-fixture" },
           sourceInventory: { schemaVersion: 1, sources: [] },
           targetKeys: completeTargetKeys,
         })}\n`,
@@ -156,6 +157,7 @@ describe("state + config path candidates", () => {
           canonicalStateDir,
           completedAt: "2026-09-07T00:00:00.000Z",
           inventory: "lcx-identity-writer-inventory-v2",
+          publication: { kind: "caller-held-legacy-writer-quiescence", owner: "offline-fixture" },
           sourceInventory: { schemaVersion: 1, sources: [] },
           targetKeys,
         }),
@@ -170,6 +172,7 @@ describe("state + config path candidates", () => {
     "missing-source-inventory",
     "invalid-source-target",
     "missing-source-digest",
+    "missing-publication",
   ])("rejects activation for %s markers", async (kind) => {
     await withTempRoot("lcx-marker-object-coverage-", async (root) => {
       const canonicalStateDir = path.join(root, ".lcx");
@@ -182,6 +185,10 @@ describe("state + config path candidates", () => {
             ? "lcx-identity-writer-inventory-v1"
             : "lcx-identity-writer-inventory-v2",
         targetKeys: completeTargetKeys,
+        publication:
+          kind === "missing-publication"
+            ? undefined
+            : { kind: "caller-held-legacy-writer-quiescence", owner: "offline-fixture" },
         sourceInventory:
           kind === "missing-source-inventory"
             ? undefined
@@ -441,6 +448,7 @@ describe("LCX identity migration plan", () => {
           canonicalStateDir: path.join(root, ".lcx"),
           completedAt: "2026-09-06T00:00:00.000Z",
           inventory: "lcx-identity-writer-inventory-v2",
+          publication: { kind: "caller-held-legacy-writer-quiescence", owner: "offline-fixture" },
           sourceInventory: { schemaVersion: 1, sources: [] },
           targetKeys: completeTargetKeys,
         }),

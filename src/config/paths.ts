@@ -274,6 +274,7 @@ export function isLcxIdentityMigrationComplete(
       completedAt?: unknown;
       inventory?: unknown;
       targetKeys?: unknown;
+      publication?: { kind?: unknown; owner?: unknown };
       sourceInventory?: { schemaVersion?: unknown; sources?: unknown };
     };
     return (
@@ -291,6 +292,9 @@ export function isLcxIdentityMigrationComplete(
         (targetKey) => typeof targetKey === "string" && targetKey.length > 0,
       ) &&
       new Set(marker.targetKeys).size === marker.targetKeys.length &&
+      marker.publication?.kind === "caller-held-legacy-writer-quiescence" &&
+      typeof marker.publication.owner === "string" &&
+      marker.publication.owner.trim().length > 0 &&
       marker.sourceInventory?.schemaVersion === 1 &&
       Array.isArray(marker.sourceInventory.sources) &&
       marker.sourceInventory.sources.every((source: unknown) => {
