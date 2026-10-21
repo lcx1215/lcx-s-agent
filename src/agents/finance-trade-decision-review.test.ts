@@ -831,6 +831,10 @@ describe("configured finance trade decision reviewer", () => {
       expect(prompt).toContain("IEX observations are not the consolidated market");
       expect(prompt).toContain("never Live authority");
       expect(prompt).toContain("Never add candidates or change instrument");
+      expect(prompt).toContain("can justify approval under uncertainty");
+      expect(prompt).toContain("beyond the supplied rule");
+      expect(prompt).toContain("This is not default approval");
+      expect(prompt).toContain("Never invent favorable costs or probabilities to approve");
       expect(prompt).not.toContain("If evidence is incomplete, contradictory, or not sufficient");
     }
   });
