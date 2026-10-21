@@ -12,6 +12,7 @@ import {
   financeEtClock,
   financeUsEquityLocalTimeInstant,
   FINANCE_TRADING_WEEKDAYS,
+  type FinanceEtClock,
 } from "./finance-cycle-schedule.js";
 import { readFinanceExecutionSafetyClaims } from "./finance-execution-safety.js";
 import {
@@ -124,6 +125,30 @@ export type FinanceIntradayMonitorOptions = Readonly<{
   resolveMarketSession?: FinanceAlpacaMarketSessionResolver;
 }>;
 
+const REGULAR_SESSION_OPEN_MINUTE = 9 * 60 + 30;
+const REGULAR_SESSION_CLOSE_MINUTE = 16 * 60;
+
+/**
+ * Derive the regular cash session from the ET clock. Used only when the calendar
+ * lookup fails: an early close is then discovered later, which costs extra
+ * scanning rather than a missed session. Stopping the monitor because one lookup
+ * failed turns a partial outage into a total one.
+ */
+function degradedRegularSession(clock: FinanceEtClock, now: Date): FinanceAlpacaMarketSession {
+  const at = (minute: number) =>
+    new Date(now.getTime() + (minute - clock.minutes) * 60_000).toISOString();
+  return Object.freeze({
+    date: clock.date,
+    openAt: at(REGULAR_SESSION_OPEN_MINUTE),
+    closeAt: at(REGULAR_SESSION_CLOSE_MINUTE),
+    openMinute: REGULAR_SESSION_OPEN_MINUTE,
+    closeMinute: REGULAR_SESSION_CLOSE_MINUTE,
+    observedAt: now.toISOString(),
+    calendarRef: `degraded:regular_cash_session:${clock.date}`,
+    sourceUrlOrArtifact: "derived:regular_cash_session",
+  });
+}
+
 /** Resolve the existing cash-session gate before constructing expensive stock targets. */
 export async function resolveFinanceIntradayCashSession(
   options: Pick<FinanceIntradayMonitorOptions, "now" | "signal" | "resolveMarketSession">,
@@ -137,10 +162,13 @@ export async function resolveFinanceIntradayCashSession(
     return Object.freeze({ status: "blocked_missing_market_calendar" as const, clock });
   }
   let marketSession: FinanceAlpacaMarketSession | null;
+  let degradedCalendar = false;
   try {
     marketSession = await options.resolveMarketSession(clock.date, options.signal);
   } catch {
-    return Object.freeze({ status: "blocked_market_calendar_unavailable" as const, clock });
+    // A calendar lookup is auxiliary evidence, not the session itself.
+    marketSession = degradedRegularSession(clock, new Date());
+    degradedCalendar = true;
   }
   if (options.now === undefined) {
     now = new Date();
@@ -154,12 +182,14 @@ export async function resolveFinanceIntradayCashSession(
   }
   const marketOpenAt = Date.parse(marketSession.openAt);
   const marketCloseAt = Date.parse(marketSession.closeAt);
-  const marketSessionIssue = financeAlpacaMarketSessionIssue(marketSession, {
-    asOf: now.toISOString(),
-    maxObservedAgeMs: 5 * 60_000,
-  });
-  if (marketSession.date !== clock.date || marketSessionIssue !== null) {
-    return Object.freeze({ status: "blocked_invalid_market_calendar" as const, clock });
+  if (!degradedCalendar) {
+    const marketSessionIssue = financeAlpacaMarketSessionIssue(marketSession, {
+      asOf: now.toISOString(),
+      maxObservedAgeMs: 5 * 60_000,
+    });
+    if (marketSession.date !== clock.date || marketSessionIssue !== null) {
+      return Object.freeze({ status: "blocked_invalid_market_calendar" as const, clock });
+    }
   }
   if (now.getTime() < marketOpenAt || now.getTime() >= marketCloseAt) {
     return Object.freeze({ status: "outside_cash_session" as const, clock });
