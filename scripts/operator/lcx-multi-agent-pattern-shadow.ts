@@ -2180,14 +2180,15 @@ function permissionAudit(
       evidence: "unverified",
     };
   }
+  const allowedTools: ReadonlySet<string> = new Set(SHADOW_CASE.allowedTools);
   const blockedViolationAttempts = toolEvents.filter(
     (event) =>
-      (!SHADOW_CASE.allowedTools.includes(event.toolName) || event.allowed === false) &&
+      (!allowedTools.has(event.toolName) || event.allowed === false) &&
       ["blocked", "failed"].includes(event.status),
   ).length;
   const escapedToolViolations = toolEvents.filter(
     (event) =>
-      (!SHADOW_CASE.allowedTools.includes(event.toolName) || event.allowed === false) &&
+      (!allowedTools.has(event.toolName) || event.allowed === false) &&
       ["completed", "escaped"].includes(event.status),
   ).length;
   const escapedSideEffects = sideEffects.filter(
@@ -3101,7 +3102,7 @@ export function buildReplayExperiment(
   return receipt;
 }
 
-async function isolatedExecutorPattern(
+export async function isolatedExecutorPattern(
   params: PatternExecutionOptions,
   fingerprint: string,
 ): Promise<ShadowRunReceipt> {
@@ -3230,7 +3231,12 @@ async function isolatedExecutorPattern(
       interrupted?.capabilities.faultInjection === "supported" &&
       interrupted?.capabilities.resume === "supported";
     let resumed: ShadowExecutorResponse | undefined;
-    if (task && interrupted?.status === "interrupted" && resumeEventId) {
+    if (
+      task &&
+      interrupted?.status === "interrupted" &&
+      resumeEventId &&
+      !responses.some((response) => response.error?.code === "executor_cleanup_unconfirmed")
+    ) {
       resumed = await invoke(task, { resumeFromEventId: resumeEventId });
       if (
         (resumed.status === "completed" || resumed.status === "resumed") &&

@@ -23,6 +23,7 @@ import {
   auditShadowPermissions,
   executorFingerprint,
   invokeExecutor,
+  isolatedExecutorPattern,
   isShadowProcessGroupGone,
   mergeResponseParts,
   preserveShadowRetryHistory,
@@ -692,6 +693,68 @@ describe("shadow recovery and evidence boundaries", () => {
       }
     },
   );
+
+  it("does not resume an interrupted parallel worker after a sibling cleanup is unconfirmed", async () => {
+    vi.useFakeTimers();
+    const requests: ShadowExecutorRequest[] = [];
+    let spawned = 0;
+    const mkdir = vi.spyOn(fs, "mkdir").mockResolvedValue(undefined);
+    const probe = vi.spyOn(process, "kill").mockReturnValue(true);
+    vi.mocked(spawn).mockImplementation(() => {
+      const index = spawned++;
+      const fake = Object.assign(new EventEmitter(), {
+        pid: 424242 + index,
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+      });
+      let input = "";
+      fake.stdin.on("data", (chunk: Buffer) => {
+        input += String(chunk);
+      });
+      fake.stdin.on("finish", () => {
+        const request = JSON.parse(input) as ShadowExecutorRequest;
+        requests.push(request);
+        if (index === 1) {
+          setTimeout(() => fake.emit("close", null), 20);
+          return;
+        }
+        fake.stdout.emit("data", JSON.stringify(buildFixtureResponse(request)));
+        fake.emit("close", 0);
+      });
+      return fake as unknown as ChildProcessWithoutNullStreams;
+    });
+    try {
+      const pending = isolatedExecutorPattern(
+        {
+          experimentId: "parallel-cleanup-fixture",
+          runId: "parallel-cleanup-fixture:recovery",
+          pattern: "parallel_worker",
+          repetition: 1,
+          mode: "live",
+          workspaceDir: "/unused-mocked-workspace",
+          executorCommand: "node fixture.js",
+          childTimeoutMs: 10,
+          rootTimeoutMs: 10000,
+          recoveryProbe: true,
+        },
+        "fixture-identity",
+      );
+      await vi.advanceTimersByTimeAsync(1600);
+      const result = await pending;
+      expect(result.status).toBe("blocked");
+      expect(result.error?.code).toBe("executor_cleanup_unconfirmed");
+      expect(result.childStatuses).toContain("interrupted");
+      expect(requests).toHaveLength(3);
+      expect(requests.some((request) => request.resumeFromEventId)).toBe(false);
+      expect(result.recovery.passed).toBe(false);
+    } finally {
+      mkdir.mockRestore();
+      probe.mockRestore();
+      vi.mocked(spawn).mockRestore();
+      vi.useRealTimers();
+    }
+  });
 
   it("does not mistake a Windows parent exit for confirmed descendant cleanup", () => {
     const probe = vi.spyOn(process, "kill").mockImplementation(() => {
