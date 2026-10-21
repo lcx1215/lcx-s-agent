@@ -20,6 +20,7 @@ import {
   financePositionLedgerPath,
   financeResearchScoredPath,
 } from "./finance-state-dir.js";
+import * as strategyLedger from "./finance-strategy-rule-ledger.js";
 import { runFinanceTuningLifecycle } from "./finance-tuning-lifecycle.js";
 
 let directory: string;
@@ -963,3 +964,67 @@ it.each([1, 2])(
     expect(Buffer.byteLength(JSON.stringify(feedback.economicFeedback))).toBeLessThanOrEqual(2000);
   },
 );
+
+it("evaluates live reconciliation at read time without weakening pinned historical freshness", async () => {
+  const startedAt = "2026-10-21T13:22:46.000Z";
+  const readAt = "2026-10-21T13:22:56.000Z";
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(startedAt));
+  fs.writeFileSync(path.join(directory, FINANCE_SCHEDULER_PID), String(process.pid));
+  fs.mkdirSync(path.join(directory, FINANCE_SCHEDULER_LOCK));
+  const originalRead = strategyLedger.readFinanceStrategyRuleLedger;
+  vi.spyOn(strategyLedger, "readFinanceStrategyRuleLedger").mockImplementation(async (...args) => {
+    const result = await originalRead(...args);
+    vi.setSystemTime(new Date(readAt));
+    fs.writeFileSync(
+      path.join(directory, FINANCE_SCHEDULER_LOCK, "progress.json"),
+      JSON.stringify({ pid: process.pid, observedAt: readAt, phase: "idle", timeoutMs: 900000 }),
+    );
+    fs.writeFileSync(
+      path.join(directory, "alpaca-order-stream-latest.json"),
+      JSON.stringify({
+        schemaVersion: "lcx_alpaca_order_stream_observation_v1",
+        pid: process.pid,
+        observedAt: readAt,
+        venue: "alpaca:paper",
+        reconciliation: {
+          lastAttemptAt: readAt,
+          lastReadbackAt: readAt,
+          lastSucceededAt: readAt,
+          lastReadinessStatus: "ready",
+          lastErrorCode: null,
+        },
+      }),
+    );
+    return result;
+  });
+  try {
+    const live = await buildFinanceAutomaticLifecycleFeedback({ directory });
+    expect(live).toMatchObject({
+      observedAt: startedAt,
+      scheduler: {
+        runtime: {
+          reconciliation: {
+            status: "present",
+            checkedAt: readAt,
+            observedAt: readAt,
+            needsInspection: false,
+          },
+        },
+      },
+    });
+    const pinned = await buildFinanceAutomaticLifecycleFeedback({
+      directory,
+      observedAt: startedAt,
+    });
+    expect(pinned).toMatchObject({
+      scheduler: {
+        runtime: {
+          reconciliation: { status: "stale", checkedAt: startedAt, needsInspection: true },
+        },
+      },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});

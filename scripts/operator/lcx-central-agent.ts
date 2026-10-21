@@ -340,9 +340,7 @@ export async function buildPerception(
   );
   const observedAt = new Date().toISOString();
   const financeAutomaticLifecycle =
-    task?.focus === "general"
-      ? undefined
-      : await buildFinanceAutomaticLifecycleFeedback({ observedAt });
+    task?.focus === "general" ? undefined : await buildFinanceAutomaticLifecycleFeedback();
   const controlRoomProjection: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(controlRoom)) {
     if (key !== "financeAutomaticLifecycle") {

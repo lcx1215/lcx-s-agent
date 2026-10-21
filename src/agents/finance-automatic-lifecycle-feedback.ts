@@ -156,7 +156,7 @@ async function readSchedulerReconciliation(
   directory: string,
   pid: number | null,
   processPresent: boolean,
-  observedAt: string,
+  observedAt?: string,
 ) {
   let handle: fs.FileHandle | undefined;
   try {
@@ -180,11 +180,15 @@ async function readSchedulerReconciliation(
         reason: "reconciliation_owner_mismatch",
       };
     }
-    const now = Date.parse(observedAt),
+    // Live diagnostics are evaluated when their file has been read, not against
+    // an earlier ledger-snapshot start. Explicit historical reads remain pinned.
+    const checkedAt = observedAt ?? new Date().toISOString();
+    const now = Date.parse(checkedAt),
       ageMs = now - Date.parse(record.observedAt);
     if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > 300000) {
       return {
         status: "stale",
+        checkedAt,
         observedAt: record.observedAt,
         needsInspection: true,
         reason: "reconciliation_observation_not_current",
@@ -196,6 +200,7 @@ async function readSchedulerReconciliation(
         : now - Date.parse(record.reconciliation.lastReadbackAt);
     return {
       status: "present",
+      checkedAt,
       observedAt: record.observedAt,
       ...record.reconciliation,
       needsInspection:
@@ -218,7 +223,7 @@ async function readSchedulerReconciliation(
   }
 }
 
-async function readSchedulerRuntime(directory: string, observedAt: string) {
+async function readSchedulerRuntime(directory: string, observedAt?: string) {
   let pid: number | null = null;
   try {
     pid = readFinanceSchedulerPid(directory);
@@ -234,7 +239,9 @@ async function readSchedulerRuntime(directory: string, observedAt: string) {
     directory,
     pid,
     processPresent,
-    Number.isFinite(Date.parse(observedAt)) ? Date.parse(observedAt) : Date.now(),
+    observedAt !== undefined && Number.isFinite(Date.parse(observedAt))
+      ? Date.parse(observedAt)
+      : Date.now(),
   );
   const fields = progress as Record<string, unknown>;
   const reconciliation = await readSchedulerReconciliation(
@@ -510,19 +517,20 @@ export async function buildFinanceAutomaticLifecycleFeedback(
     : resolveFinanceStateDir();
   try {
     return await withFinanceBrokerHistorySnapshot(state.directory, () =>
-      buildLifecycleObservation(state, observedAt),
+      buildLifecycleObservation(state, observedAt, params.observedAt),
     );
   } catch {
     // A shared snapshot is an optimization, never permission to skip validation.
     // Preserve the original readers' local gaps and other usable evidence when
     // its full-chain verification fails; those readers still reject the bad chain.
-    return buildLifecycleObservation(state, observedAt);
+    return buildLifecycleObservation(state, observedAt, params.observedAt);
   }
 }
 
 async function buildLifecycleObservation(
   state: ReturnType<typeof resolveFinanceStateDir>,
   observedAt: string,
+  runtimeAsOf?: string,
 ) {
   // Each reader verifies the original chain once for this call. Lazy promises preserve
   // the consumers' own failure handling and expire with this observation.
@@ -549,7 +557,7 @@ async function buildLifecycleObservation(
       Promise.resolve(readFinanceSchedulerState(state.directory)),
       readLatestCycleByMode(state.directory),
     ]);
-    const schedulerRuntime = await readSchedulerRuntime(state.directory, observedAt);
+    const schedulerRuntime = await readSchedulerRuntime(state.directory, runtimeAsOf);
     let currentReadiness: Record<string, unknown>;
     try {
       const snapshot = await readFinanceRuleReadinessState({
