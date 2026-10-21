@@ -13,7 +13,7 @@
  * never automatically replayed after execution starts. A proven preflight-only failure
  * gets one delayed retry inside the day window; unknown outcomes require reconciliation.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -162,6 +162,12 @@ type Mode = "day" | "night";
 type ResearchPlanConfig = Readonly<{
   contextPath: string;
   ask: string;
+  /**
+   * Set when the ask was read from a file. Detached re-spawns then pass this path
+   * instead of the text, so a launchd argument list never carries the prompt and a
+   * later file edit needs only a process restart, not a job re-registration.
+   */
+  askFile?: string;
 }>;
 
 type IntradayMonitorConfig = Readonly<{
@@ -221,6 +227,7 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
   let intradayRewardRisk = 2;
   let researchContextPath: string | undefined;
   let researchAsk: string | undefined;
+  let researchAskFile: string | undefined;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (seen.has(arg)) {
@@ -277,6 +284,7 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
         "--intraday-reward-risk",
         "--research-portfolio-context",
         "--research-ask",
+        "--research-ask-file",
       ].includes(arg)
     ) {
       const value = argv[++i];
@@ -289,6 +297,8 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
         researchContextPath = path.resolve(value);
       } else if (arg === "--research-ask") {
         researchAsk = value;
+      } else if (arg === "--research-ask-file") {
+        researchAskFile = path.resolve(value);
       } else if (arg === "--intraday-instruments") {
         intradayInstrumentsProvided = true;
         intradayInstruments = [
@@ -380,6 +390,22 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
   if (intradayInstrumentsProvided && intradayInstruments.length === 0) {
     throw new Error("--intraday-instruments must contain at least one symbol");
   }
+  if (researchAsk && researchAskFile) {
+    throw new Error("use only one of --research-ask and --research-ask-file");
+  }
+  if (researchAskFile) {
+    try {
+      researchAsk = fs.readFileSync(researchAskFile, "utf8").trim();
+    } catch (error) {
+      throw new Error(
+        `--research-ask-file is unreadable: ${researchAskFile} (${error instanceof Error ? error.message : String(error)})`,
+        { cause: error },
+      );
+    }
+    if (!researchAsk) {
+      throw new Error(`--research-ask-file is empty: ${researchAskFile}`);
+    }
+  }
   if (Boolean(researchContextPath) !== Boolean(researchAsk)) {
     throw new Error(
       "research plan refresh requires both --research-portfolio-context and --research-ask",
@@ -454,7 +480,13 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
         }
       : {}),
     ...(researchContextPath && researchAsk
-      ? { researchPlan: { contextPath: researchContextPath, ask: researchAsk } }
+      ? {
+          researchPlan: {
+            contextPath: researchContextPath,
+            ask: researchAsk,
+            ...(researchAskFile ? { askFile: researchAskFile } : {}),
+          },
+        }
       : {}),
   };
 }
@@ -3358,8 +3390,11 @@ async function detach(root: FinanceStateDir, options: SchedulerOptions): Promise
           ? [
               "--research-portfolio-context",
               options.researchPlan.contextPath,
-              "--research-ask",
-              options.researchPlan.ask,
+              // Pass the path when the ask came from a file: the prompt text never
+              // enters an argument list, and the detached child re-reads the file.
+              ...(options.researchPlan.askFile
+                ? ["--research-ask-file", options.researchPlan.askFile]
+                : ["--research-ask", options.researchPlan.ask]),
             ]
           : []),
         ...options.extraArgs,
@@ -3419,6 +3454,98 @@ async function detach(root: FinanceStateDir, options: SchedulerOptions): Promise
   }
 }
 
+const RUNTIME_IDENTITY_FILE = "runtime-identity.json";
+
+/**
+ * Record what this process actually loaded. "Committed" and "running" are separate
+ * evidence layers; without this file the only way to compare them is guesswork.
+ * Best effort: a missing git worktree or a read-only state directory must not stop
+ * an otherwise valid run, so failures are reported and ignored.
+ */
+/** Current checkout commit; null when the deployment has no readable git worktree. */
+function readCurrentGitHead(): string | null {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function writeFinanceRuntimeIdentity(directory: string, options: SchedulerOptions): void {
+  const gitHead = readCurrentGitHead();
+  const plan = options.researchPlan;
+  const identity = {
+    schemaVersion: "lcx_finance_runtime_identity_v1",
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    gitHead,
+    researchAsk: plan
+      ? {
+          source: plan.askFile ? "file" : "inline",
+          file: plan.askFile ?? null,
+          chars: plan.ask.length,
+          sha256: createHash("sha256").update(plan.ask).digest("hex"),
+        }
+      : null,
+  };
+  try {
+    fs.writeFileSync(
+      path.join(directory, RUNTIME_IDENTITY_FILE),
+      `${JSON.stringify(identity, null, 2)}\n`,
+    );
+  } catch (error) {
+    process.stderr.write(
+      `runtime identity not recorded: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+}
+
+/** Compares the recorded process identity with the commit currently checked out. */
+function inspectFinanceRuntimeIdentity(directory: string) {
+  const currentGitHead = readCurrentGitHead();
+  let recorded: Record<string, unknown> | null = null;
+  try {
+    const parsed: unknown = JSON.parse(
+      fs.readFileSync(path.join(directory, RUNTIME_IDENTITY_FILE), "utf8"),
+    );
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      recorded = parsed as Record<string, unknown>;
+    }
+  } catch {
+    return {
+      recorded: null,
+      summary: null,
+      currentGitHead,
+      commitDrift: "unrecorded" as const,
+    };
+  }
+  const recordedHead = recorded && typeof recorded.gitHead === "string" ? recorded.gitHead : null;
+  return {
+    recorded,
+    // Typed projection for human-readable output: the raw record is `unknown`
+    // and must never be interpolated directly.
+    summary: recorded
+      ? {
+          pid: typeof recorded.pid === "number" ? recorded.pid : null,
+          startedAt: typeof recorded.startedAt === "string" ? recorded.startedAt : null,
+          gitHead: recordedHead,
+        }
+      : null,
+    currentGitHead,
+    commitDrift:
+      recordedHead === null || currentGitHead === null
+        ? ("unknown" as const)
+        : recordedHead === currentGitHead
+          ? ("none" as const)
+          : ("behind" as const),
+  };
+}
+
 export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Date()) {
   const state = readFinanceSchedulerState(root.directory);
   const clock = financeEtClock(at);
@@ -3443,6 +3570,7 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
         ? "lock_requires_reconciliation"
         : "no_process_observed",
     progress: inspectFinanceSchedulerProgress(root.directory, pid, processPresent, at.getTime()),
+    runtimeIdentity: inspectFinanceRuntimeIdentity(root.directory),
     executionHealthVerified: false,
     slots: DEFAULT_FINANCE_CYCLE_SLOTS.map((slot) => ({
       mode: slot.mode,
@@ -3490,6 +3618,11 @@ function status(root: FinanceStateDir, configError: string | null, json: boolean
           `lock present: ${report.lockPresent}; owner observation: ${report.ownerObservation}`,
           `finance root: ${root.directory} (${root.source})`,
           `progress: ${JSON.stringify(report.progress)}`,
+          `runtime identity: ${
+            report.runtimeIdentity.summary
+              ? `pid=${report.runtimeIdentity.summary.pid ?? "unknown"} startedAt=${report.runtimeIdentity.summary.startedAt ?? "unknown"} git=${report.runtimeIdentity.summary.gitHead ?? "unknown"}`
+              : "unrecorded"
+          }; current git=${report.runtimeIdentity.currentGitHead ?? "unknown"}; drift=${report.runtimeIdentity.commitDrift}`,
           ...(configError ? [`config unavailable: ${configError}`] : []),
           ...report.slots.map(
             (slot) =>
@@ -3545,6 +3678,7 @@ export async function runFinanceScheduler(
   let reconciliationWake: ReturnType<typeof createFinanceSchedulerReconciliationWake> | undefined;
   try {
     release = acquireFinanceSchedulerLock(root.directory);
+    writeFinanceRuntimeIdentity(root.directory, options);
     initializeFinanceSchedulerDatabase(root.directory);
     if (runtimeOptions.command === "loop" && runtimeOptions.intraday) {
       // The writer may start outside market hours, before its first outcome is recorded.

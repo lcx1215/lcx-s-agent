@@ -406,3 +406,65 @@ it("keeps the bounded failed-preflight retry available after cash open", () => {
     ),
   ).toBe(false);
 });
+
+describe("research ask file argument", () => {
+  function scratch(): string {
+    return fs.mkdtempSync(path.join(os.tmpdir(), "lcx-ask-"));
+  }
+
+  it("reads the ask from a file and retains the path for detached respawn", () => {
+    const dir = scratch();
+    const askFile = path.join(dir, "ask.md");
+    const contextFile = path.join(dir, "context.json");
+    fs.writeFileSync(askFile, "  file objective  \n");
+    fs.writeFileSync(contextFile, "{}");
+    const options = parseFinanceSchedulerArgs([
+      "--loop",
+      "--dir",
+      dir,
+      "--research-portfolio-context",
+      contextFile,
+      "--research-ask-file",
+      askFile,
+    ]);
+    expect(options.researchPlan).toEqual({
+      contextPath: contextFile,
+      ask: "file objective",
+      askFile,
+    });
+  });
+
+  it("rejects an unreadable ask file instead of running without the objective", () => {
+    const dir = scratch();
+    expect(() =>
+      parseFinanceSchedulerArgs([
+        "--loop",
+        "--dir",
+        dir,
+        "--research-portfolio-context",
+        path.join(dir, "context.json"),
+        "--research-ask-file",
+        path.join(dir, "missing.md"),
+      ]),
+    ).toThrow(/--research-ask-file is unreadable/);
+  });
+
+  it("rejects supplying both the inline ask and a file", () => {
+    const dir = scratch();
+    const askFile = path.join(dir, "ask.md");
+    fs.writeFileSync(askFile, "file objective");
+    expect(() =>
+      parseFinanceSchedulerArgs([
+        "--loop",
+        "--dir",
+        dir,
+        "--research-portfolio-context",
+        path.join(dir, "context.json"),
+        "--research-ask",
+        "inline objective",
+        "--research-ask-file",
+        askFile,
+      ]),
+    ).toThrow(/only one of --research-ask and --research-ask-file/);
+  });
+});
