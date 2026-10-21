@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { requireNodeSqlite } from "../memory/sqlite.js";
+import { buildFinanceFundamentalDecisionContext } from "./finance-fundamental-decision-context.js";
 import {
   appendFinanceFundamentalSnapshot,
   FINANCE_FUNDAMENTAL_DATABASE,
@@ -20,7 +21,11 @@ const temp = () => {
 };
 afterEach(() => dirs.splice(0).forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
 const asOf = "2026-09-28T00:00:00.000Z";
-function seed(directory: string) {
+function seed(
+  directory: string,
+  sourceId = "sec_edgar_annual_operating",
+  data?: Record<string, unknown>,
+) {
   const receipt: FinanceMarketCollectionReceipt = {
     schemaVersion: "lcx_finance_market_collection_v1",
     refreshId: "fixture",
@@ -43,7 +48,7 @@ function seed(directory: string) {
         observedAt: "2026-09-27T00:00:00Z",
         delayStatus: "official_lagged",
         sourceUrlOrArtifact: "https://example.test/filing",
-        data: {
+        data: data ?? {
           date: "2025-12-31",
           filingDate: "2026-02-01",
           reportedCurrency: "USD",
@@ -55,7 +60,7 @@ function seed(directory: string) {
       },
     ],
     sourceAttempts: [],
-    selectedSourceIds: ["sec_edgar_annual_operating"],
+    selectedSourceIds: [sourceId],
     missingEvidence: [],
     requiredNextSteps: [],
     adaptersCalled: true,
@@ -63,11 +68,103 @@ function seed(directory: string) {
   };
   return appendFinanceFundamentalSnapshot({
     directory,
-    sourceId: "sec_edgar_annual_operating",
+    sourceId,
     capturedAt: "2026-09-27T00:00:01.000Z",
     receipt,
   });
 }
+const reported = {
+  endDate: "2025-12-31 00:00:00",
+  acceptedDate: "2026-02-01 12:00:00",
+  report: {
+    ic: [
+      { concept: "us-gaap_Revenues", unit: "usd", value: 1000 },
+      { concept: "us-gaap_NetIncomeLoss", unit: "usd", value: 100 },
+    ],
+    cf: [
+      { concept: "us-gaap_NetCashProvidedByUsedInOperatingActivities", unit: "usd", value: 150 },
+      { concept: "us-gaap_PaymentsToAcquirePropertyPlantAndEquipment", unit: "usd", value: 50 },
+    ],
+  },
+};
+it("uses retained reported filings when preferred statement providers have no usable snapshot", async () => {
+  const directory = temp();
+  const snapshotId = seed(directory, "finnhub_stock_financials_reported", reported);
+  const context = await buildFinanceThesisDecisionContext({
+    directory,
+    asOf,
+    instruments: ["AAPL"],
+  });
+  expect(context.fundamentals?.instruments[0]).toMatchObject({
+    status: "stored",
+    statements: [
+      {
+        snapshotId,
+        sourceId: "finnhub_stock_financials_reported",
+        currency: "USD",
+        periodEnd: reported.endDate,
+        publicationTimeUnknown: true,
+        metrics: { revenue: 1000, netIncome: 100, operatingCashFlow: 150, capitalExpenditure: 50 },
+      },
+    ],
+  });
+  const earlier = buildFinanceFundamentalDecisionContext({
+    directory,
+    asOf: "2026-09-26T00:00:00Z",
+    instruments: ["AAPL"],
+  });
+  expect(earlier.instruments[0].status).toBe("missing_or_outside_window");
+});
+it("retains the official cohort instead of crowding it with a provider copy", () => {
+  const directory = temp();
+  const snapshotId = seed(directory);
+  seed(directory, "finnhub_stock_financials_reported", reported);
+  const context = buildFinanceFundamentalDecisionContext({
+    directory,
+    asOf,
+    instruments: ["AAPL"],
+  });
+  expect(context.instruments[0].statements).toHaveLength(1);
+  expect(context.instruments[0].statements[0].snapshotId).toBe(snapshotId);
+});
+it("omits conflicting reported values and mixed currencies without inventing zero metrics", () => {
+  const directory = temp();
+  seed(directory, "finnhub_stock_financials_reported", {
+    ...reported,
+    report: {
+      ic: [
+        { concept: "us-gaap_Revenues", unit: "usd", value: 1000 },
+        { concept: "us-gaap_Revenues", unit: "usd", value: 2000 },
+        { concept: "us-gaap_NetIncomeLoss", unit: "usd", value: 100 },
+      ],
+    },
+  });
+  const context = buildFinanceFundamentalDecisionContext({
+    directory,
+    asOf,
+    instruments: ["AAPL"],
+  });
+  expect(context.instruments[0].statements[0].metrics).toEqual({ netIncome: 100 });
+  const mixedDirectory = temp();
+  seed(mixedDirectory, "finnhub_stock_financials_reported", {
+    ...reported,
+    report: {
+      ic: [
+        { concept: "us-gaap_Revenues", unit: "usd", value: 1000 },
+        { concept: "us-gaap_NetIncomeLoss", unit: "eur", value: 100 },
+      ],
+    },
+  });
+  const mixed = buildFinanceFundamentalDecisionContext({
+    directory: mixedDirectory,
+    asOf,
+    instruments: ["AAPL"],
+  });
+  expect(mixed.instruments[0]).toMatchObject({
+    status: "missing_or_outside_window",
+    statements: [],
+  });
+});
 it.each([undefined, "intraday"] as const)(
   "projects actual candidate fundamentals into shared %s review context without requiring a thesis",
   async (horizon) => {

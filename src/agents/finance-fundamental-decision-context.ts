@@ -49,6 +49,7 @@ const sources = [
   ["fmp_income_statement_annual", "alpha_vantage_income_statement"],
   ["fmp_cash_flow_statement_annual", "alpha_vantage_cash_flow"],
   ["fmp_balance_sheet_statement_annual", "alpha_vantage_balance_sheet"],
+  ["finnhub_stock_financials_reported"],
 ];
 const fields = {
   revenue: ["revenue", "totalRevenue"],
@@ -61,6 +62,59 @@ const fields = {
 } as const;
 const text = (value: unknown, max: number) =>
   typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null;
+
+/** Project one reported filing only; retain units and omit ambiguous facts. */
+function reportedFiling(data: Record<string, unknown>): Record<string, unknown> {
+  const object = (value: unknown): Record<string, unknown> =>
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  const report = object(data.report);
+  const facts = (section: string) =>
+    Array.isArray(report[section]) ? report[section].map(object) : [];
+  const definitions = [
+    ["revenue", "ic", "RevenueFromContractWithCustomerExcludingAssessedTax"],
+    ["revenue", "ic", "Revenues"],
+    ["netIncome", "ic", "NetIncomeLoss"],
+    ["operatingCashFlow", "cf", "NetCashProvidedByUsedInOperatingActivities"],
+    ["capitalExpenditure", "cf", "PaymentsToAcquirePropertyPlantAndEquipment"],
+    ["cashAndCashEquivalents", "bs", "CashAndCashEquivalentsAtCarryingValue"],
+    ["weightedAverageShsOutDil", "ic", "WeightedAverageNumberOfDilutedSharesOutstanding"],
+  ] as const;
+  const matches = definitions.map(([name, section, concept]) => ({
+    name,
+    rows: facts(section).filter((row) => row.concept === `us-gaap_${concept}`),
+  }));
+  const units = new Set(
+    matches
+      .filter(({ name }) => name !== "weightedAverageShsOutDil")
+      .flatMap(({ rows }) => rows.map((row) => String(row.unit).toUpperCase()))
+      .filter((unit) => /^[A-Z]{3}$/u.test(unit)),
+  );
+  const currency = units.size === 1 ? [...units][0] : undefined;
+  const projected: Record<string, unknown> = {
+    date: data.endDate,
+    reportedCurrency: currency,
+    // Finnhub's local date strings do not establish an exact publication instant.
+    publicationTimeUnknown: true,
+  };
+  for (const { name, rows } of matches) {
+    const unit = name === "weightedAverageShsOutDil" ? "SHARES" : currency;
+    if (!unit || projected[name] !== undefined) {
+      continue;
+    }
+    const values = new Set(
+      rows
+        .filter((row) => String(row.unit).toUpperCase() === unit)
+        .map((row) => row.value)
+        .filter((value): value is number => typeof value === "number" && Number.isFinite(value)),
+    );
+    if (values.size === 1) {
+      projected[name] = [...values][0];
+    }
+  }
+  return projected;
+}
 
 /** Read-only shared projection for daily and intraday reviews; never fetches or creates a store. */
 export function buildFinanceFundamentalDecisionContext(input: {
@@ -79,6 +133,10 @@ export function buildFinanceFundamentalDecisionContext(input: {
       const statements: z.infer<typeof Statement>[] = [];
       let unreadable = false;
       for (const alternatives of sources) {
+        // Reuse reported filings only when the existing preferred sources supplied no context.
+        if (alternatives[0] === "finnhub_stock_financials_reported" && statements.length) {
+          continue;
+        }
         for (const sourceId of alternatives) {
           try {
             const stored = readFinanceFundamentalSnapshot({
@@ -98,10 +156,14 @@ export function buildFinanceFundamentalDecisionContext(input: {
               .filter((r) => Date.parse(r.sourceTimestamp) <= Date.parse(input.asOf))
               .slice(0, 2);
             for (const record of selected) {
+              const data =
+                sourceId === "finnhub_stock_financials_reported"
+                  ? reportedFiling(record.data)
+                  : record.data;
               const metrics: Partial<Record<z.infer<typeof Metric>, number>> = {};
               for (const [name, aliases] of Object.entries(fields)) {
                 const raw = aliases
-                  .map((key) => record.data[key])
+                  .map((key) => data[key])
                   .find(
                     (v) =>
                       typeof v === "number" ||
@@ -113,18 +175,23 @@ export function buildFinanceFundamentalDecisionContext(input: {
                   metrics[name as z.infer<typeof Metric>] = value;
                 }
               }
-              const debtDefinition = text(record.data.debtDefinition, 300);
+              if (
+                sourceId === "finnhub_stock_financials_reported" &&
+                !Object.keys(metrics).length
+              ) {
+                continue;
+              }
+              const debtDefinition = text(data.debtDefinition, 300);
               statements.push({
                 snapshotId: stored.snapshotId,
                 sourceId,
                 source: record.sourceUrlOrArtifact.slice(0, 500),
                 capturedAt: stored.capturedAt,
                 sourceTimestamp: record.sourceTimestamp,
-                periodEnd: text(record.data.date ?? record.data.fiscalDateEnding, 40),
-                currency: text(record.data.reportedCurrency, 20),
+                periodEnd: text(data.date ?? data.fiscalDateEnding, 40),
+                currency: text(data.reportedCurrency, 20),
                 publicationTimeUnknown:
-                  record.data.publicationTimeUnknown === true ||
-                  !(record.data.filingDate || record.data.acceptedDate),
+                  data.publicationTimeUnknown === true || !(data.filingDate || data.acceptedDate),
                 ...(debtDefinition ? { debtDefinition } : {}),
                 metrics,
               });
