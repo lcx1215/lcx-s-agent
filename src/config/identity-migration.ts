@@ -581,7 +581,7 @@ export async function writeLcxIdentityMigrationCompletionMarker(params: {
     }
   }
   const marker = Object.freeze({
-    schemaVersion: 1 as const,
+    schemaVersion: 2 as const,
     canonicalStateDir: path.resolve(migrationPlan.canonicalStateDir),
     completedAt: (params.now ?? (() => new Date().toISOString()))(),
     inventory: LCX_IDENTITY_MIGRATION_INVENTORY,

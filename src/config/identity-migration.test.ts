@@ -225,7 +225,7 @@ describe("LCX identity migration writer contract", () => {
             writerReceipts: receipts,
           });
         if (accepted) {
-          await expect(complete()).resolves.toMatchObject({ schemaVersion: 1 });
+          await expect(complete()).resolves.toMatchObject({ schemaVersion: 2 });
         } else {
           await expect(complete()).rejects.toMatchObject({
             code: "LCX_IDENTITY_COMPLETION_SOURCE_UNPRESERVED",
@@ -282,10 +282,10 @@ describe("LCX identity migration writer contract", () => {
       });
 
       expect(marker).toMatchObject({
-        schemaVersion: 1,
+        schemaVersion: 2,
         canonicalStateDir: path.join(root, ".lcx"),
         completedAt: "2026-09-06T00:00:00.000Z",
-        inventory: "lcx-identity-writer-inventory-v1",
+        inventory: "lcx-identity-writer-inventory-v2",
       });
       expect(marker.targetKeys).toHaveLength(LCX_IDENTITY_WRITER_NAMES.length);
       expect(
@@ -380,7 +380,7 @@ describe("LCX identity migration writer contract", () => {
           ),
           writerReceipts: receipts,
         }),
-      ).resolves.toMatchObject({ schemaVersion: 1 });
+      ).resolves.toMatchObject({ schemaVersion: 2 });
     });
   });
 
@@ -515,7 +515,7 @@ describe("LCX identity migration writer contract", () => {
           ),
           writerReceipts: receipts,
         }),
-      ).resolves.toMatchObject({ schemaVersion: 1 });
+      ).resolves.toMatchObject({ schemaVersion: 2 });
       expect(
         await fs.readFile(path.join(move.pathContract.writePath, "original.txt"), "utf8"),
       ).toBe("keep");
@@ -714,7 +714,7 @@ describe("LCX identity migration writer contract", () => {
           requiredTargets: contracts.map(createLcxIdentityMigrationTarget),
           writerReceipts: receipts,
         }),
-      ).resolves.toMatchObject({ schemaVersion: 1 });
+      ).resolves.toMatchObject({ schemaVersion: 2 });
     });
   });
 
