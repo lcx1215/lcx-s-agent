@@ -3546,7 +3546,9 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
     "--workflow-models",
     "--write",
     "--persist-theses",
-    ...(plan.contextPath ? ["--portfolio-context", plan.contextPath] : []),
+    ...(plan.contextPath
+      ? ["--portfolio-context", plan.contextPath, "--decision-mode", "strategy_candidate"]
+      : []),
   ];
   try {
     const child = spawn(process.execPath, args, {
