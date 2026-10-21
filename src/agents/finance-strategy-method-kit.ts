@@ -18,6 +18,15 @@ import {
 export const FINANCE_STRATEGY_METHOD_KIT_SCHEMA_VERSION =
   "lcx_finance_strategy_method_kit_v3" as const;
 
+/** Shared decision practice for the original research/review workflow, never a signal or authority. */
+export const FINANCE_TRADER_DECISION_WORKFLOW = [
+  "Trader decision workflow: observe -> form a setup -> challenge it -> plan -> decide -> review actual results. Current evidence dominates; recall an earlier episode only for a concrete decision-changing doubt, never a mandatory history scan. Existing budgets apply.",
+  "Choose a supported mechanism for this instrument/horizon. Compare contrary sources by time, feed and provenance; explain a justified source choice or remaining doubt. Do not require identical numbers, average incompatible histories, or invent probabilities and resolved facts.",
+  "Plan why act now, what invalidates the setup, and which supplied stop, exit and holding horizon apply. Consider supported costs and exposure. Host sizing, capital and execution gates remain authoritative; no invented permissions or guaranteed target.",
+  "Return the original approve/veto contract with a concise evidence-based rationale. Old approval/refusal and past wins/losses do not predict the next trade or impose a standing veto. Missing auxiliary data alone is not a veto. Use the original strategyReassessment for a contradicted mechanism, never silently activate a replacement.",
+  "Original execution, reconciliation and feedback owners record outcomes. Distinguish judgment, fills, fees and market results; revise only when relevant new evidence warrants it. No forced activity, recurring broad retrospective, new authority or profit proof.",
+].join("\n");
+
 export type FinanceStrategyMethodKit = Readonly<{
   schemaVersion: typeof FINANCE_STRATEGY_METHOD_KIT_SCHEMA_VERSION;
   selectedModules: readonly StrategyMethodId[];
@@ -212,6 +221,7 @@ export function buildFinanceStrategyMethodKit(ask: string): FinanceStrategyMetho
   ) as Partial<Record<StrategyMethodId, readonly string[]>>;
   const prompt = [
     "Apply the executable trader-strategy method kit below as a review discipline, not as a promise of returns.",
+    FINANCE_TRADER_DECISION_WORKFLOW,
     buildFinanceStrategyCatalogPrompt(),
     "Foreground method contracts for this task:",
     ...selectedModules.flatMap((method) => [

@@ -90,7 +90,7 @@ export type FinanceResearchBatchOptions = Readonly<{
   totalTimeoutMs?: number;
   retry?: ApiTransportOptions["retry"];
   sourceGovernance?: ApiSourceGovernanceRegistry;
-  /** Explicit existing state directory for bounded macro-series snapshot reuse. */
+  /** Existing finance store: macro reuse and retained source-validated company statements. */
   macroSnapshotDirectory?: string;
   realtimeAdapters?: readonly FinanceRealtimeSourceAdapter[];
   collectionAdapters?: readonly FinanceMarketCollectionAdapter[];
@@ -357,7 +357,7 @@ function readReusableMacroSnapshot(input: {
   return undefined;
 }
 
-function persistValidatedMacroSnapshot(input: {
+function persistValidatedCollectionSnapshot(input: {
   directory: string;
   job: PlannedJob;
   receipt: FinanceMarketCollectionReceipt;
@@ -368,7 +368,7 @@ function persistValidatedMacroSnapshot(input: {
   }
   const job = input.job;
   if (
-    job.request.collection !== "macro_series" ||
+    !["macro_series", "financial_statements"].includes(job.request.collection) ||
     input.receipt.status !== "ready" ||
     input.receipt.records.length === 0 ||
     input.receipt.selectedSourceIds.length !== 1 ||
@@ -390,8 +390,9 @@ function persistValidatedMacroSnapshot(input: {
     !sourceId ||
     input.receipt.records.some(
       (record) =>
-        record.collection !== "macro_series" ||
-        record.data.seriesId !== job.request.seriesId ||
+        record.collection !== job.request.collection ||
+        (job.request.collection === "macro_series" &&
+          record.data.seriesId !== job.request.seriesId) ||
         record.providerName !== input.receipt.sourceAttempts[0]?.providerName ||
         record.providerRole !== input.receipt.sourceAttempts[0]?.providerRole ||
         !Number.isFinite(Date.parse(record.sourceTimestamp)) ||
@@ -748,7 +749,7 @@ export async function runFinanceResearchBatch(
         const apiCalls = receipt.sourceAttempts.flatMap((attempt) => attempt.apiCalls ?? []);
         const assessment = assessReceipt(receipt, job);
         if (options.macroSnapshotDirectory && job.kind === "collection") {
-          persistValidatedMacroSnapshot({
+          persistValidatedCollectionSnapshot({
             directory: options.macroSnapshotDirectory,
             job,
             receipt: receipt as FinanceMarketCollectionReceipt,

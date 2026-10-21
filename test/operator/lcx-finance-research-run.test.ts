@@ -702,6 +702,11 @@ it("keeps the scheduler protocol parseable while full evidence stays in the rece
       gaps: ["feedback_history_unavailable"],
     },
     unusedEvidence: "x".repeat(100000),
+    thesisLearning: {
+      status: "not_eligible" as const,
+      reason: "committee and quality did not pass",
+      results: [],
+    },
   };
   const compact = compactFinanceResearchSummary(summary);
   expect(JSON.stringify(compact).length).toBeLessThan(65536);
@@ -711,6 +716,11 @@ it("keeps the scheduler protocol parseable while full evidence stays in the rece
     written: summary.written,
     portfolioPlanWritten: summary.portfolioPlanWritten,
     portfolioPlanWrite: summary.portfolioPlanWrite,
+    thesisLearning: {
+      status: "not_eligible",
+      reason: "committee and quality did not pass",
+      resultCount: 0,
+    },
   });
   expect(compact.intradayFeedbackReview).toMatchObject({
     inputCount: 0,

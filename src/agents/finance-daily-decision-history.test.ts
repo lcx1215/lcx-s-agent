@@ -98,6 +98,16 @@ it("bounds recent journal reads and output while exposing incomplete coverage", 
   });
   expect(read().entries).toHaveLength(8);
   expect(read().entries[0].runId).toBe("run-29");
+  const lighter = readFinanceDailyDecisionHistory({
+    directory,
+    accountId: "account",
+    asOf: cutoff,
+    instruments: ["SPY"],
+    maximumEntries: 4,
+  });
+  expect(lighter.entries).toHaveLength(4);
+  expect(lighter).toMatchObject({ omittedCandidates: 20, earlierHistoryMayBeOmitted: true });
+  expect(read().entries).toHaveLength(8);
 });
 it("returns unavailable on corruption, never partial trustworthy history", () => {
   commitFinanceSchedulerDatabaseState(directory, "{}", [run("accepted")]);

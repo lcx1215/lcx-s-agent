@@ -98,6 +98,28 @@ it.each([false, true])(
     ).toBe(true);
   },
 );
+it.each([
+  { cash: "899.07", ok: true },
+  { cash: "899.0701", ok: false },
+])(
+  "distinguishes one-cent floating arithmetic from an actual larger mismatch: $cash",
+  async ({ cash, ok }) => {
+    const f = fixture();
+    f.account.cash = cash;
+    f.account.long_market_value = "100.07";
+    f.account.equity = "999.13";
+    f.positions[0].market_value = "100.07";
+    const result = await readAlpacaPaperSafetyFacts({ ...f.options, diagnostics: true });
+    expect(result.ok).toBe(ok);
+    if (!ok) {
+      expect(result).toMatchObject({
+        diagnostic: "account_arithmetic",
+        accountArithmetic: { failedConditions: ["cash_equity_mismatch"] },
+      });
+    }
+  },
+);
+
 it("accepts bounded cross-snapshot valuation drift and budgets against the higher gross", async () => {
   const f = fixture();
   f.account.cash = "199.73";
@@ -962,6 +984,16 @@ it.each(["transport", "json", "oversize", "shape", "values", "future", "stale"] 
               ? "alpaca_safety_quote_expired"
               : "alpaca_safety_facts_inconsistent",
       diagnostic: {
+        ...(mode === "transport" ? { transport: { code: "transport_cause_unavailable" } } : {}),
+        ...(mode === "future"
+          ? {
+              quoteTiming: {
+                quoteAtMs: Date.parse(f.quote.t),
+                checkedAtMs: expect.any(Number),
+                aheadMs: expect.any(Number),
+              },
+            }
+          : {}),
         stage:
           mode === "transport" || mode === "json" || mode === "oversize"
             ? "quote_snapshot"

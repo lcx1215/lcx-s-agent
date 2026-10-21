@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiCallError, createApiSourceGovernanceRegistry } from "./api-call-contract.js";
 import { buildFinanceCommitteeContext } from "./finance-agent-committee.js";
 import type { FinanceDataGatewayObservationInput } from "./finance-data-gateway.js";
-import { appendFinanceFundamentalSnapshot } from "./finance-fundamental-store.js";
+import {
+  appendFinanceFundamentalSnapshot,
+  readFinanceFundamentalSnapshot,
+} from "./finance-fundamental-store.js";
 import { resolveFinanceFetch, type FetchImpl } from "./finance-live-market-source.js";
 import {
   createFinanceMarketCollectionRegistry,
@@ -785,6 +788,63 @@ function macroBatchOptions(input: {
 }
 
 describe("durable macro collection reuse", () => {
+  it("retains an already requested company statement in the existing finance store for later decisions", async () => {
+    const directory = macroDirectory();
+    const now = new Date().toISOString();
+    const adapter: FinanceMarketCollectionAdapter = {
+      id: "sec_edgar_annual_operating",
+      providerName: "sec-fixture",
+      providerRole: "official_or_issuer_reference",
+      priority: 0,
+      supports: (request) => request.collection === "financial_statements",
+      collect: async () => [
+        {
+          itemId: "meta-annual",
+          collection: "financial_statements",
+          providerName: "sec-fixture",
+          providerRole: "official_or_issuer_reference",
+          sourceFamily: "official_filing",
+          sourceTimestamp: new Date(Date.now() - 86400000).toISOString(),
+          observedAt: now,
+          delayStatus: "official_lagged",
+          sourceUrlOrArtifact: "fixture://meta-filing",
+          data: { symbol: "META", revenue: 123 },
+        },
+      ],
+    };
+    const result = await runFinanceResearchBatch({
+      asOf: now,
+      asOfMode: "live_now",
+      useCase: "retained-company-statements",
+      macroSnapshotDirectory: directory,
+      targets: [
+        {
+          id: "meta",
+          instrument: "META",
+          assetClass: "us_equity",
+          realtime: false,
+          sourceAdapterIds: [adapter.id],
+          collections: [
+            { collection: "financial_statements", limit: 2, freshnessMaxMinutes: 366 * 1440 },
+          ],
+        },
+      ],
+      collectionAdapters: [adapter],
+    });
+    expect(result.jobs[0].status).toBe("ready");
+    const later = new Date().toISOString();
+    const saved = readFinanceFundamentalSnapshot({
+      directory,
+      instrument: "META",
+      assetClass: "us_equity",
+      collection: "financial_statements",
+      sourceId: adapter.id,
+      asOf: later,
+      knownBy: later,
+      maxAgeMs: 60000,
+    });
+    expect(saved?.receipt.records[0].data).toMatchObject({ symbol: "META", revenue: 123 });
+  });
   it("persists successful macro evidence and reuses it in a later batch without a fetch", async () => {
     const directory = macroDirectory();
     const firstCollect = vi.fn();

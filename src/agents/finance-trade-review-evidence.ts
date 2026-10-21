@@ -1342,17 +1342,25 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
             throw new Error("recorded daily history missing");
           }
           const catalog = details.sourceCatalog as
-            | { sources?: unknown[]; omittedRecordCount?: number }
+            | { sources?: unknown[]; omittedRecordCount?: number; conflictExample?: unknown }
             | undefined;
           if (catalog && Array.isArray(catalog.sources)) {
             const choices: unknown[] = [];
             for (const choice of catalog.sources) {
-              if (Buffer.byteLength(JSON.stringify([...choices, choice]), "utf8") <= 650) {
-                choices.push(choice);
+              const projectedChoice =
+                catalog.conflictExample && choice && typeof choice === "object"
+                  ? { source: (choice as Record<string, unknown>).source }
+                  : choice;
+              if (
+                Buffer.byteLength(JSON.stringify([...choices, projectedChoice]), "utf8") <=
+                (catalog.conflictExample ? 500 : 650)
+              ) {
+                choices.push(projectedChoice);
               }
             }
             historySources = {
               sources: choices,
+              ...(catalog.conflictExample ? { conflictExample: catalog.conflictExample } : {}),
               omittedCatalogSourceCount: catalog.sources.length - choices.length,
               omittedRecordCount: catalog.omittedRecordCount ?? 0,
               boundary: "retained_provenance_choices_not_source_quality_or_coverage",
@@ -1558,7 +1566,23 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
           output = {
             reason: error instanceof Error ? error.message.slice(0, 160) : "evidence unavailable",
             ...(historySources ? { historySources } : {}),
-            ...(historyRead ? { historyRead } : {}),
+            ...(historyRead
+              ? {
+                  historyRead:
+                    Buffer.byteLength(JSON.stringify({ historySources, historyRead }), "utf8") >
+                      1000 &&
+                    historySources &&
+                    typeof historySources === "object" &&
+                    "conflictExample" in historySources
+                      ? {
+                          instrument: historyRead.instrument,
+                          headRef: historyRead.headRef,
+                          divergentDateCount: historyRead.divergentDateCount,
+                          completedBarCount: historyRead.completedBarCount,
+                        }
+                      : historyRead,
+                }
+              : {}),
           };
           if (historyRead) {
             // Preserve the rejected read's identity without making its series usable.

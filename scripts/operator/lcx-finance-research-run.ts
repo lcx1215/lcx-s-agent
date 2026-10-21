@@ -1421,6 +1421,8 @@ export function compactFinanceResearchSummary(
     controllerHandoff?: FinanceResearchControllerHandoff;
     controllerRuleUse?: FinanceResearchControllerRuleUse;
     intradayFeedbackReview?: FinanceResearchRunReceipt["intradayFeedbackReview"];
+    thesisLearning?: FinanceResearchThesisLearningResult;
+    strategyLearning?: FinanceResearchStrategyLearningResult;
   },
 ) {
   return {
@@ -1433,6 +1435,32 @@ export function compactFinanceResearchSummary(
     written: summary.written,
     portfolioPlanWritten: summary.portfolioPlanWritten,
     portfolioPlanWrite: summary.portfolioPlanWrite,
+    ...(summary.thesisLearning
+      ? {
+          thesisLearning: {
+            status: summary.thesisLearning.status,
+            reason: summary.thesisLearning.reason?.slice(0, 240),
+            headRef: summary.thesisLearning.headRef,
+            recordCount: summary.thesisLearning.recordCount,
+            resultCount: summary.thesisLearning.results.length,
+            results: summary.thesisLearning.results.slice(0, 8).map((entry) => ({
+              thesisId: entry.thesisId,
+              action: entry.action,
+              recordRef: entry.recordRef,
+              reason: entry.reason?.slice(0, 160),
+            })),
+            omittedResultCount: Math.max(0, summary.thesisLearning.results.length - 8),
+          },
+        }
+      : {}),
+    ...(summary.strategyLearning
+      ? {
+          strategyLearning: {
+            status: summary.strategyLearning.status,
+            resultCount: summary.strategyLearning.results.length,
+          },
+        }
+      : {}),
     ...(summary.portfolioAbstention ? { portfolioAbstention: summary.portfolioAbstention } : {}),
     ...(summary.controllerHandoff ? { controllerHandoff: summary.controllerHandoff } : {}),
     ...(summary.controllerRuleUse ? { controllerRuleUse: summary.controllerRuleUse } : {}),

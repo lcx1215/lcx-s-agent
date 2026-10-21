@@ -812,6 +812,12 @@ export async function readAlpacaPaperSafetyFacts(
         Math.max(0.01, accountGross * COHERENT_GROSS_SKEW_RATE),
       );
       const cashEquityResidual = cash + longValue - equity;
+      // Preserve the original one-cent policy while allowing only IEEE-754
+      // arithmetic noise, capped at one millionth of a cent, not snapshot drift.
+      const cashEquityArithmeticNoise = Math.min(
+        1e-8,
+        Number.EPSILON * (Math.abs(cash) + Math.abs(longValue) + Math.abs(equity)) * 2,
+      );
       const failedConditions: AlpacaSafetyAccountArithmeticDiagnostic["failedConditions"] = [];
       if (equity <= 0) {
         failedConditions.push("equity_non_positive");
@@ -828,7 +834,7 @@ export async function readAlpacaPaperSafetyFacts(
       if (Math.abs(gross - longValue) > grossDriftTolerance) {
         failedConditions.push("gross_valuation_drift");
       }
-      if (Math.abs(cashEquityResidual) > 0.01) {
+      if (Math.abs(cashEquityResidual) > 0.01 + cashEquityArithmeticNoise) {
         failedConditions.push("cash_equity_mismatch");
       }
       if (!evidence.trackNewHigh && evidence.peakEquity < equity) {

@@ -24,6 +24,7 @@ import {
 } from "./finance-expectation-gap.js";
 import type { FinanceIntradayRuleSummary } from "./finance-intraday-paper.js";
 import type { FinanceStrategyCapitalBudget } from "./finance-portfolio-composition.js";
+import { FINANCE_TRADER_DECISION_WORKFLOW } from "./finance-strategy-method-kit.js";
 import type { FinanceThesisDecisionContext } from "./finance-thesis-decision-context.js";
 import {
   FINANCE_TRADE_REVIEW_MAX_MODEL_CALLS,
@@ -482,6 +483,8 @@ function reviewPrompt(payload: unknown): string {
     ? FINANCE_INTRADAY_TRADE_DECISION_REVIEW_SCHEMA
     : FINANCE_TRADE_DECISION_REVIEW_SCHEMA;
   return [
+    FINANCE_TRADER_DECISION_WORKFLOW,
+    "A historySources.conflictExample reports two recorded closes and their observation times for one date; compare the actual scale and source scope. It is not a current quote or a complete conflict inventory. A historical source discrepancy alone does not veto the trade: choose a justified retained source, qualify the conclusion, or name the unresolved decision-changing gap. Never invent a reconciled number.",
     intraday
       ? "You are an economic decision reviewer for an autonomous Alpaca PAPER intraday decision."
       : "You are an economic decision reviewer for an autonomous Alpaca PAPER trading cycle.",

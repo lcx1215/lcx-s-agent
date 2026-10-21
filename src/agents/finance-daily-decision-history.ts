@@ -59,6 +59,8 @@ export function readFinanceDailyDecisionHistory(params: {
   asOf: string;
   /** Omit for whole-account research; an explicit list retains candidate priority. */
   instruments?: readonly string[];
+  /** Host-selected smaller context; durable history and the original maximum remain unchanged. */
+  maximumEntries?: 4 | 8;
 }) {
   const base = {
     boundary:
@@ -168,13 +170,14 @@ export function readFinanceDailyDecisionHistory(params: {
     const instrumentOrder = params.instruments
       ? [...new Set(params.instruments)]
       : [...histories.keys()];
-    for (let depth = 0; depth < 8 && entries.length < 8; depth++) {
+    const maximumEntries = params.maximumEntries === 4 ? 4 : 8;
+    for (let depth = 0; depth < 8 && entries.length < maximumEntries; depth++) {
       for (const instrument of instrumentOrder) {
         const entry = histories.get(instrument)?.[depth];
         if (entry) {
           entries.push(entry);
         }
-        if (entries.length === 8) {
+        if (entries.length === maximumEntries) {
           break;
         }
       }

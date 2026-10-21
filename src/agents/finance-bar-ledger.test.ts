@@ -789,6 +789,14 @@ describe("finance-bar-ledger", () => {
     expect(listed.sourceCatalog?.omittedRecordCount).toBe(0);
     expect(listed.bars).toEqual(plain.bars);
     expect(listed.divergentDates).toEqual(["AAA@2026-09-01"]);
+    expect(listed.sourceCatalog?.conflictExample).toMatchObject({
+      instrument: "AAA",
+      date: "2026-09-01",
+      observations: [
+        expect.objectContaining({ origin: "vendor" }),
+        expect.objectContaining({ origin: "other", close: 103 }),
+      ],
+    });
     expect(plain.sourceCatalog).toBeUndefined();
   });
 

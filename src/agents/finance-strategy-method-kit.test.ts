@@ -49,6 +49,8 @@ describe("finance strategy method kit", () => {
     expect(kit.taskScope).toBe("research");
     expect(kit.rules.M02).toBeUndefined();
     expect(kit.rules.M12).toBeUndefined();
+    expect(kit.prompt).toContain("Current evidence dominates");
+    expect(kit.prompt).toContain("never a mandatory history scan");
   });
   it("selects exposure without inventing a trend method", () => {
     const kit = buildFinanceStrategyMethodKit("检查组合的共同暴露和回撤");

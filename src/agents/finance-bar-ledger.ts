@@ -175,6 +175,11 @@ export type FinanceBarLedger = Readonly<{
   recordCount: number;
   headRef: string | null;
   sourceCatalog?: Readonly<{
+    conflictExample?: Readonly<{
+      instrument: string;
+      date: string;
+      observations: readonly Readonly<{ origin: string; close: number; observedAt: string }>[];
+    }>;
     sources: readonly Readonly<{
       source: FinanceBarSourceFilter;
       recordCount: number;
@@ -754,6 +759,11 @@ export async function readFinanceBarLedger(
     let recordCount = 0;
     let headRef: string | null = null;
     const firstBarByKey = new Map<string, FinanceBar>();
+    const firstSourceByKey = new Map<
+      string,
+      { origin: string; close: number; observedAt: string }
+    >();
+    let conflictExample: NonNullable<FinanceBarLedger["sourceCatalog"]>["conflictExample"];
     const divergentKeys = new Set<string>();
     const signaturesByKey = new Map<string, Set<string>>();
     const bars: FinanceBar[] = [];
@@ -841,9 +851,31 @@ export async function readFinanceBarLedger(
         const first = firstBarByKey.get(key);
         if (first === undefined) {
           firstBarByKey.set(key, bar);
+          if (options.includeSources) {
+            firstSourceByKey.set(key, {
+              origin: record.body.provenance.origin.slice(0, 80),
+              close: bar.close,
+              observedAt: record.body.observedAt,
+            });
+          }
         } else {
           if (first.close !== bar.close) {
             divergentKeys.add(key);
+            const prior = firstSourceByKey.get(key);
+            if (prior && (!conflictExample || bar.date >= conflictExample.date)) {
+              conflictExample = {
+                instrument: bar.instrument,
+                date: bar.date,
+                observations: [
+                  prior,
+                  {
+                    origin: record.body.provenance.origin.slice(0, 80),
+                    close: bar.close,
+                    observedAt: record.body.observedAt,
+                  },
+                ],
+              };
+            }
           }
           // The validated instrument/date fields cannot contain the key separators.
           // Full content signatures are only needed when that same day is seen again.
@@ -879,6 +911,7 @@ export async function readFinanceBarLedger(
       ...(options.includeSources
         ? {
             sourceCatalog: Object.freeze({
+              ...(conflictExample ? { conflictExample } : {}),
               sources: Object.freeze(
                 [...sourceChoices.values()].map((choice) => Object.freeze(choice)),
               ),

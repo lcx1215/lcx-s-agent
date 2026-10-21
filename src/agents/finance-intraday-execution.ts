@@ -778,6 +778,7 @@ export async function executeFinanceIntradayDecision(params: {
           accountId: params.controller.accountId,
           instruments: [input.instrument],
           asOf: new Date(now()).toISOString(),
+          maximumEntries: 4,
         })
       : undefined;
     setStage("initial_quote");

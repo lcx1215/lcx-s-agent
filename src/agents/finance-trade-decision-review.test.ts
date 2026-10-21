@@ -96,6 +96,9 @@ it.each([
   expect(prompt.includes('action:"financial_capability"')).toBe(availability.financial);
   expect(prompt.includes('action:"artifact_search"')).toBe(availability.artifacts);
   expect(prompt).toContain("Built-in mathematical actions");
+  expect(prompt).toContain("Trader decision workflow");
+  expect(prompt).toContain("Current evidence dominates");
+  expect(prompt).toContain("A historical source discrepancy alone does not veto the trade");
   expect(prompt).toContain("Never add candidates or change instrument");
   expect(prompt).toContain("execution authority");
 });

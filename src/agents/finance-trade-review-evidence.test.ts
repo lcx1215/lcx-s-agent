@@ -1254,6 +1254,15 @@ it("carries failed history identity and conflicting dates into the second model 
     },
   });
   expect(JSON.stringify(payloads[1])).toContain(conflict.headRef);
+  expect(JSON.parse(evidence.summary).result.historySources.conflictExample).toMatchObject({
+    instrument: "AAA",
+    date: "2026-09-20",
+    observations: [
+      expect.objectContaining({ close: expect.any(Number) }),
+      expect.objectContaining({ origin: "different-feed", close: 300 }),
+    ],
+  });
+  expect(JSON.stringify(payloads[1])).toContain("conflictExample");
   expect(Buffer.byteLength(JSON.stringify(evidence))).toBeLessThanOrEqual(2048);
 
   await appendFinanceBars(scope.directory, {
