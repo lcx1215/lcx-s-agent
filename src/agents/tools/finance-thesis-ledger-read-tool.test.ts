@@ -72,6 +72,60 @@ async function read(tool: AnyAgentTool, args: Record<string, unknown> = {}): Pro
 }
 
 describe("finance_thesis_ledger_read", () => {
+  it("discovers a bounded instrument history, retaining closure evidence and the original cutoff", async () => {
+    const directory = await storeDirectory();
+    await openFinanceThesis(directory, openInput({ thesisId: "old-aaa" }));
+    await openFinanceThesis(directory, openInput({ thesisId: "other", instrument: "BBB" }));
+    await transitionFinanceThesis(directory, {
+      thesisId: "old-aaa",
+      to: "invalidated",
+      reason: "Pricing reset did not occur.",
+      observedAt: LATER,
+      evidence: [
+        { id: "revision", source: "filing", reference: "corrected-10-Q", relation: "contradicts" },
+      ],
+    });
+    await openFinanceThesis(
+      directory,
+      openInput({ thesisId: "new-aaa", observedAt: "2026-09-11T00:00:00Z" }),
+    );
+    const tool = createFinanceThesisLedgerReadTool();
+    const result = await read(tool, {
+      directory,
+      instrument: "aaa",
+      asOf: LATER,
+      limit: 2,
+      includeTransitions: true,
+    });
+    expect(result.theses).toEqual([
+      expect.objectContaining({
+        thesisId: "old-aaa",
+        state: "invalidated",
+        transitions: [
+          expect.objectContaining({
+            reason: "Pricing reset did not occur.",
+            evidence: [expect.objectContaining({ id: "revision" })],
+          }),
+        ],
+      }),
+    ]);
+    const earlier = await read(tool, {
+      directory,
+      instrument: "AAA",
+      asOf: PAST,
+      limit: 1,
+      includeTransitions: true,
+    });
+    expect(earlier.theses).toEqual([
+      expect.objectContaining({ thesisId: "old-aaa", state: "active", transitions: [] }),
+    ]);
+    expect(await read(tool, { directory, instrument: "AAA", limit: 1 })).toMatchObject({
+      matchedThesisCount: 2,
+      omittedThesisCount: 1,
+      theses: [expect.objectContaining({ thesisId: "new-aaa" })],
+    });
+  });
+
   it("reports an absent book as a named failure, not as a book with no theses", async () => {
     const directory = await storeDirectory();
     const payload = await read(createFinanceThesisLedgerReadTool({}), { directory });

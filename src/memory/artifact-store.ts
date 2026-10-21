@@ -483,6 +483,8 @@ export class ArtifactStore {
 
   search(params: {
     query?: string;
+    /** Narrow producer metadata before the page limit; original content still requires verification. */
+    summaryPrefix?: string;
     owner?: string;
     asOf?: string;
     limit?: number;
@@ -501,6 +503,14 @@ export class ArtifactStore {
       throw new ArtifactStoreError("artifact_query_invalid");
     }
     const query = params.query?.trim() ?? "";
+    if (
+      params.summaryPrefix !== undefined &&
+      (typeof params.summaryPrefix !== "string" ||
+        params.summaryPrefix.length < 1 ||
+        params.summaryPrefix.length > 1000)
+    ) {
+      throw new ArtifactStoreError("artifact_summary_prefix_invalid");
+    }
     const limit = Math.min(
       100,
       Math.max(1, Number.isFinite(params.limit) ? Math.trunc(params.limit!) : 20),
@@ -515,12 +525,23 @@ export class ArtifactStore {
     const backend = !query ? "browse" : !substring && this.ftsAvailable ? "fts" : "like";
     const scope = createHash("sha256")
       .update(
-        JSON.stringify([this.workspaceDir, this.legacyWorkspaceDir, query, owner, asOf, backend]),
+        JSON.stringify([
+          this.workspaceDir,
+          this.legacyWorkspaceDir,
+          query,
+          owner,
+          asOf,
+          backend,
+          ...(params.summaryPrefix === undefined ? [] : [params.summaryPrefix]),
+        ]),
       )
       .digest("base64url");
     const cursor = params.cursor === undefined ? undefined : decodeCursor(params.cursor, scope);
     const filters =
       "a.workspace_root IN (?, ?) AND (? IS NULL OR a.owner=?) AND (? IS NULL OR (a.observed_at<=? AND (a.cutoff IS NULL OR a.cutoff<=?)))" +
+      (params.summaryPrefix === undefined
+        ? ""
+        : " AND substr(json_extract(a.record_json,'$.summary'),1,length(?))=?") +
       (cursor ? " AND (a.observed_at<? OR (a.observed_at=? AND a.id>?))" : "");
     const values = [
       this.workspaceDir,
@@ -530,6 +551,7 @@ export class ArtifactStore {
       asOf,
       asOf,
       asOf,
+      ...(params.summaryPrefix === undefined ? [] : [params.summaryPrefix, params.summaryPrefix]),
       ...(cursor ? [cursor.observedAt, cursor.observedAt, cursor.id] : []),
     ];
     const select = "SELECT a.id,a.observed_at,a.record_json FROM owner_artifacts a";

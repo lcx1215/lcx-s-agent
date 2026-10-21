@@ -40,6 +40,27 @@ afterEach(async () => {
 });
 
 describe("owner artifacts in the existing memory database", () => {
+  it("keeps a summary-filtered continuation scoped while excluding unrelated context before the page limit", async () => {
+    for (const [id, summary] of [
+      ["aaa-1", "AAA buy: refused"],
+      ["aaa-2", "AAA buy: placed"],
+      ["bbb", "BBB buy: AAA buy mentioned in context"],
+    ]) {
+      const relativePath = `state/${id}.txt`;
+      await write(relativePath, "AAA buy historical context");
+      await store.register({ ...base, id, relativePath, mimeType: "text/plain", summary });
+    }
+    const query = { query: "AAA buy", summaryPrefix: "AAA buy:", limit: 1 };
+    const first = store.search(query);
+    expect(first.artifacts.map((item) => item.id)).toEqual(["aaa-1"]);
+    expect(
+      store.search({ ...query, cursor: first.nextCursor! }).artifacts.map((item) => item.id),
+    ).toEqual(["aaa-2"]);
+    expect(() =>
+      store.search({ ...query, summaryPrefix: "BBB buy:", cursor: first.nextCursor! }),
+    ).toThrow();
+  });
+
   it("does not feed mixed-media base64 to search or model readback", async () => {
     const encoded = JSON.stringify({
       schemaVersion: "lcx_agent_artifact_v1",

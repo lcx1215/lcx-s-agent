@@ -1843,7 +1843,8 @@ type FinanceLedgerReadRequest =
       cursor?: string;
       signalIds?: readonly string[];
     }>
-  | Readonly<{ tool: "finance_thesis_ledger_read"; thesisId: string }>;
+  | Readonly<{ tool: "finance_thesis_ledger_read"; thesisId: string; instrument?: never }>
+  | Readonly<{ tool: "finance_thesis_ledger_read"; instrument: string; thesisId?: never }>;
 
 function financeLedgerReadRequestsFromCommittee(
   committee: Awaited<ReturnType<typeof runFinanceCommittee<Record<string, unknown>>>>,
@@ -1912,13 +1913,19 @@ function financeLedgerReadRequestsFromCommittee(
       };
     } else if (value.tool === "finance_thesis_ledger_read") {
       if (
-        Object.keys(value).some((key) => !["tool", "thesisId"].includes(key)) ||
-        typeof value.thesisId !== "string" ||
-        !/^[a-zA-Z0-9._:-]{1,160}$/u.test(value.thesisId)
+        Object.keys(value).some((key) => !["tool", "thesisId", "instrument"].includes(key)) ||
+        (value.thesisId !== undefined
+          ? typeof value.thesisId !== "string" ||
+            !/^[a-zA-Z0-9._:-]{1,64}$/u.test(value.thesisId) ||
+            value.instrument !== undefined
+          : typeof value.instrument !== "string" || !allowedInstruments.has(value.instrument))
       ) {
         throw new Error("finance_thesis_read_request_invalid");
       }
-      request = { tool: value.tool, thesisId: value.thesisId };
+      request =
+        typeof value.thesisId === "string"
+          ? { tool: value.tool, thesisId: value.thesisId }
+          : { tool: value.tool, instrument: value.instrument as string };
     } else {
       throw new Error("finance_ledger_read_tool_not_allowed");
     }
@@ -2007,8 +2014,11 @@ async function executeFinanceLedgerReadRequests(params: {
           {
             directory: params.financeStateDir,
             asOf: params.asOf,
-            thesisId: request.thesisId,
-            includeTransitions: false,
+            ...(request.thesisId
+              ? { thesisId: request.thesisId }
+              : { instrument: request.instrument }),
+            limit: request.thesisId ? 1 : 2,
+            includeTransitions: true,
           },
           params.signal,
         );
@@ -2019,13 +2029,17 @@ async function executeFinanceLedgerReadRequests(params: {
     }
     const serialized = JSON.stringify(payload);
     const hash = createHash("sha256").update(serialized).digest("hex");
+    const selection =
+      request.tool === "finance_thesis_ledger_read"
+        ? JSON.stringify(projectFinanceResearchThesisRead(payload))
+        : serialized;
     const bounded =
-      serialized.length <= 4_000
-        ? serialized
+      selection.length <= 4_000
+        ? selection
         : JSON.stringify({
             truncated: true,
-            originalLength: serialized.length,
-            excerpt: serialized.slice(0, 3_200),
+            originalLength: selection.length,
+            excerpt: selection.slice(0, 3_200),
           });
     const record =
       payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
@@ -2049,6 +2063,88 @@ async function executeFinanceLedgerReadRequests(params: {
       ? {}
       : { fingerprint: createHash("sha256").update(JSON.stringify(evidence)).digest("hex") }),
   };
+}
+
+/** Keep contrary evidence and closure reasons ahead of a raw JSON prefix within the existing budget. */
+function projectFinanceResearchThesisRead(value: unknown): unknown {
+  if (!isRecord(value) || value.ok !== true || !Array.isArray(value.theses)) {
+    return value;
+  }
+  const text = (input: unknown, maximum = 160) =>
+    typeof input === "string" ? input.slice(0, maximum) : input;
+  const rows = value.theses.filter(isRecord).map((thesis) => {
+    const evidence = Array.isArray(thesis.evidence) ? thesis.evidence.filter(isRecord) : [];
+    const transitions = Array.isArray(thesis.transitions)
+      ? thesis.transitions.filter(isRecord)
+      : [];
+    const conditions = Array.isArray(thesis.invalidationConditions)
+      ? thesis.invalidationConditions
+      : [];
+    return {
+      thesisId: thesis.thesisId,
+      instrument: thesis.instrument,
+      state: thesis.state,
+      claim: text(thesis.claim, 240),
+      claimEpistemicClass: thesis.claimEpistemicClass,
+      claimBasis: text(thesis.claimBasis, 240),
+      rationale: text(thesis.rationale),
+      applicability: thesis.applicability,
+      openedAt: thesis.openedAt,
+      closedAt: thesis.closedAt,
+      invalidationConditions: conditions.slice(0, 2).map((item) => text(item, 120)),
+      omittedInvalidationCount: Math.max(0, conditions.length - 2),
+      evidence: evidence
+        .toSorted(
+          (a, b) => Number(b.relation === "contradicts") - Number(a.relation === "contradicts"),
+        )
+        .slice(0, 2)
+        .map((item) => ({
+          id: text(item.id, 80),
+          source: text(item.source, 80),
+          reference: text(item.reference, 160),
+          summary: text(item.summary),
+          relation: item.relation,
+          evidenceAsOf: item.evidenceAsOf,
+        })),
+      omittedEvidenceCount: Math.max(0, evidence.length - 2),
+      transitions: transitions.slice(-1).map((item) => ({
+        to: item.to,
+        reason: text(item.reason, 240),
+        observedAt: item.observedAt,
+        recordedAt: item.recordedAt,
+        evidence: (Array.isArray(item.evidence) ? item.evidence.filter(isRecord) : [])
+          .slice(0, 1)
+          .map((source) => ({
+            id: text(source.id, 80),
+            source: text(source.source, 80),
+            reference: text(source.reference, 160),
+            relation: source.relation,
+            evidenceAsOf: source.evidenceAsOf,
+          })),
+        omittedEvidenceCount: Array.isArray(item.evidence)
+          ? Math.max(0, item.evidence.length - 1)
+          : 0,
+      })),
+      omittedTransitionCount: Math.max(0, transitions.length - 1),
+      textMayBeTruncated: true,
+    };
+  });
+  const result = {
+    boundary: "historical_thesis_selection_not_current_facts_or_execution_authority",
+    status: value.status,
+    ledgerDirectory: value.ledgerDirectory,
+    asOf: value.asOf,
+    headRef: value.headRef,
+    thesisCount: value.thesisCount,
+    matchedThesisCount: value.matchedThesisCount,
+    omittedThesisCount: typeof value.omittedThesisCount === "number" ? value.omittedThesisCount : 0,
+    theses: rows,
+  };
+  while (result.theses.length > 1 && JSON.stringify(result).length > 3_800) {
+    result.theses.pop();
+    result.omittedThesisCount++;
+  }
+  return result;
 }
 
 function parseFinanceLedgerToolResult(result: unknown): unknown {
@@ -3304,8 +3400,10 @@ export async function runFinanceResearchRun(
             },
             {
               tool: "finance_thesis_ledger_read",
-              thesisId: "one thesis id",
-              includeTransitions: false,
+              selection:
+                "exactly one of thesisId (known original id) or instrument (one declared target; discovers prior ids, including invalidated/realised theses)",
+              boundary:
+                "At most two recent matching theses, with evidence and transition reasons; historical beliefs are not current facts or standing approvals. Explain any material continuity or change against current evidence. No new model call or execution authority.",
             },
           ],
         },

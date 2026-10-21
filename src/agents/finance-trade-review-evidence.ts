@@ -18,6 +18,7 @@ import { createFinanceFrameworkCoreInspectTool } from "./tools/finance-framework
 import { createFinanceLearningCapabilityApplyTool } from "./tools/finance-learning-capability-apply-tool.js";
 import { createFinanceLearningCapabilityInspectTool } from "./tools/finance-learning-capability-inspect-tool.js";
 import { createFinanceMarketCollectionRefreshTool } from "./tools/finance-market-collection-refresh-tool.js";
+import { createFinanceThesisLedgerReadTool } from "./tools/finance-thesis-ledger-read-tool.js";
 import { createQuantLabTool } from "./tools/quant-lab-tool.js";
 import { createQuantMathTool } from "./tools/quant-math-tool.js";
 
@@ -79,6 +80,20 @@ const KNOWLEDGE_FIELDS = [
   "bearCase",
   "keyCausalChain",
   "sourceArticlePath",
+  "thesisId",
+  "instrument",
+  "state",
+  "claimEpistemicClass",
+  "claim",
+  "claimBasis",
+  "rationale",
+  "applicability",
+  "expectationGap",
+  "openedAt",
+  "closedAt",
+  "invalidationConditions",
+  "transitions",
+  "evidence",
 ] as const;
 const MAX_RETAINED_KNOWLEDGE_RESULT_BYTES = 64 * 1024;
 const Text = z.string().min(1).max(120);
@@ -357,6 +372,7 @@ export function describeFinanceTradeReviewFinancialCapabilities(
 /** Existing read-only tools; no producer, provider call or usage-receipt writer is exposed. */
 export function createFinanceTradeReviewFinancialCapabilities(options: {
   workspaceDir: string;
+  financeStateDir?: string;
   config?: OpenClawConfig;
   agentId?: string;
 }): readonly FinanceTradeReviewFinancialCapability[] {
@@ -420,6 +436,51 @@ export function createFinanceTradeReviewFinancialCapabilities(options: {
       },
     },
     createFinanceTradeResultRecallCapability(options),
+    ...(options.financeStateDir
+      ? [
+          {
+            toolName: "finance_thesis_ledger_read",
+            moduleIds,
+            description:
+              "Recall this candidate instrument's latest recorded thesis, including invalidated/realised history and original evidence/closure reasons. Historical belief is not current fact, a standing veto or execution authority. No fetch or write.",
+            execute: async (
+              input: Parameters<FinanceTradeReviewFinancialCapability["execute"]>[0],
+              signal: AbortSignal,
+            ) => {
+              if (!input.asOf || !Number.isFinite(Date.parse(input.asOf))) {
+                return { ok: false, status: "unavailable", gap: "thesis_recall_cutoff_unverified" };
+              }
+              const result = (await execute(
+                createFinanceThesisLedgerReadTool({ workspaceDir: options.workspaceDir }),
+                {
+                  directory: options.financeStateDir,
+                  instrument: input.candidate.instrument,
+                  asOf: input.asOf,
+                  limit: 1,
+                  includeTransitions: true,
+                },
+                signal,
+              )) as Record<string, unknown>;
+              const entry = Array.isArray(result.theses) ? result.theses[0] : undefined;
+              return {
+                ok: result.ok === true && entry !== undefined,
+                status: result.ok === true && entry !== undefined ? "ready" : "unavailable",
+                gap:
+                  result.ok === true
+                    ? entry
+                      ? undefined
+                      : "no_recorded_thesis_for_instrument"
+                    : result.reason,
+                sourceRef: result.headRef,
+                sourceCutoff: input.asOf,
+                candidateCount: result.matchedThesisCount,
+                omittedThesisCount: result.omittedThesisCount,
+                entry,
+              };
+            },
+          },
+        ]
+      : []),
   ];
 }
 const Bar = z

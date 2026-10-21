@@ -921,6 +921,7 @@ export async function runFinanceDailyCycleOperator(
                                   : {}),
                               },
                               financialCapabilities: createFinanceTradeReviewFinancialCapabilities({
+                                financeStateDir: scope.directory,
                                 workspaceDir:
                                   process.env.OPENCLAW_WORKSPACE_DIR?.trim() ||
                                   DEFAULT_WORKSPACE_DIR,

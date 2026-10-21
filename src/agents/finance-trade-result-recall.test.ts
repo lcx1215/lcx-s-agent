@@ -191,6 +191,25 @@ it("reads the verified prior result with exact source identity and no database m
   expect(await fs.readFile(path.join(root, "memory.sqlite"))).toEqual(before);
   expect(search.mock.calls.map(([args]) => args.query)).toEqual(["AAA buy", "AAA"]);
 });
+
+it("finds an older owned operation before newer portfolio-context matches consume the read budget", async () => {
+  const original = await seed({ id: "owned-aaa", summary: "AAA buy: refused" });
+  for (let i = 0; i < 6; i++) {
+    await seed({
+      id: `context-only-${i}`,
+      instrument: "BBB",
+      summary: "BBB buy: refused; AAA buy appears in portfolio context",
+      observedAt: asOf,
+    });
+  }
+  const reads = vi.spyOn(ArtifactStore.prototype, "read");
+  expect(await run()).toMatchObject({
+    ok: true,
+    sourceArtifactId: original.id,
+    recordedResult: { signalId: "prior-signal", side: "buy" },
+  });
+  expect(reads).toHaveBeenCalledTimes(1);
+});
 it("finds the original operation before newer portfolio mentions consume the four-original budget", async () => {
   const source = await seed({ summary: "AAA buy: refused" });
   for (let index = 0; index < 4; index++) {

@@ -1787,6 +1787,7 @@ function createIntradayTradeDecisionReviewer(
     const config = loadConfig();
     const financialCapabilities = evidenceScope
       ? createFinanceTradeReviewFinancialCapabilities({
+          financeStateDir: evidenceScope.directory,
           workspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
           config,
           agentId: "main",

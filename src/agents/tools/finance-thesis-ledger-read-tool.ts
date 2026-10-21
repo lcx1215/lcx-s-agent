@@ -34,6 +34,10 @@ const FinanceThesisLedgerReadSchema = Type.Object({
       description: "Read one thesis in detail. Omit to list every thesis in the book.",
     }),
   ),
+  instrument: Type.Optional(
+    Type.String({ description: "Filter by exact instrument, including closed historical theses." }),
+  ),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 8 })),
   includeTransitions: Type.Optional(
     Type.Boolean({
       description:
@@ -58,6 +62,8 @@ function summarize(thesis: FinanceThesis, includeTransitions: boolean) {
     claimEpistemicClass: thesis.claimEpistemicClass,
     claimBasis: thesis.claimBasis,
     rationale: thesis.rationale,
+    ...(thesis.applicability ? { applicability: thesis.applicability } : {}),
+    ...(thesis.expectationGap ? { expectationGap: thesis.expectationGap } : {}),
     state: thesis.state,
     openedAt: thesis.openedAt,
     closedAt: thesis.closedAt,
@@ -109,7 +115,16 @@ export function createFinanceThesisLedgerReadTool(options?: {
       const directory = readStringParam(params, "directory");
       const asOf = readStringParam(params, "asOf");
       const thesisId = readStringParam(params, "thesisId");
+      const instrument = readStringParam(params, "instrument");
+      const limit = params.limit;
       const includeTransitions = params.includeTransitions === true;
+
+      if (
+        limit !== undefined &&
+        (!Number.isInteger(limit) || Number(limit) < 1 || Number(limit) > 8)
+      ) {
+        return jsonResult({ ok: false, reason: "finance_thesis_ledger_limit_invalid" });
+      }
 
       const state = resolveFinanceStateDir({
         workspaceDir: options?.workspaceDir,
@@ -160,10 +175,22 @@ export function createFinanceThesisLedgerReadTool(options?: {
         asOf === undefined ? {} : { asOf },
       );
 
+      const matching = ledger.theses.filter(
+        (thesis) =>
+          (thesisId === undefined || thesis.thesisId === thesisId) &&
+          (instrument === undefined ||
+            thesis.instrument.toUpperCase() === instrument.toUpperCase()),
+      );
       const selected =
-        thesisId === undefined
-          ? ledger.theses
-          : ledger.theses.filter((thesis) => thesis.thesisId === thesisId);
+        limit === undefined
+          ? matching
+          : matching
+              .toSorted(
+                (a, b) =>
+                  (b.closedAt ?? b.openedAt).localeCompare(a.closedAt ?? a.openedAt) ||
+                  a.thesisId.localeCompare(b.thesisId),
+              )
+              .slice(0, Number(limit));
 
       if (thesisId !== undefined && selected.length === 0) {
         return jsonResult({
@@ -202,6 +229,9 @@ export function createFinanceThesisLedgerReadTool(options?: {
         evidenceAppendRecordCount: ledger.evidenceAppendRecordCount,
         headRef: ledger.headRef,
         thesisCount: ledger.theses.length,
+        matchedThesisCount: matching.length,
+        omittedThesisCount: matching.length - selected.length,
+        ...(instrument === undefined ? {} : { instrument }),
         // Reported apart on purpose: `invalidated` and `realised` are different outcomes, and a
         // reader who collapses them into "closed" cannot tell a wrong call from a right one.
         stateCounts: {

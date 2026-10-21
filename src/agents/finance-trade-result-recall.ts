@@ -38,7 +38,7 @@ export function createFinanceTradeResultRecallCapability(options: {
       if (!Number.isFinite(cutoff) || !accountId || venue !== "alpaca:paper") {
         return unavailable("finance_recall_host_scope_missing");
       }
-      const search = async (query: string) =>
+      const search = async (query: string, summaryPrefix?: string) =>
         record(
           (
             await tool.execute(
@@ -47,6 +47,7 @@ export function createFinanceTradeResultRecallCapability(options: {
                 action: "search",
                 owner: OWNER,
                 query,
+                ...(summaryPrefix === undefined ? {} : { summaryPrefix }),
                 asOf,
                 limit: SEARCH_LIMIT,
               },
@@ -56,13 +57,25 @@ export function createFinanceTradeResultRecallCapability(options: {
         );
       // Bare symbols also match other trades' portfolio context. Prefer the
       // producer's instrument/direction phrase; retain older summary formats.
-      let found = await search(`${candidate.instrument} ${candidate.side}`);
+      let found = await search(
+        `${candidate.instrument} ${candidate.side}`,
+        `${candidate.instrument} ${candidate.side}:`,
+      );
       if (
         found?.available === true &&
         Array.isArray(found.artifacts) &&
         found.artifacts.length === 0
       ) {
-        found = await search(candidate.instrument);
+        found = await search(candidate.instrument, `${candidate.instrument} `);
+        if (
+          found?.available === true &&
+          Array.isArray(found.artifacts) &&
+          found.artifacts.length === 0
+        ) {
+          // Older producers may not use an instrument-leading summary. Keep their
+          // bounded compatibility path, but never replace native scope verification.
+          found = await search(candidate.instrument);
+        }
       }
       signal.throwIfAborted();
       if (found?.available !== true || !Array.isArray(found.artifacts)) {

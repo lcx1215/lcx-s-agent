@@ -115,6 +115,14 @@ const ArtifactRecallSchema = Type.Object(
       }),
     ),
     owner: Type.Optional(Type.String()),
+    summaryPrefix: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 1000,
+        description:
+          "Exact producer-summary prefix filter applied before pagination. Metadata is a lookup hint, not verified source identity.",
+      }),
+    ),
     asOf: Type.Optional(Type.String()),
     limit: Type.Optional(Type.Number()),
   },
@@ -260,6 +268,7 @@ export function createArtifactMemoryRecallTool(options: {
                 query: readStringParam(args, "query", { allowEmpty: true }),
                 cursor: readStringParam(args, "cursor", { allowEmpty: true, trim: false }),
                 owner: readStringParam(args, "owner"),
+                summaryPrefix: args.summaryPrefix as string | undefined,
                 asOf: readStringParam(args, "asOf"),
                 limit: readNumberParam(args, "limit"),
               })

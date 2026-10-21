@@ -21,6 +21,7 @@ import {
 import { buildFinanceNightReviewEvidence } from "./finance-night-review-context.js";
 import { appendFinanceBrokerHistory } from "./finance-position-ledger.js";
 import { financePositionLedgerPath } from "./finance-state-dir.js";
+import { openFinanceThesis, transitionFinanceThesis } from "./finance-thesis-ledger.js";
 import {
   createFinanceTradeDecisionReviewer,
   FINANCE_INTRADAY_TRADE_DECISION_REVIEW_SCHEMA,
@@ -37,6 +38,99 @@ import { ModelAdapterError, type LogicalAgentModelAdapter } from "./logical-agen
 import * as barLedgerTools from "./tools/finance-bar-ledger-tool.js";
 import { createFinanceMarketCollectionRefreshTool } from "./tools/finance-market-collection-refresh-tool.js";
 const dirs: string[] = [];
+it("retrieves an invalidated instrument thesis through the registered review loop and seals its closure evidence", async () => {
+  const scope = await fixture();
+  const instrument = packet.candidates[0].instrument;
+  await openFinanceThesis(scope.directory, {
+    thesisId: "prior-belief",
+    instrument,
+    claim: "An earlier thesis about the candidate.",
+    evidence: [{ id: "old-source", source: "filing", reference: "offline://old" }],
+    invalidationConditions: ["The premise is contradicted."],
+    observedAt: "2026-09-01T00:00:00Z",
+  });
+  await transitionFinanceThesis(scope.directory, {
+    thesisId: "prior-belief",
+    to: "invalidated",
+    reason: "The reported premise was corrected.",
+    evidence: [
+      {
+        id: "correction",
+        source: "filing",
+        reference: "offline://correction",
+        relation: "contradicts",
+      },
+    ],
+    observedAt: "2026-09-02T00:00:00Z",
+  });
+  const executor = createFinanceTradeReviewEvidenceExecutor({
+    ...scope,
+    financialCapabilities: createFinanceTradeReviewFinancialCapabilities({
+      workspaceDir: scope.directory,
+      financeStateDir: scope.directory,
+    }),
+  });
+  const request = {
+    candidateId: packet.candidates[0].candidateId,
+    action: "financial_capability" as const,
+    toolName: "finance_thesis_ledger_read",
+    moduleId: "technical_timing" as const,
+    question: "Why was the previous belief invalidated?",
+  };
+  const [initial] = await executor([request], packet, new AbortController().signal);
+  expect(initial.status).toBe("completed");
+  expect(initial.summary).toContain("invalidated");
+  const [closure] = await executor(
+    [{ ...request, field: "/entry/transitions", sourceResultSha256: initial.resultSha256 }],
+    packet,
+    new AbortController().signal,
+  );
+  expect(closure.status).toBe("completed");
+  expect(closure.summary).toContain("The reported premise was corrected.");
+  expect(closure.summary).toContain("correction");
+  const payloads: unknown[] = [];
+  const finalDecision = {
+    ...decision,
+    decisions: [
+      {
+        ...decision.decisions[0],
+        rationale:
+          "The stored prior-belief was invalidated; current packet does not resolve its premise.",
+      },
+    ],
+  };
+  const fixtureModel = scripted(
+    [
+      {
+        schemaVersion: packet.schemaVersion,
+        evidenceRequests: [request],
+        hypothesis: "Check the earlier premise against this candidate",
+      },
+      finalDecision,
+    ],
+    payloads,
+  );
+  const reviewed = await createFinanceTradeDecisionReviewer(
+    {},
+    {
+      adapterFactory: fixtureModel.factory,
+      evidenceScope: {
+        ...scope,
+        financialCapabilities: createFinanceTradeReviewFinancialCapabilities({
+          workspaceDir: scope.directory,
+          financeStateDir: scope.directory,
+        }),
+      },
+    },
+  )(packet, new AbortController().signal);
+  expect(reviewed).toMatchObject({
+    status: "completed",
+    modelCalls: 2,
+    decisions: finalDecision.decisions,
+  });
+  expect(JSON.stringify(payloads[1])).toContain("prior-belief");
+  expect(JSON.stringify(payloads[1])).toContain("invalidated");
+});
 async function artifactScope() {
   const scope = await fixture();
   const dbPath = path.join(scope.directory, "artifact.sqlite");
