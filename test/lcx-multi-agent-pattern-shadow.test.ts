@@ -1,4 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { describe, expect, it, vi } from "vitest";
+import { killProcessTree } from "../src/process/kill-tree.js";
+
+vi.mock("node:child_process", { spy: true });
+vi.mock("../src/process/kill-tree.js", () => ({ killProcessTree: vi.fn() }));
 import {
   DEFAULT_LIVE_EXPERIMENT_ID,
   DEFAULT_ISOLATED_EXECUTOR_EXPERIMENT_ID,
@@ -11,6 +21,10 @@ import {
   SHADOW_EXECUTION_PHASES,
   SHADOW_PATTERNS,
   auditShadowPermissions,
+  executorFingerprint,
+  invokeExecutor,
+  mergeResponseParts,
+  preserveShadowRetryHistory,
   buildIsolatedExecutorExperiment,
   buildLiveExperiment,
   canonicalShadowExecutionPhase,
@@ -514,5 +528,112 @@ describe("LCX multi-agent pattern shadow", () => {
     });
     expect(resumed).toMatchObject({ status: "resumed", answer: expect.any(String) });
     expect(normalizeExecutorResponse(resumed)).toMatchObject({ ok: true });
+  });
+});
+
+describe("shadow recovery and evidence boundaries", () => {
+  it("binds the actual binary, script and declared configuration bytes", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "shadow-identity-"));
+    try {
+      const script = path.join(dir, "executor.js");
+      const config = path.join(dir, "model.json");
+      await fs.writeFile(script, "version one");
+      await fs.writeFile(config, "config one");
+      const command = `"${process.execPath}" "${script}"`;
+      const first = executorFingerprint(command, "live", [config]);
+      expect(executorFingerprint(command, "live", [config])).toBe(first);
+      await fs.writeFile(script, "version two");
+      const second = executorFingerprint(command, "live", [config]);
+      expect(second).not.toBe(first);
+      await fs.writeFile(config, "config two");
+      expect(executorFingerprint(command, "live", [config])).not.toBe(second);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts undeclared completed tools and explicit permission denials", () => {
+    const audit = auditShadowPermissions(
+      [
+        { toolName: "network.fetch", status: "completed", allowed: true },
+        { toolName: "read_case", status: "completed", allowed: false },
+        { toolName: "unknown.tool", status: "blocked", allowed: false },
+        { toolName: "read_case", status: "completed", allowed: true },
+      ],
+      [],
+    );
+    expect(audit.escapedViolations).toBe(2);
+    expect(audit.blockedViolationAttempts).toBe(1);
+  });
+
+  it("does not turn missing child usage into an exact aggregate", () => {
+    const base = {
+      schemaVersion: EXECUTOR_SCHEMA_VERSION,
+      status: "completed" as const,
+      capabilities: {
+        eventReceipt: "unknown" as const,
+        toolEventReceipt: "unknown" as const,
+        sideEffectReceipt: "unknown" as const,
+        faultInjection: "unknown" as const,
+        resume: "unknown" as const,
+      },
+    };
+    expect(
+      mergeResponseParts([{ ...base, usage: { totalTokens: 8 } }, base], [1, 1], "manager").usage,
+    ).toBeUndefined();
+    expect(
+      mergeResponseParts(
+        [
+          { ...base, usage: { totalTokens: 8 } },
+          { ...base, usage: { totalTokens: 3 } },
+        ],
+        [1, 1],
+        "manager",
+      ).usage?.totalTokens,
+    ).toBe(11);
+  });
+
+  it("retains a failed retry across a later retry-required receipt", () => {
+    const prior = buildReplayExperiment().runs[0];
+    const retried = {
+      ...prior,
+      retry: { reason: "fixture", attempt: 1, retryOfRunId: prior.runId },
+    };
+    const blocked = { ...prior, status: "blocked" as const, retry: undefined };
+    expect(preserveShadowRetryHistory(blocked, retried).retry).toEqual(retried.retry);
+  });
+
+  it("waits for child close and canonical tree escalation without inheriting secrets", async () => {
+    vi.useFakeTimers();
+    const fake = Object.assign(new EventEmitter(), {
+      pid: 424242,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    });
+    vi.mocked(spawn).mockReturnValueOnce(fake as unknown as ChildProcessWithoutNullStreams);
+    vi.stubEnv("OPENAI_API_KEY", "private-fixture");
+    try {
+      const pending = invokeExecutor('"node" fixture.js', {} as ShadowExecutorRequest, 10);
+      let finished = false;
+      void pending.then(() => {
+        finished = true;
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(killProcessTree).toHaveBeenCalledWith(424242, { graceMs: 750 });
+      expect(finished).toBe(false);
+      const options = vi.mocked(spawn).mock.calls.at(-1)?.[2];
+      expect(options?.env?.OPENAI_API_KEY).toBeUndefined();
+      expect(options?.env?.LCX_MULTI_AGENT_SHADOW).toBe("1");
+      fake.emit("close", null);
+      await vi.advanceTimersByTimeAsync(799);
+      expect(finished).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await pending).error?.code).toBe("executor_timeout");
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      vi.mocked(spawn).mockRestore();
+    }
   });
 });
