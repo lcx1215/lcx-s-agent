@@ -51,6 +51,10 @@ describe("finance strategy method kit", () => {
     expect(kit.rules.M12).toBeUndefined();
     expect(kit.prompt).toContain("Current evidence dominates");
     expect(kit.prompt).toContain("never a mandatory history scan");
+    expect(kit.prompt).toContain("Primary economic objective: make money over time");
+    expect(kit.prompt).toContain(
+      "do not require a minimum profit history, test result or elapsed period",
+    );
   });
   it("selects exposure without inventing a trend method", () => {
     const kit = buildFinanceStrategyMethodKit("检查组合的共同暴露和回撤");

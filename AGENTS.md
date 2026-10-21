@@ -51,12 +51,14 @@ adds project contracts. Keep volatile commands, models and incidents in runbooks
   quote-freshness, risk, deduplication and reconciliation owners. Provider config,
   authentication, training and protected memory have separate authority; code/Git
   work does not authorize changing them.
-- Improve opportunity discovery, method composition and outcome feedback without
-  fixing one strategy or requiring all modules per trade. Evaluate the whole
-  selection process using net outcomes after fees/slippage, drawdown, an investable
-  benchmark and out-of-sample evidence, per
-  `ops/architecture/finance-automatic-lifecycle-owner-map.md`. Method changes preserve
-  execution gates; current gaps are improvement targets, not permanent limits.
+- The economic objective is to make money over time: pursue evidence-supported
+  opportunities with favorable expected net economics after attributable costs,
+  within the existing strategy, capital scope and execution-risk limits. Use actual
+  net outcomes to improve future choices; benchmarks and drawdown inform review,
+  never act as new per-trade admission gates. Do not require a minimum history,
+  test result or elapsed period before an otherwise supported decision. Profit is
+  a goal, not a guarantee or quota; never force activity, invent costs or bypass
+  existing authorization, quote, risk, deduplication or reconciliation gates.
 
 ## Architecture and evolution
 

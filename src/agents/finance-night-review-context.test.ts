@@ -218,6 +218,7 @@ describe("finance night review context", () => {
         omittedDecisionCount: 0,
       });
       const review = JSON.parse(evidence[0].text).profitReview;
+      expect(review.objective).toContain("system's goal is to make money over time");
       expect(review.questions).toHaveLength(8);
       expect(review.questions).toEqual(
         expect.arrayContaining([

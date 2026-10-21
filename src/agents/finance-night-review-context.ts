@@ -2024,7 +2024,7 @@ export async function buildFinanceNightReviewEvidence(params: {
         etDate: params.etDate,
         profitReview: {
           objective:
-            "Improve net wealth growth after costs over the declared horizon and capital scope within the existing strategy and risk budget. Report realized and unrealized results separately; internal evaluation checks decision quality, not achieved profit.",
+            "The system's goal is to make money over time through net returns after attributable costs, within the declared horizon, capital scope, strategy and risk budget. Report actual realized and unrealized results separately and use them to improve choices; benchmarks and drawdown inform review but are not prerequisites for action. Profit is a goal, not a guarantee or quota; do not force activity or bypass existing gates.",
           questions: [
             "Use accountPerformance for whole-account close returns, SPY/QQQ dividend-adjusted comparisons and cash. Separate inherited holdings from new decisions; never subtract posted fees twice. Unknown costs or attribution remain unknown. Explain a concrete retain/change/research consequence now, without waiting twenty sessions.",
             "Which reconciled account holdings lack an active strategy or protective coverage? Review their management autonomously from current evidence; historical ownership gaps must not remove an instrument from research or be fabricated as an LCX entry.",

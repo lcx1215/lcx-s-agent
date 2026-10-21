@@ -97,6 +97,10 @@ it.each([
   expect(prompt.includes('action:"artifact_search"')).toBe(availability.artifacts);
   expect(prompt).toContain("Built-in mathematical actions");
   expect(prompt).toContain("Trader decision workflow");
+  expect(prompt).toContain("The system's goal is to make money over time");
+  expect(prompt).toContain(
+    "do not require prior profits, a minimum sample, backtest result or elapsed period",
+  );
   expect(prompt).toContain("Current evidence dominates");
   expect(prompt).toContain("A historical source discrepancy alone does not veto the trade");
   expect(prompt).toContain("Never add candidates or change instrument");
