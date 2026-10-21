@@ -86,7 +86,20 @@ export type LcxIdentityRemovalReceipt = Readonly<{
   audit: LcxIdentityAuditResult;
 }>;
 
+export type LcxIdentityPathContentInventory = Readonly<{
+  schemaVersion: 1;
+  entries: readonly Readonly<{
+    relativePath: string;
+    kind: "file" | "directory";
+    bytes: number | null;
+    contentHash: string | null;
+    dev: number;
+    ino: number;
+  }>[];
+}>;
+
 export type LcxIdentityPathMoveReceipt = Readonly<{
+  contentInventory?: LcxIdentityPathContentInventory;
   pathContract: LcxIdentityWriterPathContract;
   previous: Readonly<{
     exists: true;
@@ -506,7 +519,7 @@ export async function writeLcxIdentityMigrationCompletionMarker(params: {
         "LCX_IDENTITY_COMPLETION_RECEIPT_TARGET",
       );
     }
-    await assertDurableMigrationReceipt(receipt);
+    await assertDurableMigrationReceipt(receipt, params.writerReceipts);
     receiptsByTarget.set(targetKey, receipt);
   }
   const missingTargets = [...requiredTargetsByKey.keys()].filter(
@@ -559,6 +572,13 @@ export async function writeLcxIdentityMigrationCompletionMarker(params: {
       "Identity migration source inventory changed during completion",
       "LCX_IDENTITY_COMPLETION_SOURCE_CHANGED",
     );
+  }
+  // A later receipt check may read other files. Recheck moved trees at the
+  // completion boundary as their legacy source no longer exists to rescan.
+  for (const receipt of receiptsByTarget.values()) {
+    if (!isRawMigrationReceipt(receipt) && receipt.previous.kind === "directory") {
+      await assertDurableMigrationReceipt(receipt, params.writerReceipts);
+    }
   }
   const marker = Object.freeze({
     schemaVersion: 1 as const,
@@ -761,8 +781,130 @@ async function assertMigrationSourceReceipt(
   }
 }
 
+async function inventoryMovedPath(root: string): Promise<LcxIdentityPathContentInventory> {
+  const entries: LcxIdentityPathContentInventory["entries"][number][] = [];
+  const visit = async (filePath: string, depth: number): Promise<void> => {
+    if (entries.length >= 100_000 || depth > 128) {
+      throw new LcxIdentityWriterContractError(
+        "Identity path inventory exceeds its bounded scan",
+        "LCX_IDENTITY_MOVE_INVENTORY_LIMIT",
+      );
+    }
+    const before = await fs.promises.lstat(filePath);
+    if (!before.isDirectory() && !before.isFile()) {
+      throw new LcxIdentityWriterContractError(
+        "Identity path inventory requires directories and regular files without symlinks",
+        "LCX_IDENTITY_MOVE_INVENTORY_UNSUPPORTED",
+      );
+    }
+    let contentHash: string | null = null;
+    if (before.isFile()) {
+      const hash = crypto.createHash("sha256");
+      for await (const chunk of fs.createReadStream(filePath)) {
+        hash.update(chunk);
+      }
+      contentHash = hash.digest("hex");
+    }
+    const names = before.isDirectory() ? (await fs.promises.readdir(filePath)).toSorted() : [];
+    entries.push(
+      Object.freeze({
+        relativePath: path.relative(root, filePath).split(path.sep).join("/"),
+        kind: before.isDirectory() ? "directory" : "file",
+        bytes: before.isFile() ? before.size : null,
+        contentHash,
+        dev: before.dev,
+        ino: before.ino,
+      }),
+    );
+    for (const name of names) {
+      await visit(path.join(filePath, name), depth + 1);
+    }
+    const after = await fs.promises.lstat(filePath);
+    if (
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      before.mode !== after.mode ||
+      before.size !== after.size ||
+      before.mtimeMs !== after.mtimeMs ||
+      before.ctimeMs !== after.ctimeMs ||
+      (before.isDirectory() &&
+        !isDeepStrictEqual(names, (await fs.promises.readdir(filePath)).toSorted()))
+    ) {
+      throw new LcxIdentityWriterContractError(
+        "Identity path contents changed during inventory",
+        "LCX_IDENTITY_MOVE_INVENTORY_CHANGED",
+      );
+    }
+  };
+  await visit(root, 0);
+  return Object.freeze({ schemaVersion: 1, entries: Object.freeze(entries) });
+}
+
+async function assertMovedDirectoryContents(
+  receipt: LcxIdentityPathMoveReceipt,
+  writerReceipts: readonly LcxIdentityMigrationWriterReceipt[],
+): Promise<void> {
+  const expected = receipt.contentInventory;
+  if (
+    expected?.schemaVersion !== 1 ||
+    !Array.isArray(expected.entries) ||
+    expected.entries.length === 0 ||
+    expected.entries[0]?.relativePath !== "" ||
+    expected.entries[0]?.kind !== "directory"
+  ) {
+    throw new LcxIdentityWriterContractError(
+      "Identity directory move receipt requires a versioned content inventory",
+      "LCX_IDENTITY_COMPLETION_RECEIPT_MALFORMED",
+    );
+  }
+  const current = await inventoryMovedPath(receipt.pathContract.writePath);
+  const actualByPath = new Map(current.entries.map((entry) => [entry.relativePath, entry]));
+  const expectedPaths = new Set<string>();
+  for (const entry of expected.entries) {
+    if (
+      expectedPaths.has(entry.relativePath) ||
+      !isDeepStrictEqual(actualByPath.get(entry.relativePath), entry)
+    ) {
+      throw new LcxIdentityWriterContractError(
+        "Identity moved directory contents no longer match their original inventory",
+        "LCX_IDENTITY_COMPLETION_RECEIPT_STALE",
+      );
+    }
+    expectedPaths.add(entry.relativePath);
+  }
+  const additions = current.entries.filter((entry) => !expectedPaths.has(entry.relativePath));
+  const verifiedFiles = additions.filter(
+    (entry) =>
+      entry.kind === "file" &&
+      writerReceipts.some(
+        (candidate) =>
+          isRawMigrationReceipt(candidate) &&
+          candidate.source?.exists === true &&
+          path.resolve(candidate.pathContract.readPath) !==
+            path.resolve(candidate.pathContract.writePath) &&
+          path.resolve(candidate.pathContract.writePath) ===
+            path.resolve(receipt.pathContract.writePath, entry.relativePath) &&
+          candidate.next.hash === entry.contentHash &&
+          candidate.next.bytes === entry.bytes,
+      ),
+  );
+  if (
+    additions.some((entry) =>
+      entry.kind === "file"
+        ? !verifiedFiles.includes(entry)
+        : !verifiedFiles.some((file) => file.relativePath.startsWith(`${entry.relativePath}/`)),
+    )
+  ) {
+    throw new LcxIdentityWriterContractError(
+      "Identity moved directory has additions without explicit preservation receipts",
+      "LCX_IDENTITY_COMPLETION_SOURCE_UNCOVERED",
+    );
+  }
+}
+
 async function assertDurableMigrationReceipt(
   receipt: LcxIdentityMigrationWriterReceipt,
+  writerReceipts: readonly LcxIdentityMigrationWriterReceipt[],
 ): Promise<void> {
   if ("audit" in receipt && receipt.audit.status !== "written") {
     throw new LcxIdentityWriterContractError(
@@ -823,6 +965,9 @@ async function assertDurableMigrationReceipt(
         receipt.pathContract.writer,
       "LCX_IDENTITY_COMPLETION_RECEIPT_STALE",
     );
+  }
+  if (expected.kind === "directory") {
+    await assertMovedDirectoryContents(receipt, writerReceipts);
   }
 }
 
@@ -1095,9 +1240,13 @@ export async function moveLcxIdentityPathWithReceipt(
   const sourceRaw = sourceStat.isFile()
     ? await fs.promises.readFile(contract.readPath, "utf8")
     : null;
+  const contentInventory = sourceStat.isDirectory()
+    ? await inventoryMovedPath(contract.readPath)
+    : undefined;
   await fs.promises.mkdir(path.dirname(contract.writePath), { recursive: true, mode: 0o700 });
   await fs.promises.rename(contract.readPath, contract.writePath);
   const receipt = Object.freeze({
+    contentInventory,
     pathContract: contract,
     previous: Object.freeze({
       exists: true as const,
@@ -1125,6 +1274,7 @@ export async function moveLcxIdentityPathWithReceipt(
     noSplitState: contract.noSplitState,
     previousKind: receipt.previous.kind,
     previousBytes: receipt.previous.bytes,
+    contentInventory: receipt.contentInventory,
   });
   return Object.freeze({ ...receipt, audit });
 }

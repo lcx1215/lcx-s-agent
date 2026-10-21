@@ -384,6 +384,167 @@ describe("LCX identity migration writer contract", () => {
     });
   });
 
+  it.each([
+    "deleted",
+    "replaced",
+    "modified",
+    "extra-file",
+    "extra-directory",
+    "missing-inventory",
+  ] as const)(
+    "rejects %s moved-directory contents even after the legacy source disappears",
+    async (mutation) => {
+      await withTempRoot(async (root) => {
+        const plan = migrationPlan(root);
+        const receipts = await Promise.all(
+          LCX_IDENTITY_WRITER_NAMES.map(async (writer) => {
+            const contract = createLcxIdentityWriterPathContract({
+              writer,
+              migrationPlan: plan,
+              readPath: path.join(root, ".openclaw", `${writer}.state`),
+              writePath: path.join(root, ".lcx", `${writer}.state`),
+            });
+            if (writer === "workspace") {
+              await writeRaw(
+                path.join(contract.readPath, "nested", "original.bin"),
+                "original contents",
+              );
+              await fs.mkdir(path.join(contract.readPath, "empty"));
+              return moveLcxIdentityPathWithReceipt(contract);
+            }
+            return writeLcxIdentityWriterRawWithReceipt(contract, `${writer} state`);
+          }),
+        );
+        const moved = receipts.find((receipt) => receipt.pathContract.writer === "workspace")!;
+        const target = path.join(moved.pathContract.writePath, "nested", "original.bin");
+        const auditRecords = (await fs.readFile(moved.pathContract.auditPath, "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        expect(
+          auditRecords.find((record) => record.event === "identity.move")?.contentInventory,
+        ).toEqual("contentInventory" in moved ? moved.contentInventory : undefined);
+        await expect(fs.access(moved.pathContract.readPath)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+        expect("contentInventory" in moved && moved.contentInventory?.entries).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              relativePath: "nested/original.bin",
+              kind: "file",
+              contentHash: crypto.createHash("sha256").update("original contents").digest("hex"),
+            }),
+            expect.objectContaining({ relativePath: "empty", kind: "directory" }),
+          ]),
+        );
+        if (mutation === "deleted") {
+          await fs.unlink(target);
+        } else if (mutation === "replaced") {
+          // Allocate a different inode while the original still exists, retaining identical bytes.
+          await writeRaw(`${target}.replacement`, "original contents");
+          await fs.rename(`${target}.replacement`, target);
+        } else if (mutation === "modified") {
+          await fs.writeFile(target, "modified contents");
+        } else if (mutation === "extra-file") {
+          await writeRaw(path.join(moved.pathContract.writePath, "extra.txt"), "unverified");
+        } else if (mutation === "extra-directory") {
+          await fs.mkdir(path.join(moved.pathContract.writePath, "extra-empty"));
+        }
+        // Exercise the durable JSON receipt shape rather than process-local identity.
+        const durable = JSON.parse(JSON.stringify(receipts)) as typeof receipts;
+        if (mutation === "missing-inventory") {
+          const old = durable.find((receipt) => "contentInventory" in receipt)!;
+          delete (old as { contentInventory?: unknown }).contentInventory;
+        }
+        await expect(
+          writeLcxIdentityMigrationCompletionMarker({
+            migrationPlan: plan,
+            requiredTargets: durable.map(({ pathContract }) =>
+              createLcxIdentityMigrationTarget(pathContract),
+            ),
+            writerReceipts: durable,
+          }),
+        ).rejects.toMatchObject({
+          code: mutation.startsWith("extra-")
+            ? "LCX_IDENTITY_COMPLETION_SOURCE_UNCOVERED"
+            : mutation === "missing-inventory"
+              ? "LCX_IDENTITY_COMPLETION_RECEIPT_MALFORMED"
+              : "LCX_IDENTITY_COMPLETION_RECEIPT_STALE",
+        });
+        await expect(
+          fs.access(path.join(plan.canonicalStateDir, "identity-migration.complete.json")),
+        ).rejects.toMatchObject({ code: "ENOENT" });
+      });
+    },
+  );
+
+  it("allows only separately receipted preservation additions to an unchanged moved tree", async () => {
+    await withTempRoot(async (root) => {
+      const plan = migrationPlan(root);
+      const receipts = await Promise.all(
+        LCX_IDENTITY_WRITER_NAMES.map(async (writer) => {
+          const contract = createLcxIdentityWriterPathContract({
+            writer,
+            migrationPlan: plan,
+            readPath: path.join(root, ".openclaw", `${writer}.state`),
+            writePath: path.join(root, ".lcx", `${writer}.state`),
+          });
+          if (writer === "workspace") {
+            await writeRaw(path.join(contract.readPath, "original.txt"), "keep");
+            return moveLcxIdentityPathWithReceipt(contract);
+          }
+          return writeLcxIdentityWriterRawWithReceipt(contract, `${writer} state`);
+        }),
+      );
+      const move = receipts.find((receipt) => receipt.pathContract.writer === "workspace")!;
+      const addition = createLcxIdentityWriterPathContract({
+        writer: "workspace",
+        migrationPlan: plan,
+        readPath: path.join(root, ".openclaw", "preserved-addition.json"),
+        writePath: path.join(move.pathContract.writePath, "new-dir", "preserved-addition.json"),
+      });
+      await writeRaw(addition.readPath, '{"preserved":true}');
+      receipts.push(
+        await writeLcxIdentityWriterRawWithReceipt(addition, '{"preserved":true,"added":1}'),
+      );
+      await expect(
+        writeLcxIdentityMigrationCompletionMarker({
+          migrationPlan: plan,
+          requiredTargets: receipts.map(({ pathContract }) =>
+            createLcxIdentityMigrationTarget(pathContract),
+          ),
+          writerReceipts: receipts,
+        }),
+      ).resolves.toMatchObject({ schemaVersion: 1 });
+      expect(
+        await fs.readFile(path.join(move.pathContract.writePath, "original.txt"), "utf8"),
+      ).toBe("keep");
+    });
+  });
+
+  it("rejects a symlink inside a move before renaming any source", async () => {
+    await withTempRoot(async (root) => {
+      const contract = createLcxIdentityWriterPathContract({
+        writer: "workspace",
+        migrationPlan: migrationPlan(root),
+        readPath: path.join(root, ".openclaw", "workspace"),
+        writePath: path.join(root, ".lcx", "workspace"),
+      });
+      await writeRaw(path.join(contract.readPath, "original.txt"), "keep");
+      await fs.mkdir(path.join(contract.readPath, "original-dir"));
+      await fs.symlink(
+        path.join(contract.readPath, "original-dir"),
+        path.join(contract.readPath, "link"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      await expect(moveLcxIdentityPathWithReceipt(contract)).rejects.toMatchObject({
+        code: "LCX_IDENTITY_MOVE_INVENTORY_UNSUPPORTED",
+      });
+      expect(await fs.readFile(path.join(contract.readPath, "original.txt"), "utf8")).toBe("keep");
+      await expect(fs.access(contract.writePath)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+  });
+
   it("refuses to activate the canonical root without every durable writer receipt", async () => {
     await withTempRoot(async (root) => {
       await expect(
