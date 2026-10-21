@@ -680,7 +680,9 @@ export async function readFinanceLinkHealth(
         .filter(([symbol, quantity]) =>
           managedTargets.some(
             (target) =>
-              target.instrument === symbol && Math.abs(target.quantity - quantity) <= 1e-6,
+              target.contract.eligibility.automatedPaperPlacementAllowed &&
+              target.instrument === symbol &&
+              Math.abs(target.quantity - quantity) <= 1e-6,
           ),
         )
         .map(([symbol]) => symbol);

@@ -98,9 +98,10 @@ function reportedFiling(data: Record<string, unknown>): Record<string, unknown> 
     // Finnhub's local date strings do not establish an exact publication instant.
     publicationTimeUnknown: true,
   };
-  for (const { name, rows } of matches) {
+  for (const name of new Set(matches.map((match) => match.name))) {
+    const rows = matches.filter((match) => match.name === name).flatMap((match) => match.rows);
     const unit = name === "weightedAverageShsOutDil" ? "SHARES" : currency;
-    if (!unit || projected[name] !== undefined) {
+    if (!unit) {
       continue;
     }
     const values = new Set(

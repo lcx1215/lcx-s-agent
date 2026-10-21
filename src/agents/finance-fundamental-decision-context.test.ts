@@ -133,6 +133,11 @@ it("omits conflicting reported values and mixed currencies without inventing zer
     ...reported,
     report: {
       ic: [
+        {
+          concept: "us-gaap_RevenueFromContractWithCustomerExcludingAssessedTax",
+          unit: "usd",
+          value: 1000,
+        },
         { concept: "us-gaap_Revenues", unit: "usd", value: 1000 },
         { concept: "us-gaap_Revenues", unit: "usd", value: 2000 },
         { concept: "us-gaap_NetIncomeLoss", unit: "usd", value: 100 },
@@ -164,6 +169,29 @@ it("omits conflicting reported values and mixed currencies without inventing zer
     status: "missing_or_outside_window",
     statements: [],
   });
+});
+it("does not select a favorable revenue label when the reported aliases disagree", () => {
+  const directory = temp();
+  seed(directory, "finnhub_stock_financials_reported", {
+    ...reported,
+    report: {
+      ic: [
+        {
+          concept: "us-gaap_RevenueFromContractWithCustomerExcludingAssessedTax",
+          unit: "usd",
+          value: 1000,
+        },
+        { concept: "us-gaap_Revenues", unit: "usd", value: 2000 },
+        { concept: "us-gaap_NetIncomeLoss", unit: "usd", value: 100 },
+      ],
+    },
+  });
+  const context = buildFinanceFundamentalDecisionContext({
+    directory,
+    asOf,
+    instruments: ["AAPL"],
+  });
+  expect(context.instruments[0].statements[0].metrics).toEqual({ netIncome: 100 });
 });
 it.each([undefined, "intraday"] as const)(
   "projects actual candidate fundamentals into shared %s review context without requiring a thesis",

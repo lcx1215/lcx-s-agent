@@ -265,9 +265,14 @@ it("does not call a closed or other-account receipt projection a current orphan 
     detail: { scope: "verified_venue_account", heldCount: 0, unscopedReceiptHeldCount: 1 },
   });
 });
-it.each([1, 0.5, null] as const)(
-  "recognizes only native owned-exit coverage matching the current holding (quantity=%s)",
-  async (quantity) => {
+it.each([
+  [1, true],
+  [0.5, true],
+  [null, true],
+  [1, false],
+] as const)(
+  "recognizes only eligible native owned-exit coverage matching the current holding (quantity=%s, allowed=%s)",
+  async (quantity, allowed) => {
     vi.spyOn(intradayPositions, "readFinanceRetiredIntradayExitTargets").mockResolvedValue([]);
     const dynamic = vi.spyOn(intradayPositions, "readFinanceDynamicIntradayExitTargets");
     if (quantity === null) {
@@ -289,7 +294,10 @@ it.each([1, 0.5, null] as const)(
             rewardRisk: 2,
             intervalSeconds: 300,
             feed: "iex",
-            eligibility: { status: "paper_contract_only", automatedPaperPlacementAllowed: true },
+            eligibility: {
+              status: allowed ? "paper_contract_only" : "eligibility_missing",
+              automatedPaperPlacementAllowed: allowed,
+            },
           },
         },
       ]);
@@ -300,12 +308,12 @@ it.each([1, 0.5, null] as const)(
       read: venueRead([{ symbol: "SPY", qty: "1" }]),
     });
     expect(report.checks.find((c) => c.id === "orphan_holdings")).toMatchObject({
-      ok: quantity === 1,
-      severity: quantity === 1 ? "info" : "error",
+      ok: quantity === 1 && allowed,
+      severity: quantity === 1 && allowed ? "info" : "error",
       detail: {
         heldCount: 1,
-        managedExitInstruments: quantity === 1 ? ["SPY"] : [],
-        orphanHoldings: quantity === 1 ? [] : ["SPY"],
+        managedExitInstruments: quantity === 1 && allowed ? ["SPY"] : [],
+        orphanHoldings: quantity === 1 && allowed ? [] : ["SPY"],
         managedExitReadFailed: quantity === null,
       },
     });
