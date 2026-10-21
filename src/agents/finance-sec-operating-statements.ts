@@ -6,16 +6,24 @@ export function secAnnualOperatingStatements(
   instrument: string,
   asOf: string,
 ) {
-  const facts = payload.facts?.["us-gaap"] ?? {};
+  const namespace = payload.facts?.["us-gaap"] ? "us-gaap" : "ifrs-full";
+  const facts = payload.facts?.[namespace] ?? {};
+  const ifrs = namespace === "ifrs-full";
+  const operatingTag = ifrs
+    ? "CashFlowsFromUsedInOperatingActivities"
+    : "NetCashProvidedByUsedInOperatingActivities";
   const available = (filed: unknown) =>
     typeof filed === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(filed)
       ? Date.parse(filed + "T00:00:00Z") + 36 * 3600_000
       : NaN;
-  const cohorts = (facts.NetCashProvidedByUsedInOperatingActivities?.units?.USD ?? []).filter(
-    (f): f is typeof f & { accn: string; start: string; end: string } => {
+  const cohorts = Object.entries(facts[operatingTag]?.units ?? {})
+    .filter(([unit]) => /^[A-Z]{3}$/u.test(unit))
+    .flatMap(([currency, rows]) => rows.map((row) => ({ ...row, currency })))
+    .filter((f): f is typeof f & { accn: string; start: string; end: string } => {
       const days = (Date.parse(String(f.end)) - Date.parse(String(f.start))) / 86400_000;
       return (
-        (f.form === "10-K" || f.form === "10-K/A") &&
+        typeof f.form === "string" &&
+        /^(?:10-K|20-F|40-F)(?:\/A)?$/u.test(f.form) &&
         typeof f.accn === "string" &&
         typeof f.start === "string" &&
         typeof f.end === "string" &&
@@ -23,8 +31,7 @@ export function secAnnualOperatingStatements(
         days <= 380 &&
         available(f.filed) <= Date.parse(asOf)
       );
-    },
-  );
+    });
   const seen = new Set<string>();
   return cohorts
     .toSorted(
@@ -42,7 +49,7 @@ export function secAnnualOperatingStatements(
       const pick = (
         name: string,
         tags: string[],
-        unit = "USD",
+        unit = cohort.currency,
         duration = true,
       ): number | undefined => {
         for (const tag of tags) {
@@ -70,9 +77,14 @@ export function secAnnualOperatingStatements(
         }
         return undefined;
       };
-      const debtCurrent = pick("debtCurrent", ["LongTermDebtCurrent"], "USD", false);
-      const debtNoncurrent = pick("debtNoncurrent", ["LongTermDebtNoncurrent"], "USD", false);
-      const commercialPaper = pick("commercialPaper", ["CommercialPaper"], "USD", false);
+      const debtCurrent = pick("debtCurrent", ["LongTermDebtCurrent"], cohort.currency, false);
+      const debtNoncurrent = pick(
+        "debtNoncurrent",
+        ["LongTermDebtNoncurrent"],
+        cohort.currency,
+        false,
+      );
+      const commercialPaper = pick("commercialPaper", ["CommercialPaper"], cohort.currency, false);
       // This supported decomposition must be explicit; absent short-term debt is not zero.
       const totalDebt =
         debtCurrent !== undefined && debtNoncurrent !== undefined && commercialPaper !== undefined
@@ -81,7 +93,8 @@ export function secAnnualOperatingStatements(
       return [
         {
           symbol: instrument,
-          reportedCurrency: "USD",
+          reportedCurrency: cohort.currency,
+          accountingStandard: namespace,
           period: "FY",
           date: String(cohort.end),
           periodStart: cohort.start,
@@ -89,35 +102,45 @@ export function secAnnualOperatingStatements(
           accessionNumber: cohort.accn,
           publicationPrecision: "date_only_conservative_36h",
           statementProvider: "sec_edgar",
-          revenue: pick("revenue", [
-            "RevenueFromContractWithCustomerExcludingAssessedTax",
-            "Revenues",
-            "SalesRevenueNet",
-          ]),
-          netIncome: pick("netIncome", ["NetIncomeLoss"]),
+          revenue: pick(
+            "revenue",
+            ifrs
+              ? ["Revenue", "RevenueFromContractsWithCustomers"]
+              : [
+                  "RevenueFromContractWithCustomerExcludingAssessedTax",
+                  "Revenues",
+                  "SalesRevenueNet",
+                ],
+          ),
+          netIncome: pick("netIncome", [ifrs ? "ProfitLoss" : "NetIncomeLoss"]),
           weightedAverageShsOutDil: pick(
             "dilutedShares",
-            ["WeightedAverageNumberOfDilutedSharesOutstanding"],
+            [
+              ifrs
+                ? "AdjustedWeightedAverageShares"
+                : "WeightedAverageNumberOfDilutedSharesOutstanding",
+            ],
             "shares",
           ),
-          operatingCashFlow: pick("operatingCashFlow", [
-            "NetCashProvidedByUsedInOperatingActivities",
-          ]),
+          operatingCashFlow: pick("operatingCashFlow", [operatingTag]),
           capitalExpenditure: pick("capitalExpenditure", [
-            "PaymentsToAcquirePropertyPlantAndEquipment",
+            ifrs
+              ? "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"
+              : "PaymentsToAcquirePropertyPlantAndEquipment",
           ]),
           cashAndCashEquivalents: pick(
             "cash",
-            ["CashAndCashEquivalentsAtCarryingValue"],
-            "USD",
+            [ifrs ? "CashAndCashEquivalents" : "CashAndCashEquivalentsAtCarryingValue"],
+            cohort.currency,
             false,
           ),
           totalDebt,
           debtCurrent,
           debtNoncurrent,
           commercialPaper,
-          debtDefinition:
-            "long-term debt current and noncurrent plus commercial paper; inspect other borrowing and lease obligations separately",
+          debtDefinition: ifrs
+            ? "IFRS borrowing and lease obligations are not normalized by this projection"
+            : "long-term debt current and noncurrent plus commercial paper; inspect other borrowing and lease obligations separately",
           factTags: provenance,
         },
       ];

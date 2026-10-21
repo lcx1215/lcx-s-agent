@@ -5,6 +5,7 @@ import {
   createFinnhubUsEquityQuoteAdapter,
   createMassiveUsEquitySnapshotAdapter,
   createSecCompanyFactsAdapter,
+  createSecAnnualOperatingStatementsAdapter,
   createTwelveDataUsEquityQuoteAdapter,
 } from "./finance-us-equity-source-adapters.js";
 
@@ -64,6 +65,80 @@ describe("US equity finance source adapters", () => {
         expect.objectContaining({ name: "shares_outstanding", value: 100 }),
       ]),
     );
+  });
+
+  it("resolves foreign annual issuers within the existing two-HTTP allowance", async () => {
+    const urls: string[] = [];
+    const fetchImpl: FetchImpl = async (url) => {
+      urls.push(url);
+      if (url.includes("company_tickers")) {
+        throw new Error("annual issuer lookup must not spend a third HTTP call on the ticker map");
+      }
+      if (url.includes("search-index")) {
+        const query = new URL(url).searchParams;
+        expect(query.get("entityName")).toBe("FOREIGN");
+        expect(query.has("q")).toBe(false);
+        expect(query.get("forms")?.split(",")).toContain("20-F");
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              hits: {
+                hits: [
+                  {
+                    _source: {
+                      ciks: ["1234"],
+                      display_names: ["Foreign Issuer (FOREIGN) (CIK 0000001234)"],
+                    },
+                  },
+                ],
+              },
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            facts: {
+              "ifrs-full": {
+                CashFlowsFromUsedInOperatingActivities: {
+                  units: {
+                    EUR: [
+                      {
+                        val: 150,
+                        start: "2025-01-01",
+                        end: "2025-12-31",
+                        filed: "2026-02-10",
+                        form: "20-F",
+                        accn: "foreign-26-001",
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          }),
+      };
+    };
+    const rows = await createSecAnnualOperatingStatementsAdapter({ fetchImpl }).collect(
+      {
+        instrument: "FOREIGN",
+        assetClass: "us_equity",
+        collection: "financial_statements",
+        asOf: REQUEST.asOf,
+      },
+      new AbortController().signal,
+    );
+    expect(rows[0].data).toMatchObject({
+      cik: "0000001234",
+      reportedCurrency: "EUR",
+      operatingCashFlow: 150,
+    });
+    expect(urls.at(-1)).toContain("CIK0000001234.json");
+    expect(urls).toHaveLength(2);
   });
 
   it("keeps API credentials out of the recorded source URL", async () => {

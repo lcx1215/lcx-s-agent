@@ -218,45 +218,48 @@ async function resolveSecCik(
   instrument: string,
   fetchImpl: FetchImpl,
   overrides: Readonly<Record<string, string>>,
-  tickerMapPromise: { value?: Promise<Map<string, string>> },
+  tickerMapPromise: { value?: Promise<Map<string, string>>; issuerSearchFirst?: boolean },
 ): Promise<string> {
   const symbol = instrument.trim().toUpperCase();
   const override = overrides[symbol];
   if (override && /^\d{1,10}$/u.test(override)) {
     return override.padStart(10, "0");
   }
-  if (!tickerMapPromise.value) {
-    tickerMapPromise.value = fetchJson(
-      fetchImpl,
-      "https://www.sec.gov/files/company_tickers.json",
-      {
-        "User-Agent": SEC_USER_AGENT,
-      },
-    ).then((payload) => {
-      const map = new Map<string, string>();
-      for (const record of Object.values((payload ?? {}) as Record<string, SecTickerRecord>)) {
-        const ticker = typeof record.ticker === "string" ? record.ticker.trim().toUpperCase() : "";
-        const cik =
-          typeof record.cik_str === "number" ? String(record.cik_str) : textValue(record.cik_str);
-        if (ticker && /^\d{1,10}$/u.test(cik)) {
-          map.set(ticker, cik.padStart(10, "0"));
+  if (!tickerMapPromise.issuerSearchFirst) {
+    if (!tickerMapPromise.value) {
+      tickerMapPromise.value = fetchJson(
+        fetchImpl,
+        "https://www.sec.gov/files/company_tickers.json",
+        {
+          "User-Agent": SEC_USER_AGENT,
+        },
+      ).then((payload) => {
+        const map = new Map<string, string>();
+        for (const record of Object.values((payload ?? {}) as Record<string, SecTickerRecord>)) {
+          const ticker =
+            typeof record.ticker === "string" ? record.ticker.trim().toUpperCase() : "";
+          const cik =
+            typeof record.cik_str === "number" ? String(record.cik_str) : textValue(record.cik_str);
+          if (ticker && /^\d{1,10}$/u.test(cik)) {
+            map.set(ticker, cik.padStart(10, "0"));
+          }
         }
-      }
-      return map;
-    });
-  }
-  try {
-    const tickerMap = await tickerMapPromise.value;
-    const variants = [symbol, symbol.replace(".", "-")];
-    const cik = variants.map((variant) => tickerMap.get(variant)).find(Boolean);
-    if (cik) {
-      return cik;
+        return map;
+      });
     }
-  } catch {
-    // The SEC www host can reject automated requests while data.sec.gov remains
-    // available. Fall through to the official EDGAR search index in that case.
+    try {
+      const tickerMap = await tickerMapPromise.value;
+      const variants = [symbol, symbol.replace(".", "-")];
+      const cik = variants.map((variant) => tickerMap.get(variant)).find(Boolean);
+      if (cik) {
+        return cik;
+      }
+    } catch {
+      // The SEC www host can reject automated requests while data.sec.gov remains
+      // available. Fall through to the official EDGAR search index in that case.
+    }
   }
-  const searchUrl = `https://efts.sec.gov/LATEST/search-index?q=${encodeURIComponent(symbol)}&forms=10-K&from=0&size=100`;
+  const searchUrl = `https://efts.sec.gov/LATEST/search-index?entityName=${encodeURIComponent(symbol)}&dateRange=all&forms=10-K%2C20-F%2C40-F&from=0&size=100`;
   const searchPayload = (await fetchJson(fetchImpl, searchUrl, {
     "User-Agent": SEC_USER_AGENT,
   })) as {
@@ -833,7 +836,11 @@ export function createTwelveDataUsEquityQuoteAdapter(options: {
 export function createSecAnnualOperatingStatementsAdapter(
   options: { fetchImpl?: FetchImpl } = {},
 ): FinanceMarketCollectionAdapter {
-  const tickerMap: { value?: Promise<Map<string, string>> } = {};
+  // Issuer lookup plus company facts fits the existing two-HTTP source allowance.
+  // Fetching the commonly denied ticker map first would spend a third call on fallback.
+  const tickerMap: { value?: Promise<Map<string, string>>; issuerSearchFirst?: boolean } = {
+    issuerSearchFirst: true,
+  };
   return {
     id: "sec_edgar_annual_operating",
     sampleRequest: {

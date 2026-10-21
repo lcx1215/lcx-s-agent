@@ -49,6 +49,62 @@ const normalize = (p: SecFactsPayload, cutoff = at) =>
     })),
   );
 describe("SEC operating annual facts", () => {
+  it("retains foreign annual IFRS facts in their reported currency without granting USD valuation", () => {
+    const values: [string, number, string, boolean][] = [
+      ["CashFlowsFromUsedInOperatingActivities", 150, "EUR", true],
+      ["Revenue", 1000, "EUR", true],
+      ["ProfitLoss", 120, "EUR", true],
+      ["PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities", 50, "EUR", true],
+      ["CashAndCashEquivalents", 200, "EUR", false],
+      ["AdjustedWeightedAverageShares", 10, "shares", true],
+    ];
+    const payload: SecFactsPayload = {
+      facts: {
+        "ifrs-full": Object.fromEntries(
+          values.map(([tag, val, unit, duration]) => [
+            tag,
+            {
+              units: {
+                [unit]: [
+                  {
+                    val,
+                    accn: "foreign-26-001",
+                    filed: "2026-02-10",
+                    end: "2025-12-31",
+                    ...(duration ? { start: "2025-01-01" } : {}),
+                    form: "20-F",
+                  },
+                ],
+              },
+            },
+          ]),
+        ),
+      },
+    };
+    const rows = secAnnualOperatingStatements(payload, "FOREIGN", at);
+    expect(rows[0]).toMatchObject({
+      reportedCurrency: "EUR",
+      accountingStandard: "ifrs-full",
+      revenue: 1000,
+      netIncome: 120,
+      operatingCashFlow: 150,
+      capitalExpenditure: 50,
+      cashAndCashEquivalents: 200,
+      weightedAverageShsOutDil: 10,
+    });
+    expect(rows[0].totalDebt).toBeUndefined();
+    expect(
+      normalizeFinanceOperatingStatements(
+        "FOREIGN",
+        at,
+        rows.map((data) => ({
+          sourceId: "sec_edgar_annual_operating",
+          data,
+        })),
+      ),
+    ).toBeUndefined();
+    expect(secAnnualOperatingStatements(payload, "FOREIGN", "2026-02-10T23:59:59Z")).toEqual([]);
+  });
   it("joins one accession and annual duration with exact monetary/share units", () => {
     const rows = secAnnualOperatingStatements(fixture(), "ACME", at);
     expect(rows[0]).toMatchObject({
