@@ -3395,7 +3395,9 @@ describe("intraday decision execution bridge", () => {
         ? 2
         : 1;
       expect(reviewer).toHaveBeenCalledTimes(reviewCount);
-      expect(quoteProvider).toHaveBeenCalledTimes(2);
+      // A re-review now has its own budget, so a refused price comparison refreshes
+      // the quote once more before the final refusal. Placement stays blocked.
+      expect(quoteProvider).toHaveBeenCalledTimes(reviewCount + 1);
       expect(runOrder).toHaveBeenCalledTimes(fixture.reachesGate ? 1 : 0);
       const stored = await readFinanceIntradayOutcome(directory, decision.input.signalId);
       expect(stored?.tradeDecisionReview?.quoteApprovalPolicy).toBe(

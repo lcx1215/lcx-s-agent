@@ -1281,8 +1281,11 @@ export async function executeFinanceIntradayDecision(params: {
       });
     }
     if (!protectiveExit && tradeDecisionReview?.status === "completed") {
+      // The range used to judge a refreshed quote. A re-review that produced no
+      // approval must not widen it, while the failed re-review is still recorded.
+      let comparisonReview = tradeDecisionReview;
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        const comparison = reviewedQuoteComparison(tradeDecisionReview, quote);
+        const comparison = reviewedQuoteComparison(comparisonReview, quote);
         tradeDecisionReview = FinanceIntradayDecisionReviewReceiptSchema.parse({
           ...tradeDecisionReview,
           executionQuoteValidation: {
@@ -1323,18 +1326,32 @@ export async function executeFinanceIntradayDecision(params: {
               "intraday quote refresh would resize reviewed intent; a new candidate is required";
           } else {
             tradeDecisionReviewHistory = [tradeDecisionReview];
+            // The first review must not consume the re-review's budget: with one
+            // shared deadline a slow provider makes the second review impossible
+            // by construction, and a legitimate refresh is refused for lack of time.
+            const firstReview = tradeDecisionReview;
+            reviewDeadlineAt = now() + FINANCE_TRADE_DECISION_REVIEW_TIMEOUT_MS;
             const anomaly = await performReview!(quote, now(), 1);
             const nextReview = tradeDecisionReview;
+            const completedWithoutDecision =
+              nextReview.status === "completed" && nextReview.decision === undefined;
             if (
               anomaly ||
-              nextReview.status !== "completed" ||
-              nextReview.decision?.decision !== "approve" ||
               signal.aborted ||
-              now() >= reviewDeadlineAt
+              completedWithoutDecision ||
+              nextReview.decision?.decision === "veto"
             ) {
-              refusal =
-                "intraday bounded quote re-review did not approve within the original deadline";
+              refusal = anomaly
+                ? "intraday quote re-review violated its output contract"
+                : nextReview.decision?.decision === "veto"
+                  ? `intraday model veto on re-review: ${nextReview.decision.rationale}`
+                  : completedWithoutDecision
+                    ? "intraday quote re-review completed without a bound decision"
+                    : "intraday decision was cancelled during quote re-review";
             } else {
+              // A completed approval widens the range to the refreshed quote; an
+              // unavailable re-review keeps the first review's range on record.
+              comparisonReview = nextReview.status !== "completed" ? firstReview : nextReview;
               setStage("refresh_quote");
               quote = {
                 ...(await waitForPreparation(
@@ -1356,10 +1373,9 @@ export async function executeFinanceIntradayDecision(params: {
                 issue ||
                 referencePrice === undefined ||
                 !Number.isFinite(referencePrice) ||
-                referencePrice <= 0 ||
-                now() >= reviewDeadlineAt
+                referencePrice <= 0
               ) {
-                refusal = `intraday execution quote refused after re-review: ${issue ?? "missing side price or deadline exceeded"}`;
+                refusal = `intraday execution quote refused after re-review: ${issue ?? "missing side price"}`;
               } else {
                 continue;
               }

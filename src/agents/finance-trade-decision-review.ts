@@ -50,7 +50,13 @@ export const FINANCE_TRADE_DECISION_REVIEW_SCHEMA = "lcx_finance_trade_decision_
 export const FINANCE_INTRADAY_TRADE_DECISION_REVIEW_SCHEMA =
   "lcx_finance_intraday_trade_decision_review_v1" as const;
 export const FINANCE_INTRADAY_QUOTE_APPROVAL_POLICY = "within_reviewed_bid_ask_v1" as const;
-export const FINANCE_TRADE_DECISION_REVIEW_TIMEOUT_MS = 60_000;
+/**
+ * Budget for one review. The strategy works on five-minute bars and holds for
+ * hours, so a review is a judgement call, not a latency race. A 60s budget made a
+ * 40s review plus a price refresh impossible to complete, which turned a slow
+ * provider into a refusal. The value stays below the adapter's 300s hard ceiling.
+ */
+export const FINANCE_TRADE_DECISION_REVIEW_TIMEOUT_MS = 180_000;
 
 export type FinanceTradeDecisionCandidate = Readonly<{
   candidateId: string;
