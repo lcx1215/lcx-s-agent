@@ -5,6 +5,7 @@ import {
 } from "./finance-portfolio-composition.js";
 import {
   buildFinanceResearchPortfolioPlan,
+  financeResearchAllocationLifetime,
   parseFinanceResearchAllocationProposal,
   resolveFinanceResearchPortfolioOutcome,
 } from "./finance-research-portfolio-plan.js";
@@ -13,6 +14,7 @@ const context = {
   accountId: "paper-account",
   venue: "alpaca" as const,
   validityMinutes: 1_440,
+  allocationPolicy: "until_replaced_v1" as const,
   conflictPolicy: "block" as const,
   activeStrategyIds: ["trend", "defensive"],
 };
@@ -436,4 +438,21 @@ describe("research allocation to portfolio plan", () => {
       }),
     ).toThrow(error);
   });
+});
+
+it("publishes new standing allocation semantics without changing explicitly timed research", () => {
+  const asOf = "2026-10-21T13:30:00.000Z";
+  expect(financeResearchAllocationLifetime(context, asOf)).toEqual({
+    validUntil: null,
+    allocationPolicy: "until_replaced_v1",
+  });
+  expect(
+    financeResearchAllocationLifetime({ ...context, allocationPolicy: undefined }, asOf),
+  ).toEqual({ validUntil: "2026-10-22T13:30:00.000Z" });
+  expect(
+    financeResearchAllocationLifetime(
+      { ...context, allocationPolicy: "time_bound_v1", validityMinutes: 60 },
+      asOf,
+    ),
+  ).toEqual({ validUntil: "2026-10-21T14:30:00.000Z" });
 });

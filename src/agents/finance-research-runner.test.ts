@@ -3477,7 +3477,11 @@ describe("finance research runner", () => {
           item.id.startsWith("finance-ledger-read:finance_thesis_ledger_read:"),
         );
         expect(ledgerEvidence?.text).toContain("existing-thesis");
-        expect(ledgerEvidence?.text).toContain('"ok":true');
+        expect(ledgerEvidence?.text).toContain('"status":"ready"');
+        expect(ledgerEvidence?.text).toContain('"instrument":"SPY"');
+        expect(ledgerEvidence?.text).toContain(
+          "historical_thesis_selection_not_current_facts_or_execution_authority",
+        );
         const historyEvidence = qualityEvidence.find((item) =>
           item.id.startsWith("finance-ledger-read:finance_intraday_account_history:"),
         );

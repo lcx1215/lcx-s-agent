@@ -70,6 +70,7 @@ async function runCycle(
           accountId: options.planAccountId ?? "fixture",
           venue: options.place ? "alpaca" : "paper",
           validityMinutes: 240,
+          allocationPolicy: "until_replaced_v1",
           conflictPolicy: policy,
           activeStrategyIds: ["slow", "fast"],
           requiredInstruments: ["ACME"],
@@ -307,7 +308,8 @@ describe("portfolio targets reach the existing cycle drift consumer", () => {
     expect(stored.receipts[0]?.researchLineage).toMatchObject({
       portfolioPlan: {
         asOf: "2026-09-22T20:00:30.000Z",
-        validUntil: "2026-09-23T00:00:30.000Z",
+        validUntil: null,
+        allocationPolicy: "until_replaced_v1",
         accountId: "fixture",
         venue: "alpaca",
         provenance: {

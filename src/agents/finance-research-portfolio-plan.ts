@@ -12,6 +12,9 @@ export const financeResearchPortfolioContextSchema = z
     accountId: z.string().min(1),
     venue: z.enum(["paper", "alpaca"]),
     validityMinutes: z.number().positive(),
+    // The loaded scheduler opts into standing capital limits. Unversioned callers
+    // retain their timed contract; historical plans are never upgraded.
+    allocationPolicy: z.enum(["time_bound_v1", "until_replaced_v1"]).optional(),
     conflictPolicy: z.enum(["block", "budget_weighted"]),
     activeStrategyIds: z.array(z.string().min(1)).min(1).max(20),
     /** Exact controller-owned instruments whose evidence is required for capital planning. */
@@ -42,6 +45,19 @@ export const financeResearchPortfolioContextSchema = z
   });
 
 export type FinanceResearchPortfolioContext = z.infer<typeof financeResearchPortfolioContextSchema>;
+
+/** Used for both accepted allocations and accepted abstentions by the original publisher. */
+export function financeResearchAllocationLifetime(
+  context: FinanceResearchPortfolioContext,
+  asOf: string,
+): { validUntil: string | null; allocationPolicy?: "until_replaced_v1" } {
+  if (context.allocationPolicy !== "until_replaced_v1") {
+    return {
+      validUntil: new Date(Date.parse(asOf) + context.validityMinutes * 60_000).toISOString(),
+    };
+  }
+  return { validUntil: null, allocationPolicy: "until_replaced_v1" };
+}
 
 const controllerInputPinSchema = z
   .object({
@@ -313,7 +329,7 @@ export function buildFinanceResearchPortfolioPlan(params: {
   }
   return financePortfolioPlanSchema.parse({
     asOf: params.asOf,
-    validUntil: new Date(asOfMs + context.validityMinutes * 60_000).toISOString(),
+    ...financeResearchAllocationLifetime(context, params.asOf),
     venue: context.venue,
     accountId: context.accountId,
     conflictPolicy: context.conflictPolicy,

@@ -35,6 +35,10 @@ import {
   type FinanceExecutionSafetyFailure,
   type FinanceExecutionSafetyFacts,
 } from "./finance-execution-safety.js";
+import {
+  financeAllocationLifetimeFields,
+  refineFinanceAllocationLifetime,
+} from "./finance-portfolio-composition.js";
 import type { UsEquityPriceNormalizationProvenance } from "./finance-us-equity-price-normalization.js";
 
 export const FINANCE_EXECUTION_RECEIPT_SCHEMA = "lcx_finance_execution_receipt_v1" as const;
@@ -61,7 +65,7 @@ export const financeExecutionResearchLineageSchema = z
     portfolioPlan: z
       .object({
         asOf: z.string().datetime(),
-        validUntil: z.string().datetime(),
+        ...financeAllocationLifetimeFields,
         accountId: z.string().min(1),
         venue: z.enum(["paper", "alpaca"]),
         provenance: z
@@ -73,7 +77,8 @@ export const financeExecutionResearchLineageSchema = z
           .strict()
           .optional(),
       })
-      .strict(),
+      .strict()
+      .superRefine(refineFinanceAllocationLifetime),
     targetWeight: z.number().finite().min(0).max(1),
     contributions: z
       .array(

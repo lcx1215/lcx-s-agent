@@ -31,6 +31,7 @@ import {
 } from "../../src/agents/finance-realtime-source-registry.ts";
 import {
   financeScheduledResearchHandoffSchema,
+  financeResearchAllocationLifetime,
   type FinanceResearchControllerHandoff,
   assertFinanceResearchRuleUse,
   financeResearchPortfolioAbstentionSchema,
@@ -956,7 +957,7 @@ export async function writeResearchCapitalDecision(
   const abstention = financeResearchPortfolioAbstentionSchema.parse(params.abstention);
   return writeVerifiedPortfolioPlan(filePath, {
     asOf: params.asOf,
-    validUntil: new Date(Date.parse(params.asOf) + context.validityMinutes * 60_000).toISOString(),
+    ...financeResearchAllocationLifetime(context, params.asOf),
     accountId: context.accountId,
     venue: context.venue,
     conflictPolicy: context.conflictPolicy,

@@ -247,11 +247,15 @@ export async function probeOriginalFinanceDayOperator(params: {
           observedAt: asOf,
         });
       }
+      const planExpiry = nativeProducer.planReadback!.validUntil;
+      if (params.fault === "expired_plan" && planExpiry === null) {
+        throw new Error("expiry fault requires an explicitly time-bound research fixture");
+      }
       operatorArgv = [
         ...argv.slice(argv.indexOf("--json")),
         "--as-of",
         params.fault === "expired_plan"
-          ? new Date(Date.parse(nativeProducer.planReadback!.validUntil) + 1).toISOString()
+          ? new Date(Date.parse(planExpiry!) + 1).toISOString()
           : asOf,
         "--equity",
         "100000",

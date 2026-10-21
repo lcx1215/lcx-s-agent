@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "scenarioId": "finance_automatic_paper_trading_waterflow",
+  "fromVersion": "timestamp_only_allocation",
+  "toVersion": "until_replaced_v1",
+  "reason": "A reusable strategy capital limit must not expire as if it were a quote or a trade signal while the only publishing cycle waits until late afternoon.",
+  "changes": {
+    "canonicalOntologyUnchanged": true,
+    "newBusinessStateStore": false,
+    "owner": "src/agents/finance-research-portfolio-plan.ts",
+    "publication": "The newly loaded scheduler explicitly selects the standing policy in its frozen controller context. Unversioned contexts retain timed output so an old resident can launch new child code safely. Only newly quality-accepted allocations or abstentions with this policy carry allocationPolicy until_replaced_v1 and validUntil null. Research context may explicitly select time_bound_v1. Timestamp-only historical plans retain expiry; no stored plan is rewritten.",
+    "constraints": "Standing plans require research provenance and empty persisted candidates. Every subsequent target or intraday signal is freshly evaluated under the existing execution gates. Allocations only constrain capital; they never enlarge execution authority. Zero allocation remains zero until a new approved plan replaces it.",
+    "schedule": "The original once-per-market-date day cycle becomes eligible at 09:30 ET; its one bounded failed-preflight retry uses the same session start. Night settlement and daily deduplication remain unchanged. No new periodic paid workflow is introduced.",
+    "receiptCompatibility": "Plan, capital-budget and execution-lineage schemas retain the explicit lifetime policy and nullable expiry. Old readers require a coordinated safe load before they consume new standing artifacts."
+  },
+  "verification": [
+    "Cash-open scheduling and same-day deduplication",
+    "Legacy expiry and explicit standing provenance",
+    "Standing budget retains account identity, committed capital and zero allocation",
+    "Original allocation and execution regressions"
+  ],
+  "rollback": "Revert producers and consumers together before publishing new plans; never delete an allocation to fall back to wider legacy caps. Reissue a newly reviewed timed plan before deploying an older reader."
+}

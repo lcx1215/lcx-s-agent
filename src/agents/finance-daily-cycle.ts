@@ -1748,6 +1748,9 @@ export async function runFinanceDailyCycle(
               portfolioPlan: {
                 asOf: portfolio.asOf,
                 validUntil: portfolio.validUntil,
+                ...(portfolio.allocationPolicy
+                  ? { allocationPolicy: portfolio.allocationPolicy }
+                  : {}),
                 accountId: portfolio.accountId,
                 venue: portfolio.venue,
                 ...(portfolio.provenance === undefined ? {} : { provenance: portfolio.provenance }),

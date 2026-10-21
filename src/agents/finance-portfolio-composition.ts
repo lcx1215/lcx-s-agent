@@ -7,6 +7,27 @@ import {
   type FinanceValueAssessment,
 } from "./finance-value-assessment.js";
 
+/** Standing capital limits are not standing trade signals or execution authority.
+ * Legacy timestamp-only artifacts retain their original expiry semantics.
+ */
+export const financeAllocationLifetimeFields = {
+  validUntil: z.string().datetime().nullable(),
+  allocationPolicy: z.literal("until_replaced_v1").optional(),
+};
+
+export function refineFinanceAllocationLifetime(
+  value: { validUntil: string | null; allocationPolicy?: "until_replaced_v1" },
+  context: z.RefinementCtx,
+): void {
+  if ((value.allocationPolicy === "until_replaced_v1") !== (value.validUntil === null)) {
+    context.addIssue({
+      code: "custom",
+      path: ["validUntil"],
+      message: "only explicit standing allocations may omit an expiry",
+    });
+  }
+}
+
 const targetSchema = z
   .object({
     instrument: z.string().regex(/^[A-Z][A-Z0-9.-]{0,14}$/),
@@ -28,7 +49,7 @@ export const financePortfolioPlanSchema = z
   .object({
     // A controller-owned run input, not a new strategy registry or execution authorization.
     asOf: z.string().datetime(),
-    validUntil: z.string().datetime(),
+    ...financeAllocationLifetimeFields,
     venue: z.enum(["paper", "alpaca"]),
     accountId: z.string().min(1),
     conflictPolicy: z.enum(["block", "budget_weighted"]),
@@ -56,6 +77,14 @@ export const financePortfolioPlanSchema = z
   })
   .strict()
   .superRefine((plan, context) => {
+    refineFinanceAllocationLifetime(plan, context);
+    if (plan.allocationPolicy && (!plan.provenance || plan.candidates.length > 0)) {
+      context.addIssue({
+        code: "custom",
+        path: ["allocationPolicy"],
+        message: "standing allocations require research provenance and cannot retain trade targets",
+      });
+    }
     const planEvidenceIds = new Set(plan.provenance?.evidenceIds ?? []);
     for (const [index, allocation] of plan.allocations.entries()) {
       if (allocation.evidenceIds === undefined) {
@@ -91,7 +120,7 @@ export function validateFinancePortfolioPlan(
   if (
     !Number.isFinite(Date.parse(asOf)) ||
     Date.parse(plan.asOf) > Date.parse(asOf) ||
-    Date.parse(plan.validUntil) < Date.parse(asOf) ||
+    (plan.validUntil !== null && Date.parse(plan.validUntil) < Date.parse(asOf)) ||
     plan.venue !== venue
   ) {
     throw new Error("portfolio plan is stale, future-dated or belongs to another venue");
@@ -130,13 +159,14 @@ export const FinanceStrategyCapitalBudgetSchema = z
     planRef: z.string().regex(/^[a-f0-9]{64}$/u),
     strategyId: z.string().min(1),
     asOf: z.string().datetime(),
-    validUntil: z.string().datetime(),
+    ...financeAllocationLifetimeFields,
     budgetFraction: z.number().finite().min(0).max(1),
     allocatedNotional: z.number().finite().nonnegative(),
     committedNotional: z.number().finite().nonnegative(),
     availableNotional: z.number().finite().nonnegative(),
   })
-  .strict();
+  .strict()
+  .superRefine(refineFinanceAllocationLifetime);
 export type FinanceStrategyCapitalBudget = z.infer<typeof FinanceStrategyCapitalBudgetSchema>;
 
 /** Research allocations constrain existing entry caps; they never enlarge authority. */
@@ -169,6 +199,7 @@ export function financeStrategyCapitalBudget(params: {
     strategyId: params.strategyId,
     asOf: params.plan.asOf,
     validUntil: params.plan.validUntil,
+    ...(params.plan.allocationPolicy ? { allocationPolicy: params.plan.allocationPolicy } : {}),
     budgetFraction: allocation.budgetFraction,
     allocatedNotional,
     committedNotional: params.committedNotional,
@@ -266,6 +297,7 @@ export function composeFinancePortfolioTargets(
     venue: plan.venue,
     asOf: plan.asOf,
     validUntil: plan.validUntil,
+    ...(plan.allocationPolicy ? { allocationPolicy: plan.allocationPolicy } : {}),
     conflictPolicy: plan.conflictPolicy,
     ...(plan.provenance === undefined ? {} : { provenance: plan.provenance }),
     withheldStrategies: plan.allocations.filter((allocation) => allocation.budgetFraction === 0),

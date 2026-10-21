@@ -87,6 +87,15 @@ describe("isFinanceCycleSlotDue", () => {
     minutes: 15 * 60 + 30,
   };
 
+  it("starts day research at cash open without waiting for the afternoon", () => {
+    expect(isFinanceCycleSlotDue(DAY_SLOT, { ...mondayAfternoon, minutes: 9 * 60 + 29 }, {})).toBe(
+      false,
+    );
+    expect(isFinanceCycleSlotDue(DAY_SLOT, { ...mondayAfternoon, minutes: 9 * 60 + 30 }, {})).toBe(
+      true,
+    );
+  });
+
   it("is due on a trading weekday once the slot time is reached", () => {
     expect(isFinanceCycleSlotDue(DAY_SLOT, mondayAfternoon, {})).toBe(true);
   });

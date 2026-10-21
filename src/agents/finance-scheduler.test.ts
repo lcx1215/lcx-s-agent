@@ -15,6 +15,7 @@ vi.mock("../config/config.js", () => ({
 }));
 import {
   cycleOutputSucceeded,
+  financeResearchPreflightRetryDue,
   parseFinanceSchedulerArgs,
   runFinanceScheduler,
 } from "../../scripts/operator/lcx-finance-scheduler.js";
@@ -192,7 +193,10 @@ describe("durable scheduler claims on the unified lifecycle", () => {
     const researchArgs: readonly string[] = mocks.run.mock.calls[0][0].argv;
     const frozenContextPath = researchArgs[researchArgs.indexOf("--portfolio-context") + 1];
     expect(frozenContextPath).not.toBe(contextPath);
-    expect(JSON.parse(fs.readFileSync(frozenContextPath, "utf8"))).toEqual(researchContext);
+    expect(JSON.parse(fs.readFileSync(frozenContextPath, "utf8"))).toEqual({
+      ...researchContext,
+      allocationPolicy: "until_replaced_v1",
+    });
     const executionArgs: readonly string[] = mocks.run.mock.calls[1][0].argv;
     expect(executionArgs).toContain(path.join(root, "research-portfolio-plan-latest.json"));
     expect(executionArgs[executionArgs.indexOf("--portfolio-plan-sha256") + 1]).toBe(
@@ -375,4 +379,30 @@ describe("durable scheduler claims on the unified lifecycle", () => {
       },
     });
   });
+});
+
+it("keeps the bounded failed-preflight retry available after cash open", () => {
+  const state = {
+    lastFired: { day: "2026-09-22" },
+    lastSucceeded: {},
+    lastStatus: { day: "failed" as const },
+    lastRun: {
+      mode: "day",
+      etDate: "2026-09-22",
+      status: "failed",
+      researchAttempt: 1,
+      ok: false,
+      execution: { outcome: "not_run", blockReason: "research_plan_not_accepted" },
+      researchPlanRefresh: { ok: false },
+      completedAt: "2026-09-22T13:35:00.000Z",
+    },
+  };
+  expect(financeResearchPreflightRetryDue(state, new Date("2026-09-22T13:44:00Z"))).toBe(false);
+  expect(financeResearchPreflightRetryDue(state, new Date("2026-09-22T13:45:00Z"))).toBe(true);
+  expect(
+    financeResearchPreflightRetryDue(
+      { ...state, lastRun: { ...state.lastRun, researchAttempt: 2 } },
+      new Date("2026-09-22T14:00:00Z"),
+    ),
+  ).toBe(false);
 });

@@ -22,11 +22,11 @@ export type FinanceCycleSlot = Readonly<{
 }>;
 
 /**
- * `day` sits inside the US cash session (09:30-16:00 ET) so a rebalance can still be filled the
+ * `day` starts at the first eligible US cash-session tick (09:30-16:00 ET) so a rebalance can still be filled the
  * same day; `night` sits after the close, which is where matured outcomes are settled.
  */
 export const DEFAULT_FINANCE_CYCLE_SLOTS: readonly FinanceCycleSlot[] = Object.freeze([
-  Object.freeze({ mode: "day", hour: 15, minute: 30 }),
+  Object.freeze({ mode: "day", hour: 9, minute: 30 }),
   Object.freeze({ mode: "night", hour: 17, minute: 30 }),
 ]);
 

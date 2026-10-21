@@ -972,6 +972,9 @@ async function runDayResearchPreflight(params: {
   let portfolioContext: ReturnType<typeof financeResearchPortfolioContextSchema.parse>;
   try {
     portfolioContext = financeResearchPortfolioContextSchema.parse(JSON.parse(contextContents));
+    // Only a loaded reader that understands the new policy may opt its child in.
+    // Old resident schedulers launching new research code keep their timed format.
+    portfolioContext.allocationPolicy ??= "until_replaced_v1";
   } catch (error) {
     return failedDayResearchPreflight("invalid_scope", error);
   }
@@ -1994,7 +1997,7 @@ export function financeResearchPreflightRetryDue(state: SchedulerState, at: Date
   const run = state.lastRun;
   if (
     !FINANCE_TRADING_WEEKDAYS.includes(clock.weekday) ||
-    clock.minutes < 15 * 60 + 30 ||
+    clock.minutes < 9 * 60 + 30 ||
     clock.minutes >= 16 * 60 ||
     state.lastFired.day !== clock.date ||
     state.lastSucceeded.day === clock.date ||
