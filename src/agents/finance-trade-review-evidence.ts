@@ -179,6 +179,11 @@ const marketCollectionBoundary =
   "public_news_research_only_not_verified_event_or_execution_quote" as const;
 export const FinanceTradeReviewEvidenceRequestSchema = z.union([
   MathEvidenceRequestSchema,
+  // NOTE: a read-only `ledger_read` action (outcome/reflection/calibration) is the next
+  // step for giving the review memory of its own past. It is not in this union yet
+  // because the executor branch does not exist; adding the schema alone made `source`
+  // unreachable on the union and broke seven call sites. Implement the executor first.
+
   z
     .object({
       candidateId: Text,

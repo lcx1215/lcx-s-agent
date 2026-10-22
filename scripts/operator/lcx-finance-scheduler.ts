@@ -82,6 +82,7 @@ import {
   validateFinancePortfolioPlan,
 } from "../../src/agents/finance-portfolio-composition.js";
 import { readFinancePositionRecords } from "../../src/agents/finance-position-ledger.js";
+import { buildFinanceReflectionCycle } from "../../src/agents/finance-reflection-cycle.js";
 import { buildFinanceHistoricalResearchFeedback } from "../../src/agents/finance-research-evidence.js";
 import {
   financeResearchPortfolioAbstentionSchema,
@@ -773,6 +774,23 @@ async function runNightResearchReview(params: {
   settlement: FinanceNightSettlementSummary;
 }): Promise<FinanceCycleProcessResult & { acceptance: NightResearchAcceptance }> {
   let reviewAsOf = new Date().toISOString();
+  // Close the learning loop before reviewing: score settled decisions and build a
+  // reflection. `backfillOutcomes` had no caller, so the reflection tool always answered
+  // "no samples" and every night review was a first review. A gap here must never stop
+  // settlement or review, so failures are reported and execution continues.
+  try {
+    const cycle = await buildFinanceReflectionCycle({
+      directory: params.context.root.directory,
+      asOf: reviewAsOf,
+    });
+    process.stderr.write(
+      `[${new Date().toISOString()}] night reflection considered=${cycle.considered} scored=${cycle.scored} pending=${cycle.pending} declined=${cycle.declined} samples=${cycle.reflection.samples}\n`,
+    );
+  } catch (error) {
+    process.stderr.write(
+      `night reflection unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
   try {
     const accountId = params.context.intradayController?.accountId;
     if (accountId) {
