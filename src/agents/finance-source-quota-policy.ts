@@ -219,6 +219,11 @@ export const FINANCE_SOURCE_QUOTA_POLICIES: readonly FinanceQuotaPolicy[] = [
     ...policy("gdelt_titles", ["data.gdeltproject.org"], [], 1_001, "conservative_unknown"),
     provider: "gdelt",
   },
+  {
+    // DeepSeek bills Search per successful request, not per token; keep it conservative.
+    ...policy("deepseek_search", ["api.deepseek.com"], [], 1_001, "conservative_unknown"),
+    provider: "deepseek",
+  },
 ];
 
 /**

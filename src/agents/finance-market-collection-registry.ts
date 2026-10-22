@@ -16,6 +16,7 @@ import {
   type FinanceDataProviderRole,
   type FinanceDataSourceFamily,
 } from "./finance-data-gateway.js";
+import { createDeepseekSearchAdapter } from "./finance-deepseek-search-source.js";
 import { createDeribitPublicCollectionAdapters } from "./finance-deribit-collection.js";
 import { financeEodSessionDate } from "./finance-eod-session-date.js";
 import {
@@ -195,6 +196,9 @@ export type FinanceMarketCollectionRegistryOptions = Readonly<{
   alpacaDataFeed?: string;
   /** Yahoo public endpoints are opt-in because automated traffic may be rejected. */
   includeYahooPublicSources?: boolean;
+  /** DeepSeek's own Search API; absent means the source is not offered. */
+  deepseekSearchApiKey?: string;
+  deepseekSearchBaseUrl?: string;
   additionalAdapters?: readonly FinanceMarketCollectionAdapter[];
 }>;
 
@@ -1438,6 +1442,9 @@ export function resolveFinanceMarketCollectionRegistryOptionsFromEnv(
     finnhubApiKey: env.FINNHUB_API_KEY?.trim() || undefined,
     fredApiKey: env.FRED_API_KEY?.trim() || undefined,
     fmpApiKey: env.FMP_API_KEY?.trim() || undefined,
+    deepseekSearchApiKey:
+      env.DEEPSEEK_SEARCH_API_KEY?.trim() || env.DEEPSEEK_API_KEY?.trim() || undefined,
+    deepseekSearchBaseUrl: env.DEEPSEEK_SEARCH_BASE_URL?.trim() || undefined,
     twelveDataApiKey: env.TWELVE_DATA_API_KEY?.trim() || undefined,
     alpacaApiKeyId: env.ALPACA_API_KEY_ID?.trim() || undefined,
     alpacaApiSecretKey: env.ALPACA_API_SECRET_KEY?.trim() || undefined,
@@ -1464,6 +1471,16 @@ export function createFinanceMarketCollectionRegistry(
     createSecAnnualOperatingStatementsAdapter({ fetchImpl: options.fetchImpl }),
     createGdeltPublicNewsCollectionAdapter({ fetchImpl: options.fetchImpl }),
     createGdeltNewsTitlesAdapter({ fetchImpl: options.fetchImpl }),
+    // Additive news source, never a replacement: GDELT stays above it.
+    ...(options.deepseekSearchApiKey?.trim()
+      ? [
+          createDeepseekSearchAdapter({
+            apiKey: options.deepseekSearchApiKey,
+            baseUrl: options.deepseekSearchBaseUrl,
+            fetchImpl: options.fetchImpl,
+          }),
+        ]
+      : []),
     createGoogleNewsRssCollectionAdapter({ fetchImpl: options.fetchImpl }),
     // Unconditional, unlike the Yahoo sources: Yahoo answers 403 to every
     // mainland-China source IP, so on such a host this is the only adapter that
