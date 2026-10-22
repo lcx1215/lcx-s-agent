@@ -3594,6 +3594,11 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
     "--persist-theses",
     // The summary alone cannot explain a committee or quality gate failure.
     "--json",
+    // Source attempts, not model calls: 20 jobs needed 49 dispatches against a 48
+    // budget, so 12 dispatches were rejected and 7 jobs failed, which turned the whole
+    // batch into "partial" and failed the committee gate.
+    "--max-api-calls",
+    "160",
     ...(plan.contextPath
       ? ["--portfolio-context", plan.contextPath, "--decision-mode", "strategy_candidate"]
       : []),
