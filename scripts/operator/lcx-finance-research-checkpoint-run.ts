@@ -175,6 +175,16 @@ export async function runCheckpointedFinanceResearch(
       controller.abort(new Error("research_run_deadline_exceeded"));
     }
   }, budget.runTimeoutMs);
+  // A cooperative abort cannot stop a model call that ignores its signal, and a manual
+  // CLI has no scheduler to own the process deadline. Without this, a hung provider
+  // call keeps the process alive past every budget (observed: still "running" at 14min+).
+  const hardStop = setTimeout(() => {
+    process.stderr.write(
+      `research run exceeded its hard deadline (${budget.runTimeoutMs}ms + grace); exiting\n`,
+    );
+    process.exit(2);
+  }, budget.runTimeoutMs + 120_000);
+  hardStop.unref?.();
   try {
     const receipt = await execute({
       ...input,
@@ -220,5 +230,6 @@ export async function runCheckpointedFinanceResearch(
     throw failure;
   } finally {
     clearTimeout(timer);
+    clearTimeout(hardStop);
   }
 }
