@@ -51,6 +51,10 @@ import {
   type FinanceStrategyCapitalBudget,
 } from "./finance-portfolio-composition.js";
 import { readFinancePositionRecords } from "./finance-position-ledger.js";
+import {
+  readLatestFinanceReflection,
+  renderFinanceTrackRecord,
+} from "./finance-reflection-cycle.js";
 import { readFinanceResearchEquityUniverseSnapshot } from "./finance-research-runner.js";
 import { readFinanceStrategyRuleLedger } from "./finance-strategy-rule-ledger.js";
 import { buildFinanceThesisDecisionContext } from "./finance-thesis-decision-context.js";
@@ -969,6 +973,11 @@ export async function executeFinanceIntradayDecision(params: {
             }),
           )
         : undefined;
+      // The night review's reflection, read back from the evidence ledger: the reviewer
+      // sees its own past forecast record before judging this candidate. Every read
+      // state renders honestly, so a missing or unreadable record is a stated gap, not a
+      // halt — a diagnostic gap must not block an otherwise supported review.
+      const trackRecord = renderFinanceTrackRecord(readLatestFinanceReflection(params.directory));
       // Local evidence reads also consume the quote lease. Reuse the original
       // freshness gate before spending model budget, and report the actual age.
       const reviewAtMs = now();
@@ -1000,6 +1009,7 @@ export async function executeFinanceIntradayDecision(params: {
         ...(brokerExitFeedback ? { brokerExitFeedback } : {}),
         ...(accountEconomics ? { accountEconomics } : {}),
         ...(decisionHistory ? { decisionHistory } : {}),
+        trackRecord,
         asOf: new Date(reviewAtMs).toISOString(),
         signalAnchor: input.signalId,
         ruleIds: [input.strategyRule],

@@ -778,11 +778,17 @@ async function runNightResearchReview(params: {
   // reflection. `backfillOutcomes` had no caller, so the reflection tool always answered
   // "no samples" and every night review was a first review. A gap here must never stop
   // settlement or review, so failures are reported and execution continues.
+  //
+  // The reflection is then carried into the evidence file through the settlement summary:
+  // that file is the ledger the next consumer reads. Building a statistic and dropping it
+  // on the floor would close the loop and immediately forget it.
+  let reflection: unknown = null;
   try {
     const cycle = await buildFinanceReflectionCycle({
       directory: params.context.root.directory,
       asOf: reviewAsOf,
     });
+    reflection = cycle.reflection;
     process.stderr.write(
       `[${new Date().toISOString()}] night reflection considered=${cycle.considered} scored=${cycle.scored} pending=${cycle.pending} declined=${cycle.declined} samples=${cycle.reflection.samples}\n`,
     );
@@ -814,7 +820,10 @@ async function runNightResearchReview(params: {
       directory: params.context.root.directory,
       asOf: reviewAsOf,
       etDate: params.attempt.etDate,
-      settlement: params.settlement,
+      settlement:
+        reflection === null
+          ? params.settlement
+          : Object.freeze({ ...params.settlement, reflection }),
       includeResearchScope: true,
       preferredAccountId: params.context.intradayController?.accountId,
       researchWorkspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,

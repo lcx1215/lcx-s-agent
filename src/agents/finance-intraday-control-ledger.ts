@@ -316,6 +316,9 @@ const IntradayReviewRequestSchema = z
     brokerExitFeedback: FinanceBrokerExitFeedbackSchema.optional(),
     accountEconomics: FinanceAccountEconomicFeedbackSchema.optional(),
     decisionHistory: FinanceDailyDecisionHistorySchema.optional(),
+    // Rendered from the latest night-review reflection: the reviewer's own past forecast
+    // record. Historical statistics only — see the matching field on the request type.
+    trackRecord: Text.optional(),
     asOf: Iso,
     signalAnchor: Text,
     ruleIds: z.array(Text).min(1),
