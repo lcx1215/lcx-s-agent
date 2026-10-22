@@ -93,23 +93,37 @@ function alive(pid: number): boolean {
 }
 
 /** Each service writes runtime-identity.json once it has loaded its code; wait for it. */
+/**
+ * Wait for a relaunched service to record its own identity.
+ *
+ * The spawned pid and the pid that writes the identity are not always the same process
+ * (the tsx launcher wrapper spawns the real service), so the wait keys off the pid file
+ * the service itself writes: first wait for that file to name a new pid, then for the
+ * identity to confirm it. Comparing against the spawned pid alone times out on every
+ * deploy and reports a false failure — which is exactly how the first run of this entry
+ * behaved while both services had in fact loaded the deployed commit.
+ */
 function waitForIdentity(
   identityPath: string,
-  expectedPid: number,
+  pidFile: string,
+  previousPid: number | null,
   timeoutMs: number,
-): string | null {
+): { pid: number; gitHead: string } | null {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const identity = JSON.parse(readFileSync(identityPath, "utf8")) as {
-        pid?: number;
-        gitHead?: string;
-      };
-      if (identity.pid === expectedPid && typeof identity.gitHead === "string") {
-        return identity.gitHead;
+      const filePid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isSafeInteger(filePid) && filePid > 0 && filePid !== previousPid) {
+        const identity = JSON.parse(readFileSync(identityPath, "utf8")) as {
+          pid?: number;
+          gitHead?: string;
+        };
+        if (identity.pid === filePid && typeof identity.gitHead === "string") {
+          return { pid: filePid, gitHead: identity.gitHead };
+        }
       }
     } catch {
-      // Not written yet.
+      // Pid file or identity not updated yet.
     }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
   }
@@ -138,15 +152,21 @@ export async function deployServices(expectedCommit: string): Promise<{
     // Give the old process a moment to release its port and pid file before relaunching;
     // a collision here is the EADDRINUSE failure this family has a history of.
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
-    const newPid = relaunchFromPlist(service);
-    const gitHead = waitForIdentity(identityPathFor(service.label), newPid, 30_000);
-    // The pid file is written by the service itself; fall back to the spawned pid.
-    const recordedPid = readPid(service.pidFile) ?? newPid;
+    const spawnedPid = relaunchFromPlist(service);
+    const identity = waitForIdentity(
+      identityPathFor(service.label),
+      service.pidFile,
+      previousPid,
+      45_000,
+    );
+    // The service writes its own pid file once it owns the lock; the identity confirms
+    // which code that pid loaded. Fall back to the spawned pid only if neither appeared.
+    const recordedPid = identity?.pid ?? readPid(service.pidFile) ?? spawnedPid;
     const result: DeployServiceResult = Object.freeze({
       label: service.label,
       previousPid,
       newPid: recordedPid,
-      gitHead,
+      gitHead: identity?.gitHead ?? null,
       portHolder: service.port === undefined ? null : portHolderPid(service.port),
       alive: alive(recordedPid),
     });
