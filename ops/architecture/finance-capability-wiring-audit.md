@@ -152,3 +152,50 @@
 3. **`chart_analysis`**：收益高但成本也高（要定义输入形状与输出契约），单独评估。
 
 **接入方式**：复用现有 `artifact_*` 的只读模式——**只新增读取权，不新增执行权**。
+
+---
+
+# 第三轮核查（2026-10-22 18:30）：有的 / 有但没接线 / 真的没有
+
+方法：每条判定都给 file:line 或运行态证据；**不用 bash grep**（本机会静默返回空，今天已因此产生两次假阴性），一律用专用检索工具。
+
+## A. 有的——已实现且在 resident 链路里跑
+
+| 能力                                                                      | 证据                                                                                                                                          |
+| ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| 数据水路：gateway → bar ledger（78MB 真实 bar）→ position ledger（1.7GB） | `state/finance/bar-ledger_1.sqlite`、`position-ledger_1.sqlite`                                                                               |
+| universe 刷新（断链已修）                                                 | `lcx-finance-scheduler.ts:3902/4078` `startUniverseRefreshIfStale`，快照文件已生成                                                            |
+| 盘前研究（断链已修）                                                      | `lcx-finance-scheduler.ts:3903/4079` `startPremarketResearch`                                                                                 |
+| 盘中监控 + 复核 + 执行（paper）                                           | `runFinanceIntradayMonitorTick`（2625/3189）；`--status` 显示 enabled、80 标的、300s                                                          |
+| 日度周期 09:30 ET / 夜审 17:30 ET                                         | `runDayResearchPreflight`（2306）/ `runNightResearchReview`（2474）                                                                           |
+| 复核 9 个 action 含 quant_lab 逃逸口（23 动作，series 由验证历史注入）    | `finance-trade-review-evidence.ts` 的 `quant_lab` 分支（67510ccc10）                                                                          |
+| 研究/夜审的数学计算（模块组合，可选任意 quant_lab 动作）                  | `finance-module-execution.ts`（994c803c9a）；夜审 spawn 带 `--execute-modules`（scheduler:854）                                               |
+| 反思闭环：生产 → 落账 → 被读                                              | `finance-reflection-cycle.ts`；今晚夜审起 evidence 文件带 reflection（710682afbe）                                                            |
+| 模型路由 flash 主力 / pro 难题                                            | `openclaw.json` `tools.financeModelSlots` 实测：fast=flash、reasoning=pro、review=flash、draft≠review；盘中否决走 `agents.defaults.model`=pro |
+| 方向校准 → 规则激活                                                       | **有意阻断**：`FINANCE_DIRECTIONAL_CALIBRATION_BLOCK_REASON`（finance-tuning-lifecycle.ts:196）                                               |
+| chart_analysis / chart_structure 实现                                     | `finance-chart-analysis.ts`、`finance-chart-structure.ts`（tool-catalog:550 有注册）                                                          |
+
+## B. 有但没接线（实现存在，三条链路够不到）
+
+| 能力                                                | 断点                                                                                                                  |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| chart_analysis 进复核/研究/夜审                     | 实现与工具注册都有，evidence 通道 0 引用（trade-review-evidence 仅 182 行一条 NOTE）                                  |
+| `ledger_read` action 族（outcome/calibration 只读） | union 加了会类型收窄失败（7 个调用点），schema 已撤回；**反思已改走 packet 字段交付**（trackRecord），action 形式仍缺 |
+| 研究/夜审的**实时**证据请求                         | D-01/D-06 仍成立：`finance-research-runner.ts` 对 evidenceRequests 0 引用；夜审仅透传（night-review-context.ts:613）  |
+| thesis 账本                                         | `thesis-ledger_1.sqlite` 不存在；论点落另一 state 根（`~/.openclaw/workspace/state/`）                                |
+| serve（8788）上的新代码                             | PID 22499 跑旧 src，未含今天任何提交                                                                                  |
+
+## C. 真的没有（需新建）
+
+| 能力                        | 说明                                                                                                                                                     |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 统一 dispatcher（一个入口） | 第一轮审计的目标形态未建；现状是两套机制（evidence executor + module executor）并行，无共享 dispatch、无统一作用域校验                                   |
+| 原生 tool calls             | `configured-finance-model-adapter.ts` 对 `tools`/`tool_choice` 0 引用——模型能力走自定义信封。DeepSeek 两个模型均支持 OpenAI 兼容 tools（含 strict 模式） |
+| 进程监督                    | scheduler/serve 均 detached，本会话 launchd 不可见；进程死后无人拉起                                                                                     |
+| research-scored 实际内容    | `research-scored.jsonl` 0 字节——30 天 horizon 下首批可结算在 2026-10-24，届时此文件才开始增长                                                            |
+
+## D. 本轮纠正的两条过期判定
+
+1. **D-02「夜审没有数学证据通道」已 stale**：夜审 spawn 同一研究脚本且带 `--execute-modules`，模块执行器即数学通道；仍缺的是“实时请求”而非“计算能力”。
+2. **D-04「quant_lab 执行层未实现」已关闭**：67510ccc10 已补执行分支（series 由验证历史注入、置于 caller args 之后）。
+3. **第二轮「reflection_read 真缺口」部分关闭**：反思已由 packet 字段（trackRecord）交付给复核模型；作为 action 的 `reflection_read` 仍缺（B 类）。
