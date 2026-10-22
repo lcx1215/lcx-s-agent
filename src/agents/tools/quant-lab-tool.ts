@@ -61,6 +61,7 @@ import {
   type PairSpreadObservation,
   type PairSpreadReplayContract,
 } from "../quant-math-pair-spread.js";
+import { currentStatePosterior, fitGaussianHmm, viterbiPath } from "../quant-math-regime.js";
 import type { AnyAgentTool } from "./common.js";
 import { ToolInputError, jsonResult, readStringParam } from "./common.js";
 
@@ -70,6 +71,7 @@ const NumberMatrix = Type.Array(NumberArray);
 const QuantLabSchema = Type.Object({
   action: Type.String(),
   series: Type.Optional(NumberArray),
+  states: Type.Optional(Type.Number()),
   benchmark: Type.Optional(NumberArray),
   cov: Type.Optional(NumberMatrix),
   returnsMatrix: Type.Optional(NumberMatrix),
@@ -299,6 +301,7 @@ export const QUANT_LAB_ACTIONS = [
   "shrink_covariance",
   "pair_spread_diagnostics",
   "pair_spread_reversion_replay",
+  "hmm_regime",
 ] as const;
 
 export function createQuantLabTool(options: { ledger?: CalculationLedger } = {}): AnyAgentTool {
@@ -486,6 +489,33 @@ export function createQuantLabTool(options: { ledger?: CalculationLedger } = {})
           case "moments": {
             const inputs = { values: numbers(typed, "series") };
             return { inputs, output: moments(inputs.values) as never };
+          }
+          case "hmm_regime": {
+            // Regime identification: which state is the series in, how confident, and is
+            // it switching. Every other statistic here describes the sample as one
+            // population; this one separates the populations.
+            const inputs = {
+              values: numbers(typed, "series"),
+              states: typed.states as number | undefined,
+            };
+            const fit = fitGaussianHmm(inputs.values, { states: inputs.states });
+            const path = viterbiPath(fit.params, inputs.values);
+            const current = currentStatePosterior(fit.params, inputs.values);
+            return {
+              inputs,
+              output: {
+                params: fit.params,
+                logLikelihood: fit.logLikelihood,
+                iterations: fit.iterations,
+                converged: fit.converged,
+                occupancy: fit.occupancy,
+                path: path.states,
+                confidence: path.confidence,
+                currentPosterior: current.posterior,
+                limitation:
+                  "States are a caller-chosen count over a Gaussian emission model; a regime label is a description of the sample, not a forecast or an execution signal.",
+              } as never,
+            };
           }
           case "durbin_watson": {
             const inputs = { residuals: numbers(typed, "series") };
