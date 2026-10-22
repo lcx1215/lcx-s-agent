@@ -73,6 +73,21 @@ export const financeAlpacaCyclePolicySchema = z.union([
 
 const STANDING_PAPER_OPERATION_AUTHORITY_MS = 120_000;
 
+/**
+ * A degraded gate must leave a durable trace. stderr scrolls away, and a silent
+ * downgrade is indistinguishable from "nothing happened" — which is exactly how the
+ * earlier recovery failures stayed invisible for hours.
+ */
+function recordDegradation(directory: string, event: Record<string, unknown>): void {
+  void fs
+    .appendFile(
+      path.join(directory, "degraded-events.jsonl"),
+      `${JSON.stringify({ at: new Date().toISOString(), ...event })}\n`,
+      { mode: 0o600 },
+    )
+    .catch(() => undefined);
+}
+
 export type FinanceAlpacaCyclePolicy = z.infer<typeof financeAlpacaCyclePolicySchema>;
 type PreparedReconciliation = {
   snapshot: Awaited<ReturnType<typeof syncFinanceBrokerReconciliation>>;
@@ -373,6 +388,12 @@ export function createFinanceAlpacaCycleController(options: {
       process.stderr.write(
         `execution recovery degraded: failures=${recovery.failures.length} legacyUnsupported=${recovery.legacyUnsupported.length}\n`,
       );
+      recordDegradation(options.directory, {
+        kind: "execution_recovery_degraded",
+        failures: recovery.failures.length,
+        legacyUnsupported: recovery.legacyUnsupported.length,
+        reasons: recovery.failures.map((entry) => entry.reason).slice(0, 5),
+      });
     }
     onStage?.("safety_claims");
     const claims = await readFinanceExecutionSafetyClaims({ ...account, signal });
