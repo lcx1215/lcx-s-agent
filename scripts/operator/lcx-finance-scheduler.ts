@@ -3999,6 +3999,11 @@ export async function runFinanceScheduler(
         }
         throw error;
       }
+      // Daily work must not depend on a restart: this process can run for days, and a
+      // start-only trigger means research and the universe snapshot never refresh.
+      // Both helpers are idempotent per ET date / staleness window.
+      startUniverseRefreshIfStale(root);
+      startPremarketResearch(root, runtimeOptions);
       if (controller.signal.aborted) {
         break;
       }
