@@ -3772,7 +3772,9 @@ it("routes chart analysis through the capability dispatcher over verified histor
     new AbortController().signal,
   );
   expect(result.status).toBe("completed");
-  expect(result.summary).toContain("chart analysis");
+  const parsed = JSON.parse(result.summary);
+  expect(parsed.result.interpretation).toBe("recorded_chart_structure_not_fresh_quote");
+  expect(parsed.result.verifiedBarCount).toBe(29);
   expect(result.sourceRef).not.toBe("");
 });
 
@@ -3800,4 +3802,73 @@ it("refuses a capability with no dispatcher route instead of returning nothing",
       },
     ),
   ).rejects.toThrow("no dispatcher route");
+});
+
+it("reads the candidate's recorded intraday outcomes through the dispatcher", async () => {
+  const scope = await fixture();
+  const decision = (
+    await appendFinanceIntradayDecision(scope.directory, {
+      signalId: "prior-signal",
+      instrument: "AAA",
+      sessionDate: "2026-09-25",
+      action: "buy",
+      reason: "opening_range_breakout",
+      referencePrice: 100,
+      referencePriceAt: "2026-09-25T14:00:00.000Z",
+      datasetHeadRef: "a".repeat(64),
+      strategyRule: "opening_range_breakout_long_next_bar_v1",
+    })
+  ).record;
+  await appendFinanceIntradayOutcome(scope.directory, {
+    signalId: "prior-signal",
+    status: "placed",
+    receiptId: "receipt-fixture",
+    reasons: ["fixture placement"],
+  });
+  const executor = createFinanceTradeReviewEvidenceExecutor(scope);
+  // The shared packet's cutoff predates the fixture decision's recordedAt; the ledger
+  // read must not see the future, so review from a cutoff after it was written.
+  const atCutoff = { ...packet, asOf: new Date().toISOString() };
+  const [result] = await executor(
+    [{ candidateId: "signal", action: "ledger_read", ledger: "outcome" }],
+    atCutoff,
+    new AbortController().signal,
+  );
+  expect(result.status).toBe("completed");
+  expect(JSON.parse(result.summary).result.entries).toEqual([
+    {
+      signalId: "prior-signal",
+      action: "buy",
+      referencePriceAt: "2026-09-25T14:00:00.000Z",
+      status: "placed",
+      reasons: ["fixture placement"],
+    },
+  ]);
+  expect(decision.input.instrument).toBe("AAA");
+});
+
+it("reports a signal with no recorded outcome as an absence, not a refusal", async () => {
+  const scope = await fixture();
+  await appendFinanceIntradayDecision(scope.directory, {
+    signalId: "unfinished-signal",
+    instrument: "AAA",
+    sessionDate: "2026-09-25",
+    action: "sell",
+    reason: "opening_range_breakout",
+    referencePrice: 100,
+    referencePriceAt: "2026-09-25T14:00:00.000Z",
+    datasetHeadRef: "a".repeat(64),
+    strategyRule: "opening_range_breakout_long_next_bar_v1",
+  });
+  const executor = createFinanceTradeReviewEvidenceExecutor(scope);
+  // The shared packet's cutoff predates the fixture decision's recordedAt; the ledger
+  // read must not see the future, so review from a cutoff after it was written.
+  const atCutoff = { ...packet, asOf: new Date().toISOString() };
+  const [result] = await executor(
+    [{ candidateId: "signal", action: "ledger_read", ledger: "outcome" }],
+    atCutoff,
+    new AbortController().signal,
+  );
+  expect(result.status).toBe("completed");
+  expect(JSON.parse(result.summary).result.entries[0].status).toBe("not_recorded");
 });

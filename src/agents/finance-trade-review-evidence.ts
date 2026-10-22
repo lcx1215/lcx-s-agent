@@ -193,6 +193,17 @@ export const FinanceTradeReviewEvidenceRequestSchema = z.union([
       source: HistorySourceSchema.optional(),
     })
     .strict(),
+  // Read-only view of the system's own recorded outcomes for the candidate's
+  // instrument. `calibration` is deliberately absent: the latest reflection already
+  // rides every packet as `trackRecord`, and a second path to the same numbers would
+  // be a duplicate guard, not a capability.
+  z
+    .object({
+      candidateId: Text,
+      action: z.literal("ledger_read"),
+      ledger: z.enum(["outcome"]),
+    })
+    .strict(),
   // NOTE: a read-only `ledger_read` action (outcome/reflection/calibration) is the next
   // step for giving the review memory of its own past. It is not in this union yet
   // because the executor branch does not exist; adding the schema alone made `source`
@@ -748,9 +759,9 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
         const candidate = packet.candidates.find(
           (item) => item.candidateId === request.candidateId,
         )!;
-        if (request.action === "chart_analysis") {
-          // Dispatcher-native capability: scope is already validated above, bars come
-          // from verified history inside the dispatcher, and every read state returns
+        if (request.action === "chart_analysis" || request.action === "ledger_read") {
+          // Dispatcher-native capability: scope is already validated above, data comes
+          // from verified ledgers inside the dispatcher, and every read state returns
           // an honest evidence entry rather than a thrown error the model never sees.
           const dispatched = await dispatchFinanceCapability(request, {
             scope,
@@ -767,7 +778,8 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
               sourceRef: dispatched.sourceRef,
               requestSha256: digest(request),
               resultSha256: digest(dispatched.output),
-              summary: dispatched.summary,
+              // Same summary shape as every other capability: one format for the model.
+              summary: summarizeEvidence(dispatched.output, { ...dispatched.priority }),
               boundary: "recorded_daily_history_research_only_no_execution_or_fresh_quote",
             }),
           );

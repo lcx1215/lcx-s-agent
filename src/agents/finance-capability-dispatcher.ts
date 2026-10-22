@@ -23,6 +23,10 @@
  */
 
 import { z } from "zod";
+import {
+  readFinanceIntradayDecisions,
+  readFinanceIntradayOutcomes,
+} from "./finance-intraday-control-ledger.js";
 import type { FinanceTradeDecisionReviewRequest } from "./finance-trade-decision-review.js";
 import type {
   FinanceTradeReviewEvidenceRequest,
@@ -45,7 +49,8 @@ export type FinanceCapabilityResult = Readonly<{
   output: unknown;
   /** Provenance of what was read: ledger head ref, receipt path, or the stated gap. */
   sourceRef: string;
-  summary: string;
+  /** Interpretation metadata the caller folds into the shared evidence summary shape. */
+  priority: Readonly<Record<string, unknown>>;
 }>;
 
 /**
@@ -91,6 +96,71 @@ export function assertFinanceCapabilityScope(
 }
 
 /**
+ * Read the system's own recorded outcomes for the candidate's instrument.
+ *
+ * This is memory the packet does not otherwise carry: `decisionHistory` holds daily
+ * cycle decisions, `accountEconomics` holds account-level marks, and the 3,975 intraday
+ * outcomes sat unread by the reviewer. Bounded to the most recent signals, projected
+ * to the facts that can change a judgement (what was decided, what happened, why) —
+ * never the full review receipts, which are large and mostly restate the packet.
+ */
+async function runLedgerRead(
+  request: Extract<FinanceTradeReviewEvidenceRequest, { action: "ledger_read" }>,
+  ctx: FinanceCapabilityContext,
+): Promise<FinanceCapabilityResult> {
+  const { scope, packet, signal } = ctx;
+  const candidate = packet.candidates.find((item) => item.candidateId === request.candidateId)!;
+  const decisions = await readFinanceIntradayDecisions(scope.directory, {
+    instrument: candidate.instrument,
+    asOf: packet.asOf,
+  });
+  const recent = decisions.slice(-OUTCOME_LEDGER_MAX_SIGNALS);
+  const outcomes = await readFinanceIntradayOutcomes(
+    scope.directory,
+    recent.map((decision) => decision.input.signalId),
+    { asOf: packet.asOf },
+  );
+  signal.throwIfAborted();
+  const entries = recent
+    .map((decision) => {
+      const outcome = outcomes.get(decision.input.signalId);
+      return {
+        signalId: decision.input.signalId,
+        action: decision.input.action,
+        referencePriceAt: decision.input.referencePriceAt,
+        // No recorded outcome means the signal never reached a terminal state — that is
+        // an absence, not a refusal, and it must not read as one.
+        status: outcome?.status ?? "not_recorded",
+        reasons: (outcome?.reasons ?? []).slice(0, 2),
+      };
+    })
+    .toReversed();
+  return {
+    status: "completed",
+    output: {
+      instrument: candidate.instrument,
+      recordedSignalCount: decisions.length,
+      returnedCount: entries.length,
+      entries,
+      boundary:
+        "recorded_intraday_outcomes_historical_account_scoped_not_current_quote_or_net_profit",
+    },
+    sourceRef: `intraday-outcomes:${candidate.instrument}:${packet.asOf}`,
+    priority: {
+      interpretation: "recorded_intraday_outcomes_historical_not_current_facts",
+      ...(entries.length === 0
+        ? {
+            note: `no recorded intraday outcomes for ${candidate.instrument} before the packet cutoff`,
+          }
+        : {}),
+    },
+  };
+}
+
+/** Keep the evidence small: the reviewer needs the recent shape, not the full history. */
+const OUTCOME_LEDGER_MAX_SIGNALS = 8;
+
+/**
  * Route one capability request to its executor.
  *
  * An unrouted action is a programming error, not a model error: the union already
@@ -104,6 +174,8 @@ export async function dispatchFinanceCapability(
   switch (request.action) {
     case "chart_analysis":
       return runChartAnalysis(request, ctx);
+    case "ledger_read":
+      return runLedgerRead(request, ctx);
     default:
       throw new Error(`capability ${request.action} has no dispatcher route yet`);
   }
@@ -152,9 +224,11 @@ async function runChartAnalysis(
       status: "unavailable",
       output: { reason: "chart_bars_unavailable" },
       sourceRef: details.headRef,
-      summary:
-        details.chartBarsUnavailableReason ??
-        "no exchange-aggregated bars available for chart analysis",
+      priority: {
+        interpretation:
+          details.chartBarsUnavailableReason ??
+          "no exchange-aggregated bars available for chart analysis",
+      },
     };
   }
   const chartBars = z
@@ -181,11 +255,13 @@ async function runChartAnalysis(
     signal,
   );
   signal.throwIfAborted();
-  const output = analysis.details as Record<string, unknown>;
   return {
     status: "completed",
-    output,
+    output: analysis.details,
     sourceRef: details.headRef,
-    summary: `chart analysis over ${chartBars.length} verified bars through ${details.headRef.slice(0, 12)}`,
+    priority: {
+      interpretation: "recorded_chart_structure_not_fresh_quote",
+      verifiedBarCount: chartBars.length,
+    },
   };
 }
