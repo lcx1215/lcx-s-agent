@@ -113,7 +113,16 @@ const MathEvidenceRequestSchema = z
       "z_score",
       "returns_from_levels",
       "pair_spread_diagnostics",
+      // Escape hatch to the full quantitative toolkit. The five named actions above are
+      // convenience wrappers; they are not the limit of what this system can compute, and
+      // a review that needs regime detection or a correlation test should not be blocked
+      // because we only enumerated five.
+      "quant_lab",
     ]),
+    /** Required when action is `quant_lab`: any registered quant_lab action name. */
+    quantAction: Text.optional(),
+    /** Arguments for `quant_lab`; validated by the tool's own schema, not duplicated here. */
+    quantArgs: z.record(z.string(), z.unknown()).optional(),
     source: HistorySourceSchema.optional(),
     instrumentB: Text.optional(),
     construction: z.enum(["fixed_spread", "price_ratio"]).optional(),
@@ -1462,6 +1471,26 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
               latestClose: bars.at(-1)!.close,
               seriesSha256: digest(bars),
             };
+          } else if (request.action === "quant_lab") {
+            // Escape hatch to the full toolkit: regime detection, correlation tests,
+            // regression diagnostics, ACF/PACF, event study, portfolio construction.
+            // The five named actions above are convenience wrappers, not the limit.
+            // `series` is injected from the verified history and placed after the
+            // caller's args so a request can never substitute its own price data.
+            if (!request.quantAction) {
+              throw new Error("quant_lab evidence request requires quantAction");
+            }
+            const quant = await createQuantLabTool().execute(
+              "trade-review-quant-lab",
+              {
+                ...request.quantArgs,
+                action: request.quantAction,
+                series: bars.map((bar) => bar.close),
+              },
+              signal,
+            );
+            output = quant.details;
+            priority.interpretation = "deterministic_quant_computation_over_completed_history";
           } else if (request.action === "pair_spread_diagnostics") {
             const other = await read(request.instrumentB!);
             const otherByDate = new Map(other.map((bar) => [bar.date, bar.close]));
