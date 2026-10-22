@@ -89,6 +89,14 @@ export function decideFinanceProxy(declared: string | undefined): FinanceProxyDe
   return trimmed.length === 0 ? { kind: "direct" } : { kind: "explicit", proxy: trimmed };
 }
 
+/** A refused or unresolvable local proxy says nothing about the provider itself. */
+function isProxyConnectionFailure(error: unknown): boolean {
+  const code =
+    (error as { code?: unknown; cause?: { code?: unknown } })?.code ??
+    (error as { cause?: { code?: unknown } })?.cause?.code;
+  return code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EHOSTUNREACH";
+}
+
 export function createFinanceNativeFetch(gzipText = false): FetchImpl {
   return async (url, init) => {
     const decision = decideFinanceProxy(resolveFinanceCredentialEnv().LCX_FINANCE_HTTP_PROXY);
@@ -117,11 +125,35 @@ export function createFinanceNativeFetch(gzipText = false): FetchImpl {
       defaultFinanceProxyKey = key;
       void previous?.close().catch(() => undefined);
     }
-    const response = await undiciFetch(url, {
-      dispatcher: defaultFinanceProxyAgent,
-      headers: init?.headers,
-      signal: init?.signal,
-    });
+    let response;
+    try {
+      response = await undiciFetch(url, {
+        dispatcher: defaultFinanceProxyAgent,
+        headers: init?.headers,
+        signal: init?.signal,
+      });
+    } catch (error) {
+      // A stopped local proxy refuses the connection. That is a fact about the proxy,
+      // not about the provider, so retry once directly instead of reporting the whole
+      // source as unavailable.
+      if (
+        decision.kind !== "explicit" ||
+        !isProxyConnectionFailure(error) ||
+        init?.signal?.aborted
+      ) {
+        throw error;
+      }
+      const direct = new Agent({ connectTimeout: 30_000 });
+      try {
+        response = await undiciFetch(url, {
+          dispatcher: direct,
+          headers: init?.headers,
+          signal: init?.signal,
+        });
+      } finally {
+        void direct.close().catch(() => undefined);
+      }
+    }
     return {
       ok: response.ok,
       status: response.status,
