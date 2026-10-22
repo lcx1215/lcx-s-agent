@@ -4,6 +4,15 @@ import path from "node:path";
 import { FinanceModelStageFailure } from "../../src/agents/finance-model-checkpoints.ts";
 import { runFinanceResearchRun } from "../../src/agents/finance-research-runner.ts";
 
+/** The innermost cause carries the real reason; wrappers repeat a fixed label. */
+function deepestCauseMessage(error: unknown, depth = 0): string {
+  if (depth > 6 || !(error instanceof Error)) {
+    return "";
+  }
+  const inner = (error as { cause?: unknown }).cause;
+  return deepestCauseMessage(inner, depth + 1) || error.message;
+}
+
 export class FinanceResearchRunFailure extends Error {
   readonly failureClass: FinanceResearchFailureClass;
   readonly enteredStage?: "committee" | "quality";
@@ -20,10 +29,9 @@ export class FinanceResearchRunFailure extends Error {
   ) {
     // Keep the underlying cause in the message. A bare reason such as
     // "research_run_failed" cannot be diagnosed, and the stage alone does not say
-    // why the stage failed.
-    super(cause instanceof Error && cause.message ? `${reason}: ${cause.message}` : reason, {
-      cause,
-    });
+    // why the stage failed. The stage wrapper carries a fixed message, so walk the
+    // cause chain to the innermost error that actually describes the failure.
+    super(`${reason}: ${deepestCauseMessage(cause) || "unknown"}`, { cause });
     this.name = "FinanceResearchRunFailure";
     this.enteredStage = cause instanceof FinanceModelStageFailure ? cause.stage : undefined;
     this.failureClass = classifyFinanceResearchFailure(
