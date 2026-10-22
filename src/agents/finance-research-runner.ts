@@ -109,7 +109,10 @@ import {
   FINANCE_RESEARCH_EVIDENCE_RELATIONS,
   financeResearchClaimRequiresBasis,
 } from "./finance-research-provenance.js";
-import { validateFinanceResearchThesisProposals } from "./finance-research-thesis-learning.js";
+import {
+  persistFinanceResearchThesisLearning,
+  validateFinanceResearchThesisProposals,
+} from "./finance-research-thesis-learning.js";
 import { buildFinanceSourceRecoveryPlan } from "./finance-source-recovery.js";
 import {
   buildFinanceStrategyMethodKit,
@@ -3690,8 +3693,45 @@ export async function runFinanceResearchRun(
             evidenceIds: portfolioOutcome.evidenceIds,
           })
         : undefined;
+    // Persist the gated thesis proposals into the canonical thesis ledger. This function
+    // existed with tests but no production caller, so every research run validated its
+    // proposals and threw them away — which is why the thesis ledger never existed on
+    // disk. Validation runs again here against the final artifact, because the artifact
+    // being persisted is the one that must be valid; a persistence failure is recorded,
+    // never allowed to fail a run whose gates already passed.
+    let thesisLearning:
+      | Awaited<ReturnType<typeof persistFinanceResearchThesisLearning>>
+      | undefined;
+    if (allGatesPassed && quality?.finalArtifact && options.financeStateDir) {
+      try {
+        const proposals = validateFinanceResearchThesisProposals({
+          value: quality.finalArtifact.supportingAnalysis?.financeThesisProposals,
+          claims: quality.finalArtifact.claims,
+          evidence,
+          instruments: plan.targets.map((target) => target.instrument),
+          asOf,
+          receiptReference: `research:${quality.runId}`,
+          runId: quality.runId,
+        });
+        thesisLearning = await persistFinanceResearchThesisLearning({
+          directory: options.financeStateDir,
+          eligible: true,
+          proposals,
+          observedAt: asOf,
+        });
+      } catch (error) {
+        thesisLearning = {
+          status: "refused",
+          reason:
+            error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
+          ledgerDirectory: options.financeStateDir,
+          results: Object.freeze([]),
+        };
+      }
+    }
     return Object.freeze({
       schemaVersion: FINANCE_RESEARCH_RUN_SCHEMA_VERSION,
+      ...(thesisLearning === undefined ? {} : { thesisLearning }),
       ...(options.input.controllerHandoff
         ? { controllerHandoff: options.input.controllerHandoff }
         : {}),
