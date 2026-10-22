@@ -129,7 +129,7 @@ export function relaunchFromPlist(service: WatchdogService): number {
     StandardErrorPath?: string;
   };
   const [program, ...args] = json.ProgramArguments;
-  const env: Record<string, string> = { ...process.env, ...json.EnvironmentVariables };
+  const env: NodeJS.ProcessEnv = { ...process.env, ...json.EnvironmentVariables };
   for (const key of Object.keys(env)) {
     if (key === "NODE_OPTIONS" || key.startsWith("WORKBUDDY") || key.startsWith("CLAUDE")) {
       delete env[key];

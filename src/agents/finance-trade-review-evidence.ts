@@ -7,6 +7,10 @@ import {
   type FinanceBrainModuleId,
 } from "./finance-brain-orchestration.js";
 import { createCalculationLedger } from "./finance-calculation-ledger.js";
+import {
+  assertFinanceCapabilityScope,
+  dispatchFinanceCapability,
+} from "./finance-capability-dispatcher.js";
 import type { FinanceMarketCollectionReceipt } from "./finance-market-collection-registry.js";
 import type { FinanceTradeDecisionReviewRequest } from "./finance-trade-decision-review.js";
 import { createFinanceTradeResultRecallCapability } from "./finance-trade-result-recall.js";
@@ -179,6 +183,16 @@ const marketCollectionBoundary =
   "public_news_research_only_not_verified_event_or_execution_quote" as const;
 export const FinanceTradeReviewEvidenceRequestSchema = z.union([
   MathEvidenceRequestSchema,
+  // Chart/pattern analysis over verified ledger history, routed through the capability
+  // dispatcher. `source` matches the math variant's type exactly: a variant whose field
+  // types collide with another variant's is what broke union narrowing before.
+  z
+    .object({
+      candidateId: Text,
+      action: z.literal("chart_analysis"),
+      source: HistorySourceSchema.optional(),
+    })
+    .strict(),
   // NOTE: a read-only `ledger_read` action (outcome/reflection/calibration) is the next
   // step for giving the review memory of its own past. It is not in this union yet
   // because the executor branch does not exist; adding the schema alone made `source`
@@ -705,39 +719,12 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
     ) {
       throw new Error("invalid evidence request count or duplicate");
     }
-    if (
-      !scope.directory ||
-      !scope.accountId ||
-      scope.accountId.length > 240 ||
-      !Number.isFinite(Date.parse(packet.asOf))
-    ) {
-      throw new Error("invalid host evidence scope");
-    }
     const capabilities = new Map(
       financialCapabilities(scope).map((capability) => [capability.toolName, capability]),
     );
-    for (const request of parsedRequests) {
-      const candidate = packet.candidates.find((item) => item.candidateId === request.candidateId);
-      if (
-        !candidate ||
-        !scope.instruments.includes(candidate.instrument) ||
-        (request.action === "pair_spread_diagnostics" &&
-          request.instrumentB &&
-          (request.instrumentB === candidate.instrument ||
-            !scope.instruments.includes(request.instrumentB)))
-      ) {
-        throw new Error("evidence request outside host candidate/instrument scope");
-      }
-      if (
-        request.action === "financial_capability" &&
-        !capabilities.get(request.toolName)?.moduleIds.includes(request.moduleId)
-      ) {
-        throw new Error("financial capability outside host tool/module scope");
-      }
-      if (request.action === "market_collection" && !scope.marketCollectionTool) {
-        throw new Error("market collection outside host tool scope");
-      }
-    }
+    // Scope validation has exactly one owner: the capability dispatcher. Every request —
+    // including the ones still executed inline below — passes this gate first.
+    assertFinanceCapabilityScope(parsedRequests, scope, packet, capabilities);
     const scopeKey = JSON.stringify([scope.directory, scope.accountId, packet.venue, packet.asOf]);
     if (packet !== observationPacket || scopeKey !== observationScope) {
       observations = new Map();
@@ -761,6 +748,31 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
         const candidate = packet.candidates.find(
           (item) => item.candidateId === request.candidateId,
         )!;
+        if (request.action === "chart_analysis") {
+          // Dispatcher-native capability: scope is already validated above, bars come
+          // from verified history inside the dispatcher, and every read state returns
+          // an honest evidence entry rather than a thrown error the model never sees.
+          const dispatched = await dispatchFinanceCapability(request, {
+            scope,
+            packet,
+            signal,
+          });
+          results.push(
+            FinanceTradeReviewToolEvidenceSchema.parse({
+              action: request.action,
+              candidateId: request.candidateId,
+              accountId: scope.accountId,
+              asOf: packet.asOf,
+              status: dispatched.status,
+              sourceRef: dispatched.sourceRef,
+              requestSha256: digest(request),
+              resultSha256: digest(dispatched.output),
+              summary: dispatched.summary,
+              boundary: "recorded_daily_history_research_only_no_execution_or_fresh_quote",
+            }),
+          );
+          continue;
+        }
         if (request.action === "market_collection") {
           let output: unknown = { reason: "public_news_unavailable" };
           let status: FinanceTradeReviewToolEvidence["status"] = "unavailable";

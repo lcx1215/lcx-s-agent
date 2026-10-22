@@ -12,6 +12,7 @@ import {
 import { ArtifactStore } from "../memory/artifact-store.js";
 import { appendFinanceBars } from "./finance-bar-ledger.js";
 import { readFinanceBrokerInstrumentFeedback } from "./finance-broker-profit-feedback.js";
+import { dispatchFinanceCapability } from "./finance-capability-dispatcher.js";
 import {
   FinanceIntradayDecisionReviewReceiptSchema,
   appendFinanceIntradayDecision,
@@ -3761,3 +3762,42 @@ it.each(["repeat_only", "no_decision_slot", "tool_budget", "provider_failed"] as
     expect(fixtureModel.model.invoke).toHaveBeenCalledTimes(mode === "tool_budget" ? 3 : 2);
   },
 );
+
+it("routes chart analysis through the capability dispatcher over verified history", async () => {
+  const scope = await fixture();
+  const executor = createFinanceTradeReviewEvidenceExecutor(scope);
+  const [result] = await executor(
+    [{ candidateId: "signal", action: "chart_analysis" }],
+    packet,
+    new AbortController().signal,
+  );
+  expect(result.status).toBe("completed");
+  expect(result.summary).toContain("chart analysis");
+  expect(result.sourceRef).not.toBe("");
+});
+
+it("applies the shared scope gate to dispatcher-routed capabilities", async () => {
+  const scope = await fixture();
+  const executor = createFinanceTradeReviewEvidenceExecutor(scope);
+  await expect(
+    executor(
+      [{ candidateId: "not-in-packet", action: "chart_analysis" }],
+      packet,
+      new AbortController().signal,
+    ),
+  ).rejects.toThrow("outside host candidate/instrument scope");
+});
+
+it("refuses a capability with no dispatcher route instead of returning nothing", async () => {
+  const scope = await fixture();
+  await expect(
+    dispatchFinanceCapability(
+      { candidateId: "signal", action: "daily_closes" },
+      {
+        scope,
+        packet,
+        signal: new AbortController().signal,
+      },
+    ),
+  ).rejects.toThrow("no dispatcher route");
+});
