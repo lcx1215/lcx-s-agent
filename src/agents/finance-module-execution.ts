@@ -964,7 +964,14 @@ export async function executeFinanceModuleComposition(
             const result = await callTool(
               quantTool,
               toolName,
-              { action: "max_drawdown", series: [...quantHistory.levels], seriesMode: "levels" },
+              {
+                // The planner may name any quant_lab action; max_drawdown is only the
+                // historical default. Without this the research path could run exactly
+                // one of the 23 available computations.
+                action: compositionNode.action ?? "max_drawdown",
+                series: [...quantHistory.levels],
+                seriesMode: "levels",
+              },
               [quantHistory.evidenceId],
               params.signal,
             );

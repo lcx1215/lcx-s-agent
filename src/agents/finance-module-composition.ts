@@ -15,6 +15,12 @@ export type FinanceModuleCompositionNode = Readonly<{
   id: string;
   moduleId: FinanceBrainModuleId;
   dependsOn: readonly string[];
+  /**
+   * Optional quant_lab action for the `quant_math` module. Without it the module can only
+   * run its historical default (`max_drawdown`), which is why the research path saw one
+   * math action while the toolkit exposes 23. Other modules ignore this field.
+   */
+  action?: string;
 }>;
 
 export type FinanceModuleCompositionInput = Readonly<{
