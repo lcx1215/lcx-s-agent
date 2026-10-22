@@ -1010,6 +1010,31 @@ it.each(["transport", "json", "oversize", "shape", "values", "future", "stale"] 
   },
 );
 
+it("tolerates a small broker feed clock skew and still refuses a genuinely future quote", async () => {
+  // Measured on 2026-10-22: the IEX feed's quote timestamps ran 1,509ms ahead of the
+  // local clock, consistently, and a strict future-timestamp refusal failed every
+  // execution of the session. A few seconds of skew is normal market-data behaviour;
+  // a quote dated far ahead is still unverifiable and refused.
+  const skewed = fixture();
+  skewed.quote.t = new Date(Date.now() + 1_500).toISOString();
+  const accepted = await readAlpacaPaperSafetyFacts(skewed.options);
+  expect(accepted.ok).toBe(true);
+
+  const beyondTolerance = fixture();
+  beyondTolerance.quote.t = new Date(Date.now() + 30_000).toISOString();
+  const refused = await readAlpacaPaperSafetyFacts({
+    ...beyondTolerance.options,
+    diagnostics: true,
+  });
+  expect(refused.ok).toBe(false);
+  if (refused.ok) {
+    return;
+  }
+  expect(refused.reason).toBe("alpaca_safety_facts_inconsistent");
+  // The facts reader surfaces the stage as the diagnostic itself for this refusal.
+  expect(refused.diagnostic).toBe("quote_timestamp_future");
+});
+
 it("preserves an ignored-reader quote timeout and parent cancellation without retries", async () => {
   const f = fixture();
   const caller = new AbortController();
@@ -1144,7 +1169,11 @@ it.each([
           f.quote.t = "PRIVATE_BODY https://secret.invalid/token";
         }
         if (kind === "future") {
-          f.quote.t = new Date(Date.now() + 1000).toISOString();
+          // Beyond the feed-skew tolerance: a quote this far ahead is genuinely
+          // unverifiable, which is what this classification is about. (A one-second
+          // skew used to be the fixture here; the 2026-10-22 session measured 1,509ms
+          // of real IEX feed skew and refused all 33 executions over it.)
+          f.quote.t = new Date(Date.now() + 30_000).toISOString();
         }
         if (kind === "old") {
           f.quote.t = new Date(Date.now() - 60001).toISOString();
@@ -1176,9 +1205,9 @@ it.each([
               ? (result as { quoteTiming?: unknown }).quoteTiming
               : result.diagnostic?.quoteTiming;
           expect(timing).toEqual({
-            quoteAtMs: Date.now() + 1000,
+            quoteAtMs: Date.now() + 30_000,
             checkedAtMs: Date.now(),
-            aheadMs: 1000,
+            aheadMs: 30_000,
           });
         }
         expect(JSON.stringify(result)).not.toMatch(/PRIVATE_BODY|secret.invalid|token|FAKE/);

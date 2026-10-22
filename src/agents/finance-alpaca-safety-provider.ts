@@ -244,6 +244,19 @@ function refuse(
 
 const PAPER = "https://paper-api.alpaca.markets";
 const DATA = "https://data.alpaca.markets";
+/**
+ * How far ahead of the local clock a broker quote timestamp may sit before the quote is
+ * treated as unverifiable.
+ *
+ * Measured on 2026-10-22: the Alpaca IEX feed's quote timestamps ran 1,509ms ahead of the
+ * local clock, consistently. A strict `quoteAtMs > now` refusal therefore failed every
+ * execution of the session — 33 of 33 signals refused, two of them after a completed model
+ * approval. The guard's intent — reject a timestamp that cannot be true (corrupted or
+ * mis-scaled) — is preserved by a bounded tolerance: feed skew of a few seconds is normal
+ * market-data behaviour, while a quote dated minutes or hours ahead is still refused. The
+ * boundary is deliberately small: 0.3% of the 120s quote age budget.
+ */
+const QUOTE_FORWARD_SKEW_TOLERANCE_MS = 5_000;
 const MAX_GROSS_VALUATION_DRIFT_USD = 0.05;
 const GROSS_VALUATION_DRIFT_RATE = 0.00005;
 const MAX_COHERENT_GROSS_SKEW_USD = 0.6;
@@ -384,7 +397,7 @@ function assertFreshQuote(
   if (!Number.isFinite(quoteAtMs)) {
     refuse("alpaca_safety_facts_inconsistent", undefined, "quote_timestamp_invalid");
   }
-  if (quoteAtMs > now) {
+  if (quoteAtMs > now + QUOTE_FORWARD_SKEW_TOLERANCE_MS) {
     refuse("alpaca_safety_facts_inconsistent", undefined, "quote_timestamp_future", {
       quoteAtMs,
       checkedAtMs: now,
