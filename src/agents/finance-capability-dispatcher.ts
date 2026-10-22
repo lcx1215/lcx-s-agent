@@ -27,6 +27,7 @@ import {
   readFinanceIntradayDecisions,
   readFinanceIntradayOutcomes,
 } from "./finance-intraday-control-ledger.js";
+import { runFinanceRealtimeRefresh } from "./finance-realtime-source-registry.js";
 import type { FinanceTradeDecisionReviewRequest } from "./finance-trade-decision-review.js";
 import type {
   FinanceTradeReviewEvidenceRequest,
@@ -91,6 +92,9 @@ export function assertFinanceCapabilityScope(
     }
     if (request.action === "market_collection" && !scope.marketCollectionTool) {
       throw new Error("market collection outside host tool scope");
+    }
+    if (request.action === "realtime_refresh" && !scope.realtimeRefreshAdapters?.length) {
+      throw new Error("realtime refresh outside host tool scope");
     }
   }
 }
@@ -161,6 +165,46 @@ async function runLedgerRead(
 const OUTCOME_LEDGER_MAX_SIGNALS = 8;
 
 /**
+ * Research/night-audit realtime evidence, read under the packet cutoff.
+ *
+ * The refresh is bound to `packet.asOf` and deliberately never `live_now`: the review
+ * must not see prices from after the decision it is reviewing. `scope.realtimeAssetClass`
+ * is host-declared because candidate packets carry no asset class. A `blocked` refresh is
+ * reported as unavailable rather than thrown, so the reviewer sees an honest gap instead
+ * of a silent absence.
+ */
+async function runRealtimeRefresh(
+  request: Extract<FinanceTradeReviewEvidenceRequest, { action: "realtime_refresh" }>,
+  ctx: FinanceCapabilityContext,
+): Promise<FinanceCapabilityResult> {
+  const { scope, packet, signal } = ctx;
+  const candidate = packet.candidates.find((item) => item.candidateId === request.candidateId)!;
+  const receipt = await runFinanceRealtimeRefresh({
+    request: {
+      instrument: candidate.instrument,
+      assetClass: scope.realtimeAssetClass ?? "us_equity",
+      useCase: "finance_research_run",
+      asOf: packet.asOf,
+    },
+    adapters: scope.realtimeRefreshAdapters ?? [],
+    maxSources: 2,
+    timeoutMs: 12_000,
+    signal,
+  });
+  signal.throwIfAborted();
+  return {
+    status: receipt.status === "blocked" ? "unavailable" : "completed",
+    output: receipt,
+    sourceRef: `realtime-refresh:${candidate.instrument}:${packet.asOf}`,
+    priority: {
+      interpretation: "realtime_refresh_research_only_not_execution_quote",
+      selectedSourceIds: receipt.selectedSourceIds,
+      missingEvidence: receipt.missingEvidence,
+    },
+  };
+}
+
+/**
  * Route one capability request to its executor.
  *
  * An unrouted action is a programming error, not a model error: the union already
@@ -176,6 +220,8 @@ export async function dispatchFinanceCapability(
       return runChartAnalysis(request, ctx);
     case "ledger_read":
       return runLedgerRead(request, ctx);
+    case "realtime_refresh":
+      return runRealtimeRefresh(request, ctx);
     default:
       throw new Error(`capability ${request.action} has no dispatcher route yet`);
   }

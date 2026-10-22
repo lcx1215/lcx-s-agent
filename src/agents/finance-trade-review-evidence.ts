@@ -12,6 +12,7 @@ import {
   dispatchFinanceCapability,
 } from "./finance-capability-dispatcher.js";
 import type { FinanceMarketCollectionReceipt } from "./finance-market-collection-registry.js";
+import type { FinanceRealtimeSourceAdapter } from "./finance-realtime-source-registry.js";
 import type { FinanceTradeDecisionReviewRequest } from "./finance-trade-decision-review.js";
 import { createFinanceTradeResultRecallCapability } from "./finance-trade-result-recall.js";
 import type { PairSpreadDiagnostics } from "./quant-math-pair-spread.js";
@@ -204,6 +205,15 @@ export const FinanceTradeReviewEvidenceRequestSchema = z.union([
       ledger: z.enum(["outcome"]),
     })
     .strict(),
+  // Research/night-audit realtime evidence, routed through the same capability
+  // dispatcher. Deliberately no `source` field: a field whose type collides with
+  // another variant's is what broke union narrowing before (see the chart note above).
+  z
+    .object({
+      candidateId: Text,
+      action: z.literal("realtime_refresh"),
+    })
+    .strict(),
   // NOTE: a read-only `ledger_read` action (outcome/reflection/calibration) is the next
   // step for giving the review memory of its own past. It is not in this union yet
   // because the executor branch does not exist; adding the schema alone made `source`
@@ -331,6 +341,7 @@ export const FinanceTradeReviewToolEvidenceSchema = z
     summary: z.string().max(1600),
     boundary: z.enum([
       "recorded_daily_history_research_only_no_execution_or_fresh_quote",
+      "realtime_refresh_research_only_not_execution_quote",
       financialBoundary,
       brokerFeedbackBoundary,
       marketCollectionBoundary,
@@ -348,6 +359,10 @@ export type FinanceTradeReviewEvidenceScope = Readonly<{
   instruments: readonly string[];
   financialCapabilities?: readonly FinanceTradeReviewFinancialCapability[];
   marketCollectionTool?: AnyAgentTool;
+  /** Realtime research adapters. Absent means the realtime route is outside host scope. */
+  realtimeRefreshAdapters?: readonly FinanceRealtimeSourceAdapter[];
+  /** Candidate packets carry no asset class; the host declares it for the refresh. */
+  realtimeAssetClass?: string;
   artifactRecallOptions?: Readonly<{
     config: OpenClawConfig;
     workspaceDir?: string;
@@ -759,7 +774,11 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
         const candidate = packet.candidates.find(
           (item) => item.candidateId === request.candidateId,
         )!;
-        if (request.action === "chart_analysis" || request.action === "ledger_read") {
+        if (
+          request.action === "chart_analysis" ||
+          request.action === "ledger_read" ||
+          request.action === "realtime_refresh"
+        ) {
           // Dispatcher-native capability: scope is already validated above, data comes
           // from verified ledgers inside the dispatcher, and every read state returns
           // an honest evidence entry rather than a thrown error the model never sees.
@@ -780,7 +799,10 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
               resultSha256: digest(dispatched.output),
               // Same summary shape as every other capability: one format for the model.
               summary: summarizeEvidence(dispatched.output, { ...dispatched.priority }),
-              boundary: "recorded_daily_history_research_only_no_execution_or_fresh_quote",
+              boundary:
+                request.action === "realtime_refresh"
+                  ? "realtime_refresh_research_only_not_execution_quote"
+                  : "recorded_daily_history_research_only_no_execution_or_fresh_quote",
             }),
           );
           continue;

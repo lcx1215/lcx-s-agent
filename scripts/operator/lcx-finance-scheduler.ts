@@ -82,6 +82,7 @@ import {
   validateFinancePortfolioPlan,
 } from "../../src/agents/finance-portfolio-composition.js";
 import { readFinancePositionRecords } from "../../src/agents/finance-position-ledger.js";
+import { createFinanceRealtimeSourceRegistry } from "../../src/agents/finance-realtime-source-registry.js";
 import { buildFinanceReflectionCycle } from "../../src/agents/finance-reflection-cycle.js";
 import { buildFinanceHistoricalResearchFeedback } from "../../src/agents/finance-research-evidence.js";
 import {
@@ -1890,6 +1891,10 @@ function createIntradayTradeDecisionReviewer(
             marketCollectionTool: createFinanceTradeReviewMarketCollectionTool(
               process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
             ),
+            // Realtime research evidence for the review, bound to the packet cutoff by
+            // the dispatcher. Adapters report their own unavailability when unkeyed.
+            realtimeRefreshAdapters: createFinanceRealtimeSourceRegistry(),
+            realtimeAssetClass: "us_equity",
             artifactRecallOptions: {
               config,
               agentId: "main",
