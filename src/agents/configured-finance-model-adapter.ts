@@ -98,8 +98,12 @@ function markPaymentCooldown(key: string, directory: string | undefined): void {
 
 /** One attempt budget shared by every model and fallback in a workflow. */
 export function createFinanceModelCallBudget(limit: number) {
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
-    throw new Error("finance workflow requires 1..100 maximum model calls");
+  // A fixed call quota encodes our guess about how much work a question needs, and the
+  // guess is routinely wrong: a 48-call research budget starved a 20-job batch that
+  // actually needed 49 dispatches. The bound here is a runaway guard, not a plan; the
+  // model decides when the evidence is sufficient.
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 512) {
+    throw new Error("finance workflow requires 1..512 maximum model calls");
   }
   let reserved = 0;
   return Object.freeze({

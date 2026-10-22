@@ -3597,10 +3597,15 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
     // Source attempts, not model calls: 20 jobs needed 49 dispatches against a 48
     // budget, so 12 dispatches were rejected and 7 jobs failed, which turned the whole
     // batch into "partial" and failed the committee gate.
+    // Bounds, not quotas. A fixed 48-call / 160-dispatch budget starved a 20-job batch
+    // that needed 49 dispatches, and the model — not our guess — should decide when the
+    // evidence is sufficient. These ceilings only stop a runaway run.
     "--max-api-calls",
-    "160",
-    // 12 dispatches waited 22.8s in aggregate against a 180s batch budget; the source
-    // concurrency default of 3 was the bottleneck, not the network.
+    "512",
+    "--max-model-calls",
+    "256",
+    "--run-timeout-ms",
+    "1800000",
     "--max-concurrency",
     "8",
     ...(plan.contextPath
