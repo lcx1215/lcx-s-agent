@@ -106,3 +106,49 @@
 - **`financial_capability` 与数学动作分离**：领域模块 vs 数学操作，语义不同
 - **append-only 账本**：见 `ops/architecture/finance-ledger-growth.md`
 - **`TEMP TABLE broker_append_lookup`**：保证索引与链一致，代价是启动扫描
+
+---
+
+# 第二轮审阅（2026-10-22 15:25）：数学之外的全部能力
+
+## 数量对比
+
+| 项                                  | 数量   |
+| ----------------------------------- | ------ |
+| 工具总数（`finance_*` / `quant_*`） | **51** |
+| 复核可用 action                     | **9**  |
+
+复核的 9 个 action：`artifact_search`、`artifact_read`、`broker_fill_feedback`、
+`daily_closes`、`returns_from_levels`、`pair_spread_diagnostics`、`financial_capability`（9 模块）、
+`market_collection`、`quant_lab`（23 动作）。
+
+## 逐项判定（`grep` 在 `finance-trade-review-evidence.ts` 中的引用数）
+
+| 能力                                | 引用  | 判定                                                                    |
+| ----------------------------------- | ----- | ----------------------------------------------------------------------- |
+| `finance_chart_analysis`            | **0** | **真缺口**：图形形态/量价结构完全不可用                                 |
+| `finance_reflection_read`           | **0** | **真缺口**：无法读自己的历史反思                                        |
+| `finance_calibration_read`          | **0** | **真缺口**：无法读自己的校准记录                                        |
+| `finance_outcome_ledger_read`       | **0** | **真缺口**：无法读历史结果账本                                          |
+| `finance_position_ledger_read`      | 0     | 非缺口：packet 已含 `positions`/`equity`/`accountEconomics`（9 处引用） |
+| `finance_thesis_ledger_read`        | 1     | 非缺口：`artifact_search` 覆盖历史论点                                  |
+| `finance_strategy_rule_ledger_read` | 0     | 非缺口：策略规则由 packet 的 `strategyBinding` 提供                     |
+| `finance_source_health_read`        | 0     | 非缺口：诊断信息，不参与单笔决策                                        |
+
+## 结论：真正的缺口是 4 个，都属于"从经验学习"这一类
+
+`chart_analysis` / `reflection_read` / `calibration_read` / `outcome_ledger_read`
+共同决定一件事：**模型能不能看见自己过去做得怎么样**。
+
+现在的状态是：复核能看到「当前行情 + 当前账户 + 当前策略」，
+**看不到「上次类似情况下我判断对了没有」**。
+这不是数学能力问题，是**记忆回灌**问题——而"LLM 增强交易能力"恰恰最依赖这一环。
+
+## 建议（按性价比排序）
+
+1. **`outcome_ledger_read` + `reflection_read`**：接入成本最低（只读账本，工具已有），
+   收益最直接（模型能看到真实结果与反思）。作为 `artifact_search` 的并列 action 接入。
+2. **`calibration_read`**：同上，让模型知道自己的历史校准偏差。
+3. **`chart_analysis`**：收益高但成本也高（要定义输入形状与输出契约），单独评估。
+
+**接入方式**：复用现有 `artifact_*` 的只读模式——**只新增读取权，不新增执行权**。
