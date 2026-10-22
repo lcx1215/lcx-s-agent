@@ -3608,6 +3608,12 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
     "1800000",
     "--max-concurrency",
     "8",
+    // Sources per job and retries are also guards: 2 sources left cross-checks thin and
+    // a single retry turned ordinary network jitter into a failed job.
+    "--max-sources-per-job",
+    "6",
+    "--retry-attempts",
+    "2",
     ...(plan.contextPath
       ? ["--portfolio-context", plan.contextPath, "--decision-mode", "strategy_candidate"]
       : []),

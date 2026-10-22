@@ -64,10 +64,13 @@ export type QualityHarnessEvidence = Readonly<{
 }>;
 
 /** At most 17 model stages per attempt, before the shared workflow call budget. */
-export const QUALITY_HARNESS_MAX_EVIDENCE_BATCHES = 4;
+export const QUALITY_HARNESS_MAX_EVIDENCE_BATCHES = 8;
 /** Explicit bounded callers may use up to 21 stages per attempt; model-call budgets still apply. */
 export const QUALITY_HARNESS_EVIDENCE_BATCH_LIMIT = 6;
-export const QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH = 16;
+// Evidence ceilings are runaway guards, not a judgement about how much evidence a
+// question deserves. 4 x 16 = 64 silently truncated richer packets; the model decides
+// when it has enough, and the context window is the real bound.
+export const QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH = 32;
 export const QUALITY_HARNESS_MAX_EVIDENCE_ITEMS =
   QUALITY_HARNESS_MAX_EVIDENCE_BATCHES * QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH;
 
