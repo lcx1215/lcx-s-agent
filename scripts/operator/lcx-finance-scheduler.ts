@@ -3599,6 +3599,10 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
     // batch into "partial" and failed the committee gate.
     "--max-api-calls",
     "160",
+    // 12 dispatches waited 22.8s in aggregate against a 180s batch budget; the source
+    // concurrency default of 3 was the bottleneck, not the network.
+    "--max-concurrency",
+    "8",
     ...(plan.contextPath
       ? ["--portfolio-context", plan.contextPath, "--decision-mode", "strategy_candidate"]
       : []),
