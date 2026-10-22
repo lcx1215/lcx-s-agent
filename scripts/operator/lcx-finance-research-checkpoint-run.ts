@@ -18,7 +18,12 @@ export class FinanceResearchRunFailure extends Error {
     readonly startedAt: string,
     cause?: unknown,
   ) {
-    super(reason, { cause });
+    // Keep the underlying cause in the message. A bare reason such as
+    // "research_run_failed" cannot be diagnosed, and the stage alone does not say
+    // why the stage failed.
+    super(cause instanceof Error && cause.message ? `${reason}: ${cause.message}` : reason, {
+      cause,
+    });
     this.name = "FinanceResearchRunFailure";
     this.enteredStage = cause instanceof FinanceModelStageFailure ? cause.stage : undefined;
     this.failureClass = classifyFinanceResearchFailure(
