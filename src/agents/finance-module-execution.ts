@@ -188,9 +188,11 @@ function asRecord(value: unknown): ToolDetails {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as ToolDetails) : {};
 }
 
-function compact(value: unknown, maxLength = 2_000): string {
+function compact(value: unknown, maxLength = Number.POSITIVE_INFINITY): string {
   try {
     const serialized = JSON.stringify(value);
+    // Truncating tool output silently dropped decision-relevant detail. Callers that
+    // genuinely need a short label pass an explicit maxLength.
     return serialized.length <= maxLength ? serialized : `${serialized.slice(0, maxLength)}…`;
   } catch {
     return "[unserializable tool output]";

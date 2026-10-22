@@ -332,8 +332,11 @@ export const STAGE_BY_AGENT_ID: Readonly<Record<string, QualityHarnessStage>> = 
   formatting: "format",
   final_precheck: "precheck",
 });
-const MAX_TEXT_LENGTH = 12_000;
-export const QUALITY_HARNESS_MAX_EVIDENCE_TEXT_LENGTH = 60_000;
+// Long-form fields (task, answer) carry the research payload itself; a blanket cap on
+// them rejects legitimate work before the stage can run, and the real limit is the
+// model's own context window. Short identifier fields keep their explicit bounds.
+const MAX_TEXT_LENGTH = Number.POSITIVE_INFINITY;
+export const QUALITY_HARNESS_MAX_EVIDENCE_TEXT_LENGTH = Number.POSITIVE_INFINITY;
 
 export function isQualityRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
