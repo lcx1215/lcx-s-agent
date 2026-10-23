@@ -4,18 +4,21 @@ import { buildFinanceResearchToolBelt } from "./finance-research-tool-belt.js";
 describe("finance research tool belt", () => {
   const belt = buildFinanceResearchToolBelt({ now: () => 0 });
 
-  it("exposes nine read-only / deterministic-compute research tools", () => {
+  it("exposes twelve read-only / deterministic-compute research tools", () => {
     const names = belt.tools.map((tool) => tool.function.name).toSorted();
     expect(names).toEqual([
       "finance_analyst_target",
       "finance_answer_grounding",
+      "finance_calibration_brier",
       "finance_chart_analysis",
       "finance_headline_sentiment",
       "finance_insider_flow",
       "finance_ledger_read",
+      "finance_macro_trend",
       "finance_news",
       "finance_news_sentiment_cohort",
       "finance_realtime_refresh",
+      "finance_signal_fusion",
     ]);
     for (const tool of belt.tools) {
       expect(tool.type).toBe("function");
@@ -148,5 +151,118 @@ describe("finance research tool belt", () => {
     expect(await belt.executeTool({ name: "nope", arguments: '{"instrument":"AAPL"}' })).toEqual({
       error: "unknown tool nope",
     });
+  });
+
+  it("fuses agreeing signals and refuses thin or split ones", async () => {
+    const signal = (sourceId: string, direction: string, observedAt: string) => ({
+      sourceId,
+      direction,
+      strength: 0.8,
+      confidence: 0.7,
+      observedAt,
+    });
+    const fused = (await belt.executeTool({
+      name: "finance_signal_fusion",
+      arguments: JSON.stringify({
+        signals: [
+          signal("chart", "buy", "2026-01-01T00:00:00.000Z"),
+          signal("macro", "buy", "2026-01-02T00:00:00.000Z"),
+        ],
+      }),
+    })) as { ok: boolean; conclusion?: { direction: string } };
+    expect(fused.ok).toBe(true);
+    expect(fused.conclusion?.direction).toBe("buy");
+    // One source is one vote: two sources are required by default.
+    const thin = (await belt.executeTool({
+      name: "finance_signal_fusion",
+      arguments: JSON.stringify({ signals: [signal("chart", "buy", "2026-01-01T00:00:00.000Z")] }),
+    })) as { ok: boolean; refusals: string[] };
+    expect(thin.ok).toBe(false);
+    expect(thin.refusals.join(" ")).toContain("2 required");
+    // A split below the agreement floor refuses instead of picking a side
+    // (2 vs 2 clears the source count, so the disagreement gate is what fires).
+    const split = (await belt.executeTool({
+      name: "finance_signal_fusion",
+      arguments: JSON.stringify({
+        signals: [
+          signal("chart", "buy", "2026-01-01T00:00:00.000Z"),
+          signal("macro", "buy", "2026-01-02T00:00:00.000Z"),
+          signal("news", "sell", "2026-01-03T00:00:00.000Z"),
+          signal("insider", "sell", "2026-01-04T00:00:00.000Z"),
+        ],
+      }),
+    })) as { ok: boolean; refusals: string[] };
+    expect(split.ok).toBe(false);
+    expect(split.refusals.join(" ")).toContain("disagree");
+  });
+
+  it("scores calibration with Brier and reports overconfidence", async () => {
+    const perfect = (await belt.executeTool({
+      name: "finance_calibration_brier",
+      arguments: JSON.stringify({
+        records: [
+          { claimedProbability: 1, outcome: 1 },
+          { claimedProbability: 0, outcome: 0 },
+        ],
+      }),
+    })) as { brier: number; overconfidenceGap: number };
+    expect(perfect.brier).toBe(0);
+    expect(perfect.overconfidenceGap).toBe(0);
+    const oversold = (await belt.executeTool({
+      name: "finance_calibration_brier",
+      arguments: JSON.stringify({
+        records: [
+          { claimedProbability: 0.9, outcome: 0 },
+          { claimedProbability: 0.9, outcome: 0 },
+        ],
+      }),
+    })) as { brier: number; overconfidenceGap: number };
+    expect(oversold.brier).toBeCloseTo(0.81);
+    expect(oversold.overconfidenceGap).toBeCloseTo(0.9);
+    // No records is null, never 0 — 0 would read as perfect.
+    const empty = (await belt.executeTool({
+      name: "finance_calibration_brier",
+      arguments: JSON.stringify({ records: [] }),
+    })) as { brier: null };
+    expect(empty.brier).toBeNull();
+  });
+
+  it("reads a macro trend only where a route is argued, else stays silent", async () => {
+    // TLT's route is inverse: a falling 10y yield is the fund appreciating.
+    const falling = (await belt.executeTool({
+      name: "finance_macro_trend",
+      arguments: JSON.stringify({
+        instrument: "TLT",
+        observations: [
+          { date: "2026-01-01", value: 4 },
+          { date: "2026-01-20", value: 3.5 },
+        ],
+      }),
+    })) as { signal: { direction: string; sourceId: string } | null };
+    expect(falling.signal?.direction).toBe("buy");
+    expect(falling.signal?.sourceId).toBe("fred:DGS10");
+    const flat = (await belt.executeTool({
+      name: "finance_macro_trend",
+      arguments: JSON.stringify({
+        instrument: "TLT",
+        observations: [
+          { date: "2026-01-01", value: 4 },
+          { date: "2026-01-20", value: 4 },
+        ],
+      }),
+    })) as { signal: null };
+    expect(flat.signal).toBeNull();
+    const noRoute = (await belt.executeTool({
+      name: "finance_macro_trend",
+      arguments: JSON.stringify({
+        instrument: "AAPL",
+        observations: [
+          { date: "2026-01-01", value: 4 },
+          { date: "2026-01-20", value: 3.5 },
+        ],
+      }),
+    })) as { signal: null; reason: string };
+    expect(noRoute.signal).toBeNull();
+    expect(noRoute.reason).toContain("no argued macro route");
   });
 });

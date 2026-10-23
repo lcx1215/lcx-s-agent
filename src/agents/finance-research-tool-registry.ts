@@ -2,12 +2,15 @@ import {
   runChartAnalysisForInstrument,
   runLedgerReadForInstrument,
 } from "./finance-capability-dispatcher.js";
+import { brierScore, overconfidenceGap } from "./finance-conclusion-intake.js";
 import { defaultEvidenceWindow } from "./finance-evidence-window.js";
 import { analystTargetSignal } from "./finance-fundamental-signal.js";
 import { insiderFlowSignal, type InsiderTransaction } from "./finance-insider-signal.js";
+import { macroRouteFor, macroTrendSignal } from "./finance-macro-signal.js";
 import { runFinanceMarketCollectionRefresh } from "./finance-market-collection-registry.js";
 import { newsSentimentSignal, scoreHeadline } from "./finance-news-sentiment-signal.js";
 import { runFinanceRealtimeRefresh } from "./finance-realtime-source-registry.js";
+import { fuseSignals } from "./finance-signal-fusion.js";
 
 /**
  * Declarative, read-only / deterministic-compute tools the finance research model may call in
@@ -401,6 +404,165 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
         return {
           signal: signal ?? null,
           boundary: "deterministic_news_cohort_research_evidence_not_execution_quote",
+        };
+      },
+    },
+    {
+      name: "finance_signal_fusion",
+      description:
+        "Fuse several directional signals into one research view (winning side, agreement, conviction). One source is one vote; a neutral source is silence. Refuses when fewer than the minimum distinct sources speak or agreement is below the floor — silence, not a fabricated direction. Deterministic compute on caller-supplied signals. Research evidence only, not an execution quote.",
+      parameters: {
+        type: "object",
+        properties: {
+          signals: {
+            type: "array",
+            description:
+              "Signals to fuse; each carries sourceId, direction, strength 0..1, confidence 0..1, observedAt",
+            items: {
+              type: "object",
+              properties: {
+                sourceId: {
+                  type: "string",
+                  description:
+                    "Distinct source identity; repeated readings from one source collapse to its latest view",
+                },
+                direction: { type: "string", enum: ["buy", "sell", "hold"] },
+                strength: { type: "number", description: "0..1" },
+                confidence: { type: "number", description: "0..1" },
+                observedAt: { type: "string", description: "ISO time of the reading" },
+              },
+              required: ["sourceId", "direction", "strength", "confidence", "observedAt"],
+            },
+          },
+          minSources: {
+            type: "number",
+            description: "Minimum distinct opinionated sources; default 2",
+          },
+          minAgreement: {
+            type: "number",
+            description: "Minimum winning-side share of opinionated sources; default 0.6",
+          },
+        },
+        required: ["signals"],
+        additionalProperties: false,
+      },
+      boundary: "deterministic_signal_fusion_research_evidence_not_execution_quote",
+      execute: async (args) => {
+        const signals = Array.isArray(args.signals) ? args.signals : [];
+        const result = fuseSignals(signals, {
+          ...(typeof args.minSources === "number" ? { minSources: args.minSources } : {}),
+          ...(typeof args.minAgreement === "number" ? { minAgreement: args.minAgreement } : {}),
+        });
+        return {
+          ...result,
+          boundary: "deterministic_signal_fusion_research_evidence_not_execution_quote",
+        };
+      },
+    },
+    {
+      name: "finance_calibration_brier",
+      description:
+        "Score claimed probabilities against what happened: the Brier score (0 perfect, 0.25 always-50/50, 1 always wrong) and the overconfidence gap (claimed minus realized; positive = overselling). Returns null with no records rather than 0, because 0 would read as perfect. Deterministic compute on caller-supplied records. Research evidence only, not an execution quote.",
+      parameters: {
+        type: "object",
+        properties: {
+          records: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                claimedProbability: { type: "number", description: "0..1 probability claimed" },
+                outcome: {
+                  type: "number",
+                  enum: [0, 1],
+                  description: "1 if the call worked out, 0 if it did not",
+                },
+              },
+              required: ["claimedProbability", "outcome"],
+            },
+          },
+        },
+        required: ["records"],
+        additionalProperties: false,
+      },
+      boundary: "deterministic_calibration_brier_research_evidence_not_execution_quote",
+      execute: async (args) => {
+        const records = (Array.isArray(args.records) ? args.records : []).filter(
+          (record): record is { claimedProbability: number; outcome: 0 | 1 } =>
+            typeof record === "object" &&
+            record !== null &&
+            typeof (record as { claimedProbability?: unknown }).claimedProbability === "number" &&
+            ((record as { outcome?: unknown }).outcome === 0 ||
+              (record as { outcome?: unknown }).outcome === 1),
+        );
+        return {
+          recordCount: records.length,
+          brier: brierScore(records),
+          overconfidenceGap: overconfidenceGap(records),
+          boundary: "deterministic_calibration_brier_research_evidence_not_execution_quote",
+        };
+      },
+    },
+    {
+      name: "finance_macro_trend",
+      description:
+        "Turn a macro series (e.g. a FRED rate or inflation series) into a directional signal for an instrument with an argued route. The FRED fetch stays outside this tool: supply the observations and this deterministic compute reads the trend, or returns null when the series is missing, flat, or too short — no opinion, never a fabricated direction. Research evidence only, not an execution quote.",
+      parameters: {
+        type: "object",
+        properties: {
+          instrument: {
+            type: "string",
+            description: "Ticker with an argued macro route, e.g. TLT",
+          },
+          observations: {
+            type: "array",
+            description: "Dated series values; at least two are required for a trend",
+            items: {
+              type: "object",
+              properties: {
+                date: { type: "string", description: "ISO date of the observation" },
+                value: { type: "number" },
+              },
+              required: ["date", "value"],
+            },
+          },
+          observedAt: {
+            type: "string",
+            description: "Optional ISO judgement time; defaults to the tool cutoff",
+          },
+        },
+        required: ["instrument", "observations"],
+        additionalProperties: false,
+      },
+      boundary: "deterministic_macro_trend_research_evidence_not_execution_quote",
+      execute: async (args, ctx) => {
+        const instrument = readInstrumentArg(args);
+        if (!instrument) {
+          return INSTRUMENT_REQUIRED;
+        }
+        const route = macroRouteFor(instrument);
+        if (!route) {
+          return {
+            signal: null,
+            reason: `no argued macro route for ${instrument.toUpperCase()}; this source has no opinion`,
+            boundary: "deterministic_macro_trend_research_evidence_not_execution_quote",
+          };
+        }
+        const observations = (Array.isArray(args.observations) ? args.observations : []).filter(
+          (point): point is { date: string; value: number } =>
+            typeof point === "object" &&
+            point !== null &&
+            typeof (point as { date?: unknown }).date === "string" &&
+            typeof (point as { value?: unknown }).value === "number",
+        );
+        const observedAt =
+          typeof args.observedAt === "string" && args.observedAt.trim()
+            ? args.observedAt
+            : ctx.asOf;
+        const signal = macroTrendSignal({ route, observations, observedAt });
+        return {
+          signal: signal ?? null,
+          boundary: "deterministic_macro_trend_research_evidence_not_execution_quote",
         };
       },
     },
