@@ -402,7 +402,10 @@ export function createFinanceModelWorkflow(
       agentDir: options.agentDir,
       modelRef,
       callBudget,
-      maxCalls: options.maxCalls ?? 48,
+      // Each adapter is capped at 100 calls (its hard limit); the shared callBudget above
+      // still enforces the larger run-wide total. Passing the raw run total here (e.g. 256)
+      // made every research run fail with "requires 1..100 maximum calls".
+      maxCalls: Math.min(options.maxCalls ?? 48, 100),
       maxTokens: options.maxTokens,
       timeoutMs: adapterTimeoutMs,
       ...(manifest.reasoningPolicy === "bounded_workflow"
