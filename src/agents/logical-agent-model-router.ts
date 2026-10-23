@@ -577,7 +577,11 @@ export class LogicalAgentModelRouter {
           assertActive();
           if (!accepted) {
             reason = "output_contract";
-            throw new Error("model output contract rejected");
+            // Carry the concrete contract failure into the error: a bare
+            // "rejected" cannot be diagnosed and will recur.
+            throw new Error(
+              `model output contract rejected: ${policy.outputContract.describeFailure(result, payload)}`,
+            );
           }
         }
         observe();
