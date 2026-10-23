@@ -11,7 +11,7 @@ import {
   assertFinanceCapabilityScope,
   dispatchFinanceCapability,
 } from "./finance-capability-dispatcher.js";
-import type { FinanceMarketCollectionReceipt } from "./finance-market-collection-registry.js";
+import { summarizeEvidence } from "./finance-evidence-summary.js";
 import type { FinanceRealtimeSourceAdapter } from "./finance-realtime-source-registry.js";
 import type { FinanceTradeDecisionReviewRequest } from "./finance-trade-decision-review.js";
 import { createFinanceTradeResultRecallCapability } from "./finance-trade-result-recall.js";
@@ -586,44 +586,8 @@ function knowledgeTimes(value: unknown, cutoff: number): number {
   return count;
 }
 
-function summarizeEvidence(
-  output: unknown,
-  priority: Record<string, unknown>,
-  excludedKeys: readonly string[] = [],
-) {
-  const outputRecord =
-    output && typeof output === "object" ? (output as Record<string, unknown>) : { value: output };
-  const summary: Record<string, unknown> = { ...priority };
-  if (Buffer.byteLength(JSON.stringify(summary), "utf8") > 1200) {
-    throw new Error("required evidence summary exceeds budget");
-  }
-  const omittedKeys: string[] = [];
-  for (const [key, value] of Object.entries(outputRecord)) {
-    if (excludedKeys.includes(key)) {
-      omittedKeys.push(key);
-      continue;
-    }
-    if (Object.hasOwn(priority, key)) {
-      continue;
-    }
-    if (Buffer.byteLength(JSON.stringify({ ...summary, [key]: value }), "utf8") <= 1200) {
-      summary[key] = value;
-    } else {
-      omittedKeys.push(key);
-    }
-  }
-  const summaryText = JSON.stringify({
-    result: summary,
-    omittedKeys,
-    ...(omittedKeys.includes("returns") && Array.isArray(outputRecord.returns)
-      ? { omittedReturnCount: outputRecord.returns.length }
-      : {}),
-  });
-  if (Buffer.byteLength(summaryText, "utf8") > 1600) {
-    throw new Error("evidence summary exceeds budget");
-  }
-  return summaryText;
-}
+// summarizeEvidence moved to ./finance-evidence-summary.ts (leaf module) so the dispatcher
+// can use it without importing this executor and recreating the module-init cycle.
 
 function knowledgeProjection(
   output: Record<string, unknown>,
@@ -777,7 +741,8 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
         if (
           request.action === "chart_analysis" ||
           request.action === "ledger_read" ||
-          request.action === "realtime_refresh"
+          request.action === "realtime_refresh" ||
+          request.action === "market_collection"
         ) {
           // Dispatcher-native capability: scope is already validated above, data comes
           // from verified ledgers inside the dispatcher, and every read state returns
@@ -811,103 +776,7 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
           );
           continue;
         }
-        if (request.action === "market_collection") {
-          let output: unknown = { reason: "public_news_unavailable" };
-          let status: FinanceTradeReviewToolEvidence["status"] = "unavailable";
-          let sourceRef = "gdelt_public_news_titles";
-          let summary = summarizeEvidence(output, {});
-          try {
-            const result = await scope.marketCollectionTool!.execute(
-              "trade-review-public-news",
-              {
-                instrument: candidate.instrument,
-                assetClass: "us_equity",
-                collection: "news",
-                seriesId: request.keyword ?? candidate.instrument,
-                asOf: packet.asOf,
-                sourceIds: ["gdelt_public_news_titles"],
-                limit: 2,
-                maxSources: 1,
-                timeoutMs: 10000,
-                liveFetch: true,
-                writeReceipt: true,
-              },
-              signal,
-            );
-            signal.throwIfAborted();
-            const receipt = result.details as FinanceMarketCollectionReceipt & {
-              receiptPath?: string;
-            };
-            output = receipt;
-            if (
-              receipt.request.instrument !== candidate.instrument ||
-              receipt.request.asOf !== packet.asOf ||
-              receipt.request.collection !== "news" ||
-              receipt.selectedSourceIds.length !== 1 ||
-              !receipt.selectedSourceIds.every((id) => id === "gdelt_public_news_titles")
-            ) {
-              throw new Error("public_news_source_scope_mismatch");
-            }
-            const item = receipt.records[0];
-            if (
-              receipt.status === "ready" &&
-              item &&
-              item.collection === "news" &&
-              Number.isFinite(Date.parse(item.sourceTimestamp)) &&
-              Date.parse(item.sourceTimestamp) <= Date.parse(packet.asOf) &&
-              typeof item.data.title === "string" &&
-              typeof item.data.url === "string"
-            ) {
-              sourceRef = receipt.receiptPath ?? sourceRef;
-              summary = summarizeEvidence(
-                {},
-                {
-                  title: item.data.title.slice(0, 240),
-                  titleTruncated: item.data.title.length > 240,
-                  url: item.data.url.length <= 300 ? item.data.url : undefined,
-                  urlOmitted: item.data.url.length > 300,
-                  sourceTimestamp: item.sourceTimestamp,
-                  delayStatus: item.delayStatus,
-                  returnedRecords: receipt.records.length,
-                  omittedRecords: receipt.records.length - 1,
-                  receiptStatus: receipt.status,
-                },
-              );
-              status = "completed";
-            } else {
-              summary = summarizeEvidence(
-                {},
-                { reason: "public_news_missing_or_outside_cutoff", receiptStatus: receipt.status },
-              );
-            }
-          } catch (error) {
-            signal.throwIfAborted();
-            summary = summarizeEvidence(
-              {},
-              {
-                reason:
-                  error instanceof Error && error.message === "public_news_source_scope_mismatch"
-                    ? error.message
-                    : "public_news_unavailable",
-              },
-            );
-          }
-          results.push(
-            FinanceTradeReviewToolEvidenceSchema.parse({
-              action: request.action,
-              candidateId: request.candidateId,
-              accountId: scope.accountId,
-              asOf: packet.asOf,
-              status,
-              sourceRef,
-              requestSha256: digest(request),
-              resultSha256: digest(output),
-              summary,
-              boundary: marketCollectionBoundary,
-            }),
-          );
-          continue;
-        }
+        // market_collection now routes through dispatchFinanceCapability above.
         if (request.action === "artifact_search" || request.action === "artifact_read") {
           let output: Record<string, unknown> = {};
           let status: FinanceTradeReviewToolEvidence["status"] = "unavailable";
