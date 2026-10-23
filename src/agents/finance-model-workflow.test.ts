@@ -181,7 +181,7 @@ describe("ontology backed finance workflow", () => {
       ),
     ).toBe(true);
   });
-  it("preserves independent review deadlines when faster workflow roles use a shorter timeout", () => {
+  it("keeps reasoning and review deadlines at the adapter floor when faster roles use a shorter timeout", () => {
     const adapterTimeouts: number[] = [];
     const workflow = createFinanceModelWorkflow(cfg, {
       timeoutMs: 120_000,
@@ -203,7 +203,13 @@ describe("ontology backed finance workflow", () => {
 
     expect(roles.adversarial_challenge?.timeoutMs).toBe(180_000);
     expect(roles.final_precheck?.timeoutMs).toBe(180_000);
-    expect(roles.research_draft?.timeoutMs).toBe(120_000);
+    // Reasoning/draft roles share the adapter's 180s HTTP budget: a 120s role
+    // deadline would abort a slow call the adapter was still waiting for.
+    expect(roles.research_draft?.timeoutMs).toBe(180_000);
+    expect(roles.risk_check?.timeoutMs).toBe(180_000);
+    // Fast roles keep the caller's shorter budget — the floor is deliberate
+    // only where the adapter's budget is 180s and the model is slow.
+    expect(roles.financial_extraction?.timeoutMs).toBe(120_000);
     expect(adapterTimeouts.length).toBeGreaterThan(0);
     expect(adapterTimeouts.every((timeoutMs) => timeoutMs === 180_000)).toBe(true);
   });

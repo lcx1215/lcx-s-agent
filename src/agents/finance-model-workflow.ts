@@ -50,10 +50,12 @@ function financeRoleExecutionContract(
         ? ["research_draft", "formatting"]
         : [];
   return {
-    // Preserve the review role's existing 180-second budget when a caller supplies
-    // a shorter shared timeout for the faster workflow roles.
+    // The adapter's HTTP budget is floored at 180s. A role deadline below that
+    // floor can only abort a slow call the adapter was still allowed to wait
+    // for, so every reasoning/review/draft role keeps the 180s floor even when
+    // a caller supplies a shorter shared timeout for the faster roles.
     timeoutMs:
-      role === "adversarial_challenge" || role === "final_precheck"
+      slot === "reasoning" || slot === "review" || role === "formatting"
         ? Math.max(configuredTimeoutMs, 180_000)
         : configuredTimeoutMs,
     ...(excludeModelsUsedBy.length ? { excludeModelsUsedBy } : {}),
