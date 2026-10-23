@@ -125,6 +125,25 @@ function schedulerGraphLoads(): { ok: boolean; detail: string } {
   }
 }
 
+/**
+ * Wait for the port to be held by the pid that recorded the identity. The tsx launcher
+ * and the real server are separate processes for a moment, so sampling the port right
+ * after the identity appears can catch the wrapper and report a false conflict (seen on
+ * 2026-10-24: holder 96688 vs server 96827, converged within a second).
+ */
+function waitForPort(port: number | undefined, expectedPid: number, timeoutMs: number): void {
+  if (port === undefined) {
+    return;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (portHolderPid(port) === expectedPid) {
+      return;
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  }
+}
+
 function readPid(pidFile: string): number | null {
   try {
     const pid = Number(readFileSync(pidFile, "utf8").trim());
@@ -217,6 +236,7 @@ export async function deployServices(expectedCommit: string): Promise<{
     // The service writes its own pid file once it owns the lock; the identity confirms
     // which code that pid loaded. Fall back to the spawned pid only if neither appeared.
     const newPid = identity?.pid ?? readPid(service.pidFile) ?? spawnedPid;
+    waitForPort(service.port, newPid, 15_000);
     const health = service.healthUrl ? await healthOk(service.healthUrl) : null;
     const result: DeployServiceResult = Object.freeze({
       label: service.label,
