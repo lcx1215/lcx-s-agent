@@ -31,6 +31,7 @@ import {
 } from "../../src/agents/finance-outcome-ledger.ts";
 import type { FinanceResearchRunReceipt } from "../../src/agents/finance-research-runner.ts";
 import { runFinanceResearchRun } from "../../src/agents/finance-research-runner.ts";
+import { buildFinanceResearchToolBelt } from "../../src/agents/finance-research-tool-belt.ts";
 import { runFinanceSourceRecovery } from "../../src/agents/finance-source-recovery.ts";
 import { loadConfig } from "../../src/config/config.ts";
 import type { OpenClawConfig } from "../../src/config/config.ts";
@@ -63,6 +64,7 @@ export async function runFinanceResearchCli(
       "workflow-models": { type: "boolean", default: false },
       "workflow-reasoning": { type: "string" },
       "configured-model": { type: "boolean", default: false },
+      "native-tools": { type: "boolean", default: false },
       "followup-agent": { type: "string" },
       "gateway-cli": { type: "string" },
       "register-followups": { type: "boolean", default: false },
@@ -473,6 +475,8 @@ export async function runFinanceResearchCli(
       maxCalls: maxModelCalls,
       timeoutMs: runtime.timeoutMs,
       maxTokens: runtime.maxTokens,
+      // Opt-in: let the research model call the realtime/news tools before answering.
+      ...(values["native-tools"] ? buildFinanceResearchToolBelt() : {}),
     });
   const quality = role;
   execution.model = role.modelId;
