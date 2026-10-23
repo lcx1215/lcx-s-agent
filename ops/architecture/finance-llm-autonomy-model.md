@@ -130,7 +130,8 @@ Tier 0/1 是"能力轴拉满"的安全区；Tier 2 是决策路径的正确开�
   （`finance_realtime_refresh`/`finance_news`/`finance_chart_analysis`/`finance_ledger_read`）行为不变迁入
   （belt 8/8 全绿）。
 - ✅ **首批 Tier-1 计算工具注册**（纯函数、cutoff 绑定、带 boundary）：`finance_headline_sentiment`（词法情绪）、
-  `finance_insider_flow`（内部人流向，30 天窗口）、`finance_analyst_target`（分析师目标价差）。现 belt **7 工具**。
+  `finance_insider_flow`（内部人流向，30 天窗口）、`finance_analyst_target`（分析师目标价差）、
+  `finance_answer_grounding`（答案数字接地/防幻觉自检，**lazy import 破模块初始化环**）。现 belt **8 工具**。
 - ✅ **门控报价 skew 容差对齐**（`withFinanceExecutionSafety`）：上游 `assertFreshQuote` 容忍 5 秒前向时钟漂移
   （IEX 快 ~1.5s），但下游 `fresh`/`ageOkay` 对报价是零容忍 ⇒ 同一条链上门槛不一致。改为报价检查统一传
   `QUOTE_FORWARD_SKEW_TOLERANCE_MS`；账户/证据时间戳是本地产的、保持零 skew。（execution-safety 80 + safety-provider 94 绿，

@@ -312,5 +312,40 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
         };
       },
     },
+    {
+      name: "finance_answer_grounding",
+      description:
+        "Check that an answer's figures are grounded: every value-shaped number in the prose must be declared in a ```figures``` block (observed/derived/proposed/cited/count). Deterministic anti-hallucination self-check; returns verdict + ungrounded/undeclared. Research self-check only, not an execution quote.",
+      parameters: {
+        type: "object",
+        properties: {
+          answerText: {
+            type: "string",
+            description: "The answer prose (may contain a ```figures``` block)",
+          },
+          askText: {
+            type: "string",
+            description: "Optional the reader's question; its numbers are exempt from the check",
+          },
+        },
+        required: ["answerText"],
+        additionalProperties: false,
+      },
+      boundary: "deterministic_answer_grounding_self_check_not_execution_quote",
+      execute: async (args) => {
+        // Lazy import on purpose: an eager top-level import of finance-answer-grounding-gate
+        // (-> finance-calculation-ledger) forms a module-init cycle with the scheduler's load
+        // order and crashes it on startup (TDZ). Deferring to call time breaks the cycle; this
+        // is read-only compute, so only *when* the module loads changes, not what it does.
+        const { checkAnswerGrounding } = await import("./finance-answer-grounding-gate.js");
+        const answerText = typeof args.answerText === "string" ? args.answerText : "";
+        const askText = typeof args.askText === "string" ? args.askText : undefined;
+        const result = checkAnswerGrounding({ answerText, ...(askText ? { askText } : {}) });
+        return {
+          ...result,
+          boundary: "deterministic_answer_grounding_self_check_not_execution_quote",
+        };
+      },
+    },
   ];
 }
