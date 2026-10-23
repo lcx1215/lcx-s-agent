@@ -2064,6 +2064,23 @@ describe("quality harness", () => {
   });
 
   it.each([
+    "Recent 21-day momentum was negative for both.",
+    "Over 63 days, both instruments declined.",
+    "The 200-day average is above the 50-day average.",
+  ])("does not read a lookback window label as a data number: %s", async (answer) => {
+    // Measured 2026-10-24: "21-day" and "63 days" were reported as ungrounded current-data
+    // numbers, and the hyphen was absorbed into the token ("21-"), failing a compliant answer.
+    const result = await runQualityHarness({
+      request: financeRequest,
+      maxAttempts: 1,
+      modelInvoker: demoInvoker({ answer, claimText: answer }),
+    });
+    expect(
+      result.attempts[0]?.gates.find((entry) => entry.id === "finance_answer_safety"),
+    ).toMatchObject({ passed: true });
+  });
+
+  it.each([
     "Cap MSFT at 5%.",
     "Limit NVDA to 10%.",
     "Make MSFT 25% of your portfolio.",

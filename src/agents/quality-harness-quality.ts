@@ -269,6 +269,16 @@ function extractDataNumbers(text: string): string[] {
     .replace(
       /\b\d{1,3}[- ](?:months?|days?|years?)\b(?=\s+(?:daily[- ]return\s+)?(?:volatility|lookback|moving[- ]average|momentum)\b)/giu,
       " ",
+    )
+    // A lookback length is a method label, not a measured quantity: "21-day momentum",
+    // "over 63 days", "200-day average". The time-unit word directly after the number is
+    // the structural signal, so this holds for any metric, not just the named ones above.
+    // Measured 2026-10-24: "21-day" and "63 days" were reported as ungrounded current-data
+    // numbers (the hyphen was even absorbed into the token as "21-"), which failed a
+    // contract-compliant answer that stated no market value beyond its cited claims.
+    .replace(
+      /\b\d{1,3}[- ](?:trading[- ])?(?:days?|sessions?|weeks?|months?|years?|bars?)\b/giu,
+      " ",
     );
   return (
     withoutNameNumbers.match(
