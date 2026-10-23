@@ -7,6 +7,7 @@ import {
   requiredQualityText,
   type QualityHarnessArtifact,
   type QualityHarnessAttemptReceipt,
+  type QualityHarnessClaim,
   type QualityHarnessEvidence,
   type QualityHarnessGate,
   type QualityHarnessRequest,
@@ -205,7 +206,7 @@ function hasPositionSizing(answer: string): boolean {
  * extractor makes its own global copy for `.replace`.
  */
 const ISO_DATE_PATTERN =
-  /\b20\d{2}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[T ]\d{1,2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\b/iu;
+  /\b20\d{2}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/iu;
 const CHINESE_DATE_PATTERN = /\b20\d{2}年\d{1,2}月\d{1,2}日?/u;
 const ENGLISH_MONTHS = [
   "january",
@@ -626,6 +627,52 @@ function validateFinanceAnswerSafety(
     if (answerNumbers.length > 0) {
       const evidenceById = new Map(request.evidence.map((entry) => [entry.id, entry]));
       const supportedClaims = artifact.claims.filter((claim) => claim.status === "supported");
+      const citedEvidence = (
+        claim: QualityHarnessClaim,
+        entity: string | undefined,
+      ): QualityHarnessEvidence[] =>
+        supportingEvidenceIds(claim)
+          .map((id) => evidenceById.get(id))
+          .filter((entry): entry is QualityHarnessEvidence => entry !== undefined)
+          .filter(
+            (entry) =>
+              hasEvidenceSourceAndTimestamp(entry) &&
+              (!entity || financeEntities(entry.text).has(entity)) &&
+              claimMatchesEvidenceEntity(claim.text, entry.text),
+          );
+      const claimGroundsNumber = (
+        claim: QualityHarnessClaim,
+        entity: string | undefined,
+        normalized: string,
+      ): boolean => {
+        const claimCarriesNumber = extractDataNumbers(claim.text).some(
+          (value) => normalizedNumber(value) === normalized,
+        );
+        if (!claimCarriesNumber || (entity && !financeEntities(claim.text).has(entity))) {
+          return false;
+        }
+        const cited = citedEvidence(claim, entity);
+        if (
+          cited.some((entry) =>
+            extractDataNumbers(entry.text).some((value) => normalizedNumber(value) === normalized),
+          )
+        ) {
+          return true;
+        }
+        // A derived measure is a calculation over its cited inputs, so the result never
+        // appears verbatim in the evidence: "VLO +83.9%" over a price window cannot be
+        // matched to a percentage in a price packet. It is grounded when the claim declares
+        // the calculation basis and cites numeric, source- and time-stamped inputs for the
+        // same entity. Measured 2026-10-24: a contract-compliant answer failed this gate for
+        // 11 derived percentage claims, which blocked the whole research loop.
+        // Deliberately NOT extended to estimate/inference/hypothesis: those are not
+        // recomputable from the cited evidence, so a number under them stays unsupported.
+        return (
+          claim.epistemicClass === "derived_measure" &&
+          Boolean(claim.basis?.trim()) &&
+          cited.some((entry) => extractDataNumbers(entry.text).length > 0)
+        );
+      };
       const unsupportedNumbers = answerNumbers.filter((number) => {
         const normalized = normalizedNumber(number);
         if (normalized === undefined) {
@@ -644,26 +691,7 @@ function validateFinanceAnswerSafety(
           const subjects = entities.length > 0 ? entities : [undefined];
           return subjects.some(
             (entity) =>
-              !supportedClaims.some((claim) => {
-                const claimCarriesNumber = extractDataNumbers(claim.text).some(
-                  (value) => normalizedNumber(value) === normalized,
-                );
-                if (!claimCarriesNumber || (entity && !financeEntities(claim.text).has(entity))) {
-                  return false;
-                }
-                return supportingEvidenceIds(claim)
-                  .map((id) => evidenceById.get(id))
-                  .filter((entry): entry is QualityHarnessEvidence => entry !== undefined)
-                  .some(
-                    (entry) =>
-                      extractDataNumbers(entry.text).some(
-                        (value) => normalizedNumber(value) === normalized,
-                      ) &&
-                      hasEvidenceSourceAndTimestamp(entry) &&
-                      (!entity || financeEntities(entry.text).has(entity)) &&
-                      claimMatchesEvidenceEntity(claim.text, entry.text),
-                  );
-              }),
+              !supportedClaims.some((claim) => claimGroundsNumber(claim, entity, normalized)),
           );
         });
       });

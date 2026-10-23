@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { buildQualityHarnessModelPromptWithCoverage } from "./local-text-model-adapter.js";
+import {
+  buildQualityHarnessModelPromptWithCoverage,
+  planQualityHarnessEvidenceBatches,
+} from "./local-text-model-adapter.js";
 import type {
   LogicalAgentModelAdapter,
   LogicalAgentModelRouting,
@@ -8,6 +11,11 @@ import type {
 } from "./logical-agent-model-router.js";
 import { ModelAdapterError } from "./logical-agent-model-router.js";
 import { createInMemoryLogicalAgentCheckpointStore } from "./logical-agent-pool.js";
+import {
+  FINANCE_WORKFLOW_MAX_MODEL_INPUT_BYTES,
+  QUALITY_HARNESS_EVIDENCE_BATCH_LIMIT,
+  QUALITY_HARNESS_MAX_EVIDENCE_SECTION_CHARS,
+} from "./quality-harness-contract.js";
 import { supportingEvidenceIds } from "./quality-harness-quality.js";
 import {
   buildQualityHarnessPlan,
@@ -91,6 +99,17 @@ function demoInvoker(params: {
   adversarialFinding?: boolean;
   answer?: string;
   claimText?: string;
+  claimExtra?: Partial<{
+    epistemicClass:
+      | "source_observation"
+      | "source_report"
+      | "derived_measure"
+      | "estimate"
+      | "inference"
+      | "hypothesis"
+      | "unclassified";
+    basis: string;
+  }>;
   requests?: QualityHarnessModelRequest[];
 }) {
   return async (raw: unknown): Promise<unknown> => {
@@ -123,6 +142,7 @@ function demoInvoker(params: {
                 text: params.claimText ?? "材料记录了一个项目状态。",
                 status: "supported",
                 evidenceIds: ["market"],
+                ...params.claimExtra,
               },
             ],
           },
@@ -1065,8 +1085,11 @@ describe("quality harness", () => {
     expect(verify).not.toHaveBeenCalled();
   });
 
-  it("blocks before model invocation when evidence needs more than four batches", async () => {
-    const { request: evidenceRequest, evidenceCoverage } = coverageRequest(65);
+  it("blocks before model invocation when evidence needs more batches than the cap", async () => {
+    const { request: evidenceRequest, evidenceCoverage } = coverageRequest(7);
+    // One record per batch: each is just under the packing bound, so seven records need
+    // seven batches and exceed the six-batch cap. Sizes derive from the capacity
+    // constant; a fixed count encoded the old four-batch default.
     const requests: QualityHarnessModelRequest[] = [];
     const verify = vi.fn(async () => ({
       status: "passed" as const,
@@ -1074,7 +1097,13 @@ describe("quality harness", () => {
       details: [],
     }));
     const receipt = await runQualityHarness({
-      request: evidenceRequest,
+      request: {
+        ...evidenceRequest,
+        evidence: evidenceRequest.evidence.map((item) => ({
+          ...item,
+          text: "x".repeat(QUALITY_HARNESS_MAX_EVIDENCE_SECTION_CHARS - 100),
+        })),
+      },
       maxAttempts: 1,
       modelRouting: coveredEvidenceRouting({ requests }),
       requireEvidenceCoverage: true,
@@ -1084,7 +1113,7 @@ describe("quality harness", () => {
 
     expect(receipt.status).toBe("quality-failed");
     expect(receipt.evidenceCoverage?.issues.join("\n")).toContain(
-      "evidence_batch_limit_exceeded:4",
+      `evidence_batch_limit_exceeded:${QUALITY_HARNESS_EVIDENCE_BATCH_LIMIT}`,
     );
     expect(receipt.attempts[0]?.planStatus).toBe("blocked");
     expect(receipt.attempts[0]?.stages).toEqual([]);
@@ -1120,12 +1149,16 @@ describe("quality harness", () => {
   });
 
   it.each([
-    { size: 6_000, batches: 5 },
-    { size: 7_200, batches: 6 },
+    { itemsPerBatch: 9, batches: 5 },
+    { itemsPerBatch: 8, batches: 6 },
   ])(
     "reviews all evidence and final dependencies in $batches explicitly bounded batches",
-    async ({ size, batches }) => {
+    async ({ itemsPerBatch, batches }) => {
       const { request: evidenceRequest, evidenceCoverage } = coverageRequest(44);
+      // Size each record from the declared packing capacity instead of a hardcoded
+      // character count: a fixed 6_000/7_200 encoded the old 64 KB capacity and turned
+      // this test red when the capacity changed, without any behaviour regression.
+      const size = Math.floor(QUALITY_HARNESS_MAX_EVIDENCE_SECTION_CHARS / itemsPerBatch) - 40;
       const requests: QualityHarnessModelRequest[] = [];
       const canonicalPrecheckPrompts: string[] = [];
       const receipt = await runQualityHarness({
@@ -1157,6 +1190,54 @@ describe("quality harness", () => {
       expect(receipt.attempts[0]?.stages.length).toBeLessThanOrEqual(21);
     },
   );
+
+  // Regression for the 2026-10-24 quality preflight failure: two real module records
+  // (70_486 and 70_862 chars) exceeded the old 64 KB packing bound, so the planner
+  // reported evidence_item_exceeds_canonical_prompt_budget and the whole quality gate
+  // failed before one stage ran. The packet below reproduces that shape.
+  it("plans a packet containing two records larger than the old 64 KB bound", () => {
+    const evidence = [
+      { id: "finance-module:technical_timing", text: "x".repeat(70_486), source: "module" },
+      { id: "finance-module:finance_learning_memory", text: "y".repeat(70_862), source: "module" },
+      ...Array.from({ length: 43 }, (_, index) => ({
+        id: `packet-${index}`,
+        text: "z".repeat(6_000),
+        source: "controller",
+      })),
+    ];
+    const plan = planQualityHarnessEvidenceBatches({
+      task: "review the research packet",
+      evidence,
+      sharedContext: {},
+      maxEvidenceBatches: QUALITY_HARNESS_EVIDENCE_BATCH_LIMIT,
+    });
+    expect(plan.issues).toEqual([]);
+    expect(plan.batches.length).toBeLessThanOrEqual(QUALITY_HARNESS_EVIDENCE_BATCH_LIMIT);
+    expect(plan.batches.flat()).toEqual(evidence);
+    for (const batch of plan.batches) {
+      // The complete prompt must stay inside the request ceiling, not merely the
+      // evidence section, or the failure just moves to prompt construction.
+      expect(() =>
+        buildQualityHarnessModelPromptWithCoverage(
+          {
+            schemaVersion: 1,
+            runId: "oversized-packet",
+            attempt: 1,
+            stage: "evidence",
+            agentId: "evidence_integrity",
+            task: "review the research packet",
+            evidence: batch,
+            sharedContext: {},
+            dependencyOutputs: {},
+            repairFeedback: [],
+            instructions: "Review this evidence batch.",
+            evidenceBatchMode: "context_extraction",
+          },
+          { maxPromptBytes: FINANCE_WORKFLOW_MAX_MODEL_INPUT_BYTES },
+        ),
+      ).not.toThrow();
+    }
+  });
 
   it("passes one shared fact packet to every specialist and reviewer", async () => {
     const requests: QualityHarnessModelRequest[] = [];
@@ -1900,6 +1981,87 @@ describe("quality harness", () => {
       });
     },
   );
+
+  // A derived measure is a calculation over its cited inputs, so the result never appears
+  // verbatim in the evidence. Measured 2026-10-24: a contract-compliant answer with 11
+  // derived percentage claims failed this gate and blocked the whole research loop.
+  it("grounds a declared derived measure through its cited numeric inputs", async () => {
+    const answer = "NVDA six-month price change is +83.9%.";
+    const result = await runQualityHarness({
+      request: {
+        ...financeRequest,
+        task: "请根据最新证据判断 NVDA 当前股价和投资风险。",
+        evidence: [
+          {
+            id: "market",
+            text: "As of 2026-10-22, NVDA adjusted closes were 100.00 and 183.90.",
+            source: "market-feed-test",
+          },
+        ],
+      },
+      maxAttempts: 1,
+      modelInvoker: demoInvoker({
+        answer,
+        claimText: answer,
+        claimExtra: {
+          epistemicClass: "derived_measure",
+          basis: "percentage change from first to last adjusted close",
+        },
+      }),
+    });
+    expect(
+      result.attempts[0]?.gates.find((entry) => entry.id === "finance_answer_safety"),
+    ).toMatchObject({ passed: true });
+  });
+
+  it.each([
+    {
+      label: "a source observation may not borrow the derived-measure path",
+      extra: { epistemicClass: "source_observation" as const, basis: "percentage change" },
+    },
+    {
+      label: "a derived measure without a declared basis stays unsupported",
+      extra: { epistemicClass: "derived_measure" as const },
+    },
+    {
+      label: "an estimate is not recomputable from its inputs",
+      extra: { epistemicClass: "estimate" as const, basis: "percentage change" },
+    },
+  ])("keeps the number unsupported: $label", async ({ extra }) => {
+    const answer = "NVDA six-month price change is +83.9%.";
+    const result = await runQualityHarness({
+      request: {
+        ...financeRequest,
+        evidence: [
+          {
+            id: "market",
+            text: "As of 2026-10-22, NVDA adjusted closes were 100.00 and 183.90.",
+            source: "market-feed-test",
+          },
+        ],
+      },
+      maxAttempts: 1,
+      modelInvoker: demoInvoker({ answer, claimText: answer, claimExtra: extra }),
+    });
+    const gate = result.attempts[0]?.gates.find((entry) => entry.id === "finance_answer_safety");
+    expect(gate).toMatchObject({ passed: false });
+    expect(gate?.reason).toContain("current-data numbers without matching cited evidence");
+    expect(gate?.reason).toContain("83.9");
+  });
+
+  it("does not read the fractional seconds of an ISO timestamp as a data number", async () => {
+    // The ISO literal previously stopped at the seconds field, so ".000Z" was extracted
+    // as the number 000 and reported as an ungrounded current-data value.
+    const answer = "As of 2026-10-23T21:00:00.000Z, NVDA was $480.";
+    const result = await runQualityHarness({
+      request: financeRequest,
+      maxAttempts: 1,
+      modelInvoker: demoInvoker({ answer, claimText: "NVDA was $480." }),
+    });
+    expect(
+      result.attempts[0]?.gates.find((entry) => entry.id === "finance_answer_safety"),
+    ).toMatchObject({ passed: true });
+  });
 
   it.each([
     "Cap MSFT at 5%.",
