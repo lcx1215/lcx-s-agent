@@ -965,20 +965,23 @@ describe("intraday decision execution bridge", () => {
     ).record;
     const caller = new AbortController();
     const deadline = new AbortController();
-    const modelDeadline = new AbortController();
-    const reviewWaitDeadline = new AbortController();
-    const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
-    const timeoutSpy = vi
-      .spyOn(AbortSignal, "timeout")
-      .mockImplementation((ms) =>
-        ms === 120_000
-          ? deadline.signal
-          : ms === 60_000
-            ? modelDeadline.signal
-            : ms === 65_000
-              ? reviewWaitDeadline.signal
-              : originalTimeout(ms),
+    // The review deadline is dynamic (the remaining review budget), so record
+    // every timeout controller in call order: the model_deadline fixture aborts
+    // the exact pair one review call received instead of fixed 60s/65s values.
+    const timeoutCalls: { ms: number; controller: AbortController }[] = [];
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      if (ms === 120_000) {
+        return deadline.signal;
+      }
+      const controller = new AbortController();
+      timeoutCalls.push({ ms, controller });
+      const timer = setTimeout(
+        () => controller.abort(new DOMException("fixture stage timeout", "TimeoutError")),
+        ms,
       );
+      timer.unref?.();
+      return controller.signal;
+    });
     const account = {
       accountId: "paper-account",
       venue: "alpaca:paper" as const,
@@ -1100,6 +1103,17 @@ describe("intraday decision execution bridge", () => {
       tradeDecisionReviewer:
         mode.endsWith("review") || mode === "model_deadline"
           ? async (request, signal) => {
+              if (mode === "model_deadline") {
+                // Abort the deadline pair this review call actually received:
+                // waitForPreparation's budget is created first, then the
+                // reviewer's own remaining-budget timeout.
+                const own = timeoutCalls[timeoutCalls.length - 1];
+                const wait = timeoutCalls[timeoutCalls.length - 2];
+                expect(own?.ms).toBe(180_000);
+                expect(wait?.ms).toBe(185_000);
+                own?.controller.abort();
+                wait?.controller.abort();
+              }
               await stall(signal);
               return approvingReviewer()(request);
             }
@@ -1119,10 +1133,9 @@ describe("intraday decision execution bridge", () => {
             ? new DOMException("private timeout reason", "TimeoutError")
             : new Error("private caller reason"),
         );
-      } else if (mode === "model_deadline") {
-        modelDeadline.abort();
-        reviewWaitDeadline.abort();
-      } else {
+      } else if (mode !== "model_deadline") {
+        // model_deadline aborts the review's own dynamic deadline inside the
+        // reviewer fixture; every other mode races the legacy total deadline.
         deadline.abort(new Error("private deadline reason"));
       }
       if (mode === "dispatch_uncertain") {
@@ -1308,14 +1321,17 @@ describe("intraday decision execution bridge", () => {
       const reviewer: FinanceTradeDecisionReviewer = async (request, signal) => {
         expect(signal).not.toBe(caller.signal);
         await vi.advanceTimersByTimeAsync(
-          mode === "late_veto" ? 61_000 : mode === "ignored_review" ? 66_000 : 45_789,
+          mode === "late_veto" ? 61_000 : mode === "ignored_review" ? 190_000 : 45_789,
         );
         if (reviewMarginCase) {
-          expect(signal.aborted).toBe(true); // Provider cancellation still happens at 60 seconds.
+          // The model deadline is now the remaining 180s review budget: a 61s
+          // provider is still live and its veto must be honored, while a 190s
+          // provider has passed the 185s wait grace and must have been cancelled.
+          expect(signal.aborted).toBe(mode === "ignored_review");
         }
         const approved = {
           ...(await approvingReviewer()(request)),
-          latencyMs: mode === "late_veto" ? 61_000 : mode === "ignored_review" ? 66_000 : 45_789,
+          latencyMs: mode === "late_veto" ? 61_000 : mode === "ignored_review" ? 190_000 : 45_789,
           ...(mode === "stalled_refresh"
             ? { quoteApprovalPolicy: FINANCE_INTRADAY_QUOTE_APPROVAL_POLICY }
             : {}),
@@ -1367,13 +1383,15 @@ describe("intraday decision execution bridge", () => {
         expect(result.outcome.executionFailure!.elapsedMs).toBeGreaterThanOrEqual(120_000);
         expect(result.outcome.reasons).toEqual(["intraday_execution_unexpected_error"]);
       } else if (mode === "stalled_refresh") {
-        expect(runOrder).not.toHaveBeenCalled();
+        // The slow refresh (+15s) no longer exhausts the first review's
+        // remaining budget (180s - 45.789s), so the refreshed quote is accepted
+        // and the order reaches the shared gate, which refuses it.
+        expect(runOrder).toHaveBeenCalledTimes(1);
         expect(caller.signal.aborted).toBe(false);
-        expect(result.outcome.executionFailure).toMatchObject({
-          stage: "refresh_quote",
-          category: "deadline_exceeded",
-        });
-        expect(deadlines).toContain(60_000 - 45_789);
+        expect(result.outcome.executionFailure).toBeUndefined();
+        expect(result.outcome.reasons).toEqual(["fixture shared execution gate refusal"]);
+        // The refresh wait is still bounded by the first review's remaining budget.
+        expect(deadlines).toContain(180_000 - 45_789);
       } else if (mode === "late_veto") {
         expect(runOrder).not.toHaveBeenCalled();
         expect(result.outcome.tradeDecisionReview).toMatchObject({
@@ -1387,7 +1405,9 @@ describe("intraday decision execution bridge", () => {
         expect(result.outcome.tradeDecisionReview).toMatchObject({
           status: "failed",
           failureCode: "runtime_timeout",
-          latencyMs: 65_000,
+          // The wait grace is remainingMs + 5s = 185s; the provider only
+          // finished at 190s, so its late result cannot resume execution.
+          latencyMs: 185_000,
         });
         expect(result.outcome.reasons).toEqual(["fixture shared execution gate refusal"]);
         await Promise.resolve();
@@ -1411,8 +1431,10 @@ describe("intraday decision execution bridge", () => {
       }
       expect(deadlines).toContain(120_000);
       if (mode !== "stalled_stage") {
-        expect(deadlines).toContain(60_000);
-        expect(deadlines).toContain(65_000);
+        // The model deadline is the full remaining review budget and the wait
+        // grace is exactly +5s on top; the old fixed 60s/65s pair is gone.
+        expect(deadlines).toContain(180_000);
+        expect(deadlines).toContain(185_000);
       }
     },
   );
@@ -2987,21 +3009,24 @@ describe("intraday decision execution bridge", () => {
     expect(runOrderMock).not.toHaveBeenCalled();
   });
 
+  // A re-review has its own budget: a slow refresh or a slow re-review no
+  // longer refuses on elapsed time alone, so these modes now complete the
+  // re-review and reach the shared gate (which the fixture refuses).
   it.each([
     { mode: "approve", calls: 2, gate: true },
     { mode: "first_used_two", calls: 2, gate: true },
     { mode: "first_used_three", calls: 2, gate: true },
     { mode: "first_over_budget", calls: 1, gate: false },
-    { mode: "first_refresh_deadline", calls: 1, gate: false },
+    { mode: "first_refresh_deadline", calls: 2, gate: true },
     { mode: "veto", calls: 2, gate: false },
     { mode: "failed", calls: 2, gate: false },
     { mode: "wrong_candidate", calls: 2, gate: false },
     { mode: "second_drift", calls: 2, gate: false },
     { mode: "resize", calls: 1, gate: false },
     { mode: "inside_resize", calls: 1, gate: false },
-    { mode: "deadline", calls: 2, gate: false },
-    { mode: "post_refresh_deadline", calls: 2, gate: false },
-    { mode: "calendar_deadline", calls: 2, gate: false },
+    { mode: "deadline", calls: 2, gate: true },
+    { mode: "post_refresh_deadline", calls: 2, gate: true },
+    { mode: "calendar_deadline", calls: 2, gate: true },
     { mode: "cancel", calls: 2, gate: false },
     { mode: "over_budget", calls: 2, gate: false },
   ])("bounds quote re-review on the original candidate ($mode)", async ({ mode, calls, gate }) => {
@@ -3146,10 +3171,10 @@ describe("intraday decision execution bridge", () => {
     const stored = await readFinanceIntradayOutcome(directory, decision.input.signalId);
     expect(stored?.tradeDecisionReviewHistory?.length ?? 0).toBe(calls === 2 ? 1 : 0);
     if (mode === "first_refresh_deadline") {
-      expect(stored?.executionFailure).toMatchObject({
-        stage: "refresh_quote",
-        category: "deadline_exceeded",
-      });
+      // The +60s refresh no longer exhausts the re-review's own budget: the
+      // second review completes and placement reaches the shared gate.
+      expect(stored?.executionFailure).toBeUndefined();
+      expect(stored?.tradeDecisionReview?.status).toBe("completed");
     }
     if (mode === "first_over_budget") {
       expect(stored?.tradeDecisionReview?.failureCode).toBe("output_invalid");
@@ -3187,7 +3212,7 @@ describe("intraday decision execution bridge", () => {
       bid: 499,
       ask: 501,
       calendarDelayMs: 25_000,
-      reachesGate: false,
+      reachesGate: true,
     },
     {
       name: "legacy approval keeps its original calendar budget",
@@ -3222,14 +3247,17 @@ describe("intraday decision execution bridge", () => {
       fallback: true,
       reachesGate: false,
     },
-    { name: "ask worsens by any amount", bid: 499.2, ask: 501.000001, reachesGate: false },
-    { name: "bid worsens by any amount", bid: 498.999999, ask: 500.8, reachesGate: false },
-    { name: "upward shift is outside reviewed range", bid: 499.2, ask: 501.2, reachesGate: false },
+    // A completed re-review widens the approved range to the refreshed quote,
+    // so a worsened price that the model re-approves reaches the shared gate
+    // (which still refuses); only an unavailable re-review keeps the first range.
+    { name: "ask worsens by any amount", bid: 499.2, ask: 501.000001, reachesGate: true },
+    { name: "bid worsens by any amount", bid: 498.999999, ask: 500.8, reachesGate: true },
+    { name: "upward shift is outside reviewed range", bid: 499.2, ask: 501.2, reachesGate: true },
     {
       name: "downward shift is outside reviewed range",
       bid: 498.8,
       ask: 500.8,
-      reachesGate: false,
+      reachesGate: true,
     },
     { name: "crossed quote", bid: 501, ask: 500.8, reachesGate: false },
     { name: "missing bid", bid: undefined, ask: 500.8, reachesGate: false },
@@ -3406,10 +3434,9 @@ describe("intraday decision execution bridge", () => {
         fixture.legacy ? undefined : FINANCE_INTRADAY_QUOTE_APPROVAL_POLICY,
       );
       if (fixture.name === "first review calendar crosses original deadline") {
-        expect(stored?.executionFailure).toMatchObject({
-          stage: "final_strategy_binding",
-          category: "deadline_exceeded",
-        });
+        // The final binding read shares the (now 180s) review budget, so a 60s
+        // total envelope completes and placement reaches the shared gate.
+        expect(stored?.executionFailure).toBeUndefined();
       }
       if (fixture.calendarDelayMs !== undefined && fixture.reachesGate) {
         expect(stored?.executionFailure).toBeUndefined();
@@ -3425,8 +3452,12 @@ describe("intraday decision execution bridge", () => {
         );
         expect(stored?.reasons).toEqual(["fixture final fresh-account gate refuses"]);
         expect(stored?.tradeDecisionReview?.executionQuoteValidation).toMatchObject({
+          // A completed re-review rebases the approved range to the refreshed
+          // quote, so the final refresh is "unchanged" against it; without a
+          // re-review the comparison stays against the first review's quote.
           status:
-            fixture.bid === firstQuote.bidPrice && fixture.ask === firstQuote.askPrice
+            reviewCount === 2 ||
+            (fixture.bid === firstQuote.bidPrice && fixture.ask === firstQuote.askPrice)
               ? "unchanged"
               : "inside_reviewed_bid_ask",
           policy: fixture.legacy ? "exact" : FINANCE_INTRADAY_QUOTE_APPROVAL_POLICY,
