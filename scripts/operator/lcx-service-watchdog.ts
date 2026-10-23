@@ -248,10 +248,23 @@ async function main(): Promise<void> {
   // Health probes fail transiently; only sustained failure counts as a stall.
   const lastHealthyAt = new Map<string, number>();
   let lastPeerSpawn = 0;
+  // Claim the slot exclusively: the login hook and the peer can both try to start a
+  // missing slot at the same time, and two instances of one slot would double every
+  // restart decision. `wx` fails if the file exists; a dead owner is taken over.
+  const slotPidFile = watchdogPidFile(WATCHDOG_SLOT);
   try {
-    writeFileSync(watchdogPidFile(WATCHDOG_SLOT), String(process.pid));
+    writeFileSync(slotPidFile, String(process.pid), { flag: "wx" });
   } catch {
-    // A missing pid file only weakens peer supervision, never this instance's own work.
+    const existing = readPidFile(slotPidFile);
+    if (existing !== null && existing !== process.pid && processAlive(existing)) {
+      log(`slot ${WATCHDOG_SLOT} already owned by pid=${existing}; exiting`);
+      return;
+    }
+    try {
+      writeFileSync(slotPidFile, String(process.pid));
+    } catch {
+      // A missing pid file only weakens peer supervision, never this instance's own work.
+    }
   }
   log(
     `watchdog started pid=${process.pid} slot=${WATCHDOG_SLOT} services=${WATCHDOG_SERVICES.map((s) => s.label).join(",")}`,
