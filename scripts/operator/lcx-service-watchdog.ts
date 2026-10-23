@@ -258,9 +258,11 @@ async function main(): Promise<void> {
   );
   let stopping = false;
   process.on("SIGTERM", () => {
+    log(`SIGTERM received pid=${process.pid} slot=${WATCHDOG_SLOT}`);
     stopping = true;
   });
   process.on("SIGINT", () => {
+    log(`SIGINT received pid=${process.pid} slot=${WATCHDOG_SLOT}`);
     stopping = true;
   });
   while (!stopping) {
