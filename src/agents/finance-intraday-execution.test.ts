@@ -3254,7 +3254,9 @@ describe("intraday decision execution bridge", () => {
       name: "future quote",
       bid: 499.2,
       ask: 500.8,
-      time: "2026-09-18T15:00:38.000Z",
+      // Genuinely future — beyond QUOTE_FORWARD_SKEW_TOLERANCE_MS — so the shared gate still
+      // refuses it. A quote only ~1s ahead is broker clock skew (IEX) and is now tolerated.
+      time: "2026-09-18T15:02:00.000Z",
       reachesGate: false,
     },
     {

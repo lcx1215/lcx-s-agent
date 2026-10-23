@@ -7,7 +7,10 @@ import {
   runFinanceAlpacaOrder,
   type AlpacaVenueState,
 } from "./finance-alpaca-run.js";
-import { isAlpacaSafetyFailureCode } from "./finance-alpaca-safety-provider.js";
+import {
+  isAlpacaSafetyFailureCode,
+  QUOTE_FORWARD_SKEW_TOLERANCE_MS,
+} from "./finance-alpaca-safety-provider.js";
 import { appendFinanceBars } from "./finance-bar-ledger.js";
 /**
  * The daytime cycle computes strategy targets deterministically. For an authorized Alpaca Paper
@@ -163,7 +166,13 @@ export function executionQuoteIssue(
   ) {
     return "execution quote has invalid price, source, timestamp or age policy";
   }
-  if (timestamp > nowMs) {
+  // A broker quote timestamp may sit slightly ahead of our clock (the IEX feed measured ~1.5s
+  // fast on 2026-10-22). The source gate (assertFreshQuote) already tolerates
+  // QUOTE_FORWARD_SKEW_TOLERANCE_MS, so this gate must apply the same tolerance or a quote
+  // accepted upstream is refused here as "in the future" — which is exactly how a whole session
+  // of intraday breakouts got refused. A quote genuinely dated beyond the tolerance is still
+  // refused; only the clock-skew window is forgiven.
+  if (timestamp > nowMs + QUOTE_FORWARD_SKEW_TOLERANCE_MS) {
     return "execution quote is in the future";
   }
   if (nowMs - timestamp > quote.maxAgeMs) {
