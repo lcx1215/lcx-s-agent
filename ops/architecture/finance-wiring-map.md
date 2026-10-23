@@ -69,8 +69,13 @@ lcx-finance-research-run.ts
 
 - **Phase 1 (low risk, additive):** one `buildFinanceAdapterCatalog()` that returns
   `{ collection, realtime }` from env; migrate the ~6 construction sites to it. No behavior change.
-- **Phase 2 (medium risk):** move the remaining 7 capabilities behind
-  `dispatchFinanceCapability`, so "one entry for every capability" is true.
+- **Phase 2 (medium risk, in progress — 4/10):** `chart_analysis`, `ledger_read`,
+  `realtime_refresh`, `market_collection` are dispatcher-routed. The remaining 6 are
+  **not clean moves**: they carry loop-level state (`packetArtifacts`, a mutable Map that
+  search fills and read validates) and 170–245 lines of bespoke projection each. Moving
+  them requires extending `FinanceCapabilityContext` with that loop state, and doing so
+  couples the dispatcher to executor internals — a deliberate trade, done one branch per
+  pass with the 122 evidence tests as the guard.
 - **Phase 3 (high risk):** split the scheduler monolith into `cycle/`, `intraday/`,
   `night/`, `spawn/`, `watchdog/` modules with the existing tests as the guard.
 
