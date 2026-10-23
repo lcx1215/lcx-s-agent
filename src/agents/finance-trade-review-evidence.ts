@@ -784,176 +784,16 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
           continue;
         }
         if (request.action === "financial_capability") {
-          const knowledgeKey = digest({
-            candidate,
-            accountId: scope.accountId,
-            asOf: packet.asOf,
-            venue: packet.venue,
-            toolName: request.toolName,
-            moduleId: request.moduleId,
-            question: request.question,
-          });
-          let output: unknown;
-          let resultSha256: string | undefined;
-          let provenance: Record<string, unknown> = {};
-          let status: FinanceTradeReviewToolEvidence["status"] = "completed";
-          let priority: Record<string, unknown> = {
-            toolName: request.toolName,
-            moduleId: request.moduleId,
-            interpretation: "stored_knowledge_not_current_market_account_or_point_in_time_facts",
-          };
-          try {
-            if (request.field !== undefined) {
-              const prior = packetKnowledgeResults.get(knowledgeKey);
-              if (!prior) {
-                throw new Error("financial_capability_source_not_retained");
-              }
-              if (prior.sha256 !== request.sourceResultSha256) {
-                throw new Error("financial_capability_source_hash_mismatch");
-              }
-              // Select the sealed prior result; do not rerun a producer or mix source versions.
-              output = JSON.parse(prior.json);
-            } else {
-              output = await capabilities.get(request.toolName)!.execute(
-                {
-                  moduleId: request.moduleId,
-                  candidate,
-                  question: request.question,
-                  asOf: packet.asOf,
-                  accountId: scope.accountId,
-                  venue: packet.venue,
-                },
-                signal,
-              );
-            }
-            signal.throwIfAborted();
-            requireFiniteResult(output);
-            if (!output || typeof output !== "object" || Array.isArray(output)) {
-              throw new Error("stored knowledge result missing");
-            }
-            const record = output as Record<string, unknown>;
-            resultSha256 = digest(output);
-            provenance = Object.fromEntries(
-              [
-                "sourceUpdatedAt",
-                "updatedAt",
-                "artifactPath",
-                "contractPath",
-                "sourceRef",
-                "sourceArtifactId",
-                "sourceSha256",
-                "sourceObservedAt",
-                "sourceCutoff",
-              ]
-                .filter((key) => record[key] !== undefined)
-                .map((key) => [key, record[key]]),
-            );
-            const timeCount = knowledgeTimes(record, Date.parse(packet.asOf));
-            priority.sourceTime = timeCount
-              ? "recorded_metadata_at_or_before_cutoff_not_market_freshness"
-              : "source_time_unverified";
-            for (const key of [
-              "sourceUpdatedAt",
-              "updatedAt",
-              "candidateCount",
-              "applicationStatus",
-              "sourceArtifactId",
-              "sourceSha256",
-              "sourceObservedAt",
-              "sourceCutoff",
-              "recordedResult",
-            ]) {
-              if (record[key] !== undefined) {
-                priority[key] = record[key];
-              }
-            }
-            if (
-              record.ok === false ||
-              record.available === false ||
-              (typeof record.status === "string" &&
-                !["completed", "ready", "succeeded", "success", "ok"].includes(record.status))
-            ) {
-              status = "unavailable";
-            }
-            if (request.field === undefined && status === "completed") {
-              const json = JSON.stringify(record);
-              if (
-                Buffer.byteLength(json, "utf8") <= MAX_RETAINED_KNOWLEDGE_RESULT_BYTES &&
-                createHash("sha256").update(json).digest("hex") === resultSha256 &&
-                (packetKnowledgeResults.has(knowledgeKey) ||
-                  packetKnowledgeResults.size < FINANCE_TRADE_REVIEW_MAX_TOOL_REQUESTS)
-              ) {
-                packetKnowledgeResults.set(knowledgeKey, { json, sha256: resultSha256 });
-              }
-            }
-            priority.fieldReadAvailable =
-              status === "completed" &&
-              packetKnowledgeResults.get(knowledgeKey)?.sha256 === resultSha256;
-            if (request.field !== undefined) {
-              priority.field = request.field;
-              priority.sourceResultSha256 = request.sourceResultSha256;
-            }
-            priority = knowledgeProjection(record, priority, request.field);
-          } catch (error) {
-            signal.throwIfAborted();
-            status = "unavailable";
-            const reason =
-              error instanceof Error &&
-              [
-                "nonfinite mathematical result",
-                "stored knowledge result missing",
-                "stored knowledge timestamp invalid or after review cutoff",
-                "stored_knowledge_field_missing",
-                "financial_capability_source_not_retained",
-                "financial_capability_source_hash_mismatch",
-              ].includes(error.message)
-                ? error.message
-                : "financial_capability_unavailable";
-            output = { reason };
-          }
-          const evidence = {
-            action: request.action,
-            candidateId: request.candidateId,
-            accountId: scope.accountId,
-            asOf: packet.asOf,
-            status,
-            sourceRef: digest({
-              toolName: request.toolName,
-              moduleId: request.moduleId,
-              candidateId: candidate.candidateId,
-              instrument: candidate.instrument,
-              accountId: scope.accountId,
-              asOf: packet.asOf,
-              provenance,
+          results.push(
+            await buildFinancialCapabilityEvidence(request, {
+              scope,
+              packet,
+              candidate,
+              signal,
+              capabilities,
+              packetKnowledgeResults,
             }),
-            requestSha256: digest(request),
-            resultSha256: resultSha256 ?? digest(output),
-            summary: "",
-            boundary: financialBoundary,
-          };
-          try {
-            evidence.summary = summarizeEvidence(
-              request.field === undefined || status === "unavailable" ? output : {},
-              priority,
-            );
-            if (Buffer.byteLength(JSON.stringify(evidence), "utf8") > 2048) {
-              throw new Error("financial knowledge projection exceeds budget");
-            }
-          } catch {
-            evidence.status = "unavailable";
-            evidence.summary = JSON.stringify({
-              result: {
-                toolName: request.toolName,
-                moduleId: request.moduleId,
-                interpretation:
-                  "stored_knowledge_not_current_market_account_or_point_in_time_facts",
-                sourceTime: priority.sourceTime ?? "source_time_unverified",
-                reason: "financial_capability_result_omitted_by_budget",
-              },
-              omittedKeys: ["result"],
-            });
-          }
-          results.push(FinanceTradeReviewToolEvidenceSchema.parse(evidence));
+          );
           continue;
         }
         if (request.action === "broker_fill_feedback") {
@@ -1587,6 +1427,195 @@ async function buildArtifactEvidence(
         sourceSha256: output.sourceSha256,
         sourceObservedAt: output.sourceObservedAt,
       },
+    });
+  }
+  return FinanceTradeReviewToolEvidenceSchema.parse(evidence);
+}
+
+/**
+ * Build the financial_capability evidence (stored knowledge, never current market facts).
+ *
+ * Pure extraction from the review loop. Evidence construction stays here because it uses
+ * this module's digest/summary helpers and the loop-level packetKnowledgeResults map; the
+ * model-visible evidence is unchanged.
+ */
+async function buildFinancialCapabilityEvidence(
+  request: Extract<FinanceTradeReviewEvidenceRequest, { action: "financial_capability" }>,
+  ctx: {
+    scope: FinanceTradeReviewEvidenceScope;
+    packet: FinanceTradeDecisionReviewRequest;
+    candidate: FinanceTradeDecisionReviewRequest["candidates"][number];
+    signal: AbortSignal;
+    capabilities: Map<string, FinanceTradeReviewFinancialCapability>;
+    packetKnowledgeResults: Map<string, { json: string; sha256: string }>;
+  },
+): Promise<FinanceTradeReviewToolEvidence> {
+  const { scope, packet, candidate, signal, capabilities, packetKnowledgeResults } = ctx;
+  const knowledgeKey = digest({
+    candidate,
+    accountId: scope.accountId,
+    asOf: packet.asOf,
+    venue: packet.venue,
+    toolName: request.toolName,
+    moduleId: request.moduleId,
+    question: request.question,
+  });
+  let output: unknown;
+  let resultSha256: string | undefined;
+  let provenance: Record<string, unknown> = {};
+  let status: FinanceTradeReviewToolEvidence["status"] = "completed";
+  let priority: Record<string, unknown> = {
+    toolName: request.toolName,
+    moduleId: request.moduleId,
+    interpretation: "stored_knowledge_not_current_market_account_or_point_in_time_facts",
+  };
+  try {
+    if (request.field !== undefined) {
+      const prior = packetKnowledgeResults.get(knowledgeKey);
+      if (!prior) {
+        throw new Error("financial_capability_source_not_retained");
+      }
+      if (prior.sha256 !== request.sourceResultSha256) {
+        throw new Error("financial_capability_source_hash_mismatch");
+      }
+      // Select the sealed prior result; do not rerun a producer or mix source versions.
+      output = JSON.parse(prior.json);
+    } else {
+      output = await capabilities.get(request.toolName)!.execute(
+        {
+          moduleId: request.moduleId,
+          candidate,
+          question: request.question,
+          asOf: packet.asOf,
+          accountId: scope.accountId,
+          venue: packet.venue,
+        },
+        signal,
+      );
+    }
+    signal.throwIfAborted();
+    requireFiniteResult(output);
+    if (!output || typeof output !== "object" || Array.isArray(output)) {
+      throw new Error("stored knowledge result missing");
+    }
+    const record = output as Record<string, unknown>;
+    resultSha256 = digest(output);
+    provenance = Object.fromEntries(
+      [
+        "sourceUpdatedAt",
+        "updatedAt",
+        "artifactPath",
+        "contractPath",
+        "sourceRef",
+        "sourceArtifactId",
+        "sourceSha256",
+        "sourceObservedAt",
+        "sourceCutoff",
+      ]
+        .filter((key) => record[key] !== undefined)
+        .map((key) => [key, record[key]]),
+    );
+    const timeCount = knowledgeTimes(record, Date.parse(packet.asOf));
+    priority.sourceTime = timeCount
+      ? "recorded_metadata_at_or_before_cutoff_not_market_freshness"
+      : "source_time_unverified";
+    for (const key of [
+      "sourceUpdatedAt",
+      "updatedAt",
+      "candidateCount",
+      "applicationStatus",
+      "sourceArtifactId",
+      "sourceSha256",
+      "sourceObservedAt",
+      "sourceCutoff",
+      "recordedResult",
+    ]) {
+      if (record[key] !== undefined) {
+        priority[key] = record[key];
+      }
+    }
+    if (
+      record.ok === false ||
+      record.available === false ||
+      (typeof record.status === "string" &&
+        !["completed", "ready", "succeeded", "success", "ok"].includes(record.status))
+    ) {
+      status = "unavailable";
+    }
+    if (request.field === undefined && status === "completed") {
+      const json = JSON.stringify(record);
+      if (
+        Buffer.byteLength(json, "utf8") <= MAX_RETAINED_KNOWLEDGE_RESULT_BYTES &&
+        createHash("sha256").update(json).digest("hex") === resultSha256 &&
+        (packetKnowledgeResults.has(knowledgeKey) ||
+          packetKnowledgeResults.size < FINANCE_TRADE_REVIEW_MAX_TOOL_REQUESTS)
+      ) {
+        packetKnowledgeResults.set(knowledgeKey, { json, sha256: resultSha256 });
+      }
+    }
+    priority.fieldReadAvailable =
+      status === "completed" && packetKnowledgeResults.get(knowledgeKey)?.sha256 === resultSha256;
+    if (request.field !== undefined) {
+      priority.field = request.field;
+      priority.sourceResultSha256 = request.sourceResultSha256;
+    }
+    priority = knowledgeProjection(record, priority, request.field);
+  } catch (error) {
+    signal.throwIfAborted();
+    status = "unavailable";
+    const reason =
+      error instanceof Error &&
+      [
+        "nonfinite mathematical result",
+        "stored knowledge result missing",
+        "stored knowledge timestamp invalid or after review cutoff",
+        "stored_knowledge_field_missing",
+        "financial_capability_source_not_retained",
+        "financial_capability_source_hash_mismatch",
+      ].includes(error.message)
+        ? error.message
+        : "financial_capability_unavailable";
+    output = { reason };
+  }
+  const evidence = {
+    action: request.action,
+    candidateId: request.candidateId,
+    accountId: scope.accountId,
+    asOf: packet.asOf,
+    status,
+    sourceRef: digest({
+      toolName: request.toolName,
+      moduleId: request.moduleId,
+      candidateId: candidate.candidateId,
+      instrument: candidate.instrument,
+      accountId: scope.accountId,
+      asOf: packet.asOf,
+      provenance,
+    }),
+    requestSha256: digest(request),
+    resultSha256: resultSha256 ?? digest(output),
+    summary: "",
+    boundary: financialBoundary,
+  };
+  try {
+    evidence.summary = summarizeEvidence(
+      request.field === undefined || status === "unavailable" ? output : {},
+      priority,
+    );
+    if (Buffer.byteLength(JSON.stringify(evidence), "utf8") > 2048) {
+      throw new Error("financial knowledge projection exceeds budget");
+    }
+  } catch {
+    evidence.status = "unavailable";
+    evidence.summary = JSON.stringify({
+      result: {
+        toolName: request.toolName,
+        moduleId: request.moduleId,
+        interpretation: "stored_knowledge_not_current_market_account_or_point_in_time_facts",
+        sourceTime: priority.sourceTime ?? "source_time_unverified",
+        reason: "financial_capability_result_omitted_by_budget",
+      },
+      omittedKeys: ["result"],
     });
   }
   return FinanceTradeReviewToolEvidenceSchema.parse(evidence);
