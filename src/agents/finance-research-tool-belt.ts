@@ -1,14 +1,7 @@
 import type { FinanceToolDefinition } from "./configured-finance-model-adapter.js";
-import {
-  createFinanceMarketCollectionRegistry,
-  resolveFinanceMarketCollectionRegistryOptionsFromEnv,
-  runFinanceMarketCollectionRefresh,
-} from "./finance-market-collection-registry.js";
-import {
-  createFinanceRealtimeSourceRegistry,
-  resolveFinanceRealtimeSourceRegistryOptionsFromEnv,
-  runFinanceRealtimeRefresh,
-} from "./finance-realtime-source-registry.js";
+import { buildFinanceAdapterCatalog } from "./finance-adapter-catalog.js";
+import { runFinanceMarketCollectionRefresh } from "./finance-market-collection-registry.js";
+import { runFinanceRealtimeRefresh } from "./finance-realtime-source-registry.js";
 
 /**
  * A minimal, read-only tool belt for the finance research engine.
@@ -26,12 +19,8 @@ export function buildFinanceResearchToolBelt(options: { now?: () => number } = {
   executeTool: (call: { name: string; arguments: string }) => Promise<unknown>;
 } {
   const now = options.now ?? (() => Date.now());
-  const realtimeAdapters = createFinanceRealtimeSourceRegistry(
-    resolveFinanceRealtimeSourceRegistryOptionsFromEnv(),
-  );
-  const collectionAdapters = createFinanceMarketCollectionRegistry(
-    resolveFinanceMarketCollectionRegistryOptionsFromEnv(),
-  );
+  const { collection: collectionAdapters, realtime: realtimeAdapters } =
+    buildFinanceAdapterCatalog();
   const tools: FinanceToolDefinition[] = [
     {
       type: "function",
