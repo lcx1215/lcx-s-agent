@@ -30,6 +30,7 @@ import {
   FINANCE_WORKFLOW_MAX_MODEL_INPUT_BYTES,
   QUALITY_HARNESS_EVIDENCE_BATCH_LIMIT,
   QUALITY_HARNESS_MAX_EVIDENCE_BATCHES,
+  QUALITY_HARNESS_MAX_EVIDENCE_SECTION_CHARS,
   QUALITY_HARNESS_MAX_EVIDENCE_TEXT_LENGTH,
   QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH,
 } from "./quality-harness-contract.js";
@@ -381,10 +382,12 @@ function compactQualityEvidence(
   });
 }
 
-function fitQualityEvidence(entries: readonly CompactQualityEvidenceEntry[]) {
+function fitQualityEvidence(
+  entries: readonly CompactQualityEvidenceEntry[],
+  sectionLimit: number = QUALITY_HARNESS_MAX_EVIDENCE_SECTION_CHARS,
+) {
   const included: CompactQualityEvidenceEntry[] = [];
   let section = "";
-  const sectionLimit = 64_000;
   for (const entry of entries) {
     const rendered = `[${entry.id}] ${entry.text}${entry.source ? ` (${entry.source})` : ""}${entry.kind ? ` [caller_kind=${entry.kind}]` : ""}`;
     const candidate = section ? `${section} | ${rendered}` : rendered;

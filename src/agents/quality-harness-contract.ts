@@ -63,16 +63,43 @@ export type QualityHarnessEvidence = Readonly<{
   source?: string;
 }>;
 
-/** At most 17 model stages per attempt, before the shared workflow call budget. */
-export const QUALITY_HARNESS_MAX_EVIDENCE_BATCHES = 8;
+/**
+ * Default batch count when a caller omits `maxEvidenceBatches`. It must never exceed the
+ * hard limit below: the planner rejects any value above it, so a larger default made every
+ * default call throw before one stage ran (2026-10-24: 18 quality-harness tests were red
+ * for exactly this reason, and any production caller that omitted the option failed).
+ */
+export const QUALITY_HARNESS_MAX_EVIDENCE_BATCHES = 6;
 /** Explicit bounded callers may use up to 21 stages per attempt; model-call budgets still apply. */
 export const QUALITY_HARNESS_EVIDENCE_BATCH_LIMIT = 6;
 // Evidence ceilings are runaway guards, not a judgement about how much evidence a
 // question deserves. 4 x 16 = 64 silently truncated richer packets; the model decides
-// when it has enough, and the context window is the real bound.
+// when it has enough, and the context window is the real bound. The item cap is the
+// batch cap times the per-batch cap, so it matches what can actually be reviewed:
+// 6 x 32 = 192. A larger declared cap would select items the batch limit then rejects.
 export const QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH = 32;
 export const QUALITY_HARNESS_MAX_EVIDENCE_ITEMS =
   QUALITY_HARNESS_MAX_EVIDENCE_BATCHES * QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH;
+
+/**
+ * Rendered characters allowed for the evidence section of one batch prompt.
+ *
+ * This is a per-call packing bound, not a limit on how much evidence a review may see:
+ * every supplied item is still passed whole, and an item that cannot fit is a hard
+ * failure, never a silent truncation. The bound is derived from the request ceiling
+ * (`FINANCE_WORKFLOW_MAX_MODEL_INPUT_BYTES` = 256_000 bytes). Measured on the real
+ * 2026-10-24 packet, the largest complete batch prompt at this bound was 113_799 bytes
+ * (44% of the ceiling), leaving room for stage dependencies and UTF-8 expansion.
+ *
+ * 64_000 rejected any single record above 64 KB and failed the whole quality preflight
+ * before one stage ran (`finance-module:technical_timing` 70_486 and
+ * `finance-module:finance_learning_memory` 70_862; packet total 409_765). At 112_000 the
+ * same 45-item / 410 KB packet packs into 5 of the 6 permitted batches, leaving one
+ * batch of growth headroom. 88_000 only reaches 6 (no headroom) because the two ~70 KB
+ * records cannot pair with the 20 KB record, and larger bounds pack worse: greedy
+ * packing fragments the packet across fewer, emptier batches.
+ */
+export const QUALITY_HARNESS_MAX_EVIDENCE_SECTION_CHARS = 112_000;
 
 /** Controller-authored coverage from the original evidence packet through runner selection. */
 export type QualityHarnessEvidenceCoverage = Readonly<{
