@@ -837,6 +837,7 @@ async function runNightResearchReview(params: {
         RESEARCH_SCRIPT,
         "--live",
         "--workflow-models",
+        "--native-tools",
         // Same guard-rails as the day research run: this uses the same script and the
         // same module executor, so it must not keep the old 160/48 quotas that starved a
         // 20-job batch. Budgets are runaway guards, not plans.
@@ -1147,6 +1148,7 @@ async function runDayResearchPreflight(params: {
         RESEARCH_SCRIPT,
         "--live",
         "--workflow-models",
+        "--native-tools",
         // Same guard-rails as the day research run: this uses the same script and the
         // same module executor, so it must not keep the old 160/48 quotas that starved a
         // 20-job batch. Budgets are runaway guards, not plans.
@@ -3648,6 +3650,7 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
     root.directory,
     "--live",
     "--workflow-models",
+    "--native-tools",
     "--write",
     "--persist-theses",
     // The summary alone cannot explain a committee or quality gate failure.

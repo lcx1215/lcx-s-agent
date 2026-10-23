@@ -9,6 +9,7 @@ import {
   ApiCallError,
   type ApiCallReceipt,
 } from "../../src/agents/api-call-contract.ts";
+import { createConfiguredFinanceModelAdapter } from "../../src/agents/configured-finance-model-adapter.ts";
 import type { FinanceDecisionMode } from "../../src/agents/finance-decision-policy.ts";
 import {
   createFinanceMarketCollectionRegistry,
@@ -54,6 +55,7 @@ import {
   validateFinanceResearchThesisProposals,
   type FinanceResearchThesisLearningResult,
 } from "../../src/agents/finance-research-thesis-learning.ts";
+import { buildFinanceResearchToolBelt } from "../../src/agents/finance-research-tool-belt.ts";
 import {
   recordFinanceResearchResult,
   type FinanceResultRecordingHost,
@@ -101,6 +103,7 @@ type Options = {
   decisionMode: FinanceDecisionMode;
   live: boolean;
   workflowModels: boolean;
+  nativeTools: boolean;
   executeModules: boolean;
   quality: boolean;
   write: boolean;
@@ -221,6 +224,7 @@ export function parseArgs(args: readonly string[]): Options {
     decisionMode: "research_only",
     live: false,
     workflowModels: false,
+    nativeTools: false,
     executeModules: false,
     quality: true,
     write: false,
@@ -259,6 +263,8 @@ export function parseArgs(args: readonly string[]): Options {
       options.live = true;
     } else if (arg === "--workflow-models") {
       options.workflowModels = true;
+    } else if (arg === "--native-tools") {
+      options.nativeTools = true;
     } else if (arg === "--execute-modules") {
       options.executeModules = true;
     } else if (arg === "--skip-quality") {
@@ -1279,10 +1285,18 @@ export async function run(options: Options): Promise<{
     const written = options.write ? await writeReceipt(receipt, asOf) : undefined;
     return { receipt, ...(written === undefined ? {} : { written }) };
   }
+  const nativeTools = options.nativeTools ? buildFinanceResearchToolBelt() : undefined;
   const workflow = createFinanceModelWorkflow(loadConfig(), {
     maxCalls: options.maxModelCalls,
     maxTokens: options.maxTokens,
     timeoutMs: options.timeoutMs,
+    // Opt-in: every workflow adapter gets the read-only realtime/news tool belt.
+    ...(nativeTools
+      ? {
+          adapterFactory: (cfg, adapterOptions) =>
+            createConfiguredFinanceModelAdapter(cfg, { ...adapterOptions, ...nativeTools }),
+        }
+      : {}),
   });
   const governance = createApiSourceGovernanceRegistry({
     minIntervalMs: 250,

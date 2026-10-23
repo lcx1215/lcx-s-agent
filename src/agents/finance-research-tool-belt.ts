@@ -6,6 +6,7 @@ import {
 } from "./finance-market-collection-registry.js";
 import {
   createFinanceRealtimeSourceRegistry,
+  resolveFinanceRealtimeSourceRegistryOptionsFromEnv,
   runFinanceRealtimeRefresh,
 } from "./finance-realtime-source-registry.js";
 
@@ -25,7 +26,9 @@ export function buildFinanceResearchToolBelt(options: { now?: () => number } = {
   executeTool: (call: { name: string; arguments: string }) => Promise<unknown>;
 } {
   const now = options.now ?? (() => Date.now());
-  const realtimeAdapters = createFinanceRealtimeSourceRegistry();
+  const realtimeAdapters = createFinanceRealtimeSourceRegistry(
+    resolveFinanceRealtimeSourceRegistryOptionsFromEnv(),
+  );
   const collectionAdapters = createFinanceMarketCollectionRegistry(
     resolveFinanceMarketCollectionRegistryOptionsFromEnv(),
   );
