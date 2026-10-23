@@ -1,5 +1,8 @@
 # LCX Agent Repository Contract
 
+This file is the canonical repository contract. `CLAUDE.md` is a symlink to
+this file — edit here only.
+
 LCX Agent is the standalone product at https://github.com/lcx1215/lcx-s-agent.
 Historical runtime identifiers are compatibility-only; upstream is lineage, not
 another source or release authority. Global collaboration rules apply; this file
@@ -127,7 +130,9 @@ not a request for more caution; each names a concrete check.
   touch live state, provider config, protected memory or external channels;
   an unavailable brain remains unavailable.
 - `gateway` is the resident WebSocket/channel control plane; `serve` is independent
-  daemon-free HTTP. State the observed entry and coverage. Daemon-free capabilities
+  daemon-free HTTP. State the observed entry and coverage. Observed on this host
+  (2026-10-24): the gateway LaunchAgent has been disabled since 2026-09-16 and
+  `serve` (loopback:8788) is the only live entry. Daemon-free capabilities
   reuse existing handlers through generic process-local provider seams; missing
   optional capabilities degrade instead of aborting otherwise valid runs.
 - Resident deployment requires detached execution and available supervision;
@@ -139,7 +144,8 @@ not a request for more caution; each names a concrete check.
 ## Project conventions
 
 - Follow `ops/engineering/LCX-GIT-DELIVERY-STANDARD.md`: parallel writers use isolated
-  branches/worktrees; `main`/resolved default remains read-only. One integration
+  branches/worktrees; `main`/resolved default remains read-only while parallel work
+  is active. One integration
   surface classifies candidates as `merge`, `preserve`, `superseded` or `unknown`.
   No blanket staging, broad cleanup/reset, force-push or silent switching.
 - Use the commit helper when available and real author identity. Resolve current
