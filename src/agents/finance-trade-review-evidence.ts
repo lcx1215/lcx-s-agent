@@ -778,178 +778,9 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
         }
         // market_collection now routes through dispatchFinanceCapability above.
         if (request.action === "artifact_search" || request.action === "artifact_read") {
-          let output: Record<string, unknown> = {};
-          let status: FinanceTradeReviewToolEvidence["status"] = "unavailable";
-          try {
-            if (!scope.artifactRecallOptions) {
-              output = { available: false, gap: "artifact_recall_not_registered" };
-            } else if (
-              request.action === "artifact_read" &&
-              !packetArtifacts.has(JSON.stringify([request.candidateId, request.artifactId]))
-            ) {
-              output = { available: false, gap: "artifact_not_selected_in_this_review" };
-            } else {
-              const tool = createArtifactMemoryRecallTool(scope.artifactRecallOptions);
-              const result = await tool.execute(
-                "trade-review-recorded-artifact",
-                request.action === "artifact_search"
-                  ? {
-                      action: "search",
-                      owner: request.owner,
-                      query: request.query,
-                      limit: 2,
-                      asOf: packet.asOf,
-                    }
-                  : {
-                      action: "read",
-                      id: request.artifactId,
-                      asOf: packet.asOf,
-                      ...(request.field !== undefined
-                        ? { field: request.field }
-                        : { textOffset: request.textOffset, textLimit: 128 }),
-                    },
-                signal,
-              );
-              signal.throwIfAborted();
-              output = result.details as Record<string, unknown>;
-              if (request.action === "artifact_search" && Array.isArray(output.artifacts)) {
-                for (const value of output.artifacts) {
-                  if (value && typeof value === "object") {
-                    const record = value as Record<string, unknown>;
-                    if (
-                      typeof record.id === "string" &&
-                      record.owner === request.owner &&
-                      typeof record.sha256 === "string"
-                    ) {
-                      packetArtifacts.set(JSON.stringify([request.candidateId, record.id]), {
-                        owner: request.owner,
-                        sha256: record.sha256,
-                      });
-                    }
-                  }
-                }
-              }
-              if (
-                request.action === "artifact_read" &&
-                output.sourceSha256 !==
-                  packetArtifacts.get(JSON.stringify([request.candidateId, request.artifactId]))
-                    ?.sha256
-              ) {
-                output = {
-                  available: false,
-                  gap:
-                    typeof output.gap === "string"
-                      ? output.gap
-                      : "artifact_selected_source_changed",
-                };
-              }
-              status = output.available === true ? "completed" : "unavailable";
-            }
-          } catch {
-            signal.throwIfAborted();
-            output = { available: false, gap: "artifact_recall_failed" };
-          }
-          const projected: Record<string, unknown> = {};
-          for (const key of [
-            "available",
-            "gap",
-            "sourceAvailable",
-            "sourceSha256",
-            "sourceObservedAt",
-            "sourceCutoff",
-            "field",
-            "selectionComplete",
-            "textOffset",
-            "nextTextOffset",
-            "hasMore",
-            "format",
-            "textProjection",
-            "textPreview",
-            "selectedPreview",
-            "textPage",
-          ]) {
-            if (output[key] !== undefined) {
-              projected[key] = output[key];
-            }
-          }
-          if (Array.isArray(output.artifacts)) {
-            projected.artifacts = output.artifacts.map((value) => {
-              const row = value as Record<string, unknown>;
-              const bytes = Buffer.from(typeof row.summary === "string" ? row.summary : "");
-              let end = Math.min(160, bytes.length);
-              while (end > 0 && end < bytes.length && (bytes[end] & 0xc0) === 0x80) {
-                end--;
-              }
-              return {
-                id: row.id,
-                owner: row.owner,
-                observedAt: row.observedAt,
-                summary: bytes.subarray(0, end).toString("utf8"),
-                summaryTruncated: end < bytes.length,
-              };
-            });
-          }
-          if (Object.hasOwn(output, "selectedValue")) {
-            const json = JSON.stringify(output.selectedValue);
-            if (
-              Buffer.byteLength(
-                JSON.stringify({ ...projected, selectedValue: output.selectedValue }),
-              ) <= 1000
-            ) {
-              projected.selectedValue = output.selectedValue;
-            } else {
-              const bytes = Buffer.from(json);
-              let end = Math.min(320, bytes.length);
-              while (end > 0 && end < bytes.length && (bytes[end] & 0xc0) === 0x80) {
-                end--;
-              }
-              projected.selectedFragment = {
-                jsonPrefix: bytes.subarray(0, end).toString("utf8"),
-                originalJsonBytes: bytes.length,
-                complete: false,
-              };
-              projected.selectionComplete = false;
-              status = "unavailable";
-              projected.gap = "selected_field_exceeds_review_budget_use_narrower_field";
-            }
-          }
-          const evidence = {
-            action: request.action,
-            candidateId: request.candidateId,
-            accountId: scope.accountId,
-            asOf: packet.asOf,
-            status,
-            sourceRef:
-              request.action === "artifact_read"
-                ? request.artifactId
-                : digest({ owner: request.owner, query: request.query, asOf: packet.asOf }),
-            requestSha256: digest(request),
-            resultSha256: digest(output),
-            summary: "",
-            boundary: financialBoundary,
-          };
-          try {
-            evidence.summary = summarizeEvidence({}, projected);
-          } catch {
-            evidence.status = "unavailable";
-            evidence.summary = JSON.stringify({
-              result: {
-                gap: "artifact_projection_exceeds_review_budget",
-                artifactId: request.action === "artifact_read" ? request.artifactId : undefined,
-              },
-            });
-          }
-          if (Buffer.byteLength(JSON.stringify(evidence), "utf8") > 2048) {
-            evidence.status = "unavailable";
-            evidence.summary = JSON.stringify({
-              result: {
-                gap: "artifact_projection_exceeds_review_budget",
-                sourceSha256: output.sourceSha256,
-                sourceObservedAt: output.sourceObservedAt,
-              },
-            });
-          }
-          results.push(FinanceTradeReviewToolEvidenceSchema.parse(evidence));
+          results.push(
+            await buildArtifactEvidence(request, { scope, packet, signal, packetArtifacts }),
+          );
           continue;
         }
         if (request.action === "financial_capability") {
@@ -1569,4 +1400,194 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
       ledger.clear();
     }
   };
+}
+
+/**
+ * Build the artifact_search / artifact_read evidence.
+ *
+ * Pure extraction from the review loop so the loop reads as a switch of named builders.
+ * The evidence construction (digests, 2048-byte fallback) stays here, in the executor's
+ * module, because it depends on this module's `digest`/`financialBoundary` and on the
+ * loop-level `packetArtifacts` map. It does not change what the model sees.
+ */
+async function buildArtifactEvidence(
+  request: Extract<
+    FinanceTradeReviewEvidenceRequest,
+    { action: "artifact_search" | "artifact_read" }
+  >,
+  ctx: {
+    scope: FinanceTradeReviewEvidenceScope;
+    packet: FinanceTradeDecisionReviewRequest;
+    signal: AbortSignal;
+    packetArtifacts: Map<string, { owner: string; sha256: string }>;
+  },
+): Promise<FinanceTradeReviewToolEvidence> {
+  const { scope, packet, signal, packetArtifacts } = ctx;
+  let output: Record<string, unknown> = {};
+  let status: FinanceTradeReviewToolEvidence["status"] = "unavailable";
+  try {
+    if (!scope.artifactRecallOptions) {
+      output = { available: false, gap: "artifact_recall_not_registered" };
+    } else if (
+      request.action === "artifact_read" &&
+      !packetArtifacts.has(JSON.stringify([request.candidateId, request.artifactId]))
+    ) {
+      output = { available: false, gap: "artifact_not_selected_in_this_review" };
+    } else {
+      const tool = createArtifactMemoryRecallTool(scope.artifactRecallOptions);
+      const result = await tool.execute(
+        "trade-review-recorded-artifact",
+        request.action === "artifact_search"
+          ? {
+              action: "search",
+              owner: request.owner,
+              query: request.query,
+              limit: 2,
+              asOf: packet.asOf,
+            }
+          : {
+              action: "read",
+              id: request.artifactId,
+              asOf: packet.asOf,
+              ...(request.field !== undefined
+                ? { field: request.field }
+                : { textOffset: request.textOffset, textLimit: 128 }),
+            },
+        signal,
+      );
+      signal.throwIfAborted();
+      output = result.details as Record<string, unknown>;
+      if (request.action === "artifact_search" && Array.isArray(output.artifacts)) {
+        for (const value of output.artifacts) {
+          if (value && typeof value === "object") {
+            const record = value as Record<string, unknown>;
+            if (
+              typeof record.id === "string" &&
+              record.owner === request.owner &&
+              typeof record.sha256 === "string"
+            ) {
+              packetArtifacts.set(JSON.stringify([request.candidateId, record.id]), {
+                owner: request.owner,
+                sha256: record.sha256,
+              });
+            }
+          }
+        }
+      }
+      if (
+        request.action === "artifact_read" &&
+        output.sourceSha256 !==
+          packetArtifacts.get(JSON.stringify([request.candidateId, request.artifactId]))?.sha256
+      ) {
+        output = {
+          available: false,
+          gap: typeof output.gap === "string" ? output.gap : "artifact_selected_source_changed",
+        };
+      }
+      status = output.available === true ? "completed" : "unavailable";
+    }
+  } catch {
+    signal.throwIfAborted();
+    output = { available: false, gap: "artifact_recall_failed" };
+  }
+  const projected: Record<string, unknown> = {};
+  for (const key of [
+    "available",
+    "gap",
+    "sourceAvailable",
+    "sourceSha256",
+    "sourceObservedAt",
+    "sourceCutoff",
+    "field",
+    "selectionComplete",
+    "textOffset",
+    "nextTextOffset",
+    "hasMore",
+    "format",
+    "textProjection",
+    "textPreview",
+    "selectedPreview",
+    "textPage",
+  ]) {
+    if (output[key] !== undefined) {
+      projected[key] = output[key];
+    }
+  }
+  if (Array.isArray(output.artifacts)) {
+    projected.artifacts = output.artifacts.map((value) => {
+      const row = value as Record<string, unknown>;
+      const bytes = Buffer.from(typeof row.summary === "string" ? row.summary : "");
+      let end = Math.min(160, bytes.length);
+      while (end > 0 && end < bytes.length && (bytes[end] & 0xc0) === 0x80) {
+        end--;
+      }
+      return {
+        id: row.id,
+        owner: row.owner,
+        observedAt: row.observedAt,
+        summary: bytes.subarray(0, end).toString("utf8"),
+        summaryTruncated: end < bytes.length,
+      };
+    });
+  }
+  if (Object.hasOwn(output, "selectedValue")) {
+    const json = JSON.stringify(output.selectedValue);
+    if (
+      Buffer.byteLength(JSON.stringify({ ...projected, selectedValue: output.selectedValue })) <=
+      1000
+    ) {
+      projected.selectedValue = output.selectedValue;
+    } else {
+      const bytes = Buffer.from(json);
+      let end = Math.min(320, bytes.length);
+      while (end > 0 && end < bytes.length && (bytes[end] & 0xc0) === 0x80) {
+        end--;
+      }
+      projected.selectedFragment = {
+        jsonPrefix: bytes.subarray(0, end).toString("utf8"),
+        originalJsonBytes: bytes.length,
+        complete: false,
+      };
+      projected.selectionComplete = false;
+      status = "unavailable";
+      projected.gap = "selected_field_exceeds_review_budget_use_narrower_field";
+    }
+  }
+  const evidence = {
+    action: request.action,
+    candidateId: request.candidateId,
+    accountId: scope.accountId,
+    asOf: packet.asOf,
+    status,
+    sourceRef:
+      request.action === "artifact_read"
+        ? request.artifactId
+        : digest({ owner: request.owner, query: request.query, asOf: packet.asOf }),
+    requestSha256: digest(request),
+    resultSha256: digest(output),
+    summary: "",
+    boundary: financialBoundary,
+  };
+  try {
+    evidence.summary = summarizeEvidence({}, projected);
+  } catch {
+    evidence.status = "unavailable";
+    evidence.summary = JSON.stringify({
+      result: {
+        gap: "artifact_projection_exceeds_review_budget",
+        artifactId: request.action === "artifact_read" ? request.artifactId : undefined,
+      },
+    });
+  }
+  if (Buffer.byteLength(JSON.stringify(evidence), "utf8") > 2048) {
+    evidence.status = "unavailable";
+    evidence.summary = JSON.stringify({
+      result: {
+        gap: "artifact_projection_exceeds_review_budget",
+        sourceSha256: output.sourceSha256,
+        sourceObservedAt: output.sourceObservedAt,
+      },
+    });
+  }
+  return FinanceTradeReviewToolEvidenceSchema.parse(evidence);
 }
