@@ -29,7 +29,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -211,13 +211,50 @@ function log(line: string): void {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Mutual supervision: a watchdog that dies alone leaves both services unsupervised, so
+ * two slots watch each other. Each writes its pid file and, when the peer's pid is gone,
+ * spawns it again (five-minute backoff). The two slots are ordinary instances of this
+ * same script, distinguished only by LCX_WATCHDOG_SLOT.
+ */
+const WATCHDOG_SLOT = (process.env.LCX_WATCHDOG_SLOT ?? "a").toLowerCase() === "b" ? "b" : "a";
+const PEER_SLOT = WATCHDOG_SLOT === "a" ? "b" : "a";
+const WATCHDOG_ENTRY = join(REPO_ROOT, "scripts", "operator", "lcx-service-watchdog.ts");
+const WATCHDOG_LOG = join(homedir(), ".openclaw", "logs", "lcx-service-watchdog.log");
+
+function watchdogPidFile(slot: string): string {
+  return join(homedir(), ".openclaw", "logs", `lcx-watchdog-${slot}.pid`);
+}
+
+function spawnWatchdog(slot: string): number {
+  const log = openSync(WATCHDOG_LOG, "a");
+  try {
+    const child = spawn(join(REPO_ROOT, "node_modules", ".bin", "tsx"), [WATCHDOG_ENTRY], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, NODE_OPTIONS: "", LCX_WATCHDOG_SLOT: slot },
+      detached: true,
+      stdio: ["ignore", log, log],
+    });
+    child.unref();
+    return child.pid ?? -1;
+  } finally {
+    closeSync(log);
+  }
+}
+
 async function main(): Promise<void> {
   const intervalMs = Number(process.env.LCX_WATCHDOG_INTERVAL_MS ?? 30_000);
   const lastRelaunch = new Map<string, number>();
   // Health probes fail transiently; only sustained failure counts as a stall.
   const lastHealthyAt = new Map<string, number>();
+  let lastPeerSpawn = 0;
+  try {
+    writeFileSync(watchdogPidFile(WATCHDOG_SLOT), String(process.pid));
+  } catch {
+    // A missing pid file only weakens peer supervision, never this instance's own work.
+  }
   log(
-    `watchdog started pid=${process.pid} services=${WATCHDOG_SERVICES.map((s) => s.label).join(",")}`,
+    `watchdog started pid=${process.pid} slot=${WATCHDOG_SLOT} services=${WATCHDOG_SERVICES.map((s) => s.label).join(",")}`,
   );
   let stopping = false;
   process.on("SIGTERM", () => {
@@ -299,6 +336,21 @@ async function main(): Promise<void> {
         log(
           `${service.label}: relaunch failed: ${error instanceof Error ? error.message : String(error)}`,
         );
+      }
+    }
+    // Mutual supervision: a watchdog that dies alone leaves both services unsupervised.
+    const peerPid = readPidFile(watchdogPidFile(PEER_SLOT));
+    if (peerPid === null || !processAlive(peerPid)) {
+      if (Date.now() - lastPeerSpawn > 5 * 60 * 1000) {
+        try {
+          const spawned = spawnWatchdog(PEER_SLOT);
+          lastPeerSpawn = Date.now();
+          log(`peer watchdog ${PEER_SLOT}: dead; spawned pid=${spawned}`);
+        } catch (error) {
+          log(
+            `peer watchdog ${PEER_SLOT}: spawn failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
     }
     await sleep(intervalMs);

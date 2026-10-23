@@ -13,17 +13,30 @@
  * - A failed verification is a failed deploy: non-zero exit, receipt still written.
  * - The receipt records what was verified, not what was intended.
  * - This deploys code only. It never edits configuration, credentials, or git state
- *   beyond reading them; a dirty working tree is reported, not committed.
+ *   beyond reading them.
+ * - A dirty working tree is refused, not warned about: the services run TypeScript from
+ *   the working tree via tsx, so a dirty tree would load code that is not the commit the
+ *   receipt names — the exact "false receipt" this script exists to prevent. Override
+ *   only for an emergency: LCX_DEPLOY_ALLOW_DIRTY=1.
+ * - Before any process is touched, the scheduler import graph is loaded once. An eager
+ *   import cycle crashes the scheduler at startup (2026-10-23 incident); refusing to
+ *   restart is cheaper than a dead trading loop.
  */
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { WATCHDOG_SERVICES, relaunchFromPlist, portHolderPid } from "./lcx-service-watchdog.js";
+import {
+  WATCHDOG_SERVICES,
+  healthOk,
+  portHolderPid,
+  relaunchFromPlist,
+} from "./lcx-service-watchdog.js";
 
 const REPO_ROOT = "/Users/liuchengxu/Desktop/lcx-s-openclaw";
 const RECEIPT_PATH = join(REPO_ROOT, "state", "finance", "deploy-receipts.jsonl");
+const SCHEDULER_ENTRY = join(REPO_ROOT, "scripts", "operator", "lcx-finance-scheduler.ts");
 
 export type DeployServiceResult = Readonly<{
   label: string;
@@ -32,6 +45,7 @@ export type DeployServiceResult = Readonly<{
   gitHead: string | null;
   portHolder: number | null;
   alive: boolean;
+  healthOk: boolean | null;
 }>;
 
 export type DeployVerification = Readonly<{
@@ -41,8 +55,9 @@ export type DeployVerification = Readonly<{
 
 /**
  * The whole judgement as a pure function: a deploy is verified only when the process is
- * alive, the code it loaded is the commit being deployed, and no second copy holds the
- * service port. Testable without spawning anything.
+ * alive, the code it loaded is the commit being deployed, no second copy holds the
+ * service port, and the service answers its own health probe.
+ * Testable without spawning anything.
  */
 export function verifyDeploy(
   result: DeployServiceResult,
@@ -62,6 +77,9 @@ export function verifyDeploy(
   if (result.portHolder !== null && result.portHolder !== result.newPid) {
     problems.push(`port held by pid ${result.portHolder}, not the relaunched pid ${result.newPid}`);
   }
+  if (result.healthOk === false) {
+    problems.push("health probe failed after relaunch");
+  }
   return Object.freeze({ ok: problems.length === 0, problems: Object.freeze(problems) });
 }
 
@@ -72,6 +90,39 @@ function gitHead(): string {
 function workingTreeDirty(): boolean {
   const out = execFileSync("git", ["status", "--porcelain"], { cwd: REPO_ROOT, encoding: "utf8" });
   return out.trim().length > 0;
+}
+
+/**
+ * Load the scheduler's whole module graph once, without running it. `isMain` guards keep
+ * the entry inert; an import cycle or a syntax error surfaces here instead of in a
+ * restarted service.
+ */
+function schedulerGraphLoads(): { ok: boolean; detail: string } {
+  try {
+    execFileSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "-e",
+        `import(${JSON.stringify(SCHEDULER_ENTRY)}).then(() => console.log("GRAPH_OK")).catch((error) => { console.error(error instanceof Error ? error.message : String(error)); process.exit(1); })`,
+      ],
+      {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        timeout: 120_000,
+        env: { ...process.env, NODE_OPTIONS: "" },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    return { ok: true, detail: "scheduler graph loaded" };
+  } catch (error) {
+    const detail =
+      error instanceof Error
+        ? String((error as { stderr?: string }).stderr ?? error.message).slice(0, 500)
+        : String(error);
+    return { ok: false, detail };
+  }
 }
 
 function readPid(pidFile: string): number | null {
@@ -145,12 +196,16 @@ export async function deployServices(expectedCommit: string): Promise<{
   const results: DeployServiceResult[] = [];
   const verifications: Record<string, DeployVerification> = {};
   for (const service of WATCHDOG_SERVICES) {
-    const previousPid = readPid(service.pidFile);
+    // The pid file can be stale while a live process still holds the port (a crash that
+    // skipped cleanup). Adopt that holder as the process to stop; spawning over it is the
+    // EADDRINUSE collision this family has a history of.
+    const recordedPid = readPid(service.pidFile);
+    const holder = service.port === undefined ? null : portHolderPid(service.port);
+    const previousPid = recordedPid !== null && alive(recordedPid) ? recordedPid : holder;
     if (previousPid !== null && alive(previousPid)) {
       process.kill(previousPid);
     }
-    // Give the old process a moment to release its port and pid file before relaunching;
-    // a collision here is the EADDRINUSE failure this family has a history of.
+    // Give the old process a moment to release its port and pid file before relaunching.
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
     const spawnedPid = relaunchFromPlist(service);
     const identity = waitForIdentity(
@@ -161,14 +216,16 @@ export async function deployServices(expectedCommit: string): Promise<{
     );
     // The service writes its own pid file once it owns the lock; the identity confirms
     // which code that pid loaded. Fall back to the spawned pid only if neither appeared.
-    const recordedPid = identity?.pid ?? readPid(service.pidFile) ?? spawnedPid;
+    const newPid = identity?.pid ?? readPid(service.pidFile) ?? spawnedPid;
+    const health = service.healthUrl ? await healthOk(service.healthUrl) : null;
     const result: DeployServiceResult = Object.freeze({
       label: service.label,
       previousPid,
-      newPid: recordedPid,
+      newPid,
       gitHead: identity?.gitHead ?? null,
       portHolder: service.port === undefined ? null : portHolderPid(service.port),
-      alive: alive(recordedPid),
+      alive: alive(newPid),
+      healthOk: health,
     });
     results.push(result);
     verifications[service.label] = verifyDeploy(result, expectedCommit);
@@ -179,16 +236,25 @@ export async function deployServices(expectedCommit: string): Promise<{
 function main(): void {
   const commit = gitHead();
   const dirty = workingTreeDirty();
-  if (dirty) {
+  if (dirty && process.env.LCX_DEPLOY_ALLOW_DIRTY !== "1") {
     process.stderr.write(
-      "warning: working tree is dirty; the deploy ships the committed HEAD, not the working tree\n",
+      "refusing to deploy: working tree is dirty and the services run the working tree, so the receipt would name a commit they are not running. Commit or stash first, or set LCX_DEPLOY_ALLOW_DIRTY=1 for an emergency.\n",
     );
+    process.exitCode = 1;
+    return;
+  }
+  const graph = schedulerGraphLoads();
+  if (!graph.ok) {
+    process.stderr.write(`refusing to deploy: scheduler graph does not load: ${graph.detail}\n`);
+    process.exitCode = 1;
+    return;
   }
   void deployServices(commit).then((outcome) => {
     const receipt = {
       deployedAt: new Date().toISOString(),
       commit: outcome.commit,
       workingTreeDirty: dirty,
+      schedulerGraphLoaded: graph.ok,
       services: outcome.results.map((result) => ({
         label: result.label,
         previousPid: result.previousPid,
@@ -196,6 +262,7 @@ function main(): void {
         gitHead: result.gitHead,
         portHolder: result.portHolder,
         alive: result.alive,
+        healthOk: result.healthOk,
         verification: outcome.verifications[result.label],
       })),
     };
@@ -205,7 +272,7 @@ function main(): void {
     appendFileSync(RECEIPT_PATH, `${JSON.stringify(receipt)}\n`, "utf8");
     for (const result of outcome.results) {
       const verification = outcome.verifications[result.label];
-      const line = `${result.label}: pid ${result.previousPid ?? "none"} -> ${result.newPid}, code ${result.gitHead?.slice(0, 9) ?? "unknown"}, ${verification.ok ? "VERIFIED" : "FAILED"}`;
+      const line = `${result.label}: pid ${result.previousPid ?? "none"} -> ${result.newPid}, code ${result.gitHead?.slice(0, 9) ?? "unknown"}, health ${result.healthOk === null ? "n/a" : result.healthOk ? "ok" : "FAILED"}, ${verification.ok ? "VERIFIED" : "FAILED"}`;
       process.stdout.write(`${line}\n`);
       for (const problem of verification.problems) {
         process.stdout.write(`  - ${problem}\n`);
