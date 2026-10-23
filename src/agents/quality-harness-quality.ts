@@ -707,7 +707,7 @@ function validateFinanceAnswerSafety(
       });
       if (unsupportedNumbers.length > 0) {
         problems.push(
-          `final finance answer contains current-data numbers without matching cited evidence with the same unit and timestamp: ${unsupportedNumbers.join(", ")}`,
+          `final finance answer contains current-data numbers without matching cited evidence with the same unit and timestamp: ${unsupportedNumbers.join(", ")}. Cite the exact value with the same unit and timestamp, or, when you computed it from cited inputs, declare the claim as derived_measure with a basis.`,
         );
       }
     }
