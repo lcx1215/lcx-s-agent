@@ -4,11 +4,10 @@ import { buildFinanceResearchToolBelt } from "./finance-research-tool-belt.js";
 describe("finance research tool belt", () => {
   const belt = buildFinanceResearchToolBelt({ now: () => 0 });
 
-  it("exposes eight read-only / deterministic-compute research tools", () => {
+  it("exposes seven read-only / deterministic-compute research tools", () => {
     const names = belt.tools.map((tool) => tool.function.name).toSorted();
     expect(names).toEqual([
       "finance_analyst_target",
-      "finance_answer_grounding",
       "finance_chart_analysis",
       "finance_headline_sentiment",
       "finance_insider_flow",
@@ -86,20 +85,6 @@ describe("finance research tool belt", () => {
       }),
     })) as { signal: { direction: string } };
     expect(flat.signal.direction).toBe("hold");
-  });
-
-  it("runs the answer-grounding self-check and flags undeclared prose figures", async () => {
-    const answerText =
-      'Revenue was 100 and margin was 42%.\n```figures\n[{"kind":"observed","name":"revenue","value":100}]\n```';
-    const result = (await belt.executeTool({
-      name: "finance_answer_grounding",
-      arguments: JSON.stringify({ answerText }),
-    })) as { verdict: string; undeclared: string[]; boundary: string };
-    // revenue=100 is declared (observed) but there is no snapshot to check it against, and the
-    // prose margin 42% is undeclared — the anti-hallucination signal this tool exists for.
-    expect(result.verdict).toBe("no_snapshot");
-    expect(result.undeclared.length).toBeGreaterThan(0);
-    expect(result.boundary).toBe("deterministic_answer_grounding_self_check_not_execution_quote");
   });
 
   it("rejects a missing instrument for chart analysis", async () => {

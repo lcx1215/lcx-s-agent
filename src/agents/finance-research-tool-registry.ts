@@ -1,4 +1,3 @@
-import { checkAnswerGrounding } from "./finance-answer-grounding-gate.js";
 import {
   runChartAnalysisForInstrument,
   runLedgerReadForInstrument,
@@ -310,36 +309,6 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
         return {
           signal,
           boundary: "deterministic_analyst_target_research_evidence_not_execution_quote",
-        };
-      },
-    },
-    {
-      name: "finance_answer_grounding",
-      description:
-        "Check that an answer's figures are grounded: every value-shaped number in the prose must be declared in a ```figures``` block (observed/derived/proposed/cited/count). Deterministic anti-hallucination self-check; returns verdict + ungrounded/undeclared. Research self-check only, not an execution quote.",
-      parameters: {
-        type: "object",
-        properties: {
-          answerText: {
-            type: "string",
-            description: "The answer prose (may contain a ```figures``` block)",
-          },
-          askText: {
-            type: "string",
-            description: "Optional the reader's question; its numbers are exempt from the check",
-          },
-        },
-        required: ["answerText"],
-        additionalProperties: false,
-      },
-      boundary: "deterministic_answer_grounding_self_check_not_execution_quote",
-      execute: async (args) => {
-        const answerText = typeof args.answerText === "string" ? args.answerText : "";
-        const askText = typeof args.askText === "string" ? args.askText : undefined;
-        const result = checkAnswerGrounding({ answerText, ...(askText ? { askText } : {}) });
-        return {
-          ...result,
-          boundary: "deterministic_answer_grounding_self_check_not_execution_quote",
         };
       },
     },
