@@ -6,7 +6,7 @@ import { defaultEvidenceWindow } from "./finance-evidence-window.js";
 import { analystTargetSignal } from "./finance-fundamental-signal.js";
 import { insiderFlowSignal, type InsiderTransaction } from "./finance-insider-signal.js";
 import { runFinanceMarketCollectionRefresh } from "./finance-market-collection-registry.js";
-import { scoreHeadline } from "./finance-news-sentiment-signal.js";
+import { newsSentimentSignal, scoreHeadline } from "./finance-news-sentiment-signal.js";
 import { runFinanceRealtimeRefresh } from "./finance-realtime-source-registry.js";
 
 /**
@@ -344,6 +344,63 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
         return {
           ...result,
           boundary: "deterministic_answer_grounding_self_check_not_execution_quote",
+        };
+      },
+    },
+    {
+      name: "finance_news_sentiment_cohort",
+      description:
+        "Turn a cohort of scored news into one calibrated sentiment signal (recency-weighted, neutral band applied) over a 30-day window. Composes with finance_news + finance_headline_sentiment. Deterministic compute; returns null when the cohort is thin or neutral (silence, not a direction). Research evidence only, not an execution quote.",
+      parameters: {
+        type: "object",
+        properties: {
+          items: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                ageDays: { type: "number", description: "Age in days at judgement time" },
+                score: { type: "number", description: "Sentiment score, roughly -1..1" },
+              },
+              required: ["ageDays", "score"],
+            },
+          },
+          sourceId: {
+            type: "string",
+            description: "Optional source id; defaults to a news-tone label",
+          },
+          observedAt: {
+            type: "string",
+            description: "Optional ISO judgement time; defaults to the tool cutoff",
+          },
+        },
+        required: ["items"],
+        additionalProperties: false,
+      },
+      boundary: "deterministic_news_cohort_research_evidence_not_execution_quote",
+      execute: async (args, ctx) => {
+        const items = (Array.isArray(args.items) ? args.items : []).filter(
+          (item): item is { ageDays: number; score: number } =>
+            typeof item === "object" &&
+            item !== null &&
+            typeof (item as { ageDays?: unknown }).ageDays === "number" &&
+            typeof (item as { score?: unknown }).score === "number",
+        );
+        const observedAt =
+          typeof args.observedAt === "string" && args.observedAt.trim()
+            ? args.observedAt
+            : ctx.asOf;
+        const sourceId =
+          typeof args.sourceId === "string" && args.sourceId.trim() ? args.sourceId : "news-cohort";
+        const signal = newsSentimentSignal({
+          sourceId,
+          items,
+          observedAt,
+          policy: defaultEvidenceWindow({ horizonDays: 30 }),
+        });
+        return {
+          signal: signal ?? null,
+          boundary: "deterministic_news_cohort_research_evidence_not_execution_quote",
         };
       },
     },

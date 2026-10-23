@@ -55,12 +55,12 @@ math 分支同样可以（且已经）是执行器内的内联原子单元。把
 
 ## 2. 本系统已有的"游龙"设施（盘点）
 
-| 设施                           | 位置                                                                     | 状态                                                | 性质                                                                                                                                                                                                                               |
-| ------------------------------ | ------------------------------------------------------------------------ | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `runFinanceToolPreloop`        | `configured-finance-model-adapter.ts`                                    | 已落地（`0a37062b77`）                              | 有界原生工具循环（默认 4 轮、每轮查 deadline、工具失败降级、输出当数据）                                                                                                                                                           |
-| `buildFinanceResearchToolBelt` | `finance-research-tool-belt.ts`（+ `finance-research-tool-registry.ts`） | 已落地、已接生产，**本轮改注册表驱动、扩到 7 工具** | 7 个**只读/确定性计算**工具：`finance_realtime_refresh`、`finance_news`、`finance_chart_analysis`、`finance_ledger_read`、`finance_headline_sentiment`、`finance_insider_flow`、`finance_analyst_target`（仅研究证据，非执行报价） |
-| `dispatchFinanceCapability`    | `finance-capability-dispatcher.ts`                                       | 4/10 路由（`282c0b39f8`+）                          | chart_analysis / ledger_read / realtime_refresh / market_collection，全部只读、scope 校验、cutoff 绑定                                                                                                                             |
-| Phase-2 抽取                   | evidence 执行器内                                                        | artifact / financial_capability / broker 已具名函数 | 循环更干净，行为不变（122 evidence 测试绿）                                                                                                                                                                                        |
+| 设施                           | 位置                                                                     | 状态                                                | 性质                                                                                                                                                                                                                                                                                            |
+| ------------------------------ | ------------------------------------------------------------------------ | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `runFinanceToolPreloop`        | `configured-finance-model-adapter.ts`                                    | 已落地（`0a37062b77`）                              | 有界原生工具循环（默认 4 轮、每轮查 deadline、工具失败降级、输出当数据）                                                                                                                                                                                                                        |
+| `buildFinanceResearchToolBelt` | `finance-research-tool-belt.ts`（+ `finance-research-tool-registry.ts`） | 已落地、已接生产，**本轮改注册表驱动、扩到 9 工具** | 9 个**只读/确定性计算**工具：`finance_realtime_refresh`、`finance_news`、`finance_chart_analysis`、`finance_ledger_read`、`finance_headline_sentiment`、`finance_insider_flow`、`finance_analyst_target`、`finance_answer_grounding`、`finance_news_sentiment_cohort`（仅研究证据，非执行报价） |
+| `dispatchFinanceCapability`    | `finance-capability-dispatcher.ts`                                       | 4/10 路由（`282c0b39f8`+）                          | chart_analysis / ledger_read / realtime_refresh / market_collection，全部只读、scope 校验、cutoff 绑定                                                                                                                                                                                          |
+| Phase-2 抽取                   | evidence 执行器内                                                        | artifact / financial_capability / broker 已具名函数 | 循环更干净，行为不变（122 evidence 测试绿）                                                                                                                                                                                                                                                     |
 
 **现状**：opt-in（`--native-tools`）、仅研究引擎、仅只读证据。**最大的未用自由**是决策/盘中路径仍是
 单发 `json_object`，而那里恰恰是执行风险最高的地方——所以"开放"必须走"提议而非执行"的 Tier-2，而非自由工具循环。
@@ -96,6 +96,17 @@ math 分支同样可以（且已经）是执行器内的内联原子单元。把
 - **执行门**：模型只能*提议*交易（JSON 合同），执行是独立确定性门，模型永不亲自下单；
 - **配额 lane 策略**：哪个 provider lane、边际分配，不可绕过。
 
+**薄门原则（门控在数学/策略上不写死——一条难划但可划的线）**：
+
+判据是"**这是不是'不爆仓的物理律'**"。门只握 **universal、策略无关** 的不变量；策略特定的数学一律**外移**到"策略自声明 + 数据验证 + 模型判断"。
+
+- **A. Universal 门（策略无关，永驻）**——是"数学"，但那是**逻辑/会计不变量**，不是某个策略的数学：
+  账户级风险上限（回撤/总敞口/名义/单量）、**必须声明止损**（无 undisclosed risk）、**verified-history-only + cutoff**（价格只来自 cutoff 账本，绝不模型自供/未来）、**止盈止损正确侧**（多单止损在 entry 之上 = 逻辑矛盾，恒拒）、幂等/对账、账目算术一致。
+- **B. 策略层（灵活、声明式、数据验证、模型判断）**——门**只校验"setup 是否满足策略自己声明的参数"**，绝不硬编码通用值：入场条件、R:R 目标、持仓周期、标的、sizing 由策略声明；是否交易（regime/cohort/催化）由**自由游龙的模型**判断，门不写死"cohort 亏就 veto"。
+- **现状已符合**：R:R 的 `2.0` 来自规则 `--intraday-reward-risk`/declared `rewardRisk`（策略声明值，门只验实际达没达到自声明值，换策略声明 1.5 就验 1.5）；防 averaging-down、correct-side 止盈止损是 universal 不变量（防爆仓，策略无关）。
+- **纪律**：新门控逻辑只允许 (a) universal 不变量，或 (b) 策略自声明+数据验证；**禁止把某个策略的假设硬编码进门**（写死价差阈值/写死 veto 规则会把策略 Flexibility 焊死）。
+- **"降低门槛"的正确含义 = 拓宽 B 层（换策略/游龙/取数/多信号组合）**，不是松 A 层。强行把"cohort 在亏"的单放过去 = A 层要挡的人性弱点；让模型自由选"现在用哪套策略/SIP 还是 IEX/哪个 regime" = B 层该给的自由。A 层永不动，正是对抗人性（手痒/报复交易）与 LLM（幻觉 edge/过度自信/合理化）的那道。
+
 **对全自动交易路径的承诺（关键）**：本模型严格**加法**于现有全自动交易链路，**不收窄**它的"游龙"。
 依据实际代码（`configured-finance-model-adapter.ts`）：
 
@@ -109,12 +120,12 @@ math 分支同样可以（且已经）是执行器内的内联原子单元。把
 
 ## 5. 权限分层（Tier 0 … ∞）
 
-| Tier                                                    | 内容                                                                                                   | 模型能否自由选       | 风险                              |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------- | --------------------------------- |
-| **0 只读证据 + 1 计算（现状 belt，注册表驱动 7 工具）** | realtime_refresh、news、chart_analysis、ledger_read + headline_sentiment、insider_flow、analyst_target | 是                   | 低（全 cutoff 绑定、只读/纯计算） |
-| **1 确定性计算工具**                                    | math 包装（daily_closes/quant_lab/pair_spread）显式成工具                                              | 是                   | 低（仍是只读、cutoff 绑定）       |
-| **2 仅提议动作**                                        | 模型*输出*决策/订单提议（JSON 合同），经门校验                                                         | 输出自由，执行不自由 | 中（靠下游门兜底）                |
-| **∞ 禁止**                                              | 执行下单、未校验写账本、价格替代、未来报价、配额绕过                                                   | 永不开               | —（沙箱墙）                       |
+| Tier                                                    | 内容                                                                                                                                            | 模型能否自由选       | 风险                              |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- | --------------------------------- |
+| **0 只读证据 + 1 计算（现状 belt，注册表驱动 9 工具）** | realtime_refresh、news、chart_analysis、ledger_read + headline_sentiment、insider_flow、analyst_target、answer_grounding、news_sentiment_cohort | 是                   | 低（全 cutoff 绑定、只读/纯计算） |
+| **1 确定性计算工具**                                    | math 包装（daily_closes/quant_lab/pair_spread）显式成工具                                                                                       | 是                   | 低（仍是只读、cutoff 绑定）       |
+| **2 仅提议动作**                                        | 模型*输出*决策/订单提议（JSON 合同），经门校验                                                                                                  | 输出自由，执行不自由 | 中（靠下游门兜底）                |
+| **∞ 禁止**                                              | 执行下单、未校验写账本、价格替代、未来报价、配额绕过                                                                                            | 永不开               | —（沙箱墙）                       |
 
 Tier 0/1 是"能力轴拉满"的安全区；Tier 2 是决策路径的正确开放方式；Tier ∞ 是沙箱墙，
 不属于"可授予的权限"范畴——就像 Codex 不会把"关闭沙箱"当作一个普通权限发给模型。
@@ -131,7 +142,8 @@ Tier 0/1 是"能力轴拉满"的安全区；Tier 2 是决策路径的正确开�
   （belt 8/8 全绿）。
 - ✅ **首批 Tier-1 计算工具注册**（纯函数、cutoff 绑定、带 boundary）：`finance_headline_sentiment`（词法情绪）、
   `finance_insider_flow`（内部人流向，30 天窗口）、`finance_analyst_target`（分析师目标价差）、
-  `finance_answer_grounding`（答案数字接地/防幻觉自检，**lazy import 破模块初始化环**）。现 belt **8 工具**。
+  `finance_answer_grounding`（答案数字接地/防幻觉自检，**lazy import 破模块初始化环**）、
+  `finance_news_sentiment_cohort`（新闻 cohort 校准情绪，与 finance_news 组合）。现 belt **9 工具**。
 - ✅ **门控报价 skew 容差对齐**（`withFinanceExecutionSafety`）：上游 `assertFreshQuote` 容忍 5 秒前向时钟漂移
   （IEX 快 ~1.5s），但下游 `fresh`/`ageOkay` 对报价是零容忍 ⇒ 同一条链上门槛不一致。改为报价检查统一传
   `QUOTE_FORWARD_SKEW_TOLERANCE_MS`；账户/证据时间戳是本地产的、保持零 skew。（execution-safety 80 + safety-provider 94 绿，

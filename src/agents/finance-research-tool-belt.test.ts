@@ -4,7 +4,7 @@ import { buildFinanceResearchToolBelt } from "./finance-research-tool-belt.js";
 describe("finance research tool belt", () => {
   const belt = buildFinanceResearchToolBelt({ now: () => 0 });
 
-  it("exposes eight read-only / deterministic-compute research tools", () => {
+  it("exposes nine read-only / deterministic-compute research tools", () => {
     const names = belt.tools.map((tool) => tool.function.name).toSorted();
     expect(names).toEqual([
       "finance_analyst_target",
@@ -14,6 +14,7 @@ describe("finance research tool belt", () => {
       "finance_insider_flow",
       "finance_ledger_read",
       "finance_news",
+      "finance_news_sentiment_cohort",
       "finance_realtime_refresh",
     ]);
     for (const tool of belt.tools) {
@@ -100,6 +101,29 @@ describe("finance research tool belt", () => {
     expect(result.verdict).toBe("no_snapshot");
     expect(result.undeclared.length).toBeGreaterThan(0);
     expect(result.boundary).toBe("deterministic_answer_grounding_self_check_not_execution_quote");
+  });
+
+  it("turns a scored news cohort into a signal and stays silent on a thin cohort", async () => {
+    const positive = (await belt.executeTool({
+      name: "finance_news_sentiment_cohort",
+      arguments: JSON.stringify({
+        observedAt: new Date().toISOString(),
+        items: [
+          { ageDays: 1, score: 0.6 },
+          { ageDays: 2, score: 0.5 },
+          { ageDays: 3, score: 0.7 },
+          { ageDays: 5, score: 0.4 },
+          { ageDays: 8, score: 0.6 },
+        ],
+      }),
+    })) as { signal: { direction: string } | null };
+    expect(positive.signal?.direction).toBe("buy");
+    // A thin cohort is silence, not a direction (DEFAULT_MIN_NEWS_ARTICLES = 5).
+    const silent = (await belt.executeTool({
+      name: "finance_news_sentiment_cohort",
+      arguments: JSON.stringify({ items: [{ ageDays: 1, score: 0.9 }] }),
+    })) as { signal: null };
+    expect(silent.signal).toBeNull();
   });
 
   it("rejects a missing instrument for chart analysis", async () => {
