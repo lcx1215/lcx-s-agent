@@ -460,11 +460,19 @@ export async function runFinanceResearchCli(
       }),
     );
   }
+  const nativeTools = values["native-tools"] ? buildFinanceResearchToolBelt() : undefined;
   const workflow = values["workflow-models"]
     ? createFinanceModelWorkflow(context?.config ?? loadConfig(), {
         reasoningPolicy: workflowReasoning,
         maxCalls: maxModelCalls,
         maxTokens: maxModelTokens,
+        // Opt-in: every workflow adapter gets the read-only realtime/news tool belt.
+        ...(nativeTools
+          ? {
+              adapterFactory: (cfg, adapterOptions) =>
+                createConfiguredFinanceModelAdapter(cfg, { ...adapterOptions, ...nativeTools }),
+            }
+          : {}),
       })
     : undefined;
   const runtime = { timeoutMs: 120_000, maxTokens: maxModelTokens };
@@ -475,8 +483,7 @@ export async function runFinanceResearchCli(
       maxCalls: maxModelCalls,
       timeoutMs: runtime.timeoutMs,
       maxTokens: runtime.maxTokens,
-      // Opt-in: let the research model call the realtime/news tools before answering.
-      ...(values["native-tools"] ? buildFinanceResearchToolBelt() : {}),
+      ...nativeTools,
     });
   const quality = role;
   execution.model = role.modelId;
