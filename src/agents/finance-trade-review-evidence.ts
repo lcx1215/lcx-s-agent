@@ -797,119 +797,9 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
           continue;
         }
         if (request.action === "broker_fill_feedback") {
-          let output: unknown;
-          let resultSha256: string | undefined;
-          let status: FinanceTradeReviewToolEvidence["status"] = "unavailable";
-          let priority: Record<string, unknown> = {
-            interpretation: "recorded_instrument_fifo_not_strategy_edge_or_expected_return",
-          };
-          let provenance: Record<string, unknown> = {};
-          try {
-            // The composite feedback owner imports control-ledger schemas; load only at use.
-            const { readFinanceBrokerInstrumentFeedback } =
-              await import("./finance-broker-profit-feedback.js");
-            signal.throwIfAborted();
-            const feedback = await readFinanceBrokerInstrumentFeedback({
-              directory: scope.directory,
-              accountId: scope.accountId,
-              instrument: candidate.instrument,
-              asOf: packet.asOf,
-            });
-            signal.throwIfAborted();
-            requireFiniteResult(feedback);
-            output = feedback;
-            resultSha256 = digest(feedback);
-            if (
-              feedback.scope.accountId !== scope.accountId ||
-              feedback.scope.venue !== packet.venue ||
-              feedback.scope.instrument !== candidate.instrument ||
-              feedback.asOf !== packet.asOf
-            ) {
-              throw new Error("broker feedback outside host scope");
-            }
-            provenance = {
-              historyHeadRef: feedback.historyHeadRef,
-              ...(feedback.status === "present"
-                ? {
-                    snapshotRef: feedback.snapshotRef,
-                    observedAt: feedback.observedAt,
-                    sealedSequence: feedback.sealedSequence,
-                  }
-                : {}),
-            };
-            priority = {
-              ...priority,
-              ...(feedback.status === "present" ? { economics: feedback.economics } : {}),
-              ...provenance,
-              freshness: feedback.freshness,
-              ...(feedback.status === "present"
-                ? { observationBoundary: feedback.observationBoundary }
-                : { reason: feedback.reason }),
-            };
-            status = feedback.status === "present" ? "completed" : "unavailable";
-          } catch (error) {
-            signal.throwIfAborted();
-            const reason =
-              error instanceof Error && error.message === "nonfinite mathematical result"
-                ? "nonfinite_broker_feedback"
-                : "broker_fill_feedback_unavailable";
-            output = { reason };
-            priority = { ...priority, reason };
-          }
-          const evidence = {
-            action: request.action,
-            candidateId: request.candidateId,
-            accountId: scope.accountId,
-            asOf: packet.asOf,
-            status,
-            sourceRef: digest({
-              accountId: scope.accountId,
-              instrument: candidate.instrument,
-              asOf: packet.asOf,
-              provenance,
-            }),
-            requestSha256: digest(request),
-            resultSha256: resultSha256 ?? digest(output),
-            summary: "",
-            boundary: brokerFeedbackBoundary,
-          };
-          try {
-            try {
-              evidence.summary = summarizeEvidence(output, priority);
-            } catch {
-              evidence.summary = "";
-            }
-            if (
-              !evidence.summary ||
-              Buffer.byteLength(evidence.summary, "utf8") > 1600 ||
-              Buffer.byteLength(JSON.stringify(evidence), "utf8") > 2048
-            ) {
-              // Generic summaries reserve room for optional fields. A complete
-              // required broker projection may still fit the actual envelope:
-              // retain its economics and provenance before dropping the result.
-              const outputKeys = output && typeof output === "object" ? Object.keys(output) : [];
-              evidence.summary = JSON.stringify({
-                result: priority,
-                omittedKeys: outputKeys.filter((key) => !Object.hasOwn(priority, key)),
-              });
-            }
-            if (
-              Buffer.byteLength(evidence.summary, "utf8") > 1600 ||
-              Buffer.byteLength(JSON.stringify(evidence), "utf8") > 2048
-            ) {
-              throw new Error("broker feedback projection exceeds budget");
-            }
-          } catch {
-            evidence.status = "unavailable";
-            evidence.summary = JSON.stringify({
-              result: {
-                interpretation: priority.interpretation,
-                reason: "broker_fill_feedback_result_omitted_by_budget",
-              },
-              omittedKeys: ["result"],
-            });
-          }
-          results.push(FinanceTradeReviewToolEvidenceSchema.parse(evidence));
+          results.push(
+            await buildBrokerFillFeedbackEvidence(request, { scope, packet, candidate, signal }),
+          );
           continue;
         }
         const refs: string[] = [];
@@ -1614,6 +1504,137 @@ async function buildFinancialCapabilityEvidence(
         interpretation: "stored_knowledge_not_current_market_account_or_point_in_time_facts",
         sourceTime: priority.sourceTime ?? "source_time_unverified",
         reason: "financial_capability_result_omitted_by_budget",
+      },
+      omittedKeys: ["result"],
+    });
+  }
+  return FinanceTradeReviewToolEvidenceSchema.parse(evidence);
+}
+
+/**
+ * Build the broker_fill_feedback evidence (recorded instrument FIFO, not strategy edge).
+ *
+ * Pure extraction from the review loop; no loop-level state, so it takes only the host
+ * scope, packet, candidate and signal. The model-visible evidence is unchanged.
+ */
+async function buildBrokerFillFeedbackEvidence(
+  request: Extract<FinanceTradeReviewEvidenceRequest, { action: "broker_fill_feedback" }>,
+  ctx: {
+    scope: FinanceTradeReviewEvidenceScope;
+    packet: FinanceTradeDecisionReviewRequest;
+    candidate: FinanceTradeDecisionReviewRequest["candidates"][number];
+    signal: AbortSignal;
+  },
+): Promise<FinanceTradeReviewToolEvidence> {
+  const { scope, packet, candidate, signal } = ctx;
+  let output: unknown;
+  let resultSha256: string | undefined;
+  let status: FinanceTradeReviewToolEvidence["status"] = "unavailable";
+  let priority: Record<string, unknown> = {
+    interpretation: "recorded_instrument_fifo_not_strategy_edge_or_expected_return",
+  };
+  let provenance: Record<string, unknown> = {};
+  try {
+    // The composite feedback owner imports control-ledger schemas; load only at use.
+    const { readFinanceBrokerInstrumentFeedback } =
+      await import("./finance-broker-profit-feedback.js");
+    signal.throwIfAborted();
+    const feedback = await readFinanceBrokerInstrumentFeedback({
+      directory: scope.directory,
+      accountId: scope.accountId,
+      instrument: candidate.instrument,
+      asOf: packet.asOf,
+    });
+    signal.throwIfAborted();
+    requireFiniteResult(feedback);
+    output = feedback;
+    resultSha256 = digest(feedback);
+    if (
+      feedback.scope.accountId !== scope.accountId ||
+      feedback.scope.venue !== packet.venue ||
+      feedback.scope.instrument !== candidate.instrument ||
+      feedback.asOf !== packet.asOf
+    ) {
+      throw new Error("broker feedback outside host scope");
+    }
+    provenance = {
+      historyHeadRef: feedback.historyHeadRef,
+      ...(feedback.status === "present"
+        ? {
+            snapshotRef: feedback.snapshotRef,
+            observedAt: feedback.observedAt,
+            sealedSequence: feedback.sealedSequence,
+          }
+        : {}),
+    };
+    priority = {
+      ...priority,
+      ...(feedback.status === "present" ? { economics: feedback.economics } : {}),
+      ...provenance,
+      freshness: feedback.freshness,
+      ...(feedback.status === "present"
+        ? { observationBoundary: feedback.observationBoundary }
+        : { reason: feedback.reason }),
+    };
+    status = feedback.status === "present" ? "completed" : "unavailable";
+  } catch (error) {
+    signal.throwIfAborted();
+    const reason =
+      error instanceof Error && error.message === "nonfinite mathematical result"
+        ? "nonfinite_broker_feedback"
+        : "broker_fill_feedback_unavailable";
+    output = { reason };
+    priority = { ...priority, reason };
+  }
+  const evidence = {
+    action: request.action,
+    candidateId: request.candidateId,
+    accountId: scope.accountId,
+    asOf: packet.asOf,
+    status,
+    sourceRef: digest({
+      accountId: scope.accountId,
+      instrument: candidate.instrument,
+      asOf: packet.asOf,
+      provenance,
+    }),
+    requestSha256: digest(request),
+    resultSha256: resultSha256 ?? digest(output),
+    summary: "",
+    boundary: brokerFeedbackBoundary,
+  };
+  try {
+    try {
+      evidence.summary = summarizeEvidence(output, priority);
+    } catch {
+      evidence.summary = "";
+    }
+    if (
+      !evidence.summary ||
+      Buffer.byteLength(evidence.summary, "utf8") > 1600 ||
+      Buffer.byteLength(JSON.stringify(evidence), "utf8") > 2048
+    ) {
+      // Generic summaries reserve room for optional fields. A complete required broker
+      // projection may still fit the actual envelope: retain its economics and
+      // provenance before dropping the result.
+      const outputKeys = output && typeof output === "object" ? Object.keys(output) : [];
+      evidence.summary = JSON.stringify({
+        result: priority,
+        omittedKeys: outputKeys.filter((key) => !Object.hasOwn(priority, key)),
+      });
+    }
+    if (
+      Buffer.byteLength(evidence.summary, "utf8") > 1600 ||
+      Buffer.byteLength(JSON.stringify(evidence), "utf8") > 2048
+    ) {
+      throw new Error("broker feedback projection exceeds budget");
+    }
+  } catch {
+    evidence.status = "unavailable";
+    evidence.summary = JSON.stringify({
+      result: {
+        interpretation: priority.interpretation,
+        reason: "broker_fill_feedback_result_omitted_by_budget",
       },
       omittedKeys: ["result"],
     });
