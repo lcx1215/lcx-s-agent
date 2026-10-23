@@ -257,6 +257,45 @@ it("allows a declared spot plan and durably consumes its intent once", async () 
   expect(journal).toContain('"binding"');
   expect(journal).toContain('"fill"');
 });
+it("tolerates a small broker clock skew on the venue quote but still refuses a genuinely future one", async () => {
+  // The source gate (assertFreshQuote) already accepts a quote up to QUOTE_FORWARD_SKEW_TOLERANCE_MS
+  // ahead of our clock (IEX runs a few seconds fast). The execution gate must apply the same
+  // tolerance to the venue quote, or a quote accepted upstream is refused here. Account and
+  // instrument-evidence timestamps are local and keep zero skew, so only the quote is skewed.
+  const withinSkew = await fixture();
+  const quoteAt = new Date(Date.now() + 1_500).toISOString();
+  const skewIntent = { ...withinSkew.request.intent, referencePriceAt: quoteAt };
+  const skewRequest = { ...withinSkew.request, intent: skewIntent };
+  const skewContext = createFinanceExecutionSafetyContext({
+    ...withinSkew.input,
+    intent: skewIntent,
+    readFacts: async () => ({
+      ...withinSkew.facts,
+      quote: { ...withinSkew.facts.quote, observedAt: quoteAt },
+    }),
+  });
+  expect((await placeFinanceOrder({ ...skewRequest, safetyContext: skewContext })).status).toBe(
+    "placed",
+  );
+
+  const beyond = await fixture();
+  const futureAt = new Date(Date.now() + 30_000).toISOString();
+  const futureIntent = { ...beyond.request.intent, referencePriceAt: futureAt };
+  const futureRequest = { ...beyond.request, intent: futureIntent };
+  const futureContext = createFinanceExecutionSafetyContext({
+    ...beyond.input,
+    intent: futureIntent,
+    readFacts: async () => ({
+      ...beyond.facts,
+      quote: { ...beyond.facts.quote, observedAt: futureAt },
+    }),
+  });
+  const refused = await placeFinanceOrder({ ...futureRequest, safetyContext: futureContext });
+  expect(refused.status).toBe("refused");
+  expect(refused.refusalReasons).toContain(
+    "execution_safety_fresh_account_and_quote_facts_required",
+  );
+});
 it("rechecks target-weight drift against the fresh locked position before dispatch", async () => {
   const f = await fixture();
   const intent = {

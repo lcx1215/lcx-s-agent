@@ -1,109 +1,67 @@
 import type { FinanceToolDefinition } from "./configured-finance-model-adapter.js";
 import { buildFinanceAdapterCatalog } from "./finance-adapter-catalog.js";
-import { runFinanceMarketCollectionRefresh } from "./finance-market-collection-registry.js";
-import { runFinanceRealtimeRefresh } from "./finance-realtime-source-registry.js";
+import { buildFinanceResearchToolRegistry } from "./finance-research-tool-registry.js";
+import { resolveFinanceStateDir } from "./finance-state-dir.js";
 
 /**
  * A minimal, read-only tool belt for the finance research engine.
  *
- * Gives the model two real capabilities it can call natively before answering: current
- * market data and public news. Both are research evidence only, never an execution
- * quote. The belt is built from the same registries the research batch already uses, so
- * it adds no new provider, credential or quota owner.
+ * Gives the model real capabilities it can call natively before answering: current market data,
+ * public news, recorded chart structure, and the system's own recorded outcomes — plus any
+ * deterministic-compute tools registered in the tool registry. Everything is research evidence
+ * only, never an execution quote. The belt is built from the same registries the research batch
+ * already uses, so it adds no new provider, credential or quota owner.
  *
- * Deliberate boundary: the model chooses *which* evidence to fetch, but every safety
- * gate (validation, execution, quota) stays in the deterministic controller downstream.
+ * The tool set is now registry-driven: `buildFinanceResearchToolRegistry` is the single place a
+ * Tier-0/1 capability is declared, and this factory just maps each declaration to a function-tool
+ * definition and dispatches by name. Adding a capability is a registry entry, not bespoke wiring.
+ *
+ * Deliberate boundary: the model chooses *which* evidence to fetch, but every safety gate
+ * (validation, execution, quota) stays in the deterministic controller downstream.
  */
-export function buildFinanceResearchToolBelt(options: { now?: () => number } = {}): {
+export function buildFinanceResearchToolBelt(
+  options: {
+    now?: () => number;
+    /** State directory for ledger/chart reads; defaults to the resolved finance state dir. */
+    directory?: string;
+  } = {},
+): {
   tools: FinanceToolDefinition[];
   executeTool: (call: { name: string; arguments: string }) => Promise<unknown>;
 } {
   const now = options.now ?? (() => Date.now());
+  const directory = options.directory ?? resolveFinanceStateDir().directory;
+  const toolSignal = new AbortController().signal;
   const { collection: collectionAdapters, realtime: realtimeAdapters } =
     buildFinanceAdapterCatalog();
-  const tools: FinanceToolDefinition[] = [
-    {
-      type: "function",
-      function: {
-        name: "finance_realtime_refresh",
-        description:
-          "Read current market data for one instrument. Returns the selected sources and any missing evidence. Research evidence only, not an execution quote.",
-        parameters: {
-          type: "object",
-          properties: { instrument: { type: "string", description: "Ticker, e.g. AAPL" } },
-          required: ["instrument"],
-          additionalProperties: false,
-        },
-      },
+  const registry = buildFinanceResearchToolRegistry();
+  const tools: FinanceToolDefinition[] = registry.map((tool) => ({
+    type: "function",
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
     },
-    {
-      type: "function",
-      function: {
-        name: "finance_news",
-        description:
-          "Search public news for one instrument. Returns up to five records. Research evidence only, not an execution quote.",
-        parameters: {
-          type: "object",
-          properties: {
-            instrument: { type: "string", description: "Ticker, e.g. AAPL" },
-            keyword: { type: "string", description: "Optional topic to narrow the search" },
-          },
-          required: ["instrument"],
-          additionalProperties: false,
-        },
-      },
-    },
-  ];
+  }));
   const executeTool = async (call: { name: string; arguments: string }): Promise<unknown> => {
-    let args: { instrument?: unknown; keyword?: unknown };
+    let args: Record<string, unknown>;
     try {
-      args = JSON.parse(call.arguments || "{}") as typeof args;
+      args = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
     } catch {
       return { error: "arguments must be valid JSON" };
     }
-    const instrument = typeof args.instrument === "string" ? args.instrument.trim() : "";
-    if (!instrument) {
-      return { error: "instrument is required" };
+    const tool = registry.find((entry) => entry.name === call.name);
+    if (!tool) {
+      return { error: `unknown tool ${call.name}` };
     }
-    const asOf = new Date(now()).toISOString();
-    if (call.name === "finance_realtime_refresh") {
-      const receipt = await runFinanceRealtimeRefresh({
-        request: { instrument, assetClass: "us_equity", useCase: "finance_research_run", asOf },
-        adapters: realtimeAdapters,
-        maxSources: 3,
-        timeoutMs: 15_000,
-      });
-      return {
-        status: receipt.status,
-        selectedSourceIds: receipt.selectedSourceIds,
-        missingEvidence: receipt.missingEvidence,
-        snapshot: receipt.snapshot ?? null,
-        boundary: "realtime_refresh_research_only_not_execution_quote",
-      };
-    }
-    if (call.name === "finance_news") {
-      const keyword = typeof args.keyword === "string" ? args.keyword.trim() : "";
-      const receipt = await runFinanceMarketCollectionRefresh({
-        request: {
-          instrument,
-          assetClass: "us_equity",
-          collection: "news",
-          seriesId: keyword || instrument,
-          asOf,
-          limit: 5,
-        },
-        adapters: collectionAdapters,
-        maxSources: 3,
-        timeoutMs: 15_000,
-      });
-      return {
-        status: receipt.status,
-        selectedSourceIds: receipt.selectedSourceIds,
-        records: receipt.records.slice(0, 5),
-        boundary: "public_news_research_only_not_execution_quote",
-      };
-    }
-    return { error: `unknown tool ${call.name}` };
+    return tool.execute(args, {
+      asOf: new Date(now()).toISOString(),
+      directory,
+      signal: toolSignal,
+      now,
+      realtimeAdapters,
+      collectionAdapters,
+    });
   };
   return { tools, executeTool };
 }

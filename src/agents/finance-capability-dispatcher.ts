@@ -119,23 +119,45 @@ async function runLedgerRead(
   request: Extract<FinanceTradeReviewEvidenceRequest, { action: "ledger_read" }>,
   ctx: FinanceCapabilityContext,
 ): Promise<FinanceCapabilityResult> {
-  const { scope, packet, signal } = ctx;
-  const candidate = packet.candidates.find((item) => item.candidateId === request.candidateId)!;
+  const candidate = ctx.packet.candidates.find((item) => item.candidateId === request.candidateId)!;
+  return runLedgerReadForInstrument({
+    instrument: candidate.instrument,
+    directory: ctx.scope.directory,
+    asOf: ctx.packet.asOf,
+    signal: ctx.signal,
+  });
+}
+
+/**
+ * Read the system's own recorded intraday outcomes for one instrument.
+ *
+ * Extracted from the dispatcher route so the research tool belt can offer the same
+ * read-only, account-scoped, historical evidence without re-implementing the mapping.
+ * The dispatcher wrapper preserves the original `candidateId` lookup exactly, so the
+ * review evidence the model sees is unchanged.
+ */
+export async function runLedgerReadForInstrument(params: {
+  instrument: string;
+  directory: string;
+  asOf: string;
+  signal: AbortSignal;
+}): Promise<FinanceCapabilityResult> {
+  const { instrument, directory, asOf, signal } = params;
   // Lazy import: an eager dispatcher -> intraday-ledger edge formed a module-init cycle
   // (trade-review-evidence -> dispatcher -> intraday-ledger -> trade-review-evidence) that
   // hit a top-level TDZ on FINANCE_TRADE_REVIEW_MAX_MODEL_CALLS in the night cycle.
   // A dynamic import breaks the cycle without changing what this route does.
   const { readFinanceIntradayDecisions, readFinanceIntradayOutcomes } =
     await import("./finance-intraday-control-ledger.js");
-  const decisions = await readFinanceIntradayDecisions(scope.directory, {
-    instrument: candidate.instrument,
-    asOf: packet.asOf,
+  const decisions = await readFinanceIntradayDecisions(directory, {
+    instrument,
+    asOf,
   });
   const recent = decisions.slice(-OUTCOME_LEDGER_MAX_SIGNALS);
   const outcomes = await readFinanceIntradayOutcomes(
-    scope.directory,
+    directory,
     recent.map((decision) => decision.input.signalId),
-    { asOf: packet.asOf },
+    { asOf },
   );
   signal.throwIfAborted();
   const entries = recent
@@ -155,19 +177,19 @@ async function runLedgerRead(
   return {
     status: "completed",
     output: {
-      instrument: candidate.instrument,
+      instrument,
       recordedSignalCount: decisions.length,
       returnedCount: entries.length,
       entries,
       boundary:
         "recorded_intraday_outcomes_historical_account_scoped_not_current_quote_or_net_profit",
     },
-    sourceRef: `intraday-outcomes:${candidate.instrument}:${packet.asOf}`,
+    sourceRef: `intraday-outcomes:${instrument}:${asOf}`,
     priority: {
       interpretation: "recorded_intraday_outcomes_historical_not_current_facts",
       ...(entries.length === 0
         ? {
-            note: `no recorded intraday outcomes for ${candidate.instrument} before the packet cutoff`,
+            note: `no recorded intraday outcomes for ${instrument} before the packet cutoff`,
           }
         : {}),
     },
@@ -358,19 +380,43 @@ async function runChartAnalysis(
   request: Extract<FinanceTradeReviewEvidenceRequest, { action: "chart_analysis" }>,
   ctx: FinanceCapabilityContext,
 ): Promise<FinanceCapabilityResult> {
-  const { scope, packet, signal } = ctx;
-  const candidate = packet.candidates.find((item) => item.candidateId === request.candidateId)!;
+  const candidate = ctx.packet.candidates.find((item) => item.candidateId === request.candidateId)!;
+  return runChartAnalysisForInstrument({
+    instrument: candidate.instrument,
+    source: request.source,
+    directory: ctx.scope.directory,
+    asOf: ctx.packet.asOf,
+    signal: ctx.signal,
+  });
+}
+
+/**
+ * Chart/pattern analysis over verified ledger history, keyed by instrument.
+ *
+ * Extracted from the dispatcher route so the research tool belt can offer the same
+ * read-only, cutoff-bound chart evidence. The dispatcher wrapper preserves the original
+ * `candidateId` lookup exactly, so review evidence is unchanged.
+ */
+export async function runChartAnalysisForInstrument(params: {
+  instrument: string;
+  /** System provenance filter (HistorySourceSchema); the research tool belt omits it. */
+  source?: { origin: string; sourceUrlOrArtifact: string };
+  directory: string;
+  asOf: string;
+  signal: AbortSignal;
+}): Promise<FinanceCapabilityResult> {
+  const { instrument, source, directory, asOf, signal } = params;
   const barTool = createFinanceBarLedgerTool();
   signal.throwIfAborted();
   const read = await barTool.execute(
     "dispatch-chart-bars",
     {
       action: "read",
-      directory: scope.directory,
-      instrument: candidate.instrument,
-      asOf: packet.asOf,
+      directory,
+      instrument,
+      asOf,
       limit: CHART_ANALYSIS_MAX_BARS,
-      ...(request.source ? { source: request.source } : {}),
+      ...(source ? { source } : {}),
     },
     signal,
   );
@@ -412,9 +458,9 @@ async function runChartAnalysis(
   const analysis = await chart.execute(
     "dispatch-chart-analysis",
     {
-      instrument: candidate.instrument,
+      instrument,
       bars: chartBars,
-      ...(request.source ? { source: request.source } : {}),
+      ...(source ? { source } : {}),
     },
     signal,
   );

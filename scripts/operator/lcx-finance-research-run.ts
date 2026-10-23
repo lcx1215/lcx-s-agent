@@ -1285,7 +1285,13 @@ export async function run(options: Options): Promise<{
     const written = options.write ? await writeReceipt(receipt, asOf) : undefined;
     return { receipt, ...(written === undefined ? {} : { written }) };
   }
-  const nativeTools = options.nativeTools ? buildFinanceResearchToolBelt() : undefined;
+  const nativeTools = options.nativeTools
+    ? buildFinanceResearchToolBelt({
+        directory: options.financeStateDir
+          ? resolveFinanceStateDir({ directory: options.financeStateDir }).directory
+          : undefined,
+      })
+    : undefined;
   const workflow = createFinanceModelWorkflow(loadConfig(), {
     maxCalls: options.maxModelCalls,
     maxTokens: options.maxTokens,

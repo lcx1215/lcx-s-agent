@@ -256,7 +256,7 @@ const DATA = "https://data.alpaca.markets";
  * market-data behaviour, while a quote dated minutes or hours ahead is still refused. The
  * boundary is deliberately small: 0.3% of the 120s quote age budget.
  */
-const QUOTE_FORWARD_SKEW_TOLERANCE_MS = 5_000;
+export const QUOTE_FORWARD_SKEW_TOLERANCE_MS = 5_000;
 const MAX_GROSS_VALUATION_DRIFT_USD = 0.05;
 const GROSS_VALUATION_DRIFT_RATE = 0.00005;
 const MAX_COHERENT_GROSS_SKEW_USD = 0.6;

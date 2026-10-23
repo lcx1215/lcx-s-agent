@@ -5,6 +5,7 @@ import { acquireFileLock } from "../plugin-sdk/file-lock.js";
 import {
   ALPACA_SAFETY_ACCOUNT_ARITHMETIC_CONDITIONS,
   isSafeAlpacaQuoteTiming,
+  QUOTE_FORWARD_SKEW_TOLERANCE_MS,
   type AlpacaSafetyQuoteTiming,
   ALPACA_SAFETY_DIAGNOSTIC_STAGES,
   ALPACA_SAFETY_FAILURE_CODES,
@@ -244,9 +245,16 @@ const text = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0;
 const positive = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value > 0;
-const fresh = (observed: string, expires: string, now: number) =>
+/**
+ * Freshness gate. `forwardSkewMs` tolerates a source timestamp slightly ahead of our clock;
+ * only the venue quote needs it (broker feeds such as IEX run a few seconds fast, which
+ * `assertFreshQuote` already accepts via QUOTE_FORWARD_SKEW_TOLERANCE_MS at read time). Account
+ * and instrument-evidence timestamps are produced locally under `start`, so they never need it
+ * and are deliberately checked with zero skew.
+ */
+const fresh = (observed: string, expires: string, now: number, forwardSkewMs = 0) =>
   Number.isFinite(Date.parse(observed)) &&
-  Date.parse(observed) <= now &&
+  Date.parse(observed) <= now + forwardSkewMs &&
   Date.parse(expires) > now &&
   Date.parse(expires) > Date.parse(observed);
 
@@ -851,17 +859,22 @@ export async function withFinanceExecutionSafety(params: {
         !text(facts.snapshotId) ||
         !text(facts.source) ||
         !fresh(facts.observedAt, facts.expiresAt, now) ||
-        !fresh(facts.quote?.observedAt, facts.quote?.expiresAt, now) ||
+        !fresh(
+          facts.quote?.observedAt,
+          facts.quote?.expiresAt,
+          now,
+          QUOTE_FORWARD_SKEW_TOLERANCE_MS,
+        ) ||
         !text(facts.quote?.source) ||
         facts.quote.price !== intent.referencePrice ||
         facts.quote.observedAt !== intent.referencePriceAt
       ) {
         return refuse("execution_safety_fresh_account_and_quote_facts_required");
       }
-      const ageOkay = (at: string, maxAge: number, checkedAt = now) =>
+      const ageOkay = (at: string, maxAge: number, checkedAt = now, forwardSkewMs = 0) =>
         Number.isFinite(Date.parse(at)) &&
         positive(maxAge) &&
-        checkedAt >= Date.parse(at) &&
+        checkedAt + forwardSkewMs >= Date.parse(at) &&
         checkedAt - Date.parse(at) <= maxAge;
       const instrumentEvidence = facts.instrumentEvidence;
       if (
@@ -880,7 +893,12 @@ export async function withFinanceExecutionSafety(params: {
         instrumentEvidence.hedged ||
         !ageOkay(instrumentEvidence.observedAt, policy.maxInstrumentEvidenceAgeMs) ||
         !ageOkay(facts.observedAt, policy.maxAccountAgeMs) ||
-        !ageOkay(facts.quote.observedAt, policy.maxQuoteAgeMs) ||
+        !ageOkay(
+          facts.quote.observedAt,
+          policy.maxQuoteAgeMs,
+          now,
+          QUOTE_FORWARD_SKEW_TOLERANCE_MS,
+        ) ||
         !text(facts.account?.currency) ||
         facts.quote.currency !== facts.account.currency
       ) {
@@ -1108,9 +1126,19 @@ export async function withFinanceExecutionSafety(params: {
             const dispatchAt = Date.now();
             if (
               !fresh(facts.observedAt, facts.expiresAt, dispatchAt) ||
-              !fresh(facts.quote.observedAt, facts.quote.expiresAt, dispatchAt) ||
+              !fresh(
+                facts.quote.observedAt,
+                facts.quote.expiresAt,
+                dispatchAt,
+                QUOTE_FORWARD_SKEW_TOLERANCE_MS,
+              ) ||
               !ageOkay(facts.observedAt, policy.maxAccountAgeMs, dispatchAt) ||
-              !ageOkay(facts.quote.observedAt, policy.maxQuoteAgeMs, dispatchAt) ||
+              !ageOkay(
+                facts.quote.observedAt,
+                policy.maxQuoteAgeMs,
+                dispatchAt,
+                QUOTE_FORWARD_SKEW_TOLERANCE_MS,
+              ) ||
               !ageOkay(instrumentEvidence.observedAt, policy.maxInstrumentEvidenceAgeMs, dispatchAt)
             ) {
               throw new FinanceExecutionSafetyDispatchError({ executionStage: "pre_dispatch" });
