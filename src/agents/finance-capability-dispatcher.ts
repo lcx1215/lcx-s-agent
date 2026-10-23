@@ -28,6 +28,7 @@ import type { FinanceTradeDecisionReviewRequest } from "./finance-trade-decision
 import type {
   FinanceTradeReviewEvidenceRequest,
   FinanceTradeReviewEvidenceScope,
+  FinanceTradeReviewToolEvidence,
 } from "./finance-trade-review-evidence.js";
 import { createFinanceBarLedgerTool } from "./tools/finance-bar-ledger-tool.js";
 import { createFinanceChartAnalysisTool } from "./tools/finance-chart-analysis-tool.js";
@@ -48,6 +49,14 @@ export type FinanceCapabilityResult = Readonly<{
   sourceRef: string;
   /** Interpretation metadata the caller folds into the shared evidence summary shape. */
   priority: Readonly<Record<string, unknown>>;
+  /**
+   * A capability whose evidence needs a bespoke summary supplies it here; when absent the
+   * caller builds the generic summary from `output` + `priority`. This is what lets the
+   * summary-heavy capabilities move behind the dispatcher without changing their output.
+   */
+  summary?: string;
+  /** A capability whose evidence boundary differs from recorded history supplies it here. */
+  boundary?: FinanceTradeReviewToolEvidence["boundary"];
 }>;
 
 /**

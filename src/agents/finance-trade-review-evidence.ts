@@ -797,12 +797,16 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
               sourceRef: dispatched.sourceRef,
               requestSha256: digest(request),
               resultSha256: digest(dispatched.output),
-              // Same summary shape as every other capability: one format for the model.
-              summary: summarizeEvidence(dispatched.output, { ...dispatched.priority }),
+              // A capability may supply a bespoke summary/boundary; otherwise the generic
+              // shape is used so every capability still presents one format to the model.
+              summary:
+                dispatched.summary ??
+                summarizeEvidence(dispatched.output, { ...dispatched.priority }),
               boundary:
-                request.action === "realtime_refresh"
+                dispatched.boundary ??
+                (request.action === "realtime_refresh"
                   ? "realtime_refresh_research_only_not_execution_quote"
-                  : "recorded_daily_history_research_only_no_execution_or_fresh_quote",
+                  : "recorded_daily_history_research_only_no_execution_or_fresh_quote"),
             }),
           );
           continue;
