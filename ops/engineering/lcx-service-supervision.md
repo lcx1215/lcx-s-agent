@@ -2,24 +2,31 @@
 
 One page that answers "what can kill the two resident services, and what stops it".
 The services are `serve` (loopback:8788) and the finance `scheduler` (loop + intraday +
-research spawn). Neither is registered with launchd on this host: bootstrap from the
-agent's app context fails with EIO even for a minimal plist, and `launchctl submit`
-exits 1, while `print`/`enable` work — a host-context limit, not a plist defect.
+research spawn). Neither is registered with launchd on this host.
+
+**launchd evidence (2026-10-24).** `launchctl bootstrap` fails with `5: Input/output
+error` for these plists — and, decisively, it fails the same way from the user's own
+Terminal (03:42), so this is a host-level launchd refusal, not a sandbox artifact of the
+agent. Also failing: the `user/501` domain, a `plutil`-rewritten copy, legacy
+`launchctl load -w -S Aqua`, and a minimal `sleep 300` plist. `launchctl print` and
+`enable` work; `launchctl submit` exits 1; `log show` cannot run while sandboxed; the
+richer error needs root. Until launchd is repaired (reboot or root diagnosis), the
+watchdogs below are the supervision layer, and `~/.zshrc` starts them at login.
 
 ## Failure modes → controls → residual risk
 
-| #   | Failure                                                            | Control                                                                                                                                     | Residual                                                                                                   |
-| --- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| 1   | Process exits (crash, OOM, unhandled rejection)                    | `lcx-service-watchdog.ts` relaunches from the plist's exact argv/env; 5-minute per-service backoff                                          | up to 30 s outage; a crash loop is throttled, not fixed                                                    |
-| 2   | Alive but stalled (tick waiting on a socket that never answers)    | Watchdog stall detection: scheduler = log + progress freshness (15 min), serve = healthz (5 min); restart = TERM → 20 s → KILL → relaunch   | 5–15 min detection window; a stall that still writes logs is invisible                                     |
-| 3   | Watchdog itself dies                                               | Two slots (a/b) supervise each other, 5-minute backoff                                                                                      | both die with the host; only launchd survives a reboot                                                     |
-| 4   | Deploy conflicts (EADDRINUSE, scheduler lock)                      | `lcx-deploy.ts`: stop-and-wait for the real exit (60 s, then KILL), adopt a live port holder, one retry, verify by identity + health commit | none observed since the fix; a 60 s shutdown still delays the deploy                                       |
-| 5   | Deploying code that crashes at load (eager import cycle)           | `lcx-deploy.ts` loads the scheduler graph once before touching any process                                                                  | a load-order-dependent cycle can still pass the gate and fail in the resident process                      |
-| 6   | Dirty-tree deploy (service loads the tree, receipt names a commit) | Refused unless `LCX_DEPLOY_ALLOW_DIRTY=1`                                                                                                   | the override exists for emergencies and re-opens the hole                                                  |
-| 7   | Config error at startup (missing env → `config-guard` exit 1)      | Watchdog restarts; backoff prevents hammering; the log names the missing variable                                                           | a persistent config error is a slow crash loop, not self-healing                                           |
-| 8   | Reboot                                                             | LaunchAgents in `~/Library/LaunchAgents` normally load at login; watchdogs are not started at boot                                          | **unverified**: after a reboot the services may stay down until the two `launchctl bootstrap` commands run |
-| 9   | Port orphan (pid file stale, old process still listening)          | Deploy and watchdog adopt the holder instead of colliding; serve refuses a second copy                                                      | an orphan on old code is caught only by the health-commit check                                            |
-| 10  | Unhandled promise rejection                                        | Node exits (fail-fast kept deliberately); the watchdog restarts; the rejection text stays in the service log                                | a rejection storm becomes a restart loop under backoff                                                     |
+| #   | Failure                                                            | Control                                                                                                                                                                        | Residual                                                                                                                            |
+| --- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Process exits (crash, OOM, unhandled rejection)                    | `lcx-service-watchdog.ts` relaunches from the plist's exact argv/env; 5-minute per-service backoff                                                                             | up to 30 s outage; a crash loop is throttled, not fixed                                                                             |
+| 2   | Alive but stalled (tick waiting on a socket that never answers)    | Watchdog stall detection: scheduler = log + progress freshness (15 min), serve = healthz (5 min); restart = TERM → 20 s → KILL → relaunch                                      | 5–15 min detection window; a stall that still writes logs is invisible                                                              |
+| 3   | Watchdog itself dies                                               | Two slots (a/b) supervise each other, 5-minute backoff                                                                                                                         | both die with the host; only launchd survives a reboot                                                                              |
+| 4   | Deploy conflicts (EADDRINUSE, scheduler lock)                      | `lcx-deploy.ts`: stop-and-wait for the real exit (60 s, then KILL), adopt a live port holder, one retry, verify by identity + health commit                                    | none observed since the fix; a 60 s shutdown still delays the deploy                                                                |
+| 5   | Deploying code that crashes at load (eager import cycle)           | `lcx-deploy.ts` loads the scheduler graph once before touching any process                                                                                                     | a load-order-dependent cycle can still pass the gate and fail in the resident process                                               |
+| 6   | Dirty-tree deploy (service loads the tree, receipt names a commit) | Refused unless `LCX_DEPLOY_ALLOW_DIRTY=1`                                                                                                                                      | the override exists for emergencies and re-opens the hole                                                                           |
+| 7   | Config error at startup (missing env → `config-guard` exit 1)      | Watchdog restarts; backoff prevents hammering; the log names the missing variable                                                                                              | a persistent config error is a slow crash loop, not self-healing                                                                    |
+| 8   | Reboot                                                             | `scripts/operator/lcx-ensure-watchdogs.sh` (idempotent, children spawned detached) runs from `~/.zshrc`, so the first interactive shell after login starts both watchdog slots | **only on the first shell**: a headless boot with no Terminal stays unsupervised until launchd works or the user logs in to a shell |
+| 9   | Port orphan (pid file stale, old process still listening)          | Deploy and watchdog adopt the holder instead of colliding; serve refuses a second copy                                                                                         | an orphan on old code is caught only by the health-commit check                                                                     |
+| 10  | Unhandled promise rejection                                        | Node exits (fail-fast kept deliberately); the watchdog restarts; the rejection text stays in the service log                                                                   | a rejection storm becomes a restart loop under backoff                                                                              |
 
 ## Deploying (one command, self-proving)
 
@@ -34,18 +41,18 @@ to `state/finance/deploy-receipts.jsonl`. Non-zero exit on any failed verificati
 
 ## The endgame: one supervisor, not two
 
-In the user's own Terminal (a GUI session can bootstrap):
+`launchctl bootstrap` currently fails with EIO even from a GUI Terminal (see the evidence
+above). If a reboot or a root diagnosis repairs launchd, register both plists and then
+stop the watchdogs — supervision should have exactly one owner:
 
 ```sh
 launchctl bootstrap gui/501 ~/Library/LaunchAgents/ai.openclaw.serve.plist
 launchctl bootstrap gui/501 ~/Library/LaunchAgents/ai.lcx.finance.scheduler.plist
+pkill -f lcx-service-watchdog   # after launchd owns the services
 ```
 
-Then stop the watchdogs — supervision should have exactly one owner:
-
-```sh
-pkill -f lcx-service-watchdog
-```
+Until then, the login path is `scripts/operator/lcx-ensure-watchdogs.sh` (called from
+`~/.zshrc`; backup of the pre-hook profile: `~/.zshrc.bak-before-lcx-hook-*`).
 
 ## Verifying what is actually running
 
