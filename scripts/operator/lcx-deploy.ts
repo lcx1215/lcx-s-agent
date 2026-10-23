@@ -27,12 +27,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import {
-  WATCHDOG_SERVICES,
-  healthOk,
-  portHolderPid,
-  relaunchFromPlist,
-} from "./lcx-service-watchdog.js";
+import { WATCHDOG_SERVICES, portHolderPid, relaunchFromPlist } from "./lcx-service-watchdog.js";
 
 const REPO_ROOT = "/Users/liuchengxu/Desktop/lcx-s-openclaw";
 const RECEIPT_PATH = join(REPO_ROOT, "state", "finance", "deploy-receipts.jsonl");
@@ -44,8 +39,10 @@ export type DeployServiceResult = Readonly<{
   newPid: number;
   gitHead: string | null;
   portHolder: number | null;
+  hasPort: boolean;
   alive: boolean;
   healthOk: boolean | null;
+  healthCommit: string | null;
 }>;
 
 export type DeployVerification = Readonly<{
@@ -55,9 +52,13 @@ export type DeployVerification = Readonly<{
 
 /**
  * The whole judgement as a pure function: a deploy is verified only when the process is
- * alive, the code it loaded is the commit being deployed, no second copy holds the
- * service port, and the service answers its own health probe.
- * Testable without spawning anything.
+ * alive, the code it loaded is the commit being deployed, the service port is served, and
+ * — for services that answer one — the health probe reports the same commit.
+ *
+ * The health commit is the authoritative proof for the listener: the tsx launcher and the
+ * real server can be different pids for a moment, so requiring `portHolder === newPid`
+ * produced false conflicts (2026-10-24). An orphan on old code still fails here, because
+ * its health commit is the old commit.
  */
 export function verifyDeploy(
   result: DeployServiceResult,
@@ -74,11 +75,20 @@ export function verifyDeploy(
       `loaded code ${result.gitHead.slice(0, 9)} is not the deployed commit ${expectedCommit.slice(0, 9)}`,
     );
   }
-  if (result.portHolder !== null && result.portHolder !== result.newPid) {
-    problems.push(`port held by pid ${result.portHolder}, not the relaunched pid ${result.newPid}`);
+  if (result.hasPort && result.portHolder === null) {
+    problems.push("no process holds the service port");
   }
-  if (result.healthOk === false) {
-    problems.push("health probe failed after relaunch");
+  if (result.hasPort) {
+    if (result.healthOk === false) {
+      problems.push("health probe failed after relaunch");
+    }
+    if (result.healthCommit === null) {
+      problems.push("health probe did not report a commit");
+    } else if (!result.healthCommit.startsWith(expectedCommit.slice(0, 7))) {
+      problems.push(
+        `health reports commit ${result.healthCommit}, not the deployed commit ${expectedCommit.slice(0, 7)}`,
+      );
+    }
   }
   return Object.freeze({ ok: problems.length === 0, problems: Object.freeze(problems) });
 }
@@ -141,6 +151,46 @@ function waitForPort(port: number | undefined, expectedPid: number, timeoutMs: n
       return;
     }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  }
+}
+
+/** Health probe result including the commit the listener reports. */
+async function probeHealth(
+  url: string | undefined,
+): Promise<{ ok: boolean; commit: string | null }> {
+  if (!url) {
+    return { ok: true, commit: null };
+  }
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    if (!response.ok) {
+      return { ok: false, commit: null };
+    }
+    const body = (await response.json()) as { commit?: unknown };
+    return { ok: true, commit: typeof body.commit === "string" ? body.commit : null };
+  } catch {
+    return { ok: false, commit: null };
+  }
+}
+
+/** Wait for the old process to exit before relaunching; SIGKILL only if it refuses. */
+function stopProcess(pid: number): void {
+  try {
+    process.kill(pid);
+  } catch {
+    return;
+  }
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline && alive(pid)) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  }
+  if (alive(pid)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
   }
 }
 
@@ -221,31 +271,42 @@ export async function deployServices(expectedCommit: string): Promise<{
     const recordedPid = readPid(service.pidFile);
     const holder = service.port === undefined ? null : portHolderPid(service.port);
     const previousPid = recordedPid !== null && alive(recordedPid) ? recordedPid : holder;
-    if (previousPid !== null && alive(previousPid)) {
-      process.kill(previousPid);
+    if (previousPid !== null) {
+      // The scheduler's graceful shutdown can outlast a fixed 5 s wait while it finishes
+      // an intraday sweep; relaunching into that window hits its lock and the new
+      // instance exits, leaving nothing running (2026-10-24). Wait for the real exit.
+      stopProcess(previousPid);
     }
-    // Give the old process a moment to release its port and pid file before relaunching.
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
-    const spawnedPid = relaunchFromPlist(service);
-    const identity = waitForIdentity(
-      identityPathFor(service.label),
-      service.pidFile,
-      previousPid,
-      45_000,
-    );
+    let identity: { pid: number; gitHead: string } | null = null;
+    let spawnedPid = -1;
+    for (let attempt = 0; attempt < 2 && identity === null; attempt += 1) {
+      spawnedPid = relaunchFromPlist(service);
+      identity = waitForIdentity(
+        identityPathFor(service.label),
+        service.pidFile,
+        previousPid,
+        45_000,
+      );
+      if (identity === null && attempt === 0) {
+        // A stale lock can make the first instance exit before it records anything.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+      }
+    }
     // The service writes its own pid file once it owns the lock; the identity confirms
     // which code that pid loaded. Fall back to the spawned pid only if neither appeared.
     const newPid = identity?.pid ?? readPid(service.pidFile) ?? spawnedPid;
-    waitForPort(service.port, newPid, 15_000);
-    const health = service.healthUrl ? await healthOk(service.healthUrl) : null;
+    waitForPort(service.port, newPid, 30_000);
+    const health = await probeHealth(service.healthUrl);
     const result: DeployServiceResult = Object.freeze({
       label: service.label,
       previousPid,
       newPid,
       gitHead: identity?.gitHead ?? null,
       portHolder: service.port === undefined ? null : portHolderPid(service.port),
+      hasPort: service.port !== undefined,
       alive: alive(newPid),
-      healthOk: health,
+      healthOk: health.ok,
+      healthCommit: health.commit,
     });
     results.push(result);
     verifications[service.label] = verifyDeploy(result, expectedCommit);
@@ -292,7 +353,7 @@ function main(): void {
     appendFileSync(RECEIPT_PATH, `${JSON.stringify(receipt)}\n`, "utf8");
     for (const result of outcome.results) {
       const verification = outcome.verifications[result.label];
-      const line = `${result.label}: pid ${result.previousPid ?? "none"} -> ${result.newPid}, code ${result.gitHead?.slice(0, 9) ?? "unknown"}, health ${result.healthOk === null ? "n/a" : result.healthOk ? "ok" : "FAILED"}, ${verification.ok ? "VERIFIED" : "FAILED"}`;
+      const line = `${result.label}: pid ${result.previousPid ?? "none"} -> ${result.newPid}, code ${result.gitHead?.slice(0, 9) ?? "unknown"}, health ${result.healthOk === null ? "n/a" : result.healthOk ? `ok (${result.healthCommit ?? "no-commit"})` : "FAILED"}, ${verification.ok ? "VERIFIED" : "FAILED"}`;
       process.stdout.write(`${line}\n`);
       for (const problem of verification.problems) {
         process.stdout.write(`  - ${problem}\n`);
