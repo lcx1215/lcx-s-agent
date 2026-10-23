@@ -23,10 +23,6 @@
  */
 
 import { z } from "zod";
-import {
-  readFinanceIntradayDecisions,
-  readFinanceIntradayOutcomes,
-} from "./finance-intraday-control-ledger.js";
 import { runFinanceRealtimeRefresh } from "./finance-realtime-source-registry.js";
 import type { FinanceTradeDecisionReviewRequest } from "./finance-trade-decision-review.js";
 import type {
@@ -114,6 +110,12 @@ async function runLedgerRead(
 ): Promise<FinanceCapabilityResult> {
   const { scope, packet, signal } = ctx;
   const candidate = packet.candidates.find((item) => item.candidateId === request.candidateId)!;
+  // Lazy import: an eager dispatcher -> intraday-ledger edge formed a module-init cycle
+  // (trade-review-evidence -> dispatcher -> intraday-ledger -> trade-review-evidence) that
+  // hit a top-level TDZ on FINANCE_TRADE_REVIEW_MAX_MODEL_CALLS in the night cycle.
+  // A dynamic import breaks the cycle without changing what this route does.
+  const { readFinanceIntradayDecisions, readFinanceIntradayOutcomes } =
+    await import("./finance-intraday-control-ledger.js");
   const decisions = await readFinanceIntradayDecisions(scope.directory, {
     instrument: candidate.instrument,
     asOf: packet.asOf,
