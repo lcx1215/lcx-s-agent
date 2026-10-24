@@ -19,6 +19,7 @@ import {
   FINANCE_INTRADAY_TRADE_DECISION_REVIEW_SCHEMA,
   FINANCE_INTRADAY_QUOTE_APPROVAL_POLICY,
   FINANCE_TRADE_DECISION_REVIEW_SCHEMA,
+  FINANCE_TRADE_DECISION_REVIEW_TIMEOUT_MS,
   createFinanceTradeDecisionReviewer,
   isValidFinanceTradeDecisionReviewResult,
   parseFinanceTradeDecisionReviewOutput,
@@ -879,7 +880,11 @@ describe("configured finance trade decision reviewer", () => {
 
     expect(adapterFactory).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ maxCalls: 1, timeoutMs: 60_000 }),
+      expect.objectContaining({
+        maxCalls: 1,
+        // The floor is the adapter's 180 s HTTP budget, not the old 60 s literal.
+        timeoutMs: FINANCE_TRADE_DECISION_REVIEW_TIMEOUT_MS,
+      }),
     );
     expect(adapterFactory.mock.calls[0]?.[1]).not.toHaveProperty("maxTokens");
   });
