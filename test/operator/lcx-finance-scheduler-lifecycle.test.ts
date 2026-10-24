@@ -75,7 +75,9 @@ it("runs the real idle loop, excludes another CLI writer, and removes ownership 
   await vi.waitFor(
     () => expect(owner.output.stdout, owner.output.stderr).toContain("scheduler pid="),
     {
-      timeout: 10000,
+      // A cold tsx start of the real CLI has been measured near a minute; 10 s made
+      // this a load-dependent flake rather than a behavior check.
+      timeout: 60_000,
     },
   );
   expect(fs.existsSync(path.join(directory, "daily-cycle-scheduler.lock"))).toBe(true);
@@ -99,7 +101,7 @@ it("runs the real idle loop, excludes another CLI writer, and removes ownership 
   expect(fs.existsSync(path.join(directory, "daily-cycle-scheduler.lock"))).toBe(false);
   expect(fs.existsSync(path.join(directory, "daily-cycle-scheduler.pid"))).toBe(false);
   expect(fs.existsSync(path.join(directory, "daily-cycle-runs.jsonl"))).toBe(false);
-}, 20_000);
+}, 120_000);
 
 it("returns a real nonzero CLI exit for corrupt state and leaves the source state untouched", async () => {
   const filename = path.join(directory, "daily-cycle-scheduler.json");
@@ -109,7 +111,7 @@ it("returns a real nonzero CLI exit for corrupt state and leaves the source stat
   expect(fs.readFileSync(filename, "utf8")).toBe("{broken");
   expect(fs.existsSync(path.join(directory, "daily-cycle-runs.jsonl"))).toBe(false);
   expect(fs.existsSync(path.join(directory, "daily-cycle-scheduler.lock"))).toBe(false);
-}, 10_000);
+}, 60_000);
 
 it("does not claim detached readiness when the real child cannot read its state", async () => {
   fs.writeFileSync(path.join(directory, "daily-cycle-scheduler.json"), "{broken");
@@ -121,4 +123,4 @@ it("does not claim detached readiness when the real child cannot read its state"
     "SyntaxError",
   );
   expect(fs.existsSync(path.join(directory, "daily-cycle-scheduler.lock"))).toBe(false);
-}, 15_000);
+}, 60_000);

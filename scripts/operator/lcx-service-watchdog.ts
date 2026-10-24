@@ -334,15 +334,29 @@ function alreadyRunningLaunch(service: WatchdogService): ServiceLaunch {
 }
 
 /**
+ * `kickstart` alone is a no-op while the job is running — including a job whose
+ * process is hung before it ever wrote a pid file. Verified 2026-10-24: a scheduler
+ * sat unevidenced for an hour while launchd reported it running and every plain
+ * kickstart changed nothing. The forced form is used only when the service has no
+ * liveness evidence, so the original `-k` race (replacing a process that is still
+ * releasing the scheduler lock) cannot recur: an evidenced process gets the plain form.
+ */
+export function launchdRestartArgs(label: string, evidencedRunning: boolean): string[] {
+  return evidencedRunning
+    ? ["kickstart", launchdDomainTarget(label)]
+    : ["kickstart", "-k", launchdDomainTarget(label)];
+}
+
+/**
  * Restart through whichever owner exists. launchd and a direct spawn must never both
  * run: launchd's KeepAlive starts the service the moment it exits, so a direct spawn
  * afterwards is a duplicate that fights for the scheduler lock or the port.
  *
- * The launchd path deliberately uses plain `kickstart`, never `kickstart -k`: the
- * forced form starts a replacement while the old process is still shutting down and
- * still holds the scheduler lock, so the replacement dies on the lock and the next
- * attempt kills whichever instance had recovered (verified 2026-10-24). The caller
- * stops the old process first and waits for it to exit.
+ * The launchd path deliberately uses plain `kickstart` for an evidenced service, never
+ * `kickstart -k`: the forced form starts a replacement while the old process is still
+ * shutting down and still holds the scheduler lock, so the replacement dies on the lock
+ * and the next attempt kills whichever instance had recovered (verified 2026-10-24).
+ * The caller stops the old process first and waits for it to exit.
  */
 export async function restartService(
   service: WatchdogService,
@@ -359,7 +373,7 @@ export async function restartService(
   const json = readServicePlist(service);
   const stderrOffset = logSize(json.StandardErrorPath);
   try {
-    execFileSync("/bin/launchctl", ["kickstart", launchdDomainTarget(service.label)], {
+    execFileSync("/bin/launchctl", launchdRestartArgs(service.label, serviceRunning(service)), {
       stdio: ["ignore", "ignore", "ignore"],
       timeout: 5_000,
     });

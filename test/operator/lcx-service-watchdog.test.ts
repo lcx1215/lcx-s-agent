@@ -6,6 +6,7 @@ import {
   decideWatchdogAction,
   describeLaunchFailure,
   launchdDomainTarget,
+  launchdRestartArgs,
   readLogTail,
 } from "../../scripts/operator/lcx-service-watchdog.js";
 
@@ -132,6 +133,23 @@ describe("launchdDomainTarget", () => {
     expect(launchdDomainTarget("ai.lcx.finance.scheduler")).toBe(
       `gui/${uid}/ai.lcx.finance.scheduler`,
     );
+  });
+});
+
+describe("launchdRestartArgs", () => {
+  const label = "ai.lcx.finance.scheduler";
+  const target = launchdDomainTarget(label);
+
+  it("uses the plain form for a service that has liveness evidence", () => {
+    // The forced form starts a replacement while the old process may still hold the
+    // scheduler lock; an evidenced process must get the plain, non-destructive form.
+    expect(launchdRestartArgs(label, true)).toEqual(["kickstart", target]);
+  });
+
+  it("forces the replacement when launchd runs a job with no liveness evidence", () => {
+    // Verified 2026-10-24: a hung scheduler kept launchd reporting "running" while
+    // plain kickstart was a no-op, leaving the book stopped for an hour.
+    expect(launchdRestartArgs(label, false)).toEqual(["kickstart", "-k", target]);
   });
 });
 
