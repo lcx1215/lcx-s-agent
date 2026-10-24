@@ -2130,6 +2130,120 @@ export function financeResearchPreflightRetryDue(state: SchedulerState, at: Date
   return Number.isFinite(completedAt) && at.getTime() - completedAt >= 10 * 60_000;
 }
 
+/**
+ * Read the classified failure out of a research child's JSON stdout. The child already
+ * classifies its terminal cause (`provider_billing`, `provider_quota`, `network`, ...);
+ * the scheduler used to discard it, so a quota stop looked like any other failed cycle.
+ * Bounded and total: a malformed or oversize body yields undefined, never a throw.
+ */
+export function readFinanceResearchFailure(stdout: unknown):
+  | {
+      failureClass: string;
+      enteredStage?: string;
+      runId?: string;
+    }
+  | undefined {
+  if (typeof stdout !== "string" || stdout.trim().length === 0) {
+    return undefined;
+  }
+  if (Buffer.byteLength(stdout, "utf8") > 2_097_152) {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return undefined;
+  }
+  if (!isObjectRecord(parsed) || !isObjectRecord(parsed.failure)) {
+    return undefined;
+  }
+  const failure = parsed.failure;
+  if (typeof failure.failureClass !== "string" || failure.failureClass.length === 0) {
+    return undefined;
+  }
+  return {
+    failureClass: failure.failureClass,
+    ...(typeof failure.enteredStage === "string" ? { enteredStage: failure.enteredStage } : {}),
+    ...(typeof failure.runId === "string" ? { runId: failure.runId } : {}),
+  };
+}
+
+/**
+ * Failure classes that mean "the provider is not admitting us right now" rather than
+ * "this research is wrong". They pause the cycle instead of failing it: the same ET
+ * date, the same plan and the same ask are replayed once the provider lets us back in.
+ */
+const FINANCE_RESEARCH_QUOTA_FAILURE_CLASSES = Object.freeze([
+  "provider_billing",
+  "provider_quota",
+]);
+
+/** Backoff before each quota resume: 30 min, then doubling, capped at four hours. */
+const FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS = Object.freeze([
+  30 * 60_000,
+  60 * 60_000,
+  120 * 60_000,
+  240 * 60_000,
+]);
+const FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS = FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS.length + 1;
+
+/**
+ * A day cycle that stopped on provider billing/quota resumes itself when the provider
+ * admits us again: same ET date, same plan, bounded attempts, exponential backoff.
+ * The model-level checkpoint is deliberately fresh per invocation, so the durable
+ * "train of thought" is the persisted plan plus the thesis ledger, never replayed
+ * stages. The previous attempt must have dispatched nothing (`not_run`), so a resume
+ * can never repeat a possible venue action.
+ */
+export function financeResearchQuotaResumeDue(state: SchedulerState, at: Date): boolean {
+  const clock = financeEtClock(at);
+  if (!FINANCE_TRADING_WEEKDAYS.includes(clock.weekday)) {
+    return false;
+  }
+  if (clock.minutes < 9 * 60 + 30 || clock.minutes >= 16 * 60) {
+    return false;
+  }
+  if (state.lastFired.day !== clock.date || state.lastSucceeded.day === clock.date) {
+    return false;
+  }
+  if (state.lastStatus.day !== "failed") {
+    return false;
+  }
+  const run = state.lastRun;
+  if (!isObjectRecord(run)) {
+    return false;
+  }
+  if (run.mode !== "day" || run.etDate !== clock.date) {
+    return false;
+  }
+  if (run.status !== "failed" || run.ok !== false) {
+    return false;
+  }
+  const execution = isObjectRecord(run.execution) ? run.execution : undefined;
+  if (execution?.outcome !== "not_run") {
+    return false;
+  }
+  const failure = isObjectRecord(run.researchFailure) ? run.researchFailure : undefined;
+  if (!failure || !FINANCE_RESEARCH_QUOTA_FAILURE_CLASSES.includes(String(failure.failureClass))) {
+    return false;
+  }
+  const attempt = typeof run.researchAttempt === "number" ? run.researchAttempt : 1;
+  if (attempt >= FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS) {
+    return false;
+  }
+  const completedAt =
+    typeof run.completedAt === "string" ? Date.parse(run.completedAt) : Number.NaN;
+  if (!Number.isFinite(completedAt)) {
+    return false;
+  }
+  const delay =
+    FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS[
+      Math.min(attempt, FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS.length) - 1
+    ];
+  return at.getTime() - completedAt >= delay;
+}
+
 /** Night settlement owns this bounded data-only catch-up; trading stays session-gated. */
 export async function captureFinanceIntradayCloseBars(options: {
   directory: string;
@@ -2280,17 +2394,35 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   const directory = context.root.directory;
   const startedAt = Date.now();
   const state = readFinanceSchedulerState(directory);
+  const firedEtDate = financeEtClock(new Date(startedAt)).date;
+  const quotaResumeDue =
+    mode === "day" &&
+    Boolean(context.options.researchPlan) &&
+    financeResearchQuotaResumeDue(state, new Date(startedAt));
   const retryDue =
     mode === "day" &&
     Boolean(context.options.researchPlan) &&
-    financeResearchPreflightRetryDue(state, new Date(startedAt));
+    (financeResearchPreflightRetryDue(state, new Date(startedAt)) || quotaResumeDue);
+  // A resume continues the same day's attempt count; the preflight retry only ever
+  // follows attempt 1, so both paths land on the same numbering.
+  const priorResearchAttempt =
+    isObjectRecord(state.lastRun) &&
+    state.lastRun.mode === mode &&
+    state.lastRun.etDate === firedEtDate &&
+    typeof state.lastRun.researchAttempt === "number"
+      ? state.lastRun.researchAttempt
+      : 0;
   const attempt = {
     ...(mode === "day" && context.options.researchPlan
-      ? { researchAttempt: retryDue ? 2 : 1 }
+      ? {
+          researchAttempt: retryDue
+            ? Math.min(priorResearchAttempt + 1, FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS)
+            : 1,
+        }
       : {}),
     runId: randomUUID(),
     firedAt: new Date(startedAt).toISOString(),
-    etDate: financeEtClock(new Date(startedAt)).date,
+    etDate: firedEtDate,
     mode,
     directory,
     rootSource: context.root.source,
@@ -2500,6 +2632,13 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
         })
       : undefined;
   const nightReviewAccepted = nightReview === undefined || nightReview.acceptance.ok;
+  // Classify the research stop so the state can tell a quota pause from a quality
+  // refusal. The night review is recorded but not auto-resumed: replaying a night
+  // cycle re-runs settlement, universe selection and tuning, which needs its own
+  // per-mode replay-safety analysis before it may repeat.
+  const researchFailure =
+    (research ? readFinanceResearchFailure(research.stdout) : undefined) ??
+    (nightReview ? readFinanceResearchFailure(nightReview.stdout) : undefined);
   const accepted =
     researchAbstention !== undefined ||
     (cycleAccepted && (tuningLifecycle?.ok ?? true) && nightReviewAccepted);
@@ -2559,6 +2698,7 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
           },
         }
       : {}),
+    ...(researchFailure ? { researchFailure } : {}),
     ...(intradayCloseCapture ? { intradayCloseCapture } : {}),
     ...(universeSelection ? { universeSelection } : {}),
     ...(tuningLifecycle ? { tuningLifecycle } : {}),
@@ -4089,6 +4229,11 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
                 ? "due_unattempted"
                 : "not_due",
       researchRetryDue: slot.mode === "day" && financeResearchPreflightRetryDue(state, at),
+      quotaResumeDue: slot.mode === "day" && financeResearchQuotaResumeDue(state, at),
+      researchFailureClass:
+        slot.mode === "day" && isObjectRecord(state.lastRun?.researchFailure)
+          ? String(state.lastRun.researchFailure.failureClass)
+          : null,
       attemptedDate: state.lastFired[slot.mode] ?? null,
       succeededDate: state.lastSucceeded[slot.mode] ?? null,
     })),
@@ -4126,7 +4271,10 @@ function status(root: FinanceStateDir, configError: string | null, json: boolean
           ...(configError ? [`config unavailable: ${configError}`] : []),
           ...report.slots.map(
             (slot) =>
-              `${slot.mode} ${slot.scheduledTime}: ${slot.status}; attempted=${slot.attemptedDate}; succeeded=${slot.succeededDate}`,
+              `${slot.mode} ${slot.scheduledTime}: ${slot.status}; attempted=${slot.attemptedDate}; succeeded=${slot.succeededDate}` +
+              (slot.researchRetryDue ? "; preflight-retry=due" : "") +
+              (slot.quotaResumeDue ? "; quota-resume=due" : "") +
+              (slot.researchFailureClass ? `; research-failure=${slot.researchFailureClass}` : ""),
           ),
           `lastRun: ${JSON.stringify(report.lastRun)}`,
           "Process presence is not proof of healthy scheduling; running without an owner requires reconciliation.",

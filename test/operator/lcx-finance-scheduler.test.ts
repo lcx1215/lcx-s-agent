@@ -16,6 +16,8 @@ import {
   reconcileResidentAlpacaAccount,
   financeResearchProcessEnv,
   financeResearchPreflightRetryDue,
+  financeResearchQuotaResumeDue,
+  readFinanceResearchFailure,
   inspectFinanceSchedulerStatus,
   inspectFinanceResearchReceiptPersistence,
   describeFinanceCycleExecution,
@@ -4372,6 +4374,182 @@ it("automatically wakes the single preflight retry after backoff in the resident
   }
   expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
     researchAttempt: 2,
+    execution: { outcome: "not_run" },
+  });
+});
+
+it("reads the classified research failure out of the child stdout", () => {
+  const stdout = JSON.stringify({
+    schemaVersion: "lcx_finance_research_operator_v1",
+    boundary: "local_finance_research_run_only",
+    status: "failed",
+    answerDecision: "return_failed_reason",
+    failure: {
+      reason: "research_run_failed",
+      failureClass: "provider_billing",
+      enteredStage: "committee",
+      runId: "run-1",
+      checkpointPath: "/tmp/checkpoints.sqlite",
+      startedAt: "2026-10-24T04:02:15.848Z",
+    },
+    gates: [],
+  });
+  expect(readFinanceResearchFailure(stdout)).toEqual({
+    failureClass: "provider_billing",
+    enteredStage: "committee",
+    runId: "run-1",
+  });
+  for (const bad of [
+    "",
+    "   ",
+    "not json",
+    "{}",
+    '{"failure":{}}',
+    '{"failure":{"failureClass":""}}',
+    '{"failure":{"failureClass":42}}',
+    "x".repeat(2_200_000),
+  ]) {
+    expect(readFinanceResearchFailure(bad)).toBeUndefined();
+  }
+  expect(readFinanceResearchFailure(undefined)).toBeUndefined();
+});
+
+it("resumes a day cycle that stopped on provider billing after a bounded backoff", () => {
+  const state = {
+    lastFired: { day: "2026-10-23" },
+    lastSucceeded: {},
+    lastStatus: { day: "failed" },
+    lastRun: {
+      mode: "day",
+      etDate: "2026-10-23",
+      status: "failed",
+      ok: false,
+      researchAttempt: 1,
+      completedAt: "2026-10-23T14:35:00Z",
+      execution: { outcome: "not_run", blockReason: "research_plan_not_accepted" },
+      researchFailure: { failureClass: "provider_billing", runId: "run-1" },
+    },
+  };
+  // 2026-10-23 15:05Z is 11:05 ET on a Friday: inside the day window.
+  const at = new Date("2026-10-23T15:05:00Z");
+  expect(financeResearchQuotaResumeDue(state, at)).toBe(true);
+  expect(financeResearchQuotaResumeDue(state, new Date("2026-10-23T15:04:59Z"))).toBe(false);
+  // The backoff doubles per attempt: 60 min after attempt 2, 240 min after attempt 4.
+  expect(
+    financeResearchQuotaResumeDue(
+      { ...state, lastRun: { ...state.lastRun, researchAttempt: 2 } },
+      new Date("2026-10-23T15:35:00Z"),
+    ),
+  ).toBe(true);
+  expect(
+    financeResearchQuotaResumeDue(
+      { ...state, lastRun: { ...state.lastRun, researchAttempt: 2 } },
+      new Date("2026-10-23T15:34:59Z"),
+    ),
+  ).toBe(false);
+  expect(
+    financeResearchQuotaResumeDue(
+      { ...state, lastRun: { ...state.lastRun, researchAttempt: 4 } },
+      new Date("2026-10-23T18:35:00Z"),
+    ),
+  ).toBe(true);
+  // The attempt ceiling stops a provider outage from looping all day.
+  expect(
+    financeResearchQuotaResumeDue(
+      { ...state, lastRun: { ...state.lastRun, researchAttempt: 5 } },
+      new Date("2026-10-23T19:35:00Z"),
+    ),
+  ).toBe(false);
+  for (const patch of [
+    { researchFailure: { failureClass: "model_response" } },
+    { researchFailure: { failureClass: "network" } },
+    { execution: { outcome: "settlement" } },
+    { execution: { outcome: "placed" } },
+    { status: "running" },
+    { ok: true },
+    { mode: "night" },
+    { etDate: "2026-10-22" },
+    { completedAt: "invalid" },
+    { researchFailure: undefined },
+  ]) {
+    expect(
+      financeResearchQuotaResumeDue({ ...state, lastRun: { ...state.lastRun, ...patch } }, at),
+    ).toBe(false);
+  }
+  // A succeeded day, a weekend, and outside the day window all refuse the resume.
+  expect(
+    financeResearchQuotaResumeDue({ ...state, lastSucceeded: { day: "2026-10-23" } }, at),
+  ).toBe(false);
+  expect(financeResearchQuotaResumeDue(state, new Date("2026-10-24T15:05:00Z"))).toBe(false);
+  expect(financeResearchQuotaResumeDue(state, new Date("2026-10-23T13:00:00Z"))).toBe(false);
+  expect(financeResearchQuotaResumeDue(state, new Date("2026-10-23T21:00:00Z"))).toBe(false);
+});
+
+it("pauses on provider billing and resumes the same day once the cooldown elapses", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-10-23T14:30:00Z"));
+  const context = path.join(directory, "portfolio-context.json");
+  writePortfolioContext(context);
+  const billingFailure = JSON.stringify({
+    schemaVersion: "lcx_finance_research_operator_v1",
+    status: "failed",
+    failure: {
+      reason: "research_run_failed",
+      failureClass: "provider_billing",
+      runId: "run-1",
+      checkpointPath: "/tmp/checkpoints.sqlite",
+      startedAt: "2026-10-23T14:30:00Z",
+    },
+    gates: [],
+  });
+  mocks.runCycle.mockResolvedValue({
+    ...success,
+    ok: false,
+    status: "failed",
+    exitCode: 2,
+    // invalid_scope keeps this failure outside the preflight-retry allowlist, so the
+    // resume below can only come from the quota gate.
+    controllerEvidenceStatus: "invalid_scope",
+    stdout: billingFailure,
+  });
+  const args = [
+    "--once",
+    "day",
+    "--dir",
+    directory,
+    "--research-portfolio-context",
+    context,
+    "--research-ask",
+    "review active strategies",
+  ];
+  await expect(runFinanceScheduler(args)).resolves.toBe(1);
+  expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
+    researchAttempt: 1,
+    researchFailure: { failureClass: "provider_billing" },
+    execution: { outcome: "not_run" },
+  });
+  // Inside the 30-minute backoff the same ET date does not replay.
+  vi.setSystemTime(new Date("2026-10-23T14:45:00Z"));
+  await expect(runFinanceScheduler(args)).resolves.toBe(1);
+  expect(mocks.runCycle).toHaveBeenCalledTimes(1);
+  // After the backoff the same ET date resumes with the next attempt number.
+  vi.setSystemTime(new Date("2026-10-23T15:05:00Z"));
+  await expect(runFinanceScheduler(args)).resolves.toBe(1);
+  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
+  expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
+    researchAttempt: 2,
+    researchFailure: { failureClass: "provider_billing" },
+    execution: { outcome: "not_run" },
+  });
+  // A resume that still stops on billing backs off again (60 min), never immediately.
+  vi.setSystemTime(new Date("2026-10-23T15:20:00Z"));
+  await expect(runFinanceScheduler(args)).resolves.toBe(1);
+  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
+  vi.setSystemTime(new Date("2026-10-23T16:10:00Z"));
+  await expect(runFinanceScheduler(args)).resolves.toBe(1);
+  expect(mocks.runCycle).toHaveBeenCalledTimes(3);
+  expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
+    researchAttempt: 3,
     execution: { outcome: "not_run" },
   });
 });
