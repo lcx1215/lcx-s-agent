@@ -108,9 +108,12 @@ service is up` (proven by the service), `another launcher won the race` (the oth
   the child's own last lines. A `relaunched` line alone proves nothing.
 - `launchctl print-disabled gui/501`: both labels must **not** read `disabled` while
   launchd owns the services.
-- `ps aux | grep -c '[l]cx-finance-scheduler.ts --loop'`, `ps aux | grep -c '[l]cx-serve'`
-  and `ps aux | grep -c '[l]cx-service-watchdog.ts'`: the first two must be exactly `1`,
-  the third exactly `2`. Two services or one watchdog mean two owners / a lost peer.
+- `ps aux | grep -c '[l]cx-finance-scheduler.ts --loop'` and `ps aux | grep -c '[l]cx-serve'`:
+  each must be exactly `1`; two copies mean two owners.
+- Watchdog slots: `kill -0 "$(cat ~/.openclaw/logs/lcx-watchdog-a.pid)"` and the same for
+  `lcx-watchdog-b.pid`. Do **not** count `lcx-service-watchdog.ts` processes with `ps`:
+  each slot is a tsx wrapper plus its child, so the raw count is `4` for two healthy
+  slots.
 - `tail state/finance/deploy-receipts.jsonl`: what each deploy verified.
 - `ls state/finance/daily-cycle-scheduler.lock-archive/`: every harvested lock keeps its
   original bytes, so an interrupted run can still be inspected after recovery.
