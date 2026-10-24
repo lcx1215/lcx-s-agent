@@ -27,7 +27,12 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { WATCHDOG_SERVICES, portHolderPid, relaunchFromPlist } from "./lcx-service-watchdog.js";
+import {
+  WATCHDOG_SERVICES,
+  describeLaunchFailure,
+  portHolderPid,
+  relaunchFromPlist,
+} from "./lcx-service-watchdog.js";
 
 const REPO_ROOT = "/Users/liuchengxu/Desktop/lcx-s-openclaw";
 const RECEIPT_PATH = join(REPO_ROOT, "state", "finance", "deploy-receipts.jsonl");
@@ -280,7 +285,17 @@ export async function deployServices(expectedCommit: string): Promise<{
     let identity: { pid: number; gitHead: string } | null = null;
     let spawnedPid = -1;
     for (let attempt = 0; attempt < 2 && identity === null; attempt += 1) {
-      spawnedPid = relaunchFromPlist(service);
+      const launch = await relaunchFromPlist(service);
+      spawnedPid = launch.pid;
+      const launchFailure = describeLaunchFailure(launch);
+      if (launchFailure) {
+        // Waiting 120 s for an identity that can never appear would turn a fast,
+        // attributable failure into a slow one. Retry the launch instead.
+        process.stderr.write(
+          `${service.label}: launch did not take (pid=${launch.pid}): ${launchFailure}\n`,
+        );
+        continue;
+      }
       identity = waitForIdentity(
         identityPathFor(service.label),
         service.pidFile,

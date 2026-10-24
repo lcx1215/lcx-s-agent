@@ -1,5 +1,12 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { decideWatchdogAction } from "../../scripts/operator/lcx-service-watchdog.js";
+import {
+  decideWatchdogAction,
+  describeLaunchFailure,
+  readLogTail,
+} from "../../scripts/operator/lcx-service-watchdog.js";
 
 describe("decideWatchdogAction", () => {
   const base = { pidAlive: true, portHolderPid: null, lastRelaunchAt: null, now: 1_000_000 };
@@ -83,5 +90,70 @@ describe("decideWatchdogAction", () => {
 
   it("judges a process hung with no birth evidence, as before", () => {
     expect(decideWatchdogAction({ ...base, stalled: true })).toBe("restart");
+  });
+});
+
+describe("describeLaunchFailure", () => {
+  it("reports a launch that survived the observation window as taken", () => {
+    expect(describeLaunchFailure({ pid: 1234 })).toBeNull();
+  });
+
+  it("names the spawn error when the program could not be executed", () => {
+    expect(describeLaunchFailure({ pid: -1, spawnError: "Error: spawn EACCES" })).toContain(
+      "spawn EACCES",
+    );
+  });
+
+  it("names the exit code and the service's own last words", () => {
+    // The failure mode this exists for: pid exists, child died at once, stderr used to
+    // be discarded, so the log said "relaunched" while the service stayed down.
+    const failure = describeLaunchFailure({
+      pid: 98331,
+      exitedEarly: { code: 126, signal: null },
+      stderrTail: "/bin/sh: tsx: Operation not permitted",
+    });
+    expect(failure).toContain("code 126");
+    expect(failure).toContain("Operation not permitted");
+  });
+
+  it("distinguishes a signal death", () => {
+    expect(
+      describeLaunchFailure({ pid: 7, exitedEarly: { code: null, signal: "SIGKILL" } }),
+    ).toContain("signal SIGKILL");
+  });
+});
+
+describe("readLogTail", () => {
+  it("returns the last non-empty lines instead of the whole log", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-log-tail-"));
+    const file = path.join(directory, "service.err.log");
+    try {
+      fs.writeFileSync(file, ["one", "", "two", "three", ""].join("\n"));
+      expect(readLogTail(file, 2)).toBe("two | three");
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("returns nothing for a missing or empty log", () => {
+    expect(readLogTail(undefined)).toBeUndefined();
+    expect(readLogTail("/nonexistent/lcx.log")).toBeUndefined();
+  });
+
+  it("excludes lines another writer appended before this launch", () => {
+    // The scheduler's error log is also fed by launchd's own failing exec attempts;
+    // without the offset those foreign lines were reported as this child's last words.
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-log-offset-"));
+    const file = path.join(directory, "service.err.log");
+    try {
+      const foreign = "launchd: Operation not permitted\n";
+      fs.writeFileSync(file, foreign);
+      const offset = fs.statSync(file).size;
+      fs.appendFileSync(file, "Error: finance scheduler lock exists\n");
+      expect(readLogTail(file, 6, offset)).toBe("Error: finance scheduler lock exists");
+      expect(readLogTail(file, 6, fs.statSync(file).size)).toBeUndefined();
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

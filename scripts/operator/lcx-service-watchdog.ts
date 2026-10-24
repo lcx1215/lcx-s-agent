@@ -29,7 +29,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { closeSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -196,20 +196,129 @@ export async function healthOk(url: string | undefined): Promise<boolean> {
   }
 }
 
-/** Relaunch a service detached, with its plist's exact argv and env, session injections stripped. */
-export function relaunchFromPlist(service: WatchdogService): number {
+type ServicePlist = {
+  ProgramArguments: string[];
+  EnvironmentVariables?: Record<string, string>;
+  WorkingDirectory?: string;
+  StandardOutPath?: string;
+  StandardErrorPath?: string;
+};
+
+/** What a relaunch attempt actually did, not what it intended to do. */
+export type ServiceLaunch = Readonly<{
+  pid: number;
+  /** Set when the program could not be executed at all (spawn emitted `error`). */
+  spawnError?: string;
+  /** Set when the child was already gone at the end of the observation window. */
+  exitedEarly?: Readonly<{ code: number | null; signal: string | null }>;
+  /** Last lines the service wrote before dying, when a log path was declared. */
+  stderrTail?: string;
+  /** Where this child's output went and where its own bytes start, for later reads. */
+  stderrLog?: string;
+  stderrOffset?: number;
+}>;
+
+export const SERVICE_LAUNCH_OBSERVE_MS = 2_500;
+
+/**
+ * A relaunch is proven by the *service*, not by the launcher: tsx spawns the real
+ * service as a grandchild, and a cold start has been measured near a minute. A launch
+ * still unproven after this grace is treated as never having come up.
+ */
+export const SERVICE_BOOT_CONFIRM_MS = 90_000;
+const STDERR_TAIL_BYTES = 4_096;
+
+function readServicePlist(service: WatchdogService): ServicePlist {
   const plistPath = join(homedir(), "Library", "LaunchAgents", service.plist);
-  const json = JSON.parse(
+  return JSON.parse(
     execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", plistPath], {
       encoding: "utf8",
     }),
-  ) as {
-    ProgramArguments: string[];
-    EnvironmentVariables?: Record<string, string>;
-    WorkingDirectory?: string;
-    StandardOutPath?: string;
-    StandardErrorPath?: string;
-  };
+  ) as ServicePlist;
+}
+
+/** Size of a log before a launch, so a tail read covers only what that child wrote. */
+function logSize(path: string | undefined): number {
+  if (!path) {
+    return 0;
+  }
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Last non-empty lines of a log, for one attributable line in the watchdog log.
+ * `fromByte` excludes earlier writers: the scheduler's error log is also fed by
+ * launchd's own failing attempts, and without an offset those foreign lines were
+ * reported as the relaunched service's last words.
+ */
+export function readLogTail(path: string | undefined, lines = 6, fromByte = 0): string | undefined {
+  if (!path) {
+    return undefined;
+  }
+  try {
+    const size = statSync(path).size;
+    const start = Math.max(fromByte, 0);
+    if (size <= start) {
+      return undefined;
+    }
+    const length = Math.min(STDERR_TAIL_BYTES, size - start);
+    const buffer = Buffer.alloc(length);
+    const fd = openSync(path, "r");
+    try {
+      readSync(fd, buffer, 0, length, size - length);
+    } finally {
+      closeSync(fd);
+    }
+    const text = buffer
+      .toString("utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .slice(-lines)
+      .join(" | ");
+    return text.length > 0 ? text.slice(0, 600) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * One line that explains a failed relaunch, or null when it took. A relaunch is only
+ * "taken" when the child is still alive at the end of the observation window: a pid
+ * alone proves nothing, because a wrapper that cannot load the service exits in
+ * milliseconds and leaves the loop dead while the log says "relaunched".
+ */
+export function describeLaunchFailure(launch: ServiceLaunch): string | null {
+  if (launch.spawnError) {
+    return `spawn failed: ${launch.spawnError}`;
+  }
+  if (launch.exitedEarly) {
+    const reason = launch.exitedEarly.signal
+      ? `signal ${launch.exitedEarly.signal}`
+      : `code ${launch.exitedEarly.code ?? "unknown"}`;
+    return `exited during boot (${reason})${launch.stderrTail ? `: ${launch.stderrTail}` : ""}`;
+  }
+  return null;
+}
+
+/**
+ * Relaunch a service detached, with its plist's exact argv, env and log paths, session
+ * injections stripped, and its own output no longer discarded.
+ *
+ * Verified 2026-10-24: `stdio: ["ignore","ignore","ignore"]` hid every early death —
+ * the watchdog logged "relaunched pid=98331" three times while the loop stayed dead,
+ * because the service wrote its reason and nobody could read it. The plist already
+ * names its log files; they are the attribution channel and are now used.
+ */
+export async function relaunchFromPlist(
+  service: WatchdogService,
+  options: { observeMs?: number } = {},
+): Promise<ServiceLaunch> {
+  const json = readServicePlist(service);
   const [program, ...args] = json.ProgramArguments;
   const env: NodeJS.ProcessEnv = { ...process.env, ...json.EnvironmentVariables };
   for (const key of Object.keys(env)) {
@@ -218,14 +327,92 @@ export function relaunchFromPlist(service: WatchdogService): number {
     }
   }
   env.NODE_OPTIONS = "";
-  const child = spawn(program, args, {
-    cwd: json.WorkingDirectory,
-    env,
-    detached: true,
-    stdio: ["ignore", "ignore", "ignore"],
+
+  const openLog = (path: string | undefined): number | "ignore" => {
+    if (!path) {
+      return "ignore";
+    }
+    try {
+      return openSync(path, "a");
+    } catch {
+      // An unwritable log path must not stop the relaunch; it only costs attribution.
+      return "ignore";
+    }
+  };
+  const stdoutFd = openLog(json.StandardOutPath);
+  const stderrFd = openLog(json.StandardErrorPath);
+  // Snapshot before spawn: only bytes written after this belong to this child.
+  const stderrOffset = logSize(json.StandardErrorPath);
+
+  let spawnError: string | undefined;
+  let exited: { code: number | null; signal: string | null } | undefined;
+  const child = (() => {
+    try {
+      return spawn(program, args, {
+        cwd: json.WorkingDirectory,
+        env,
+        detached: true,
+        stdio: ["ignore", stdoutFd, stderrFd],
+      });
+    } finally {
+      // The child holds its own descriptors; the parent's copies close immediately.
+      for (const fd of [stdoutFd, stderrFd]) {
+        if (typeof fd === "number") {
+          try {
+            closeSync(fd);
+          } catch {
+            // Already closed.
+          }
+        }
+      }
+    }
+  })();
+  child.on("error", (error) => {
+    spawnError = `${error.name}: ${error.message}`;
+  });
+  child.on("exit", (code, signal) => {
+    exited = { code, signal };
   });
   child.unref();
-  return child.pid ?? -1;
+  const pid = child.pid ?? -1;
+
+  const observeMs = options.observeMs ?? SERVICE_LAUNCH_OBSERVE_MS;
+  if (pid > 0 && observeMs > 0) {
+    await sleep(observeMs);
+  }
+  if (spawnError) {
+    return { pid, spawnError };
+  }
+  if (exited !== undefined) {
+    const tail = readLogTail(json.StandardErrorPath, 6, stderrOffset);
+    return Object.freeze({
+      pid,
+      exitedEarly: exited,
+      ...(tail ? { stderrTail: tail } : {}),
+      ...(json.StandardErrorPath ? { stderrLog: json.StandardErrorPath } : {}),
+      stderrOffset,
+    });
+  }
+  return Object.freeze({
+    pid,
+    ...(json.StandardErrorPath ? { stderrLog: json.StandardErrorPath } : {}),
+    stderrOffset,
+  });
+}
+
+/** True when the service is running under some pid, whoever launched it. */
+function serviceRunning(service: WatchdogService): boolean {
+  const pid = readPidFile(service.pidFile);
+  if (pid !== null && processAlive(pid)) {
+    return true;
+  }
+  if (service.port !== undefined) {
+    const holder = portHolderPid(service.port);
+    if (holder !== null && processAlive(holder)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function log(line: string): void {
@@ -268,6 +455,8 @@ function spawnWatchdog(slot: string): number {
 async function main(): Promise<void> {
   const intervalMs = Number(process.env.LCX_WATCHDOG_INTERVAL_MS ?? 30_000);
   const lastRelaunch = new Map<string, number>();
+  // A launch waiting to be proven by the service itself, not by its launcher pid.
+  const pendingLaunch = new Map<string, { at: number; log?: string; offset: number }>();
   // Health probes fail transiently; only sustained failure counts as a stall.
   const lastHealthyAt = new Map<string, number>();
   let lastPeerSpawn = 0;
@@ -310,6 +499,27 @@ async function main(): Promise<void> {
       const pidAlive = pid !== null && processAlive(pid);
       const portHolder =
         service.port === undefined ? null : pidAlive ? null : portHolderPid(service.port);
+      // Reconcile the launch that is still being proven: a launcher pid says nothing
+      // about the service, and a cold tsx start can take most of a minute.
+      const pending = pendingLaunch.get(service.label);
+      if (pending) {
+        if (serviceRunning(service)) {
+          pendingLaunch.delete(service.label);
+          log(`${service.label}: launch confirmed; the service is up`);
+        } else if (Date.now() - pending.at <= SERVICE_BOOT_CONFIRM_MS) {
+          log(`${service.label}: launch unconfirmed; waiting for the service to come up`);
+          continue;
+        } else {
+          const tail = readLogTail(pending.log, 6, pending.offset);
+          pendingLaunch.delete(service.label);
+          // The throttle this attempt set must not hold a dead service down for
+          // five minutes: the launch is over and it did not produce a service.
+          lastRelaunch.delete(service.label);
+          log(
+            `${service.label}: launch did not come up within ${Math.round(SERVICE_BOOT_CONFIRM_MS / 1000)}s${tail ? `: ${tail}` : ""}`,
+          );
+        }
+      }
       let stalled = false;
       if (pidAlive) {
         if (service.healthUrl) {
@@ -365,12 +575,35 @@ async function main(): Promise<void> {
         }
       }
       try {
-        const spawned = relaunchFromPlist(service);
-        lastRelaunch.set(service.label, Date.now());
-        lastHealthyAt.set(service.label, Date.now());
-        log(
-          `${service.label}: ${action === "restart" ? "restarted" : "dead; relaunched"} pid=${spawned}`,
-        );
+        const launch = await relaunchFromPlist(service);
+        const failure = describeLaunchFailure(launch);
+        if (failure) {
+          // Both slots supervise the same services, so a simultaneous relaunch is
+          // normal: one wins the scheduler lock, the other must not report an outage
+          // for a service that is demonstrably up. Only a still-down service is a
+          // failure, and only that retries on the next tick.
+          if (serviceRunning(service)) {
+            log(
+              `${service.label}: another launcher won the race (pid=${launch.pid}); service is up`,
+            );
+          } else {
+            // A launch that did not take must not enter the crash-loop backoff: the
+            // service is still down and a transient cause (a lock still being released)
+            // is exactly what the next tick can fix. The failure text is the evidence.
+            log(`${service.label}: relaunch did not take (pid=${launch.pid}): ${failure}`);
+          }
+        } else {
+          pendingLaunch.set(service.label, {
+            at: Date.now(),
+            ...(launch.stderrLog ? { log: launch.stderrLog } : {}),
+            offset: launch.stderrOffset ?? 0,
+          });
+          lastRelaunch.set(service.label, Date.now());
+          lastHealthyAt.set(service.label, Date.now());
+          log(
+            `${service.label}: ${action === "restart" ? "restarted" : "dead; relaunched"} pid=${launch.pid}`,
+          );
+        }
       } catch (error) {
         log(
           `${service.label}: relaunch failed: ${error instanceof Error ? error.message : String(error)}`,
