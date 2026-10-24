@@ -468,7 +468,7 @@ it("allows exactly one of two real processes to recover a previous-boot lock", a
 }, 20000);
 
 it.each([false, true])(
-  "rolls back its owner/PID when guard release fails (recovery: %s)",
+  "archives the guard and keeps ownership when delete permission is denied (recovery: %s)",
   (recover) => {
     let oldBytes: Buffer | null = null;
     if (recover) {
@@ -478,26 +478,37 @@ it.each([false, true])(
     const rmdir = fs.rmdirSync;
     vi.spyOn(fs, "rmdirSync").mockImplementation((file) => {
       if (file === recoveryGuard()) {
-        expect(readFinanceSchedulerPid(directory)).toBe(process.pid);
         throw Object.assign(new Error("guard release denied"), { code: "EACCES" });
       }
       return rmdir(file);
     });
-    expect(() => acquireFinanceSchedulerLock(directory)).toThrow("guard release denied");
+    // Delete permission is not required to release the guard: it is renamed into the
+    // archive instead, so acquisition completes and later starts are not blocked by a
+    // live guard left behind in an environment that denies unlink.
+    const release = acquireFinanceSchedulerLock(directory);
+    expect(fs.existsSync(recoveryGuard())).toBe(false);
+    expect(readFinanceSchedulerPid(directory)).toBe(process.pid);
+    const archiveRoot = path.join(directory, FINANCE_SCHEDULER_LOCK_ARCHIVE);
+    expect(fs.readdirSync(archiveRoot).filter((entry) => entry.startsWith("guard-"))).toHaveLength(
+      1,
+    );
+    if (recover) {
+      const priorOwners = fs
+        .readdirSync(archiveRoot)
+        .filter((entry) => !entry.startsWith("guard-"));
+      expect(priorOwners).toHaveLength(1);
+      expect(fs.readFileSync(path.join(archiveRoot, priorOwners[0], "owner.json"))).toEqual(
+        oldBytes,
+      );
+    }
+    release();
     expect(fs.existsSync(path.join(directory, FINANCE_SCHEDULER_LOCK))).toBe(false);
     expect(readFinanceSchedulerPid(directory)).toBeNull();
-    expect(fs.existsSync(recoveryGuard())).toBe(true);
-    expect(() => acquireFinanceSchedulerLock(directory)).toThrow("lock exists");
-    if (recover) {
-      const archiveRoot = path.join(directory, FINANCE_SCHEDULER_LOCK_ARCHIVE);
-      const archive = path.join(archiveRoot, fs.readdirSync(archiveRoot)[0]);
-      expect(fs.readFileSync(path.join(archive, "owner.json"))).toEqual(oldBytes);
-    }
   },
 );
 
 it.each(["owner", "directory", "pid"])(
-  "preserves replacement %s when guard release fails",
+  "never removes a replacement %s when the lock changes under the release closure",
   (change) => {
     const lock = path.join(directory, FINANCE_SCHEDULER_LOCK);
     const replacement = JSON.stringify({
@@ -506,24 +517,20 @@ it.each(["owner", "directory", "pid"])(
       bootId: CURRENT_BOOT,
       ownerId: "other-writer",
     });
-    const rmdir = fs.rmdirSync;
-    vi.spyOn(fs, "rmdirSync").mockImplementation((file) => {
-      if (file === recoveryGuard()) {
-        if (change === "directory") {
-          fs.renameSync(lock, path.join(directory, "preserved-original"));
-          fs.mkdirSync(lock);
-        }
-        if (change === "pid") {
-          fs.writeFileSync(path.join(directory, FINANCE_SCHEDULER_PID), String(DEAD_PID));
-        } else {
-          fs.writeFileSync(path.join(lock, "owner.json"), replacement);
-        }
-        throw new Error("guard release denied");
-      }
-      return rmdir(file);
-    });
-    expect(() => acquireFinanceSchedulerLock(directory)).toThrow("guard release denied");
-    expect(fs.existsSync(recoveryGuard())).toBe(true);
+    const release = acquireFinanceSchedulerLock(directory);
+    // An external writer replaces what the closure captured. Releasing must then be a
+    // no-op for the lock: an old release may never remove a replacement owner.
+    if (change === "directory") {
+      fs.renameSync(lock, path.join(directory, "preserved-original"));
+      fs.mkdirSync(lock);
+    }
+    if (change === "pid") {
+      fs.writeFileSync(path.join(directory, FINANCE_SCHEDULER_PID), String(DEAD_PID));
+    } else {
+      fs.writeFileSync(path.join(lock, "owner.json"), replacement);
+    }
+    release();
+    expect(fs.existsSync(recoveryGuard())).toBe(false);
     if (change === "pid") {
       expect(readFinanceSchedulerPid(directory)).toBe(DEAD_PID);
       expect(fs.existsSync(lock)).toBe(false);
