@@ -14,6 +14,7 @@ import { createInMemoryLogicalAgentCheckpointStore } from "./logical-agent-pool.
 import {
   FINANCE_WORKFLOW_MAX_MODEL_INPUT_BYTES,
   QUALITY_HARNESS_EVIDENCE_BATCH_LIMIT,
+  QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH,
   QUALITY_HARNESS_MAX_EVIDENCE_SECTION_CHARS,
 } from "./quality-harness-contract.js";
 import { supportingEvidenceIds } from "./quality-harness-quality.js";
@@ -879,7 +880,23 @@ describe("quality harness", () => {
   });
 
   it("bounds final-precheck handoffs while binding closure to the full evidence set", async () => {
-    const { request: evidenceRequest, evidenceCoverage } = coverageRequest(49);
+    // Derive the packet size and the contradiction's batch from the real batch
+    // planner instead of a hardcoded item count: the packing constant moved
+    // (16 -> 32) and a fixed 49-item packet no longer produced four batches, so the
+    // batch-review handoff assertions stopped matching any planned stage without any
+    // behaviour regression. One more than three full batches always plans a fourth
+    // batch under the declared per-batch capacity.
+    const itemCount = Math.max(3 * QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH + 1, 49);
+    const { request: evidenceRequest, evidenceCoverage } = coverageRequest(itemCount);
+    const plannedBatches = planQualityHarnessEvidenceBatches({
+      task: evidenceRequest.task,
+      evidence: evidenceRequest.evidence,
+      sharedContext: {},
+    });
+    const batchOfContradiction =
+      plannedBatches.batches.findIndex((batch) => batch.some((entry) => entry.id === "e-048")) + 1;
+    expect(batchOfContradiction).toBeGreaterThan(0);
+    expect(plannedBatches.batches.length).toBeGreaterThan(1);
     const requests: QualityHarnessModelRequest[] = [];
     const batchResponses: Array<{ request: QualityHarnessModelRequest; response: unknown }> = [];
     const canonicalPrecheckPrompts: string[] = [];
@@ -959,7 +976,9 @@ describe("quality harness", () => {
       "[adversarial-note-0]",
     );
     expect(adversarialProjection.output?.review?.notes?.[0]?.truncated).toBe(true);
-    expect(precheck?.dependencyOutputs.evidence_batch_review_4).toMatchObject({
+    expect(
+      precheck?.dependencyOutputs[`evidence_batch_review_${batchOfContradiction}`],
+    ).toMatchObject({
       output: { review: { notes: expect.arrayContaining([expect.stringContaining("[e-048]")]) } },
     });
     expect(precheck?.findingPacket?.evidenceSha256).toBe(
@@ -1124,7 +1143,22 @@ describe("quality harness", () => {
   it("preserves completed stage outputs after downstream failure without enabling resume", async () => {
     const store = createInMemoryLogicalAgentCheckpointStore<QualityHarnessStageOutput>();
     const load = vi.spyOn(store, "load");
-    const { request: evidenceRequest, evidenceCoverage } = coverageRequest(20);
+    // Derive the packet size and the second batch's first item from the real batch
+    // planner instead of a hardcoded item count: the packing constant moved
+    // (16 -> 32) and a fixed 20-item packet now fits in one batch, so the
+    // second-batch assertions below stopped matching any planned stage without any
+    // behaviour regression.
+    const { request: evidenceRequest, evidenceCoverage } = coverageRequest(
+      QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH + 1,
+    );
+    const plannedBatches = planQualityHarnessEvidenceBatches({
+      task: evidenceRequest.task,
+      evidence: evidenceRequest.evidence,
+      sharedContext: {},
+    });
+    expect(plannedBatches.batches.length).toBeGreaterThan(1);
+    const secondBatchItemId = plannedBatches.batches[1]?.[0]?.id;
+    expect(secondBatchItemId).toBeDefined();
     const receipt = await runQualityHarness({
       request: evidenceRequest,
       maxAttempts: 1,
@@ -1141,7 +1175,7 @@ describe("quality harness", () => {
     expect(prepared?.output?.kind).toBe("review");
     if (prepared?.output?.kind === "review") {
       expect(prepared.output.review.notes).toContain(
-        "[e-019] reviewed against the formatted artifact.",
+        `[${secondBatchItemId}] reviewed against the formatted artifact.`,
       );
     }
     expect(prepared?.modelCalls?.[0]?.evidenceCoverage?.promptSha256).toMatch(/^[a-f0-9]{64}$/u);
@@ -1291,31 +1325,48 @@ describe("quality harness", () => {
     expect(plan.find((task) => task.id === "data_cleaning")?.dependsOn).toBeUndefined();
   });
 
-  it.each([1, 20])("states the primary extraction scope for %i evidence items", async (count) => {
-    const { request: evidenceRequest, evidenceCoverage } = coverageRequest(count);
-    const requests: QualityHarnessModelRequest[] = [];
-    await runQualityHarness({
-      request: evidenceRequest,
-      maxAttempts: 1,
-      modelRouting: coveredEvidenceRouting({ requests }),
-      requireEvidenceCoverage: true,
-      evidenceCoverage,
-    });
+  it.each([
+    { count: 1, scoped: false },
+    { count: QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH + 1, scoped: true },
+  ])(
+    "states the primary extraction scope for $count evidence items (scoped=$scoped)",
+    async ({ count, scoped }) => {
+      const { request: evidenceRequest, evidenceCoverage } = coverageRequest(count);
+      const requests: QualityHarnessModelRequest[] = [];
+      await runQualityHarness({
+        request: evidenceRequest,
+        maxAttempts: 1,
+        modelRouting: coveredEvidenceRouting({ requests }),
+        requireEvidenceCoverage: true,
+        evidenceCoverage,
+      });
 
-    const extraction = requests.find((entry) => entry.agentId === "financial_extraction")!;
-    expect(extraction.instructions).toContain("flag missing fields instead of filling them");
-    if (count > 16) {
-      expect(extraction.evidence.length).toBeLessThan(count);
-      expect(extraction.instructions).toContain("only the primary raw evidence packet");
-      expect(extraction.instructions).toContain("not an evidence gap");
-      expect(extraction.instructions).toContain("flag actual conflicts");
-      expect(extraction.instructions).toContain("full final_precheck");
-      expect(requests.find((entry) => entry.stage === "precheck")?.findingPacket).toBeDefined();
-    } else {
-      expect(extraction.evidence).toHaveLength(count);
-      expect(extraction.instructions).not.toContain("only the primary raw evidence packet");
-    }
-  });
+      const extraction = requests.find((entry) => entry.agentId === "financial_extraction")!;
+      expect(extraction.instructions).toContain("flag missing fields instead of filling them");
+      if (scoped) {
+        // Derive the scoping boundary from the real batch planner instead of a
+        // hardcoded item count: the packing constant moved (16 -> 32) and a fixed
+        // 20-item packet stopped overflowing one batch, so the scoped branch was
+        // asserting a split that no longer happened.
+        const planned = planQualityHarnessEvidenceBatches({
+          task: evidenceRequest.task,
+          evidence: evidenceRequest.evidence,
+          sharedContext: {},
+        });
+        expect(planned.batches.length).toBeGreaterThan(1);
+        expect(extraction.evidence.length).toBe(planned.batches[0]?.length ?? 0);
+        expect(extraction.evidence.length).toBeLessThan(count);
+        expect(extraction.instructions).toContain("only the primary raw evidence packet");
+        expect(extraction.instructions).toContain("not an evidence gap");
+        expect(extraction.instructions).toContain("flag actual conflicts");
+        expect(extraction.instructions).toContain("full final_precheck");
+        expect(requests.find((entry) => entry.stage === "precheck")?.findingPacket).toBeDefined();
+      } else {
+        expect(extraction.evidence).toHaveLength(count);
+        expect(extraction.instructions).not.toContain("only the primary raw evidence packet");
+      }
+    },
+  );
 
   it("keeps a genuine extraction gap blocking despite the primary-packet scope", async () => {
     const { request: evidenceRequest, evidenceCoverage } = coverageRequest(20);
