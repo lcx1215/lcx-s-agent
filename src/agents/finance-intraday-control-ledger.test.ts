@@ -1230,6 +1230,9 @@ it("does not initialize cursor authentication during old-ledger history reads", 
     executionScope: { accountId: "account", venue: "alpaca:paper" },
   });
   const { DatabaseSync } = requireNodeSqlite();
+  // The ledger records the append time; a fixed past cutoff hides the very row this
+  // test is about, so the observation window must end after the append.
+  const historyAsOf = new Date(Date.now() + 3_600_000).toISOString();
   const db = new DatabaseSync(financeIntradayControlLedgerPath(directory));
   try {
     db.exec(
@@ -1238,7 +1241,7 @@ it("does not initialize cursor authentication during old-ledger history reads", 
     const before = db.prepare("SELECT sql FROM sqlite_master ORDER BY name").all();
     const observed = await readFinanceIntradayAccountHistory(directory, {
       accountId: "account",
-      asOf: "2026-10-21T15:00:00.000Z",
+      asOf: historyAsOf,
     });
     expect(observed).toMatchObject({
       status: "observed",
@@ -1263,7 +1266,7 @@ it("does not initialize cursor authentication during old-ledger history reads", 
     ).toBe(1);
     const upgraded = await readFinanceIntradayAccountHistory(directory, {
       accountId: "account",
-      asOf: "2026-10-21T15:00:00.000Z",
+      asOf: historyAsOf,
     });
     expect(upgraded).toMatchObject({ status: "observed", pageCursor: expect.any(String) });
     expect(upgraded.entries.map((entry) => entry.signalId)).toEqual([input.signalId]);
