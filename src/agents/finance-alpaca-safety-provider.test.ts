@@ -1006,7 +1006,13 @@ it.each(["transport", "json", "oversize", "shape", "values", "future", "stale"] 
                   : "quote_payload_invalid",
       },
     });
-    expect(JSON.stringify(result)).not.toMatch(/PRIVATE_BODY|secret.invalid|token|FAKE|429/);
+    expect(JSON.stringify(result)).not.toMatch(/PRIVATE_BODY|secret\.invalid|token|FAKE/);
+    if (mode === "transport") {
+      // The injected HTTP status must not survive as raw transport detail. It is checked
+      // only here: the "future" diagnostic legitimately contains millisecond timestamps,
+      // and an earlier bare /429/ pattern also matched those numbers by coincidence.
+      expect(JSON.stringify(result)).not.toContain("429");
+    }
   },
 );
 
