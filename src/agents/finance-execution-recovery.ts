@@ -44,12 +44,22 @@ export async function recoverConfirmedFinanceExecutions(params: {
     } catch (error) {
       // Broker recovery can fail while locally confirmed receipts remain valid.
       // Keep the failure blocking execution, then deliver verified local results.
-      // The cause is retained: "unavailable" alone cannot be diagnosed or fixed.
+      // The cause is retained only as a bounded error code: "unavailable" alone cannot
+      // be diagnosed, but a raw broker message can carry endpoints, identifiers or
+      // other details that must not cross into the feedback boundary.
+      const failureCode =
+        error instanceof Error &&
+        "code" in error &&
+        typeof (error as NodeJS.ErrnoException).code === "string"
+          ? (error as NodeJS.ErrnoException).code
+          : null;
       result.failures.push({
         claimId: "pending",
         reason: params.signal?.aborted
           ? "recovery_cancelled"
-          : `pending_execution_resolution_unavailable: ${error instanceof Error ? error.message : String(error)}`,
+          : failureCode
+            ? `pending_execution_resolution_unavailable: ${failureCode}`
+            : "pending_execution_resolution_unavailable",
       });
       if (params.signal?.aborted) {
         return result;
