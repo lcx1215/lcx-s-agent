@@ -149,6 +149,7 @@ import { buildDetachedServeEnv } from "../../src/cli/serve-detach.js";
 import { loadConfig } from "../../src/config/config.js";
 import { applyConfigEnvVars } from "../../src/config/env-vars.js";
 import { killProcessTree } from "../../src/process/kill-tree.js";
+import { readResearchReceipt, reflectOnResearchRun } from "./lcx-agent-reflect.js";
 import { DEFAULT_WORKSPACE_DIR } from "./lcx-local-paths.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -879,6 +880,24 @@ async function runNightResearchReview(params: {
       timeoutMs: params.context.options.timeoutMs,
       signal: params.context.signal,
     });
+    // Close the agent-level loop too: grade how the run itself went and persist the
+    // assessment next to the forecast reflection, so the next consumer reads the same
+    // artifact an operator-triggered reflect would write. A gap here must never stop
+    // the review, so failures are reported and execution continues.
+    try {
+      const reflected = reflectOnResearchRun({
+        receipt: readResearchReceipt(result.stdout),
+        persistDirectory: params.context.root.directory,
+        etDate: params.attempt.etDate,
+      });
+      process.stderr.write(
+        `[${new Date().toISOString()}] agent self-reflection events=${reflected.assessment.totals.events} completed=${reflected.assessment.totals.completed} failed=${reflected.assessment.totals.failed} swallowed=${reflected.assessment.honesty.swallowedFailures}\n`,
+      );
+    } catch (error) {
+      process.stderr.write(
+        `agent self-reflection unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
     return { ...result, acceptance: inspectNightResearchAcceptance(result, reviewAsOf) };
   } catch (error) {
     return {
@@ -4010,6 +4029,75 @@ const PREMARKET_RESEARCH_SCRIPT = path.join(
   "lcx-finance-research-run.ts",
 );
 
+const WORLD_RESEARCH_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-world-research.ts");
+
+/** ET date whose world digest this process already started; survives a failed marker write. */
+let worldResearchStartedDate: string | null = null;
+
+/**
+ * Understand the world while the US market is closed.
+ *
+ * The intraday universe is US equity ETFs; the questions that matter at night and on
+ * weekends — euro, yen, gold, crude, bitcoin — are not in it. This spawns the
+ * collection-level world digest once per ET date, but only outside the cash session,
+ * so it never competes with trading for the same sources. A failed start is reported
+ * and does not affect scheduling; the next tick retries.
+ */
+function startWorldResearch(root: FinanceStateDir, options: SchedulerOptions): void {
+  // Same honest gate as premarket research: with no research plan configured the
+  // system is not doing research at all, so idle-time world gathering is moot.
+  if (!options.researchPlan?.ask) {
+    return;
+  }
+  const clock = financeEtClock(new Date());
+  const idleWindow =
+    !FINANCE_TRADING_WEEKDAYS.includes(clock.weekday) ||
+    clock.minutes < 9 * 60 + 30 ||
+    clock.minutes >= 16 * 60;
+  if (!idleWindow) {
+    return;
+  }
+  const etDate = clock.date;
+  if (worldResearchStartedDate === etDate) {
+    return;
+  }
+  const marker = path.join(root.directory, `world-research-${etDate}.json`);
+  if (fs.existsSync(marker)) {
+    return;
+  }
+  const log = fs.openSync(path.join(root.directory, "world-research.log"), "a", 0o600);
+  try {
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", WORLD_RESEARCH_SCRIPT, "--dir", root.directory],
+      {
+        cwd: REPO_ROOT,
+        detached: true,
+        stdio: ["ignore", log, log],
+      },
+    );
+    // A fork failure arrives as an asynchronous 'error' event; without a listener it
+    // crashes the scheduler.
+    child.once("error", (error: Error) => {
+      process.stderr.write(`world research child failed: ${error.message}\n`);
+    });
+    const pid = childPid(child);
+    if (pid === null) {
+      throw new Error("world research spawn returned no pid");
+    }
+    child.unref();
+    worldResearchStartedDate = etDate;
+    process.stderr.write(`world research started pid=${pid} etDate=${etDate}\n`);
+  } catch (error) {
+    process.stderr.write(
+      `world research not started: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  } finally {
+    // The child inherited this descriptor; the parent's copy would leak per spawn.
+    fs.closeSync(log);
+  }
+}
+
 /** ET date whose research this process already started; survives a failed marker write. */
 let premarketResearchStartedDate: string | null = null;
 
@@ -4314,6 +4402,7 @@ export async function runFinanceScheduler(
   // state from an earlier run in this process, decide whether one is still alive.
   universeRefresh = null;
   premarketResearchStartedDate = null;
+  worldResearchStartedDate = null;
   let signalExitCode = 0;
   const onTerm = () => {
     signalExitCode = 143;
@@ -4334,6 +4423,7 @@ export async function runFinanceScheduler(
     // Universe first: research and intraday scanning both consume it.
     startUniverseRefreshIfStale(root);
     startPremarketResearch(root, options);
+    startWorldResearch(root, options);
     initializeFinanceSchedulerDatabase(root.directory);
     if (runtimeOptions.command === "loop" && runtimeOptions.intraday) {
       // The writer may start outside market hours, before its first outcome is recorded.
@@ -4527,6 +4617,7 @@ export async function runFinanceScheduler(
       // Both helpers are idempotent per ET date / staleness window.
       startUniverseRefreshIfStale(root);
       startPremarketResearch(root, runtimeOptions);
+      startWorldResearch(root, runtimeOptions);
       if (controller.signal.aborted) {
         break;
       }
