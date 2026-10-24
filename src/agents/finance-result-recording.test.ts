@@ -14,6 +14,9 @@ import {
 import { createFinanceTradeResultRecallCapability } from "./finance-trade-result-recall.js";
 
 vi.mock("../config/config.js", () => ({
+  // The agent import graph reaches config for its state dir as well; without it the
+  // whole file fails to load ("no tests") instead of running.
+  STATE_DIR: path.join(os.tmpdir(), "lcx-vitest-result-recording-state"),
   loadConfig: () => {
     throw new Error("isolated missing configuration");
   },
