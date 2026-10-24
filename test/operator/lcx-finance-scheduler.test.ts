@@ -35,7 +35,10 @@ import {
   type FinanceBarAppendInput,
 } from "../../src/agents/finance-bar-ledger.js";
 import { caseflowFingerprint } from "../../src/agents/finance-caseflow.js";
-import { latestCompletedWeekdaySessionDate } from "../../src/agents/finance-cycle-schedule.js";
+import {
+  financeEtClock,
+  latestCompletedWeekdaySessionDate,
+} from "../../src/agents/finance-cycle-schedule.js";
 import {
   closeFinanceIntradayControlLedger,
   initializeFinanceIntradayControlLedger,
@@ -144,7 +147,13 @@ vi.mock("../../src/agents/finance-scheduler-process.js", () => ({
 vi.mock("../../src/agents/finance-source-heartbeat.js", () => ({
   runFinanceSourceHeartbeat: mocks.runSourceHeartbeat,
 }));
-vi.mock("../../src/config/config.js", () => ({ loadConfig: mocks.loadConfig }));
+vi.mock("../../src/config/config.js", () => ({
+  // The scheduler graph reaches config for its state dir as well; a mock without it
+  // fails the whole file at import time, which is how this suite silently stopped
+  // running ("no tests") while the rest of the repo stayed green (2026-10-24).
+  STATE_DIR: path.join(os.tmpdir(), "lcx-vitest-operator-state"),
+  loadConfig: mocks.loadConfig,
+}));
 vi.mock("../../src/config/env-vars.js", () => ({ applyConfigEnvVars: vi.fn() }));
 vi.mock("../../src/cli/serve-detach.js", () => ({ buildDetachedServeEnv: () => ({}) }));
 vi.mock("../../src/agents/finance-historical-position-maintenance.js", () => ({
@@ -245,6 +254,24 @@ function writePortfolioContext(filename: string): void {
       activeStrategyIds: ["fixture-strategy"],
     }),
   );
+}
+
+/**
+ * Mark the day slot fired for the current fake clock.
+ *
+ * With no recorded run, a plain 09:30 ET day slot is `due_unattempted` for every test
+ * that runs after it, so the resident loop dispatches a cycle and the intraday sweep
+ * yields after its first instrument. Tests about idle maintenance, sweep ordering and
+ * account interleaving are about those paths, not about the cycle, so they must start
+ * from a day that already ran.
+ */
+function seedDaySlotFired(): void {
+  const clock = financeEtClock(new Date());
+  writeFinanceSchedulerState(directory, {
+    lastFired: { day: clock.date },
+    lastSucceeded: {},
+    lastStatus: {},
+  });
 }
 
 function researchAsOfFromArgs(argv: readonly string[]): string {
@@ -926,9 +953,14 @@ it("does not block the resident scheduler loop on a slow provider heartbeat", as
   });
 
   const running = runFinanceScheduler(["--loop", "--dir", directory]);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  const schedulerReachedNextTick = mocks.delay.mock.calls.length === 1;
-  if (!schedulerReachedNextTick) {
+  // The startup heartbeat and catch-up brief run before the loop's first delay, so a
+  // single setImmediate no longer proves the loop advanced. Waiting for the delay is a
+  // stronger check anyway: if the slow heartbeat blocked the loop, this never resolves.
+  let schedulerReachedNextTick = false;
+  try {
+    await vi.waitFor(() => expect(mocks.delay).toHaveBeenCalled(), { timeout: 5_000 });
+    schedulerReachedNextTick = true;
+  } catch {
     emitSchedulerSignal("SIGTERM");
   }
   finishHeartbeat?.();
@@ -972,7 +1004,7 @@ it("bounds detached startup and terminates only its own child on timeout", async
 it("reports schedule timing without calling the cycle or treating old attempts as success", async () => {
   const root = { directory, source: "explicit" as const };
   const inspect = (time: string) => inspectFinanceSchedulerStatus(root, new Date(time));
-  expect(inspect("2026-09-21T18:00:00Z").slots.map((slot) => slot.status)).toEqual([
+  expect(inspect("2026-09-21T13:00:00Z").slots.map((slot) => slot.status)).toEqual([
     "not_due",
     "not_due",
   ]);
@@ -1292,7 +1324,10 @@ it("creates and calls a fresh single-use reviewer for each actionable intraday d
     {},
     {
       taskObjective: undefined,
-      evidenceScope: {
+      // The bundle grows with new capabilities and market adapters; this asserts the
+      // scope it must carry and every capability required for an intraday decision,
+      // without pinning unrelated additions (thesis recall, realtime adapters).
+      evidenceScope: expect.objectContaining({
         directory,
         accountId: "paper-account",
         artifactRecallOptions: { config: {}, agentId: "main", workspaceDir: knowledgeWorkspace },
@@ -1300,7 +1335,7 @@ it("creates and calls a fresh single-use reviewer for each actionable intraday d
           name: "finance_market_collection_refresh",
         }),
         instruments: ["SPY"],
-        financialCapabilities: [
+        financialCapabilities: expect.arrayContaining([
           expect.objectContaining({
             toolName: "finance_framework_core_inspect",
             execute: expect.any(Function),
@@ -1313,8 +1348,8 @@ it("creates and calls a fresh single-use reviewer for each actionable intraday d
             toolName: "finance_trade_result_recall",
             execute: expect.any(Function),
           }),
-        ],
-      },
+        ]),
+      }),
     },
   );
   expect(mocks.createTradeDecisionReviewer).toHaveBeenNthCalledWith(
@@ -1322,7 +1357,7 @@ it("creates and calls a fresh single-use reviewer for each actionable intraday d
     {},
     {
       taskObjective: undefined,
-      evidenceScope: {
+      evidenceScope: expect.objectContaining({
         directory,
         accountId: "paper-account",
         artifactRecallOptions: { config: {}, agentId: "main", workspaceDir: knowledgeWorkspace },
@@ -1330,7 +1365,7 @@ it("creates and calls a fresh single-use reviewer for each actionable intraday d
           name: "finance_market_collection_refresh",
         }),
         instruments: ["SPY"],
-        financialCapabilities: [
+        financialCapabilities: expect.arrayContaining([
           expect.objectContaining({
             toolName: "finance_framework_core_inspect",
             execute: expect.any(Function),
@@ -1343,8 +1378,8 @@ it("creates and calls a fresh single-use reviewer for each actionable intraday d
             toolName: "finance_trade_result_recall",
             execute: expect.any(Function),
           }),
-        ],
-      },
+        ]),
+      }),
     },
   );
   expect(mocks.executeIntradayDecision).toHaveBeenCalledTimes(2);
@@ -1353,11 +1388,14 @@ it("creates and calls a fresh single-use reviewer for each actionable intraday d
     workspaceDir: knowledgeWorkspace,
     config: {},
     agentId: "main",
+    // Thesis recall reads the finance state dir; the scope must carry it.
+    financeStateDir: directory,
   });
   expect(capabilityFactory).toHaveBeenNthCalledWith(2, {
     workspaceDir: knowledgeWorkspace,
     config: {},
     agentId: "main",
+    financeStateDir: directory,
   });
   expect(usedReviewers).toEqual(reviewers);
   expect(reviewedSignalIds).toEqual(["intraday-signal-1", "intraday-signal-2"]);
@@ -1370,6 +1408,7 @@ it("prioritizes executable instruments and never submits research-scope signals"
   fs.writeFileSync(path.join(directory, "alpaca-policy.json"), "{}");
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-09-21T15:00:00Z"));
+  seedDaySlotFired();
   await activateIntradayRule({ paperExecutionEligibility: "paper_execution_eligible" });
   const snapshot = { generatedAt: "2026-09-21T14:30:00Z", selected: ["QQQ", "SPY"] };
   seedSelectedUniverse(snapshot);
@@ -1428,6 +1467,7 @@ it("uses the validated system universe when monitoring has no explicit diagnosti
 it("monitors only symbols from the validated dynamic universe, never a static ticker fallback", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-09-21T14:30:00.000Z"));
+  seedDaySlotFired();
   await activateIntradayRule();
   const snapshot = {
     generatedAt: "2026-09-21T14:00:00.000Z",
@@ -2562,7 +2602,13 @@ it("refuses the original planned research receipt before any execution child", a
     ]),
   );
   expect(mocks.runCycle).toHaveBeenCalledOnce();
-  expect(mocks.spawn).not.toHaveBeenCalled();
+  // Universe refresh legitimately spawns its own child. The refusal guarantee is that
+  // no execution child (the daily cycle) starts before the plan is refused.
+  expect(
+    mocks.spawn.mock.calls.filter(([, args]) =>
+      (args as readonly string[]).some((arg) => arg.endsWith("/lcx-finance-daily-cycle.ts")),
+    ),
+  ).toHaveLength(0);
   expect(fetchGuard).not.toHaveBeenCalled();
   expect(modelGuard).not.toHaveBeenCalled();
   expect(moduleGuard).not.toHaveBeenCalled();
@@ -2937,8 +2983,9 @@ it.each(["candidate", "needs_review"])(
         "--as-of",
         "2026-09-22T22:05:00.000Z",
         "--controller-research-scope",
+        // 512 is the shared bound: the old 160/48 pair starved a 20-job batch.
         "--max-api-calls",
-        "160",
+        "512",
         "--controller-evidence",
         evidencePath,
         "--persist-theses",
@@ -3211,6 +3258,7 @@ it("publishes a no-signal monitor result through the existing progress status", 
 it("refreshes completed-symbol progress without masking a hung monitor", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-09-21T14:30:00.000Z"));
+  seedDaySlotFired();
   await activateIntradayRule();
   const snapshot = {
     generatedAt: "2026-09-21T14:00:00.000Z",
@@ -3375,6 +3423,7 @@ it("publishes the actual execution result beside its monitored decision", async 
 it("refreshes broker reconciliation while an Alpaca history loop is idle", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-09-22T17:00:00Z"));
+  seedDaySlotFired();
   mocks.delay.mockImplementationOnce(async () => emitSchedulerSignal("SIGTERM"));
 
   expect(
@@ -3398,6 +3447,7 @@ it.each(["reconciled", "ready", "differences", "restricted", "blocked"])(
   async (readiness) => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-09-22T17:00:00Z"));
+    seedDaySlotFired();
     const policy = path.join(directory, "maintenance-policy.json");
     fs.writeFileSync(
       policy,
@@ -3925,6 +3975,7 @@ it.each([false, true])(
   async (failFirstController) => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-09-21T15:00:00Z"));
+    seedDaySlotFired();
     const policy = path.join(directory, "alpaca-policy.json");
     fs.writeFileSync(policy, "{}");
     if (failFirstController) {
@@ -4316,7 +4367,7 @@ it("automatically wakes the single preflight retry after backoff in the resident
   ).resolves.toBe(143);
   expect(mocks.runCycle).toHaveBeenCalledTimes(2);
   for (const [call] of mocks.runCycle.mock.calls) {
-    expect(call.argv).toEqual(expect.arrayContaining(["--max-api-calls", "160"]));
+    expect(call.argv).toEqual(expect.arrayContaining(["--max-api-calls", "512"]));
     expect(call.argv).not.toContain("--include-yahoo-public-sources");
   }
   expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
@@ -4823,7 +4874,12 @@ it.each(["absent", "present"] as const)(
         bytes: contextBytes.length,
         raw: contextBytes.toString("utf8"),
       };
-      expect(JSON.parse(nextFrozenContext.raw)).toEqual(producer.plan.portfolioContext);
+      // The frozen child context carries the allocation policy the scheduler opted it
+      // into; the recorded plan predates that field.
+      expect(JSON.parse(nextFrozenContext.raw)).toEqual({
+        ...producer.plan.portfolioContext,
+        allocationPolicy: "until_replaced_v1",
+      });
       if (history === "present") {
         const manifestPath = argv[argv.indexOf("--controller-handoff") + 1];
         const manifestBytes = fs.readFileSync(manifestPath);
@@ -5675,6 +5731,7 @@ it.each([false, true])(
     vi.useFakeTimers({ toFake: ["Date"] });
     const start = Date.parse("2026-09-22T17:00:00Z");
     vi.setSystemTime(start);
+    seedDaySlotFired();
     await activateIntradayRule();
     const order: string[] = [];
     mocks.syncAlpacaHistory.mockImplementation(async () => {

@@ -165,24 +165,28 @@ export type ApiFetchResponse = {
   headers?: { get(name: string): string | null };
   text: () => Promise<string>;
 };
-export type ApiFetch = ((
-  url: string,
-  init?: { headers?: Record<string, string>; signal?: AbortSignal; cacheMaxAgeMs?: number },
-) => Promise<ApiFetchResponse>) & {
+export type ApiFetchInit = {
+  headers?: Record<string, string>;
+  /**
+   * Requests are GET unless a source declares otherwise. The finance market fetch
+   * forwarded only headers and signal, so a source that needed a POST silently issued
+   * an empty GET (verified 2026-10-24); the verb and body are part of the contract now.
+   */
+  method?: "GET" | "POST";
+  body?: string;
+  signal?: AbortSignal;
+  cacheMaxAgeMs?: number;
+};
+
+export type ApiFetch = ((url: string, init?: ApiFetchInit) => Promise<ApiFetchResponse>) & {
   /** Read-only cache presence check; no reservations or network side effects. */
-  hasCachedResponse?: (
-    url: string,
-    init?: { headers?: Record<string, string>; cacheMaxAgeMs?: number },
-  ) => boolean;
+  hasCachedResponse?: (url: string, init?: ApiFetchInit) => boolean;
   /** A prepared cache read must not reserve caller HTTP budget. */
   skipsHttpDispatch?: boolean;
   /** Releases a prepared local reservation when dispatch is rejected or cancelled. */
   cancelPreparation?: () => Promise<void>;
   /** Optional scheduling phase; it must not send HTTP. */
-  prepare?: (
-    url: string,
-    init?: { headers?: Record<string, string>; signal?: AbortSignal; cacheMaxAgeMs?: number },
-  ) => Promise<ApiFetch>;
+  prepare?: (url: string, init?: ApiFetchInit) => Promise<ApiFetch>;
 };
 
 type CallContext = ApiTransportOptions & {

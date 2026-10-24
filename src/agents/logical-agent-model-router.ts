@@ -578,9 +578,13 @@ export class LogicalAgentModelRouter {
           if (!accepted) {
             reason = "output_contract";
             // Carry the concrete contract failure into the error: a bare
-            // "rejected" cannot be diagnosed and will recur.
+            // "rejected" cannot be diagnosed and will recur. `describeFailure` is
+            // optional, so calling it blindly threw a TypeError from the error path
+            // and hid the contract rejection it was meant to explain (2026-10-24).
             throw new Error(
-              `model output contract rejected: ${policy.outputContract.describeFailure(result, payload)}`,
+              `model output contract rejected: ${
+                policy.outputContract.describeFailure?.(result, payload) ?? "no diagnostic detail"
+              }`,
             );
           }
         }

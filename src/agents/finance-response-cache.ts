@@ -102,18 +102,26 @@ export function createFinanceResponseCache(
     entries.delete(key);
   };
   function wrap(fetch: ApiFetch, namespace = "text"): ApiFetch {
-    const requestKey = (url: string, headers?: Record<string, string>) =>
+    // The verb and body belong to the identity: two POSTs to one URL with different
+    // bodies are different requests, and a URL-only key served the first answer to the
+    // second query (2026-10-24).
+    const requestKey = (
+      url: string,
+      init?: { headers?: Record<string, string>; method?: string; body?: string },
+    ) =>
       createHash("sha256")
         .update(
           JSON.stringify([
             namespace,
+            init?.method ?? "GET",
             url,
-            Object.entries(headers ?? {}).toSorted(([a], [b]) => a.localeCompare(b)),
+            Object.entries(init?.headers ?? {}).toSorted(([a], [b]) => a.localeCompare(b)),
+            init?.body === undefined ? null : createHash("sha256").update(init.body).digest("hex"),
           ]),
         )
         .digest("hex");
     const hasCachedResponse: NonNullable<ApiFetch["hasCachedResponse"]> = (url, init) => {
-      const cached = entries.get(requestKey(url, init?.headers));
+      const cached = entries.get(requestKey(url, init));
       const age = cached ? now() - cached.fetchedAt : Infinity;
       return (
         cached !== undefined &&
@@ -132,7 +140,7 @@ export function createFinanceResponseCache(
         return fetch.prepare ? fetch.prepare(url, init) : fetch;
       }
       // Include credentials in the hash to isolate accounts, but retain neither URLs nor headers.
-      const key = requestKey(url, init?.headers);
+      const key = requestKey(url, init);
       while (pending.has(key)) {
         joined++;
         await waitForRead(pending.get(key)!, init?.signal);

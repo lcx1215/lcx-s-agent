@@ -9,6 +9,10 @@ vi.mock("./finance-scheduler-process.js", () => ({
   runFinanceCycleProcess: mocks.run,
 }));
 vi.mock("../config/config.js", () => ({
+  // The scheduler graph reaches config for its state dir as well; a mock without it
+  // fails the whole file at import time, which is how this suite silently stopped
+  // running ("no tests") while the rest of the repo stayed green (2026-10-24).
+  STATE_DIR: path.join(os.tmpdir(), "lcx-vitest-scheduler-state"),
   loadConfig: () => {
     throw new Error("unexpected config read");
   },
@@ -339,6 +343,9 @@ describe("durable scheduler claims on the unified lifecycle", () => {
     await expect(runFinanceScheduler(["--once", "day", "--dir", root])).rejects.toThrow(
       "lock exists",
     );
+    // Startup work (progress heartbeat, catch-up brief) runs between the lock and the
+    // cycle dispatch, so `release` exists only after the first owner actually dispatched.
+    await vi.waitFor(() => expect(mocks.run).toHaveBeenCalledOnce(), { timeout: 5_000 });
     release();
     expect(await first).toBe(0);
     expect(mocks.run).toHaveBeenCalledTimes(1);

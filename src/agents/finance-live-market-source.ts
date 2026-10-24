@@ -129,7 +129,9 @@ export function createFinanceNativeFetch(gzipText = false): FetchImpl {
     try {
       response = await undiciFetch(url, {
         dispatcher: defaultFinanceProxyAgent,
+        method: init?.method ?? "GET",
         headers: init?.headers,
+        body: init?.body,
         signal: init?.signal,
       });
     } catch (error) {
@@ -147,7 +149,9 @@ export function createFinanceNativeFetch(gzipText = false): FetchImpl {
       try {
         response = await undiciFetch(url, {
           dispatcher: direct,
+          method: init?.method ?? "GET",
           headers: init?.headers,
+          body: init?.body,
           signal: init?.signal,
         });
       } finally {

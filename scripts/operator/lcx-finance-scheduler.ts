@@ -921,6 +921,15 @@ function failedDayResearchPreflight(
   };
 }
 
+/** Legacy plans predate `allocationPolicy`; both sides compare under today's default. */
+const DEFAULT_FINANCE_ALLOCATION_POLICY = "until_replaced_v1" as const;
+
+function withAllocationPolicy(value: unknown): unknown {
+  return isObjectRecord(value) && value.allocationPolicy === undefined
+    ? { ...value, allocationPolicy: DEFAULT_FINANCE_ALLOCATION_POLICY }
+    : value;
+}
+
 /** Consume only the indexed latest day diagnostic; malformed optional input never replays old runs. */
 export function readFinanceScheduledResearchFeedback(params: {
   directory: string;
@@ -1021,7 +1030,8 @@ export function readFinanceScheduledResearchFeedback(params: {
     if (
       typeof plan.ask !== "string" ||
       hash(plan.ask.trim()) !== hash(params.ask.trim()) ||
-      caseflowFingerprint(plan.portfolioContext) !== caseflowFingerprint(params.portfolioContext)
+      caseflowFingerprint(withAllocationPolicy(plan.portfolioContext)) !==
+        caseflowFingerprint(withAllocationPolicy(params.portfolioContext))
     ) {
       return omitted("prior_receipt_task_or_portfolio_scope_mismatch");
     }
@@ -1053,7 +1063,7 @@ async function runDayResearchPreflight(params: {
     portfolioContext = financeResearchPortfolioContextSchema.parse(JSON.parse(contextContents));
     // Only a loaded reader that understands the new policy may opt its child in.
     // Old resident schedulers launching new research code keep their timed format.
-    portfolioContext.allocationPolicy ??= "until_replaced_v1";
+    portfolioContext.allocationPolicy ??= DEFAULT_FINANCE_ALLOCATION_POLICY;
   } catch (error) {
     return failedDayResearchPreflight("invalid_scope", error);
   }
@@ -3977,7 +3987,16 @@ export async function runFinanceScheduler(
     // progress.json and the log, and a graceful predecessor deletes progress.json on
     // the way out while this process's own output may not reach the launchd log.
     // Writing it here means a booting scheduler is never mistaken for a hung one.
-    writeSchedulerProgress(context, "idle");
+    // A write failure is recorded and never fatal: a scheduler that refuses to boot
+    // because its heartbeat file is unwritable would turn a local disk fault into a
+    // stopped book (the cycle path records the same fault as a retryable failure).
+    try {
+      writeSchedulerProgress(context, "idle");
+    } catch (error) {
+      process.stderr.write(
+        `startup progress write failed: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
     // Re-ground the operator on startup: record holdings, last-known market state,
     // and what happened while the process was away. Read-only; never trades.
     await maybeRunResumptionBrief(context, "startup");
@@ -4141,7 +4160,15 @@ export async function runFinanceScheduler(
       if (controller.signal.aborted) {
         break;
       }
-      writeSchedulerProgress(context, "idle");
+      // A heartbeat write failure is a local fault to record, never a reason to stop
+      // the loop: the book must keep trading while the operator investigates the disk.
+      try {
+        writeSchedulerProgress(context, "idle");
+      } catch (error) {
+        process.stderr.write(
+          `idle progress write failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
       // Detect a gap (long silence or a new session) and refresh the catch-up brief.
       await maybeRunResumptionBrief(context, "gap");
       try {
