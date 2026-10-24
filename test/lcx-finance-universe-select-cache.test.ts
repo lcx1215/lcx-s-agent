@@ -14,6 +14,7 @@ import {
   financeBarLedgerExists,
   readFinanceBarLedger,
 } from "../src/agents/finance-bar-ledger.ts";
+import { caseflowFingerprint } from "../src/agents/finance-caseflow.ts";
 import { financeUsEquityRegularCloseInstant } from "../src/agents/finance-cycle-schedule.ts";
 import { financeBarLedgerPath } from "../src/agents/finance-state-dir.ts";
 import {
@@ -277,10 +278,60 @@ describe("universe selection command bounds", () => {
     expect(parseUniverseSelectArgs([])).toMatchObject({ screen: 120, writeSnapshot: false });
     expect(parseUniverseSelectArgs(["--screen", "37"]).screen).toBe(37);
     expect(parseUniverseSelectArgs(["--write-snapshot", "--json"]).writeSnapshot).toBe(true);
+    expect(parseUniverseSelectArgs(["--write-snapshot", "--write-receipt"]).writeReceipt).toBe(
+      true,
+    );
+    expect(() => parseUniverseSelectArgs(["--write-receipt"])).toThrow(
+      "--write-receipt requires --write-snapshot",
+    );
     expect(() => parseUniverseSelectArgs(["--target", "8"])).toThrow(
       "--target is no longer supported",
     );
     expect(() => parseUniverseSelectArgs(["--screen", "501"])).toThrow("--screen must");
+  });
+
+  it("binds a standalone snapshot to its own selection receipt when asked", async () => {
+    const directory = makeCacheDir();
+    stubSelectionInputs(directory, {
+      ALPHA: { dailyBar: { t: "2026-09-24T20:00:00.000Z", c: 10, v: 100 } },
+      BETA: { dailyBar: { t: "2026-09-24T20:00:00.000Z", c: 20, v: 100 } },
+    });
+    mockHistoryCollect.mockImplementation(async ({ instrument }) =>
+      makeMockHistoryRows("2026-09-24", 3, instrument),
+    );
+
+    await runUniverseSelectSilently([
+      "--json",
+      "--write-snapshot",
+      "--write-receipt",
+      "--dir",
+      directory,
+    ]);
+
+    const snapshot = JSON.parse(
+      fsSync.readFileSync(
+        path.join(directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME),
+        "utf8",
+      ),
+    ) as { generatedAt: string; selected: string[] };
+    const receipt = JSON.parse(
+      fsSync
+        .readFileSync(path.join(directory, "finance-universe-selection-runs.jsonl"), "utf8")
+        .trim(),
+    ) as Record<string, unknown>;
+    expect(receipt).toMatchObject({
+      schemaVersion: "lcx_finance_universe_selection_attempt_v1",
+      status: "selected",
+      processStatus: "succeeded",
+      exitCode: 0,
+      snapshotRef: caseflowFingerprint(snapshot),
+      generatedAt: snapshot.generatedAt,
+      selectedCount: snapshot.selected.length,
+    });
+    // The binding observer reads only the last line, so a stale attempt cannot shadow it.
+    expect(Date.parse(String(receipt.completedAt))).toBeGreaterThanOrEqual(
+      Date.parse(snapshot.generatedAt),
+    );
   });
 
   it("fails closed on a failed later snapshot batch and preserves the prior latest snapshot", async () => {

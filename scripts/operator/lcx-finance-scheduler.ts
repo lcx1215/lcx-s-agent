@@ -1611,10 +1611,43 @@ function replaceIntradaySystemUniverse(
   }
 }
 
+/**
+ * A standalone bootstrap refresh and the canonical scheduled selector write the same
+ * snapshot and receipt ledger. Running both at once lets the bootstrap overwrite the
+ * cycle's snapshot mid-attempt, which the cycle then rejects as "not from this attempt".
+ * The canonical selector takes ownership: the bootstrap is stopped and its guard cleared
+ * before this attempt starts.
+ */
+async function takeOverUniverseRefresh(directory: string): Promise<void> {
+  await stopUniverseRefresh();
+  const guard = readUniverseRefreshGuard(directory);
+  if (!guard) {
+    return;
+  }
+  if (financeSchedulerPidPresent(guard.pid)) {
+    if (isUniverseRefreshProcess(guard.pid)) {
+      process.stderr.write(`universe refresh superseded by canonical selection pid=${guard.pid}\n`);
+      killProcessTree(guard.pid, { graceMs: UNIVERSE_REFRESH_STOP_GRACE_MS });
+      const deadline = Date.now() + UNIVERSE_REFRESH_STOP_GRACE_MS + 100;
+      while (Date.now() < deadline && financeSchedulerPidPresent(guard.pid)) {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      }
+    } else {
+      process.stderr.write(
+        `universe refresh guard pid=${guard.pid} is not this refresh; clearing\n`,
+      );
+    }
+  }
+  clearUniverseRefreshGuard(directory, guard.pid);
+}
+
 async function refreshFinanceUniverseSelection(params: {
   context: CycleContext;
   attempt: { runId: string; firedAt: string };
 }): Promise<UniverseSelectionReceipt> {
+  await takeOverUniverseRefresh(params.context.root.directory);
   const startedAt = new Date().toISOString();
   let completedAt = startedAt;
   let processResult: FinanceCycleProcessResult = {
@@ -3818,6 +3851,9 @@ function startUniverseRefreshIfStale(root: FinanceStateDir): void {
         "--dir",
         root.directory,
         "--write-snapshot",
+        // Without its own receipt the new snapshot would not bind to the latest selection
+        // attempt, and the resident intraday chain would refuse it as unreceipted.
+        "--write-receipt",
         "--json",
       ],
       { cwd: REPO_ROOT, detached: true, stdio: ["ignore", log, log] },

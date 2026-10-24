@@ -11,16 +11,22 @@
  *
  * Usage:
  *   node --import tsx scripts/operator/lcx-finance-universe-select.ts [--json] \
- *     [--screen N] [--refresh-assets] [--write-rule] [--write-snapshot]
+ *     [--screen N] [--refresh-assets] [--write-rule] [--write-snapshot] [--write-receipt]
  *
  * `--screen` bounds the candidate work sent to external data sources. Final membership is
  * determined by measured eligibility and diversification, not by a requested symbol count.
+ *
+ * `--write-receipt` appends the selection attempt that binds the persisted snapshot. The
+ * resident scheduler requires that binding before it will use a snapshot for intraday
+ * scanning, so a snapshot written without a receipt is quarantined as unreceipted.
  */
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { appendFinanceBars, type FinanceBarAppend } from "../../src/agents/finance-bar-ledger.js";
+import { caseflowFingerprint } from "../../src/agents/finance-caseflow.js";
 import { resolveFinanceCredentialEnv } from "../../src/agents/finance-credential-env.js";
 import {
   isFinanceUsEquityDailyBarComplete,
@@ -310,6 +316,7 @@ export type UniverseSelectOptions = Readonly<{
   refreshAssets: boolean;
   writeRule: boolean;
   writeSnapshot: boolean;
+  writeReceipt: boolean;
   directory?: string;
 }>;
 
@@ -320,6 +327,7 @@ export function parseUniverseSelectArgs(argv: readonly string[]): UniverseSelect
     refreshAssets: boolean;
     writeRule: boolean;
     writeSnapshot: boolean;
+    writeReceipt: boolean;
     directory?: string;
   } = {
     json: false,
@@ -327,6 +335,7 @@ export function parseUniverseSelectArgs(argv: readonly string[]): UniverseSelect
     refreshAssets: false,
     writeRule: false,
     writeSnapshot: false,
+    writeReceipt: false,
     directory: undefined,
   };
   for (let index = 0; index < argv.length; index += 1) {
@@ -351,12 +360,17 @@ export function parseUniverseSelectArgs(argv: readonly string[]): UniverseSelect
       options.writeRule = true;
     } else if (arg === "--write-snapshot") {
       options.writeSnapshot = true;
+    } else if (arg === "--write-receipt") {
+      options.writeReceipt = true;
     } else if (arg === "--dir") {
       options.directory = next;
       index += 1;
     } else {
       throw new Error(`unknown argument: ${arg}`);
     }
+  }
+  if (options.writeReceipt && !options.writeSnapshot) {
+    throw new Error("--write-receipt requires --write-snapshot");
   }
   return Object.freeze(options);
 }
@@ -708,6 +722,27 @@ export async function runUniverseSelect(argv: readonly string[] = process.argv.s
   const snapshotPersisted = options.writeSnapshot;
   if (snapshotPersisted) {
     saveJsonFile(path.join(directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME), result);
+    // A snapshot without its attempt receipt is rejected by the resident scheduler's
+    // binding check, which would leave intraday scanning with no system universe until
+    // the next scheduled cycle. Write both in the process that produced them.
+    if (options.writeReceipt) {
+      const receipt = {
+        schemaVersion: "lcx_finance_universe_selection_attempt_v1",
+        runId: randomUUID(),
+        attemptedAt: asOf,
+        completedAt: new Date().toISOString(),
+        status: "selected",
+        processStatus: "succeeded",
+        exitCode: 0,
+        snapshotRef: caseflowFingerprint(result),
+        generatedAt,
+        selectedCount: selected.length,
+      };
+      fs.appendFileSync(
+        path.join(directory, "finance-universe-selection-runs.jsonl"),
+        `${JSON.stringify(receipt)}\n`,
+      );
+    }
   }
 
   if (options.writeRule && selected.length > 0) {
