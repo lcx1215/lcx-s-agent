@@ -97,6 +97,11 @@ import {
   type FinanceResearchEquityUniverseSnapshot,
 } from "../../src/agents/finance-research-runner.js";
 import { recordFinanceIntradayResult } from "../../src/agents/finance-result-recording.js";
+import {
+  buildFinanceResumptionBrief,
+  isResumptionBriefDue,
+  writeFinanceResumptionBrief,
+} from "../../src/agents/finance-resumption-brief.js";
 import { readFinanceSchedulerDatabaseRuns } from "../../src/agents/finance-scheduler-ledger.js";
 import {
   acquireFinanceSchedulerLock,
@@ -3373,6 +3378,46 @@ function scheduledCycleDue(context: CycleContext): boolean {
   );
 }
 
+/**
+ * Produce a resumption / catch-up brief on startup and on a detected gap, without
+ * ever changing trading or gate state. The brief is read-only evidence: it records
+ * holdings, last-known market state, and what happened during the absence window so
+ * the operator (human or automated) can re-ground the system before thinking again.
+ * It is deliberately not injected into any research or decision cycle.
+ */
+async function maybeRunResumptionBrief(
+  context: CycleContext,
+  trigger: "startup" | "gap",
+): Promise<void> {
+  if (context.signal.aborted) {
+    return;
+  }
+  try {
+    const now = new Date().toISOString();
+    const sessionDate = latestCompletedWeekdaySessionDate(now);
+    const due =
+      trigger === "startup" ||
+      isResumptionBriefDue({ directory: context.root.directory, now, sessionDate });
+    if (!due) {
+      return;
+    }
+    const brief = await buildFinanceResumptionBrief({
+      directory: context.root.directory,
+      signal: context.signal,
+      trigger,
+    });
+    const { markdownPath } = writeFinanceResumptionBrief(context.root.directory, brief);
+    process.stderr.write(
+      `resumption brief (${trigger}): ${brief.holdings.positionCount} holdings, ` +
+        `${brief.openQuestions.length} open questions, absence ${brief.absence.durationMs}ms -> ${markdownPath}\n`,
+    );
+  } catch (error) {
+    process.stderr.write(
+      `resumption brief skipped: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+}
+
 async function tick(context: CycleContext): Promise<void> {
   await runTradingTick(context, () => scheduledCycleDue(context));
   for (const slot of DEFAULT_FINANCE_CYCLE_SLOTS) {
@@ -3928,6 +3973,9 @@ export async function runFinanceScheduler(
       intradayController,
       resolveMarketSession,
     };
+    // Re-ground the operator on startup: record holdings, last-known market state,
+    // and what happened while the process was away. Read-only; never trades.
+    await maybeRunResumptionBrief(context, "startup");
     const venueIndex = runtimeOptions.extraArgs.indexOf("--venue");
     if (
       runtimeOptions.command === "loop" &&
@@ -4089,6 +4137,8 @@ export async function runFinanceScheduler(
         break;
       }
       writeSchedulerProgress(context, "idle");
+      // Detect a gap (long silence or a new session) and refresh the catch-up brief.
+      await maybeRunResumptionBrief(context, "gap");
       try {
         await delay(FINANCE_SCHEDULER_TICK_MS, undefined, { signal: controller.signal });
       } catch (error) {
