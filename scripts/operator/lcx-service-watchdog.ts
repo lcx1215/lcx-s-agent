@@ -360,7 +360,7 @@ export function launchdRestartArgs(label: string, evidencedRunning: boolean): st
  */
 export async function restartService(
   service: WatchdogService,
-  options: { observeMs?: number } = {},
+  options: { observeMs?: number; stoppedProcess?: boolean } = {},
 ): Promise<ServiceLaunch> {
   if (!launchdOwns(service.label)) {
     // A failed launchd probe or a peer that just won the race must not be answered with
@@ -372,8 +372,12 @@ export async function restartService(
   }
   const json = readServicePlist(service);
   const stderrOffset = logSize(json.StandardErrorPath);
+  // A caller that just stopped the process must not force: launchd has already started
+  // the replacement and forcing would kill it before it can acquire the lock. Only an
+  // instance nobody stopped and that has no evidence is a hung job worth replacing.
+  const plain = options.stoppedProcess === true || serviceRunning(service);
   try {
-    execFileSync("/bin/launchctl", launchdRestartArgs(service.label, serviceRunning(service)), {
+    execFileSync("/bin/launchctl", launchdRestartArgs(service.label, plain), {
       stdio: ["ignore", "ignore", "ignore"],
       timeout: 5_000,
     });
@@ -670,7 +674,9 @@ async function main(): Promise<void> {
         }
       }
       try {
-        const launch = await restartService(service);
+        const launch = await restartService(service, {
+          stoppedProcess: action === "restart",
+        });
         const failure = describeLaunchFailure(launch);
         if (failure) {
           // Both slots supervise the same services, so a simultaneous relaunch is

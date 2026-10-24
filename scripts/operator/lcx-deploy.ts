@@ -288,7 +288,7 @@ export async function deployServices(expectedCommit: string): Promise<{
     let identity: { pid: number; gitHead: string } | null = null;
     let spawnedPid = -1;
     for (let attempt = 0; attempt < 2 && identity === null; attempt += 1) {
-      const launch = await restartService(service);
+      const launch = await restartService(service, { stoppedProcess: previousPid !== null });
       spawnedPid = launch.pid;
       const launchFailure = describeLaunchFailure(launch);
       if (launchFailure) {
