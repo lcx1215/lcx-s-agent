@@ -3630,13 +3630,175 @@ const UNIVERSE_SELECT_SCRIPT = path.join(
   "lcx-finance-universe-select.ts",
 );
 
+const UNIVERSE_REFRESH_GUARD_FILE = "universe-refresh.json";
+const UNIVERSE_REFRESH_SCRIPT_NAME = "lcx-finance-universe-select.ts";
+/**
+ * A refresh that is still running after this window cannot be healthy. It would hold
+ * the cross-process guard forever and block every later refresh.
+ */
+const UNIVERSE_REFRESH_STALL_MS = 30 * 60 * 1000;
+const UNIVERSE_REFRESH_STOP_GRACE_MS = 1_000;
+
+/** The refresh this scheduler owns; cleaned up on child exit and on shutdown. */
+let universeRefresh: { pid: number; directory: string } | null = null;
+
+type UniverseRefreshGuard = { pid: number; startedAtMs: number };
+
+function readUniverseRefreshGuard(directory: string): UniverseRefreshGuard | null {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(path.join(directory, UNIVERSE_REFRESH_GUARD_FILE), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      process.stderr.write(
+        `universe refresh guard unreadable: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
+    return null;
+  }
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (typeof value !== "object" || value === null) {
+      return null;
+    }
+    const pid = (value as { pid?: unknown }).pid;
+    const startedAt = (value as { startedAt?: unknown }).startedAt;
+    if (
+      typeof pid === "number" &&
+      Number.isSafeInteger(pid) &&
+      pid > 0 &&
+      typeof startedAt === "string" &&
+      Number.isFinite(Date.parse(startedAt))
+    ) {
+      return { pid, startedAtMs: Date.parse(startedAt) };
+    }
+  } catch {
+    // Unparsable: treated as absent rather than blocking every future refresh.
+  }
+  return null;
+}
+
+function clearUniverseRefreshGuard(directory: string, pid: number): void {
+  const guard = readUniverseRefreshGuard(directory);
+  // A later refresh owns the guard now; only its owner may remove it.
+  if (guard && guard.pid !== pid) {
+    return;
+  }
+  try {
+    fs.rmSync(path.join(directory, UNIVERSE_REFRESH_GUARD_FILE), { force: true });
+  } catch (error) {
+    process.stderr.write(
+      `universe refresh guard not cleared: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+}
+
+function writeUniverseRefreshGuard(directory: string, pid: number): void {
+  try {
+    fs.writeFileSync(
+      path.join(directory, UNIVERSE_REFRESH_GUARD_FILE),
+      `${JSON.stringify({ pid, schedulerPid: process.pid, startedAt: new Date().toISOString() })}\n`,
+      { mode: 0o600 },
+    );
+  } catch (error) {
+    process.stderr.write(
+      `universe refresh guard not written: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+}
+
+/** Command line of a live pid; null when the process is gone or unreadable. */
+function processCommandLine(pid: number): string | null {
+  try {
+    if (process.platform === "linux") {
+      return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " ");
+    }
+    return execFileSync("/bin/ps", ["-p", String(pid), "-o", "command="], {
+      encoding: "utf8",
+      timeout: 2_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A crashed scheduler leaves its guard behind. The pid may since have been reused by
+ * an unrelated process, so identity is proven before anything is killed.
+ */
+function isUniverseRefreshProcess(pid: number): boolean {
+  return processCommandLine(pid)?.includes(UNIVERSE_REFRESH_SCRIPT_NAME) ?? false;
+}
+
+function childPid(child: { pid?: number }): number | null {
+  const pid = child.pid;
+  return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+}
+
+/**
+ * Terminate the refresh this scheduler owns. `killProcessTree` sends SIGTERM to the
+ * detached group and escalates to SIGKILL after the grace period, but its escalation
+ * timer is unref'd: this process must stay alive through the grace for the escalation
+ * to happen at all. That is exactly the "SIGTERM ignored, orphan keeps running" case
+ * the refresh children produced.
+ */
+async function stopUniverseRefresh(): Promise<void> {
+  const active = universeRefresh;
+  universeRefresh = null;
+  if (!active) {
+    return;
+  }
+  killProcessTree(active.pid, { graceMs: UNIVERSE_REFRESH_STOP_GRACE_MS });
+  const deadline = Date.now() + UNIVERSE_REFRESH_STOP_GRACE_MS + 100;
+  while (Date.now() < deadline && financeSchedulerPidPresent(active.pid)) {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 50);
+    });
+  }
+  clearUniverseRefreshGuard(active.directory, active.pid);
+  process.stderr.write(`universe refresh stopped pid=${active.pid}\n`);
+}
+
 /**
  * The universe snapshot is produced by a standalone CLI that the resident chain never
  * called, so the file was absent and both intraday scanning and research fell back to
  * no candidates. Refresh it once per ET date, detached, like premarket research.
+ *
+ * Detached means the process outlives the tick that started it, so without a guard the
+ * stale check spawned one more child on every tick: 38 orphans were observed. Three
+ * layers now keep it single-flight: this process's registry, a cross-process guard, and
+ * the snapshot mtime.
  */
 function startUniverseRefreshIfStale(root: FinanceStateDir): void {
-  const latest = path.join(root.directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME);
+  const directory = root.directory;
+  // Our own child is still running: every later tick must not add another. The child's
+  // own exit event clears this, so no liveness probe is needed for our own spawn.
+  if (universeRefresh) {
+    return;
+  }
+  const guard = readUniverseRefreshGuard(directory);
+  if (guard) {
+    if (financeSchedulerPidPresent(guard.pid)) {
+      if (Date.now() - guard.startedAtMs < UNIVERSE_REFRESH_STALL_MS) {
+        // A predecessor's refresh is still working; let it finish.
+        return;
+      }
+      if (isUniverseRefreshProcess(guard.pid)) {
+        process.stderr.write(
+          `universe refresh stalled pid=${guard.pid} ageMs=${Date.now() - guard.startedAtMs}; recycling\n`,
+        );
+        killProcessTree(guard.pid, { graceMs: UNIVERSE_REFRESH_STOP_GRACE_MS });
+      } else {
+        // The pid was reused by an unrelated process; never kill a stranger.
+        process.stderr.write(
+          `universe refresh guard pid=${guard.pid} is not this refresh; clearing\n`,
+        );
+      }
+    }
+    clearUniverseRefreshGuard(directory, guard.pid);
+  }
+  const latest = path.join(directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME);
   try {
     const ageMs = Date.now() - fs.statSync(latest).mtimeMs;
     if (ageMs < 20 * 60 * 60 * 1000) {
@@ -3645,7 +3807,7 @@ function startUniverseRefreshIfStale(root: FinanceStateDir): void {
   } catch {
     // Absent: refresh below.
   }
-  const log = fs.openSync(path.join(root.directory, "universe-select.log"), "a", 0o600);
+  const log = fs.openSync(path.join(directory, "universe-select.log"), "a", 0o600);
   try {
     const child = spawn(
       process.execPath,
@@ -3660,12 +3822,29 @@ function startUniverseRefreshIfStale(root: FinanceStateDir): void {
       ],
       { cwd: REPO_ROOT, detached: true, stdio: ["ignore", log, log] },
     );
+    const pid = childPid(child);
+    if (pid === null) {
+      throw new Error("universe refresh spawn returned no pid");
+    }
+    universeRefresh = { pid, directory };
+    writeUniverseRefreshGuard(directory, pid);
+    const release = () => {
+      if (universeRefresh?.pid === pid) {
+        universeRefresh = null;
+        clearUniverseRefreshGuard(directory, pid);
+      }
+    };
+    child.once("exit", release);
+    child.once("error", release);
     child.unref();
-    process.stderr.write(`universe refresh started pid=${child.pid}\n`);
+    process.stderr.write(`universe refresh started pid=${pid}\n`);
   } catch (error) {
     process.stderr.write(
       `universe refresh not started: ${error instanceof Error ? error.message : String(error)}\n`,
     );
+  } finally {
+    // The child inherited this descriptor; the parent's copy would leak per spawn.
+    fs.closeSync(log);
   }
 }
 
@@ -3675,6 +3854,9 @@ const PREMARKET_RESEARCH_SCRIPT = path.join(
   "operator",
   "lcx-finance-research-run.ts",
 );
+
+/** ET date whose research this process already started; survives a failed marker write. */
+let premarketResearchStartedDate: string | null = null;
 
 /**
  * Research is the input the intraday chain was missing: with an empty thesis ledger
@@ -3689,7 +3871,7 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
   }
   const etDate = financeEtClock(new Date()).date;
   const marker = path.join(root.directory, `premarket-research-${etDate}.json`);
-  if (fs.existsSync(marker)) {
+  if (premarketResearchStartedDate === etDate || fs.existsSync(marker)) {
     return;
   }
   const log = fs.openSync(path.join(root.directory, "premarket-research.log"), "a", 0o600);
@@ -3740,16 +3922,32 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
       detached: true,
       stdio: ["ignore", log, log],
     });
+    const pid = childPid(child);
+    if (pid === null) {
+      throw new Error("premarket research spawn returned no pid");
+    }
     child.unref();
-    fs.writeFileSync(
-      marker,
-      `${JSON.stringify({ startedAt: new Date().toISOString(), pid: child.pid, etDate })}\n`,
-    );
-    process.stderr.write(`premarket research started pid=${child.pid} etDate=${etDate}\n`);
+    premarketResearchStartedDate = etDate;
+    process.stderr.write(`premarket research started pid=${pid} etDate=${etDate}\n`);
+    // The marker is the cross-restart guard. A failure to record it must not be
+    // reported as a failed start, and the in-process date still prevents a duplicate.
+    try {
+      fs.writeFileSync(
+        marker,
+        `${JSON.stringify({ startedAt: new Date().toISOString(), pid, etDate })}\n`,
+      );
+    } catch (error) {
+      process.stderr.write(
+        `premarket research marker not written: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
   } catch (error) {
     process.stderr.write(
       `premarket research not started: ${error instanceof Error ? error.message : String(error)}\n`,
     );
+  } finally {
+    // Same descriptor rule as the universe refresh: the child holds the duplicate.
+    fs.closeSync(log);
   }
 }
 
@@ -3944,6 +4142,10 @@ export async function runFinanceScheduler(
   }
   const runtimeOptions = await resolveIntradayRuntimeOptions(root.directory, options);
   const controller = new AbortController();
+  // A new run owns its own detached children. The cross-process guards, not module
+  // state from an earlier run in this process, decide whether one is still alive.
+  universeRefresh = null;
+  premarketResearchStartedDate = null;
   let signalExitCode = 0;
   const onTerm = () => {
     signalExitCode = 143;
@@ -4182,6 +4384,9 @@ export async function runFinanceScheduler(
     return signalExitCode;
   } finally {
     try {
+      // Detached refresh children do not die with their parent. Leaving them behind is
+      // what accumulated 38 orphans; stop the one this process owns before releasing.
+      await stopUniverseRefresh();
       controller.abort();
       await orderStream?.close();
       await reconciliationWake?.flush();

@@ -6072,3 +6072,97 @@ it("recovers terminal universe failures before the completed session changes wit
   expect(mocks.runCycle).toHaveBeenCalledTimes(2);
   expect(mocks.executeIntradayDecision).not.toHaveBeenCalled();
 });
+
+const UNIVERSE_REFRESH_GUARD = "universe-refresh.json";
+
+function universeRefreshSpawns(): unknown[][] {
+  return mocks.spawn.mock.calls.filter(([, args]) =>
+    (args as readonly string[]).some((arg) => arg.includes("lcx-finance-universe-select.ts")),
+  );
+}
+
+function fakeDetachedChild(pid: number): EventEmitter & { pid: number; unref: () => void } {
+  return Object.assign(new EventEmitter(), { pid, unref: vi.fn() });
+}
+
+it("keeps one detached universe refresh in flight across ticks and stops it on shutdown", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-21T10:00:00.000Z"));
+  seedDaySlotFired();
+  mocks.spawn.mockImplementation(() => fakeDetachedChild(999_999_999));
+  mocks.delay.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+    emitSchedulerSignal("SIGTERM");
+  });
+
+  await expect(runFinanceScheduler(["--loop", "--dir", directory])).resolves.toBe(143);
+
+  // Startup plus two ticks; only the first may start a child.
+  expect(universeRefreshSpawns()).toHaveLength(1);
+  expect(stderrMessages.join("")).toContain("universe refresh started pid=999999999");
+  // The escalation timer inside kill-tree is unref'd, so the scheduler must stay alive
+  // through the grace period or the SIGKILL never happens.
+  expect(mocks.killTree).toHaveBeenCalledWith(999_999_999, { graceMs: 1_000 });
+  expect(fs.existsSync(path.join(directory, UNIVERSE_REFRESH_GUARD))).toBe(false);
+});
+
+it("replaces a finished universe refresh instead of treating it as in flight", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-21T10:00:00.000Z"));
+  seedDaySlotFired();
+  const first = fakeDetachedChild(999_999_998);
+  const second = fakeDetachedChild(999_999_997);
+  mocks.spawn.mockImplementationOnce(() => first).mockImplementationOnce(() => second);
+  mocks.delay
+    .mockImplementationOnce(async () => {
+      first.emit("exit", 0, null);
+    })
+    .mockImplementationOnce(async () => {
+      emitSchedulerSignal("SIGTERM");
+    });
+
+  await expect(runFinanceScheduler(["--loop", "--dir", directory])).resolves.toBe(143);
+
+  expect(universeRefreshSpawns()).toHaveLength(2);
+  expect(mocks.killTree).toHaveBeenCalledWith(999_999_997, { graceMs: 1_000 });
+});
+
+it("reuses a live predecessor universe refresh instead of starting another", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-21T10:00:00.000Z"));
+  seedDaySlotFired();
+  fs.writeFileSync(
+    path.join(directory, UNIVERSE_REFRESH_GUARD),
+    `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`,
+  );
+  mocks.delay.mockImplementationOnce(async () => {
+    emitSchedulerSignal("SIGTERM");
+  });
+
+  await expect(runFinanceScheduler(["--loop", "--dir", directory])).resolves.toBe(143);
+
+  expect(mocks.spawn).not.toHaveBeenCalled();
+  expect(mocks.killTree).not.toHaveBeenCalled();
+  // The predecessor's guard is not this process's to remove.
+  expect(fs.existsSync(path.join(directory, UNIVERSE_REFRESH_GUARD))).toBe(true);
+});
+
+it("clears a stale guard whose pid now belongs to another process without killing it", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-21T10:00:00.000Z"));
+  seedDaySlotFired();
+  fs.writeFileSync(
+    path.join(directory, UNIVERSE_REFRESH_GUARD),
+    `${JSON.stringify({ pid: process.pid, startedAt: "2026-09-21T08:00:00.000Z" })}\n`,
+  );
+  mocks.spawn.mockImplementation(() => fakeDetachedChild(999_999_996));
+  mocks.delay.mockImplementationOnce(async () => {
+    emitSchedulerSignal("SIGTERM");
+  });
+
+  await expect(runFinanceScheduler(["--loop", "--dir", directory])).resolves.toBe(143);
+
+  // process.pid is alive but is the test runner, not the refresh script.
+  expect(mocks.killTree).not.toHaveBeenCalledWith(process.pid, expect.anything());
+  expect(stderrMessages.join("")).toContain("is not this refresh");
+  expect(universeRefreshSpawns()).toHaveLength(1);
+});
