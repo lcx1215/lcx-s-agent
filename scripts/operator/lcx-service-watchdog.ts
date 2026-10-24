@@ -323,6 +323,16 @@ export function launchdOwns(label: string): boolean {
   }
 }
 
+/** A launch nobody needed to make: the service was already running when we looked. */
+function alreadyRunningLaunch(service: WatchdogService): ServiceLaunch {
+  const json = readServicePlist(service);
+  return Object.freeze({
+    pid: -1,
+    ...(json.StandardErrorPath ? { stderrLog: json.StandardErrorPath } : {}),
+    stderrOffset: logSize(json.StandardErrorPath),
+  });
+}
+
 /**
  * Restart through whichever owner exists. launchd and a direct spawn must never both
  * run: launchd's KeepAlive starts the service the moment it exits, so a direct spawn
@@ -339,6 +349,11 @@ export async function restartService(
   options: { observeMs?: number } = {},
 ): Promise<ServiceLaunch> {
   if (!launchdOwns(service.label)) {
+    // A failed launchd probe or a peer that just won the race must not be answered with
+    // a second copy: if the service is demonstrably up, this launch is already done.
+    if (serviceRunning(service)) {
+      return alreadyRunningLaunch(service);
+    }
     return relaunchFromPlist(service, options);
   }
   const json = readServicePlist(service);
