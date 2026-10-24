@@ -30,7 +30,6 @@ import { join } from "node:path";
 import {
   WATCHDOG_SERVICES,
   describeLaunchFailure,
-  launchdOwns,
   portHolderPid,
   restartService,
 } from "./lcx-service-watchdog.js";
@@ -277,10 +276,10 @@ export async function deployServices(expectedCommit: string): Promise<{
     const recordedPid = readPid(service.pidFile);
     const holder = service.port === undefined ? null : portHolderPid(service.port);
     const previousPid = recordedPid !== null && alive(recordedPid) ? recordedPid : holder;
-    // When launchd owns the label it also owns the restart: killing the service here
-    // just lets KeepAlive start a copy that the kickstart then replaces.
-    const managed = launchdOwns(service.label);
-    if (previousPid !== null && !managed) {
+    // Always stop first, including under launchd: the replacement must not start while
+    // the old process still holds the scheduler lock. The forced `kickstart -k` did
+    // exactly that and turned one deploy into a failed restart (2026-10-24).
+    if (previousPid !== null) {
       // The scheduler's graceful shutdown can outlast a fixed 5 s wait while it finishes
       // an intraday sweep; relaunching into that window hits its lock and the new
       // instance exits, leaving nothing running (2026-10-24). Wait for the real exit.

@@ -326,9 +326,13 @@ export function launchdOwns(label: string): boolean {
 /**
  * Restart through whichever owner exists. launchd and a direct spawn must never both
  * run: launchd's KeepAlive starts the service the moment it exits, so a direct spawn
- * afterwards is a duplicate that fights for the scheduler lock or the port. When
- * launchd owns the label, `kickstart -k` is the restart; otherwise this falls back to
- * the direct spawn that is proven on hosts where launchd cannot execute.
+ * afterwards is a duplicate that fights for the scheduler lock or the port.
+ *
+ * The launchd path deliberately uses plain `kickstart`, never `kickstart -k`: the
+ * forced form starts a replacement while the old process is still shutting down and
+ * still holds the scheduler lock, so the replacement dies on the lock and the next
+ * attempt kills whichever instance had recovered (verified 2026-10-24). The caller
+ * stops the old process first and waits for it to exit.
  */
 export async function restartService(
   service: WatchdogService,
@@ -340,7 +344,7 @@ export async function restartService(
   const json = readServicePlist(service);
   const stderrOffset = logSize(json.StandardErrorPath);
   try {
-    execFileSync("/bin/launchctl", ["kickstart", "-k", launchdDomainTarget(service.label)], {
+    execFileSync("/bin/launchctl", ["kickstart", launchdDomainTarget(service.label)], {
       stdio: ["ignore", "ignore", "ignore"],
       timeout: 5_000,
     });
@@ -613,33 +617,27 @@ async function main(): Promise<void> {
         log(`${service.label}: dead but inside relaunch backoff; waiting`);
         continue;
       }
-      // Who owns the process lifecycle decides who restarts it. Killing a launchd-owned
-      // service here would only make KeepAlive start a second copy before the kickstart.
-      const managed = launchdOwns(service.label);
+      // Stop first, whichever owner exists: a replacement that starts while the old
+      // process still holds the scheduler lock dies on the lock, and the next attempt
+      // would kill whichever instance had recovered.
       if (action === "restart" && pid !== null) {
-        log(
-          managed
-            ? `${service.label}: alive pid=${pid} but no liveness evidence; asking launchd to restart`
-            : `${service.label}: alive pid=${pid} but no liveness evidence; restarting`,
-        );
-        if (!managed) {
+        log(`${service.label}: alive pid=${pid} but no liveness evidence; restarting`);
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch {
+          // Already gone.
+        }
+        const deadline = Date.now() + 20_000;
+        while (Date.now() < deadline && processAlive(pid)) {
+          await sleep(500);
+        }
+        if (processAlive(pid)) {
           try {
-            process.kill(pid, "SIGTERM");
+            process.kill(pid, "SIGKILL");
           } catch {
             // Already gone.
           }
-          const deadline = Date.now() + 20_000;
-          while (Date.now() < deadline && processAlive(pid)) {
-            await sleep(500);
-          }
-          if (processAlive(pid)) {
-            try {
-              process.kill(pid, "SIGKILL");
-            } catch {
-              // Already gone.
-            }
-            await sleep(1000);
-          }
+          await sleep(1000);
         }
       }
       try {
