@@ -793,6 +793,140 @@ describe("configured research model transport", () => {
     expect(adapter.observe?.(request)?.kind).toBe("provider_call");
   });
 
+  it("replays a pre-response transport failure and keeps each attempt in the trajectory", async () => {
+    vi.useFakeTimers();
+    try {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "finance-transport-retry-"));
+      const trajectoryPath = path.join(directory, "requests.jsonl");
+      vi.stubEnv("LCX_MODEL_TRAJECTORY", "true");
+      vi.stubEnv("LCX_MODEL_TRAJECTORY_FILE", trajectoryPath);
+      const http = vi
+        .fn()
+        .mockRejectedValueOnce(new TypeError("fetch failed"))
+        .mockRejectedValueOnce(new TypeError("fetch failed"))
+        .mockResolvedValue(
+          new Response(
+            JSON.stringify({
+              id: "retry-response",
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: {
+                    content: '{"kind":"plan","requirements":["e1"],"missingEvidence":[]}',
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        );
+      vi.stubGlobal("fetch", http);
+      const budget = createFinanceModelCallBudget(4);
+      const adapter = createConfiguredFinanceModelAdapter(cfg, { callBudget: budget });
+      const pending = adapter.invoke(request, new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(500);
+      await vi.advanceTimersByTimeAsync(1500);
+      await expect(pending).resolves.toMatchObject({ kind: "plan" });
+      expect(http).toHaveBeenCalledTimes(3);
+      // A replay is the same dispatched call: the budget is charged once.
+      expect(budget.snapshot().reserved).toBe(1);
+      let records = await readModelRequestTrajectory({ filePath: trajectoryPath });
+      await vi.waitFor(async () => {
+        records = await readModelRequestTrajectory({ filePath: trajectoryPath });
+        expect(records).toHaveLength(4);
+      });
+      expect(records.map((record) => record.stage)).toEqual([
+        "attempt_started",
+        "request_error",
+        "request_error",
+        "response_received",
+      ]);
+      expect(records[1]).toMatchObject({ errorKind: "transport", callId: "call", attempt: 1 });
+      expect(records[2]).toMatchObject({ errorKind: "transport", callId: "call", attempt: 1 });
+      fs.rmSync(directory, { recursive: true, force: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps transport retries bounded and records one trajectory entry per attempt", async () => {
+    vi.useFakeTimers();
+    try {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "finance-transport-bounded-"));
+      const trajectoryPath = path.join(directory, "requests.jsonl");
+      vi.stubEnv("LCX_MODEL_TRAJECTORY", "true");
+      vi.stubEnv("LCX_MODEL_TRAJECTORY_FILE", trajectoryPath);
+      const http = vi.fn(async () => {
+        throw new TypeError("fetch failed");
+      });
+      vi.stubGlobal("fetch", http);
+      const budget = createFinanceModelCallBudget(4);
+      const pending = createConfiguredFinanceModelAdapter(cfg, { callBudget: budget }).invoke(
+        request,
+        new AbortController().signal,
+      );
+      const guarded = pending.catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(500);
+      await vi.advanceTimersByTimeAsync(1500);
+      await vi.advanceTimersByTimeAsync(4000);
+      await expect(guarded).resolves.toMatchObject({ code: "process_error" });
+      expect(http).toHaveBeenCalledTimes(4);
+      expect(budget.snapshot().reserved).toBe(1);
+      let records = await readModelRequestTrajectory({ filePath: trajectoryPath });
+      await vi.waitFor(async () => {
+        records = await readModelRequestTrajectory({ filePath: trajectoryPath });
+        expect(records).toHaveLength(5);
+      });
+      expect(records.map((record) => record.stage)).toEqual([
+        "attempt_started",
+        "request_error",
+        "request_error",
+        "request_error",
+        "request_error",
+      ]);
+      fs.rmSync(directory, { recursive: true, force: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ends the retry wait as soon as the caller cancels", async () => {
+    vi.useFakeTimers();
+    try {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "finance-transport-cancel-"));
+      const trajectoryPath = path.join(directory, "requests.jsonl");
+      vi.stubEnv("LCX_MODEL_TRAJECTORY", "true");
+      vi.stubEnv("LCX_MODEL_TRAJECTORY_FILE", trajectoryPath);
+      const http = vi.fn(async () => {
+        throw new TypeError("fetch failed");
+      });
+      vi.stubGlobal("fetch", http);
+      const controller = new AbortController();
+      const pending = createConfiguredFinanceModelAdapter(cfg).invoke(request, controller.signal);
+      const guarded = pending.catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(100);
+      controller.abort(new Error("caller cancelled"));
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(guarded).resolves.toMatchObject({ code: "process_error" });
+      expect(http).toHaveBeenCalledTimes(1);
+      // The intermediate failure was recorded before the wait, so this pins that a
+      // retry was actually pending when the cancellation arrived.
+      let records = await readModelRequestTrajectory({ filePath: trajectoryPath });
+      await vi.waitFor(async () => {
+        records = await readModelRequestTrajectory({ filePath: trajectoryPath });
+        expect(records).toHaveLength(3);
+      });
+      expect(records.map((record) => record.stage)).toEqual([
+        "attempt_started",
+        "request_error",
+        "request_aborted",
+      ]);
+      fs.rmSync(directory, { recursive: true, force: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("records attributed usage before rejecting a truncated model response", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "finance-usage-trajectory-"));
     const trajectoryPath = path.join(directory, "requests.jsonl");

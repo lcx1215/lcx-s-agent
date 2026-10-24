@@ -96,6 +96,33 @@ function markPaymentCooldown(key: string, directory: string | undefined): void {
   }
 }
 
+/**
+ * Backoff between transport retries. A failure before any HTTP response means the
+ * provider provably never answered, so replaying the identical packet is the cheapest
+ * correct move; the whole budget stays far inside one role deadline, absorbing a
+ * seconds-long egress burst without touching scheduling.
+ */
+const FINANCE_MODEL_TRANSPORT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([500, 1500, 4000]);
+
+/**
+ * Abortable wait between transport retries. A caller cancellation or the role deadline
+ * ends the wait immediately and surfaces as that cancellation, never as a silent extra
+ * transport failure.
+ */
+function waitBeforeTransportRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ModelAdapterError("process_error"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /** One attempt budget shared by every model and fallback in a workflow. */
 export function createFinanceModelCallBudget(limit: number) {
   // A fixed call quota encodes our guess about how much work a question needs, and the
@@ -675,9 +702,43 @@ export function createConfiguredFinanceModelAdapter(
             stream: false,
           }),
         };
+        // A failure before any HTTP response means the provider provably never
+        // answered: the connection was refused, reset, or never established. Observed
+        // egress bursts killed the primary model and its same-burst fallback within
+        // milliseconds, which failed a whole research cycle over a fault lasting
+        // seconds. Replaying the identical packet is bounded by the retry budget above
+        // and never charges the call budget again — it is the same dispatched call.
+        // The tool preloop is deliberately outside this loop: it already treats a
+        // transport failure as "no tool evidence" and proceeds, so the fetch below is
+        // the only provider seam whose failure is fatal to the call.
+        const dispatchWithTransportRetry = async (): Promise<Response> => {
+          for (let retry = 0; ; retry += 1) {
+            try {
+              return await fetch(endpoint, init);
+            } catch (error) {
+              const canRetry =
+                retry < FINANCE_MODEL_TRANSPORT_RETRY_DELAYS_MS.length &&
+                !requestController.signal.aborted &&
+                Date.now() < deadlineAtMs;
+              if (!canRetry) {
+                throw error;
+              }
+              // Keep every failed attempt visible; the shared catch below records the
+              // final one, so exactly one trajectory record exists per attempt.
+              recordModelRequestUpdate(trajectoryTicket, {
+                stage: "request_error",
+                errorKind: "transport",
+              });
+              await waitBeforeTransportRetry(
+                FINANCE_MODEL_TRANSPORT_RETRY_DELAYS_MS[retry],
+                requestController.signal,
+              );
+            }
+          }
+        };
         assertActive();
         callState = { ...callState, requestDispatched: true };
-        const http = await fetch(endpoint, init);
+        const http = await dispatchWithTransportRetry();
         receivedHttpResponse = true;
         callState = { ...callState, stage: "response_received", httpStatus: http.status };
         recordModelRequestUpdate(trajectoryTicket, {
