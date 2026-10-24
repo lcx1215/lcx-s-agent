@@ -1063,7 +1063,7 @@ async function runDayResearchPreflight(params: {
     portfolioContext = financeResearchPortfolioContextSchema.parse(JSON.parse(contextContents));
     // Only a loaded reader that understands the new policy may opt its child in.
     // Old resident schedulers launching new research code keep their timed format.
-    portfolioContext.allocationPolicy ??= DEFAULT_FINANCE_ALLOCATION_POLICY;
+    portfolioContext.allocationPolicy ??= "until_replaced_v1";
   } catch (error) {
     return failedDayResearchPreflight("invalid_scope", error);
   }
@@ -1611,43 +1611,10 @@ function replaceIntradaySystemUniverse(
   }
 }
 
-/**
- * A standalone bootstrap refresh and the canonical scheduled selector write the same
- * snapshot and receipt ledger. Running both at once lets the bootstrap overwrite the
- * cycle's snapshot mid-attempt, which the cycle then rejects as "not from this attempt".
- * The canonical selector takes ownership: the bootstrap is stopped and its guard cleared
- * before this attempt starts.
- */
-async function takeOverUniverseRefresh(directory: string): Promise<void> {
-  await stopUniverseRefresh();
-  const guard = readUniverseRefreshGuard(directory);
-  if (!guard) {
-    return;
-  }
-  if (financeSchedulerPidPresent(guard.pid)) {
-    if (isUniverseRefreshProcess(guard.pid)) {
-      process.stderr.write(`universe refresh superseded by canonical selection pid=${guard.pid}\n`);
-      killProcessTree(guard.pid, { graceMs: UNIVERSE_REFRESH_STOP_GRACE_MS });
-      const deadline = Date.now() + UNIVERSE_REFRESH_STOP_GRACE_MS + 100;
-      while (Date.now() < deadline && financeSchedulerPidPresent(guard.pid)) {
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, 50);
-        });
-      }
-    } else {
-      process.stderr.write(
-        `universe refresh guard pid=${guard.pid} is not this refresh; clearing\n`,
-      );
-    }
-  }
-  clearUniverseRefreshGuard(directory, guard.pid);
-}
-
 async function refreshFinanceUniverseSelection(params: {
   context: CycleContext;
   attempt: { runId: string; firedAt: string };
 }): Promise<UniverseSelectionReceipt> {
-  await takeOverUniverseRefresh(params.context.root.directory);
   const startedAt = new Date().toISOString();
   let completedAt = startedAt;
   let processResult: FinanceCycleProcessResult = {
@@ -3858,20 +3825,32 @@ function startUniverseRefreshIfStale(root: FinanceStateDir): void {
       ],
       { cwd: REPO_ROOT, detached: true, stdio: ["ignore", log, log] },
     );
-    const pid = childPid(child);
-    if (pid === null) {
-      throw new Error("universe refresh spawn returned no pid");
-    }
-    universeRefresh = { pid, directory };
-    writeUniverseRefreshGuard(directory, pid);
+    let registeredPid: number | null = null;
     const release = () => {
+      const pid = registeredPid;
+      registeredPid = null;
+      if (pid === null) {
+        return;
+      }
       if (universeRefresh?.pid === pid) {
         universeRefresh = null;
         clearUniverseRefreshGuard(directory, pid);
       }
     };
+    // Attach before validating the pid: a fork failure emits 'error' asynchronously, and
+    // an emitter without a listener would take down the resident scheduler.
     child.once("exit", release);
-    child.once("error", release);
+    child.once("error", (error: Error) => {
+      process.stderr.write(`universe refresh child failed: ${error.message}\n`);
+      release();
+    });
+    const pid = childPid(child);
+    if (pid === null) {
+      throw new Error("universe refresh spawn returned no pid");
+    }
+    registeredPid = pid;
+    universeRefresh = { pid, directory };
+    writeUniverseRefreshGuard(directory, pid);
     child.unref();
     process.stderr.write(`universe refresh started pid=${pid}\n`);
   } catch (error) {
@@ -3957,6 +3936,11 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
       cwd: REPO_ROOT,
       detached: true,
       stdio: ["ignore", log, log],
+    });
+    // A fork failure arrives as an asynchronous 'error' event (also in the test double
+    // that returns no pid); without a listener it crashes the scheduler.
+    child.once("error", (error: Error) => {
+      process.stderr.write(`premarket research child failed: ${error.message}\n`);
     });
     const pid = childPid(child);
     if (pid === null) {

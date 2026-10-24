@@ -579,7 +579,26 @@ export async function probeOriginalFinanceSchedulerPlan(params: {
           controllerEvidenceReadback = JSON.parse(
             fs.readFileSync(argvValue(argv, "--controller-evidence"), "utf8"),
           );
-          if (JSON.stringify(frozenContextReadback) !== JSON.stringify(frozenContext)) {
+          // The scheduler may add the documented allocation-policy default to a legacy
+          // context; every other byte must survive unchanged. Scope rewriting stays a
+          // failure, and an unexpected policy value is still rejected.
+          const expectedPolicy = (frozenContext as { allocationPolicy?: unknown }).allocationPolicy;
+          const actualPolicy = (frozenContextReadback as { allocationPolicy?: unknown })
+            .allocationPolicy;
+          const contextWithoutPolicy = (value: unknown) => {
+            const { allocationPolicy: _allocationPolicy, ...rest } = value as Record<
+              string,
+              unknown
+            >;
+            return JSON.stringify(rest);
+          };
+          if (
+            contextWithoutPolicy(frozenContextReadback) !== contextWithoutPolicy(frozenContext) ||
+            !(
+              actualPolicy === expectedPolicy ||
+              (expectedPolicy === undefined && actualPolicy === "until_replaced_v1")
+            )
+          ) {
             throw new Error("original preflight changed the native account context");
           }
           if (params.researchChildConsumer) {

@@ -57,9 +57,15 @@ describe("original scheduler native same-cycle plan consumption", () => {
     expect(day[day.indexOf("--portfolio-plan-parent-run") + 1]).toBe(result.record.runId);
     expect(day[day.indexOf("--dir") + 1]).toBe(result.nativeProducer.book);
     expect(result.planReadback).toEqual(result.nativeProducer.receipt!.portfolioPlan);
-    expect(result.frozenContextReadback).toEqual(
-      result.nativeProducer.executeInput!.portfolioContext,
-    );
+    // The scheduler may add the documented allocation-policy default for a legacy
+    // context; every other field must be forwarded byte-for-byte.
+    const nativeContext = result.nativeProducer.executeInput!.portfolioContext!;
+    expect(result.frozenContextReadback).toEqual({
+      ...nativeContext,
+      ...(nativeContext.allocationPolicy === undefined
+        ? { allocationPolicy: "until_replaced_v1" }
+        : {}),
+    });
     expect(result.planReadback!.accountId).toBe(
       result.nativeProducer.executeInput!.portfolioContext!.accountId,
     );
