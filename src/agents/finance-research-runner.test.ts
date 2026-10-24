@@ -65,10 +65,14 @@ import type {
   ModelCallObservation,
   ModelCallRequest,
 } from "./logical-agent-model-router.js";
-import type {
-  QualityHarnessModelRequest,
-  QualityHarnessStageOutput,
+import {
+  QUALITY_HARNESS_MAX_EVIDENCE_ITEMS,
+  type QualityHarnessModelRequest,
+  type QualityHarnessStageOutput,
 } from "./quality-harness-contract.js";
+
+/** One more than the shared item ceiling: the batch count and per-batch size both count. */
+const OVER_CAPACITY_ITEMS = QUALITY_HARNESS_MAX_EVIDENCE_ITEMS + 1;
 
 const AS_OF = "2026-09-08T12:00:00.000Z";
 
@@ -421,7 +425,11 @@ describe("finance research runner", () => {
   );
 
   it.each([
-    { count: 65, text: "bounded", error: "at most 64 items" },
+    {
+      count: OVER_CAPACITY_ITEMS,
+      text: "bounded",
+      error: `at most ${QUALITY_HARNESS_MAX_EVIDENCE_ITEMS} items`,
+    },
     { count: 1, text: "x".repeat(256001), error: "256000 UTF-8 bytes" },
   ])("rejects controller input beyond existing limits: $error", async ({ count, text, error }) => {
     await expect(
@@ -441,7 +449,7 @@ describe("finance research runner", () => {
     ).rejects.toThrow(error);
   });
 
-  it.each([41, 62])(
+  it.each([41, QUALITY_HARNESS_MAX_EVIDENCE_ITEMS - 2])(
     "preserves deterministic evidence or blocks incomplete coverage with %s extra controller items",
     async (extraItems) => {
       const requests: QualityHarnessModelRequest[] = [];
@@ -535,10 +543,12 @@ describe("finance research runner", () => {
       const volatility = result.batch?.committeeEvidence.find(
         (entry) => entry.id === "finance-derived:annualised-volatility:monthly-trend:SPY",
       );
-      if (extraItems === 62) {
+      if (extraItems === QUALITY_HARNESS_MAX_EVIDENCE_ITEMS - 2) {
         expect(result.quality?.status).toBe("quality-failed");
         expect(result.quarterlyOutput.adopted).toBe(false);
-        expect(result.quality?.evidenceCoverage?.controller?.selectedEvidenceIds).toHaveLength(64);
+        expect(result.quality?.evidenceCoverage?.controller?.selectedEvidenceIds).toHaveLength(
+          QUALITY_HARNESS_MAX_EVIDENCE_ITEMS,
+        );
         expect(result.quality?.evidenceCoverage?.controller?.runnerOmittedEvidenceIds).toEqual(
           expect.arrayContaining([
             "finance-derived:monthly-close-change:monthly-trend:SPY",
