@@ -285,7 +285,10 @@ export async function deployServices(expectedCommit: string): Promise<{
         identityPathFor(service.label),
         service.pidFile,
         previousPid,
-        45_000,
+        // A cold tsx boot has been measured at ~52s from spawn to identity (2026-10-24);
+        // 45s expired first and the retry spawned a second serve into a port the first
+        // was about to take, clobbering the pid file so the identity never matched.
+        120_000,
       );
       if (identity === null && attempt === 0) {
         // A stale lock can make the first instance exit before it records anything.

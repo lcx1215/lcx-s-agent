@@ -70,7 +70,9 @@ export const resolveCommitHash = (options: { cwd?: string; env?: NodeJS.ProcessE
       commit = formatCommit(
         execFileSync("git", ["-C", cwd, "rev-parse", "--verify", "HEAD"], {
           encoding: "utf8",
-          timeout: 1000,
+          // A cold git under deploy load has been observed to exceed 1s; the identity
+          // read is one-shot per process, so a generous timeout costs nothing.
+          timeout: 5000,
           stdio: ["ignore", "pipe", "ignore"],
         }),
       );
@@ -78,6 +80,11 @@ export const resolveCommitHash = (options: { cwd?: string; env?: NodeJS.ProcessE
       commit = null;
     }
   }
-  cachedCommits.set(key, commit);
+  // Cache only a resolved identity: a transient failure (a git timeout during the
+  // deploy's first health probe once reported null on every probe forever) must be
+  // retried on the next probe, not remembered.
+  if (commit) {
+    cachedCommits.set(key, commit);
+  }
   return commit;
 };
