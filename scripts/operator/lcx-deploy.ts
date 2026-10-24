@@ -30,8 +30,9 @@ import { join } from "node:path";
 import {
   WATCHDOG_SERVICES,
   describeLaunchFailure,
+  launchdOwns,
   portHolderPid,
-  relaunchFromPlist,
+  restartService,
 } from "./lcx-service-watchdog.js";
 
 const REPO_ROOT = "/Users/liuchengxu/Desktop/lcx-s-openclaw";
@@ -276,7 +277,10 @@ export async function deployServices(expectedCommit: string): Promise<{
     const recordedPid = readPid(service.pidFile);
     const holder = service.port === undefined ? null : portHolderPid(service.port);
     const previousPid = recordedPid !== null && alive(recordedPid) ? recordedPid : holder;
-    if (previousPid !== null) {
+    // When launchd owns the label it also owns the restart: killing the service here
+    // just lets KeepAlive start a copy that the kickstart then replaces.
+    const managed = launchdOwns(service.label);
+    if (previousPid !== null && !managed) {
       // The scheduler's graceful shutdown can outlast a fixed 5 s wait while it finishes
       // an intraday sweep; relaunching into that window hits its lock and the new
       // instance exits, leaving nothing running (2026-10-24). Wait for the real exit.
@@ -285,7 +289,7 @@ export async function deployServices(expectedCommit: string): Promise<{
     let identity: { pid: number; gitHead: string } | null = null;
     let spawnedPid = -1;
     for (let attempt = 0; attempt < 2 && identity === null; attempt += 1) {
-      const launch = await relaunchFromPlist(service);
+      const launch = await restartService(service);
       spawnedPid = launch.pid;
       const launchFailure = describeLaunchFailure(launch);
       if (launchFailure) {

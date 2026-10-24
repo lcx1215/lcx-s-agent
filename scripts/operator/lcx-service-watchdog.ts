@@ -305,6 +305,65 @@ export function describeLaunchFailure(launch: ServiceLaunch): string | null {
   return null;
 }
 
+/** True when launchd owns this label in the login session, so it must do the restarting. */
+export function launchdDomainTarget(label: string): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 501;
+  return `gui/${uid}/${label}`;
+}
+
+export function launchdOwns(label: string): boolean {
+  try {
+    execFileSync("/bin/launchctl", ["print", launchdDomainTarget(label)], {
+      stdio: ["ignore", "ignore", "ignore"],
+      timeout: 3_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Restart through whichever owner exists. launchd and a direct spawn must never both
+ * run: launchd's KeepAlive starts the service the moment it exits, so a direct spawn
+ * afterwards is a duplicate that fights for the scheduler lock or the port. When
+ * launchd owns the label, `kickstart -k` is the restart; otherwise this falls back to
+ * the direct spawn that is proven on hosts where launchd cannot execute.
+ */
+export async function restartService(
+  service: WatchdogService,
+  options: { observeMs?: number } = {},
+): Promise<ServiceLaunch> {
+  if (!launchdOwns(service.label)) {
+    return relaunchFromPlist(service, options);
+  }
+  const json = readServicePlist(service);
+  const stderrOffset = logSize(json.StandardErrorPath);
+  try {
+    execFileSync("/bin/launchctl", ["kickstart", "-k", launchdDomainTarget(service.label)], {
+      stdio: ["ignore", "ignore", "ignore"],
+      timeout: 5_000,
+    });
+  } catch (error) {
+    return {
+      pid: -1,
+      spawnError: `launchctl kickstart failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    };
+  }
+  const observeMs = options.observeMs ?? SERVICE_LAUNCH_OBSERVE_MS;
+  if (observeMs > 0) {
+    await sleep(observeMs);
+  }
+  // launchd owns the pid; the caller proves the launch by the service, not by this.
+  return Object.freeze({
+    pid: -1,
+    ...(json.StandardErrorPath ? { stderrLog: json.StandardErrorPath } : {}),
+    stderrOffset,
+  });
+}
+
 /**
  * Relaunch a service detached, with its plist's exact argv, env and log paths, session
  * injections stripped, and its own output no longer discarded.
@@ -554,28 +613,37 @@ async function main(): Promise<void> {
         log(`${service.label}: dead but inside relaunch backoff; waiting`);
         continue;
       }
+      // Who owns the process lifecycle decides who restarts it. Killing a launchd-owned
+      // service here would only make KeepAlive start a second copy before the kickstart.
+      const managed = launchdOwns(service.label);
       if (action === "restart" && pid !== null) {
-        log(`${service.label}: alive pid=${pid} but no liveness evidence; restarting`);
-        try {
-          process.kill(pid, "SIGTERM");
-        } catch {
-          // Already gone.
-        }
-        const deadline = Date.now() + 20_000;
-        while (Date.now() < deadline && processAlive(pid)) {
-          await sleep(500);
-        }
-        if (processAlive(pid)) {
+        log(
+          managed
+            ? `${service.label}: alive pid=${pid} but no liveness evidence; asking launchd to restart`
+            : `${service.label}: alive pid=${pid} but no liveness evidence; restarting`,
+        );
+        if (!managed) {
           try {
-            process.kill(pid, "SIGKILL");
+            process.kill(pid, "SIGTERM");
           } catch {
             // Already gone.
           }
-          await sleep(1000);
+          const deadline = Date.now() + 20_000;
+          while (Date.now() < deadline && processAlive(pid)) {
+            await sleep(500);
+          }
+          if (processAlive(pid)) {
+            try {
+              process.kill(pid, "SIGKILL");
+            } catch {
+              // Already gone.
+            }
+            await sleep(1000);
+          }
         }
       }
       try {
-        const launch = await relaunchFromPlist(service);
+        const launch = await restartService(service);
         const failure = describeLaunchFailure(launch);
         if (failure) {
           // Both slots supervise the same services, so a simultaneous relaunch is

@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   decideWatchdogAction,
   describeLaunchFailure,
+  launchdDomainTarget,
   readLogTail,
 } from "../../scripts/operator/lcx-service-watchdog.js";
 
@@ -120,6 +121,17 @@ describe("describeLaunchFailure", () => {
     expect(
       describeLaunchFailure({ pid: 7, exitedEarly: { code: null, signal: "SIGKILL" } }),
     ).toContain("signal SIGKILL");
+  });
+});
+
+describe("launchdDomainTarget", () => {
+  it("addresses the label in the current user's login session", () => {
+    // The restart must go to the same domain the plists were bootstrapped into;
+    // a wrong domain turns "restart" into a silent no-op.
+    const uid = typeof process.getuid === "function" ? process.getuid() : 501;
+    expect(launchdDomainTarget("ai.lcx.finance.scheduler")).toBe(
+      `gui/${uid}/ai.lcx.finance.scheduler`,
+    );
   });
 });
 

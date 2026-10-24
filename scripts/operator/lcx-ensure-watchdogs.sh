@@ -18,6 +18,14 @@ REPO="/Users/liuchengxu/Desktop/lcx-s-openclaw"
 LOG="$HOME/.openclaw/logs/lcx-service-watchdog.log"
 mkdir -p "$HOME/.openclaw/logs" 2>/dev/null
 
+# launchd, when it owns a service, is the supervisor: starting watchdogs as well would
+# create a second owner fighting for the scheduler lock and the port. Only the login
+# fallback needs watchdogs, and it only applies when launchd does not hold the labels.
+if /bin/launchctl print "gui/$(id -u)/ai.lcx.finance.scheduler" >/dev/null 2>&1 \
+  || /bin/launchctl print "gui/$(id -u)/ai.openclaw.serve" >/dev/null 2>&1; then
+  exit 0
+fi
+
 for slot in a b; do
   pidfile="$HOME/.openclaw/logs/lcx-watchdog-$slot.pid"
   if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; then
