@@ -81,6 +81,11 @@ export type WatchdogAction = "ok" | "adopt" | "relaunch" | "restart" | "backoff"
  * the port; `lastRelaunchAt` is epoch ms of the previous relaunch, or null.
  * `stalled` is true when a live process has produced no liveness evidence for its
  * threshold; it is ignored while dead (a dead process is relaunched, not restarted).
+ * `processBornAtMs` is the pid file's mtime, the best available birth time of the
+ * recorded process; a process inside its boot grace is never judged hung, because a
+ * booting scheduler's liveness files may not exist yet (the predecessor deletes
+ * progress.json on the way out) and killing a booting service turns a deploy into an
+ * outage when the relaunch path is unavailable.
  */
 export function decideWatchdogAction(params: {
   pidAlive: boolean;
@@ -89,13 +94,21 @@ export function decideWatchdogAction(params: {
   now: number;
   backoffMs?: number;
   stalled?: boolean;
+  processBornAtMs?: number | null;
+  bootGraceMs?: number;
 }): WatchdogAction {
   const backoffMs = params.backoffMs ?? 5 * 60 * 1000;
+  const bootGraceMs = params.bootGraceMs ?? 3 * 60 * 1000;
   const insideBackoff =
     params.lastRelaunchAt !== null && params.now - params.lastRelaunchAt < backoffMs;
   if (params.pidAlive) {
     if (params.stalled === true && !insideBackoff) {
-      return "restart";
+      const born = params.processBornAtMs;
+      const booting =
+        typeof born === "number" && Number.isFinite(born) && params.now - born < bootGraceMs;
+      if (!booting) {
+        return "restart";
+      }
     }
     return "ok";
   }
@@ -140,6 +153,16 @@ export function portHolderPid(port: number): number | null {
     const pid = Number(out.split("\n")[0]);
     return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
   } catch {
+    return null;
+  }
+}
+
+/** Birth time of the recorded process, approximated by the pid file's mtime. Never throws. */
+export function pidFileMtimeMs(pidFile: string): number | null {
+  try {
+    return statSync(pidFile).mtimeMs;
+  } catch {
+    // A missing pid file contributes no birth evidence; the grace then cannot apply.
     return null;
   }
 }
@@ -307,6 +330,7 @@ async function main(): Promise<void> {
         lastRelaunchAt: lastRelaunch.get(service.label) ?? null,
         now: Date.now(),
         stalled,
+        processBornAtMs: pidFileMtimeMs(service.pidFile),
       });
       if (action === "ok") {
         continue;

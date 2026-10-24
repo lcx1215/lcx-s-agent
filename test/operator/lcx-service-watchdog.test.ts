@@ -54,4 +54,34 @@ describe("decideWatchdogAction", () => {
       }),
     ).toBe("adopt");
   });
+
+  it("does not judge a booting process hung, even with no liveness evidence", () => {
+    // Verified 2026-10-24: the deploy-restarted scheduler was killed 11s after boot
+    // because its predecessor had deleted progress.json and cold tsx imports had not
+    // finished, and the relaunch path could not revive it. A freshly born process
+    // must get its boot grace before any hung verdict.
+    expect(
+      decideWatchdogAction({
+        ...base,
+        stalled: true,
+        processBornAtMs: 1_000_000 - 11_000,
+        bootGraceMs: 3 * 60 * 1000,
+      }),
+    ).toBe("ok");
+  });
+
+  it("still judges a process hung once the boot grace has passed", () => {
+    expect(
+      decideWatchdogAction({
+        ...base,
+        stalled: true,
+        processBornAtMs: 1_000_000 - 4 * 60 * 1000,
+        bootGraceMs: 3 * 60 * 1000,
+      }),
+    ).toBe("restart");
+  });
+
+  it("judges a process hung with no birth evidence, as before", () => {
+    expect(decideWatchdogAction({ ...base, stalled: true })).toBe("restart");
+  });
 });

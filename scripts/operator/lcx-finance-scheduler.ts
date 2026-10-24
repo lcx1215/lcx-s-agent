@@ -3973,6 +3973,11 @@ export async function runFinanceScheduler(
       intradayController,
       resolveMarketSession,
     };
+    // Heartbeat before anything slow: the watchdog judges liveness by the mtimes of
+    // progress.json and the log, and a graceful predecessor deletes progress.json on
+    // the way out while this process's own output may not reach the launchd log.
+    // Writing it here means a booting scheduler is never mistaken for a hung one.
+    writeSchedulerProgress(context, "idle");
     // Re-ground the operator on startup: record holdings, last-known market state,
     // and what happened while the process was away. Read-only; never trades.
     await maybeRunResumptionBrief(context, "startup");
