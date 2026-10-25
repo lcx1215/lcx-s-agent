@@ -3,9 +3,13 @@
  *
  * Scheduled by the finance scheduler during idle windows (outside the US cash
  * session: nights and weekends), once per ET date, detached — the same shape as
- * premarket research. Writes `<finance state>/world-research-<etDate>.json` plus a
- * latest pointer, with the agent self-assessment attached so the digest and the
- * grade of the run that produced it travel together.
+ * premarket research. Writes `<finance state>/world-research-<etDate>.json`, the same
+ * digest rendered as `.md` for a model to read directly, and a latest pointer, with
+ * the agent self-assessment attached so the digest and the grade of the run that
+ * produced it travel together.
+ *
+ * Topics come from the default lens, `--watchlist <file>`, or `--topic "..."` repeated;
+ * the watchlist file replaces the lens, extra topics append to it.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -16,39 +20,99 @@ import {
   resolveFinanceMarketCollectionRegistryOptionsFromEnv,
 } from "../../src/agents/finance-market-collection-registry.js";
 import {
+  renderWorldOpportunities,
+  scanWorldOpportunities,
+  type WorldOpportunity,
+} from "../../src/agents/finance-world-opportunity.js";
+import {
   collectWorldResearch,
   createWorldResearchCollector,
-  WORLD_RESEARCH_ASSETS,
+  renderWorldResearchDigest,
+  resolveWorldResearchTopics,
   WORLD_RESEARCH_SCHEMA,
+  WORLD_RESEARCH_TOPICS,
+  type WorldResearchResult,
+  type WorldResearchTopic,
 } from "../../src/agents/finance-world-research.js";
 
 export function worldResearchMarkerPath(directory: string, etDate: string): string {
   return path.join(directory, `world-research-${etDate}.json`);
 }
 
+function readJsonFile(filePath: string): unknown {
+  return JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+}
+
 export async function runWorldResearchOnce(params: {
   directory: string;
   asOf: string;
+  topics?: readonly WorldResearchTopic[];
   signal?: AbortSignal;
-}): Promise<{ writtenPath: string; assetsWithCitations: number }> {
-  const adapters = createFinanceMarketCollectionRegistry(
-    resolveFinanceMarketCollectionRegistryOptionsFromEnv(resolveFinanceCredentialEnv(process.env)),
-  );
+  /** Test seam: a collector stub instead of the registered adapters. */
+  collect?: ReturnType<typeof createWorldResearchCollector>;
+}): Promise<{
+  writtenPath: string;
+  digestPath: string;
+  opportunitiesPath: string;
+  topicsWithCitations: number;
+  topics: number;
+  opportunities: readonly WorldOpportunity[];
+  result: WorldResearchResult;
+}> {
+  const topics = params.topics ?? WORLD_RESEARCH_TOPICS;
+  const collect =
+    params.collect ??
+    createWorldResearchCollector(
+      createFinanceMarketCollectionRegistry(
+        resolveFinanceMarketCollectionRegistryOptionsFromEnv(
+          resolveFinanceCredentialEnv(process.env),
+        ),
+      ),
+    );
   const result = await collectWorldResearch({
     asOf: params.asOf,
-    collect: createWorldResearchCollector(adapters),
-    signal: params.signal ?? AbortSignal.timeout(180_000),
+    collect,
+    topics,
+    // A wider lens means more news requests; give the run room to pace them.
+    signal: params.signal ?? AbortSignal.timeout(900_000),
   });
+  const opportunities = scanWorldOpportunities(result);
   fs.mkdirSync(params.directory, { recursive: true });
   const etDate = params.asOf.slice(0, 10);
   const dated = worldResearchMarkerPath(params.directory, etDate);
   const latest = path.join(params.directory, "world-research-latest.json");
+  const digestPath = path.join(params.directory, `world-research-${etDate}.md`);
+  const opportunitiesPath = path.join(params.directory, `world-opportunities-${etDate}.json`);
   const payload = `${JSON.stringify(result, null, 2)}\n`;
   fs.writeFileSync(dated, payload, { mode: 0o600 });
   fs.writeFileSync(latest, payload, { mode: 0o600 });
+  fs.writeFileSync(
+    digestPath,
+    `${renderWorldResearchDigest(result)}\n${renderWorldOpportunities(opportunities)}`,
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(
+    opportunitiesPath,
+    `${JSON.stringify(
+      {
+        schemaVersion: "lcx_world_opportunities_v1",
+        asOf: params.asOf,
+        boundary: "opportunity_candidates_not_orders",
+        opportunities,
+      },
+      null,
+      2,
+    )}\n`,
+    { mode: 0o600 },
+  );
   return {
     writtenPath: dated,
-    assetsWithCitations: result.assets.filter((entry) => entry.citations.length > 0).length,
+    digestPath,
+    opportunitiesPath,
+    topicsWithCitations: result.topics.filter((entry) => entry.citations.length > 0).length,
+    topics: result.topics.length,
+    opportunities,
+    result,
   };
 }
 
@@ -56,6 +120,8 @@ export async function runWorldResearchCli(
   argv: readonly string[] = process.argv.slice(2),
 ): Promise<number> {
   let directory = process.env.FINANCE_STATE_DIR?.trim() || "";
+  let watchlistPath: string | undefined;
+  const extraQueries: string[] = [];
   let json = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -66,6 +132,20 @@ export async function runWorldResearchCli(
       }
       directory = value;
       index += 1;
+    } else if (arg === "--watchlist") {
+      const value = argv[index + 1];
+      if (!value) {
+        throw new Error("--watchlist needs a path to a JSON watchlist");
+      }
+      watchlistPath = value;
+      index += 1;
+    } else if (arg === "--topic") {
+      const value = argv[index + 1];
+      if (!value) {
+        throw new Error("--topic needs a question");
+      }
+      extraQueries.push(value);
+      index += 1;
     } else if (arg === "--json") {
       json = true;
     } else {
@@ -75,21 +155,28 @@ export async function runWorldResearchCli(
   if (!directory) {
     throw new Error("world research needs --dir or FINANCE_STATE_DIR");
   }
+  const topics = resolveWorldResearchTopics({
+    ...(watchlistPath ? { watchlist: readJsonFile(watchlistPath) } : {}),
+    extraQueries,
+  });
   const asOf = new Date().toISOString();
-  const outcome = await runWorldResearchOnce({ directory, asOf });
+  const outcome = await runWorldResearchOnce({ directory, asOf, topics });
   if (json) {
     process.stdout.write(
       `${JSON.stringify({
         schemaVersion: WORLD_RESEARCH_SCHEMA,
         asOf,
-        assets: WORLD_RESEARCH_ASSETS.length,
-        assetsWithCitations: outcome.assetsWithCitations,
+        topics: outcome.topics,
+        topicsWithCitations: outcome.topicsWithCitations,
+        opportunities: outcome.opportunities.length,
         writtenPath: outcome.writtenPath,
+        digestPath: outcome.digestPath,
+        opportunitiesPath: outcome.opportunitiesPath,
       })}\n`,
     );
   } else {
     process.stdout.write(
-      `world research asOf=${asOf} assets=${WORLD_RESEARCH_ASSETS.length} withCitations=${outcome.assetsWithCitations} written=${outcome.writtenPath}\n`,
+      `world research asOf=${asOf} topics=${outcome.topics} withCitations=${outcome.topicsWithCitations} opportunities=${outcome.opportunities.length} written=${outcome.writtenPath} digest=${outcome.digestPath} opportunitiesFile=${outcome.opportunitiesPath}\n`,
     );
   }
   return 0;

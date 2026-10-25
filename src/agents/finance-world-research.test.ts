@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
-import type { FinanceMarketCollectionReceipt } from "./finance-market-collection-registry.js";
+import type {
+  FinanceMarketCollectionAdapter,
+  FinanceMarketCollectionReceipt,
+  FinanceMarketCollectionRequest,
+} from "./finance-market-collection-registry.js";
 import {
   collectWorldResearch,
-  WORLD_RESEARCH_ASSETS,
+  createWorldResearchCollector,
+  renderWorldResearchDigest,
+  resolveWorldResearchTopics,
+  worldResearchRequests,
+  WORLD_RESEARCH_TOPICS,
   type WorldResearchCollector,
+  type WorldResearchTopic,
 } from "./finance-world-research.js";
 
 function receipt(
@@ -43,11 +52,11 @@ function receipt(
 }
 
 describe("world research", () => {
-  it("collects citations for every asset and records gaps honestly", async () => {
+  it("collects citations for every topic and records gaps honestly", async () => {
     const calls: string[] = [];
     const collect: WorldResearchCollector = async (request) => {
       calls.push(`${request.instrument}:${request.collection}`);
-      // News answers for everything; the series only answers for the first asset.
+      // News answers for everything; the series only answers for the first FX series.
       if (request.collection === "news") {
         return receipt(2);
       }
@@ -57,17 +66,17 @@ describe("world research", () => {
       asOf: "2026-10-25T00:00:00.000Z",
       collect,
       signal: new AbortController().signal,
-      requestSpacingMs: 0,
+      newsSpacingMs: 0,
     });
-    expect(result.assets).toHaveLength(WORLD_RESEARCH_ASSETS.length);
-    const eurusd = result.assets.find((entry) => entry.asset.id === "eurusd")!;
+    expect(result.topics).toHaveLength(WORLD_RESEARCH_TOPICS.length);
+    const eurusd = result.topics.find((entry) => entry.topic.id === "eurusd")!;
     expect(eurusd.citations.length).toBe(3);
     expect(eurusd.citations[2]?.provider).toBe("fred-macro-series");
     expect(eurusd.gaps).toEqual([]);
-    const usdjpy = result.assets.find((entry) => entry.asset.id === "usdjpy")!;
+    const usdjpy = result.topics.find((entry) => entry.topic.id === "usdjpy")!;
     expect(usdjpy.citations.length).toBe(2);
     expect(usdjpy.gaps).toEqual(["macro_series: no registered source supports this request"]);
-    // BTC asks for crypto eod history in addition to news.
+    // The crypto topic asks for eod history in addition to news.
     expect(calls).toContain("BTC/USD:eod_history");
     expect(calls).toContain("euro dollar exchange rate:news");
     // The collection run is graded by the same agent self-reflection.
@@ -87,11 +96,11 @@ describe("world research", () => {
       asOf: "2026-10-25T00:00:00.000Z",
       collect,
       signal: new AbortController().signal,
-      requestSpacingMs: 0,
+      newsSpacingMs: 0,
     });
-    const usdjpy = result.assets.find((entry) => entry.asset.id === "usdjpy")!;
+    const usdjpy = result.topics.find((entry) => entry.topic.id === "usdjpy")!;
     expect(usdjpy.gaps[0]).toContain("429 rate limit");
-    const event = result.trace.events.find((entry) => entry.id === "usdjpy:macro_series");
+    const event = result.trace.events.find((entry) => entry.id.startsWith("usdjpy:macro_series"));
     expect(event).toMatchObject({ status: "failed", failureClass: "provider_quota" });
     expect(result.assessment.failures[0]?.failureClass).toBe("provider_quota");
   });
@@ -121,28 +130,164 @@ describe("world research", () => {
       asOf: "2026-10-25T00:00:00.000Z",
       collect,
       signal: new AbortController().signal,
-      requestSpacingMs: 0,
+      newsSpacingMs: 0,
     });
-    const usdjpy = result.assets.find((entry) => entry.asset.id === "usdjpy")!;
+    const usdjpy = result.topics.find((entry) => entry.topic.id === "usdjpy")!;
     expect(usdjpy.gaps).toEqual(["macro_series: fred-macro-series: 429 rate limit"]);
   });
 
-  it("paces requests so public news endpoints are not throttled", async () => {
+  it("paces news requests but not the official series endpoints", async () => {
     const seen: number[] = [];
     const started = Date.now();
     const collect: WorldResearchCollector = async () => {
       seen.push(Date.now() - started);
       return receipt(1);
     };
+    const topic: WorldResearchTopic = {
+      id: "two-angle",
+      label: "Two news angles plus one series",
+      kind: "theme",
+      seriesIds: ["DGS10"],
+      newsQueries: ["first angle", "second angle"],
+    };
     await collectWorldResearch({
       asOf: "2026-10-25T00:00:00.000Z",
       collect,
       signal: new AbortController().signal,
-      requestSpacingMs: 5_500,
-      assets: [WORLD_RESEARCH_ASSETS[0]],
+      newsSpacingMs: 300,
+      topics: [topic],
     });
-    // One news request plus one macro request: the second must wait for the spacing.
-    expect(seen).toHaveLength(2);
-    expect(seen[1] - seen[0]).toBeGreaterThanOrEqual(5_000);
+    expect(seen).toHaveLength(3);
+    // The second news request waited; the series request right after it did not.
+    expect(seen[1] - seen[0]).toBeGreaterThanOrEqual(250);
+    expect(seen[2] - seen[1]).toBeLessThan(250);
+  });
+
+  it("asks each topic only for the sources it declared", () => {
+    const theme: WorldResearchTopic = {
+      id: "theme",
+      label: "A policy theme",
+      kind: "theme",
+      newsQueries: ["tariffs"],
+    };
+    expect(worldResearchRequests(theme, "2026-10-25T00:00:00.000Z")).toHaveLength(1);
+    const crypto: WorldResearchTopic = {
+      id: "btc",
+      label: "BTC/USD",
+      kind: "crypto",
+      instrument: "BTC/USD",
+      newsQueries: ["bitcoin"],
+    };
+    expect(crypto.instrument).toBe("BTC/USD");
+    expect(
+      worldResearchRequests(crypto, "2026-10-25T00:00:00.000Z").map((entry) => entry.collection),
+    ).toEqual(["news", "eod_history"]);
+  });
+
+  it("accepts any topic an operator adds, beyond the default lens", () => {
+    const topics = resolveWorldResearchTopics({
+      extraQueries: ["Baltic dry freight rates", "Taiwan semiconductor supply"],
+    });
+    expect(topics.length).toBe(WORLD_RESEARCH_TOPICS.length + 2);
+    const added = topics.at(-1)!;
+    expect(added.kind).toBe("theme");
+    expect(added.newsQueries).toEqual(["Taiwan semiconductor supply"]);
+    expect(added.id.startsWith("topic-")).toBe(true);
+  });
+
+  it("replaces the default lens with a watchlist and rejects an entry that asks nothing", () => {
+    const topics = resolveWorldResearchTopics({
+      watchlist: {
+        topics: [
+          {
+            id: "nok",
+            label: "USD/NOK",
+            kind: "fx",
+            seriesIds: ["DEXNOUS"],
+            newsQueries: ["norwegian krone"],
+          },
+        ],
+      },
+    });
+    expect(topics.map((entry) => entry.id)).toEqual(["nok"]);
+    expect(() => resolveWorldResearchTopics({ watchlist: { topics: [{ id: "empty" }] } })).toThrow(
+      /has no kind/,
+    );
+    expect(() =>
+      resolveWorldResearchTopics({ watchlist: { topics: [{ id: "x", kind: "fx" }] } }),
+    ).toThrow(/names no source to ask/);
+  });
+
+  it("renders a digest a model can read without parsing JSON", async () => {
+    const collect: WorldResearchCollector = async (request) =>
+      request.collection === "news" ? receipt(1) : receipt(0);
+    const result = await collectWorldResearch({
+      asOf: "2026-10-25T00:00:00.000Z",
+      collect,
+      signal: new AbortController().signal,
+      newsSpacingMs: 0,
+      topics: [WORLD_RESEARCH_TOPICS.find((entry) => entry.id === "eurusd")!],
+    });
+    const digest = renderWorldResearchDigest(result);
+    expect(digest).toContain("# World research digest — 2026-10-25T00:00:00.000Z");
+    expect(digest).toContain("## EUR/USD (fx)");
+    expect(digest).toContain("World observation 0 — gdelt-public-news-titles");
+    expect(digest).toContain("GAP macro_series: no registered source supports this request");
+    expect(digest).toContain("Collection only: no verdict, no position.");
+  });
+});
+
+describe("world research collector resilience", () => {
+  const deadAdapter = (): FinanceMarketCollectionAdapter => ({
+    id: "gdelt_public_news_titles",
+    providerName: "gdelt-public-news-titles",
+    providerRole: "cross_check_market_data",
+    priority: 32,
+    supports: () => true,
+    collect: async () => {
+      throw new Error("API network_error");
+    },
+  });
+
+  it("stops paying a dead provider's timeout for the rest of the run", async () => {
+    const collector = createWorldResearchCollector([deadAdapter()], {
+      attemptsPerAdapter: 1,
+      maxConsecutiveFailures: 1,
+    });
+    const request = {
+      instrument: "x",
+      assetClass: "theme",
+      collection: "news",
+      asOf: "2026-10-25T00:00:00.000Z",
+      limit: 5,
+    } as FinanceMarketCollectionRequest;
+    // First call reaches the host and records the transport failure.
+    await expect(collector(request, AbortSignal.timeout(5_000))).rejects.toThrow();
+    // Second call is refused locally: the point is not to wait for the host again.
+    await expect(collector(request, AbortSignal.timeout(5_000))).rejects.toThrow(
+      /circuit open after 1 consecutive failure/,
+    );
+  });
+
+  it("keeps a provider that answered, even with no records", async () => {
+    const quiet: FinanceMarketCollectionAdapter = {
+      ...deadAdapter(),
+      collect: async () => [],
+    };
+    const collector = createWorldResearchCollector([quiet], {
+      attemptsPerAdapter: 1,
+      maxConsecutiveFailures: 1,
+    });
+    const request = {
+      instrument: "x",
+      assetClass: "theme",
+      collection: "news",
+      asOf: "2026-10-25T00:00:00.000Z",
+      limit: 5,
+    } as FinanceMarketCollectionRequest;
+    const receipt = await collector(request, AbortSignal.timeout(5_000));
+    // An empty answer is a fact about coverage, so the breaker must not trip on it.
+    expect(receipt.records).toHaveLength(0);
+    await expect(collector(request, AbortSignal.timeout(5_000))).resolves.toBeDefined();
   });
 });
