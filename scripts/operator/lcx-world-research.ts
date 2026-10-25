@@ -24,6 +24,7 @@ import {
   createAlpacaNewsWire,
   createNewsWireChain,
   createRssNewsWire,
+  resolveNewsWireSources,
   type NewsWireFetch,
   type NewsWireResult,
 } from "../../src/agents/finance-news-wire.js";
@@ -63,6 +64,12 @@ function defaultNewsWire(): ((signal: AbortSignal) => Promise<NewsWireResult>) |
   const env = resolveFinanceCredentialEnv(process.env);
   const apiKeyId = env.ALPACA_API_KEY_ID?.trim();
   const apiSecretKey = env.ALPACA_API_SECRET_KEY?.trim();
+  // The pool is declared, not hardcoded: an operator widens it with
+  // LCX_NEWS_WIRE_SOURCES (a JSON array of {provider,url,maxItems}) without a code
+  // change. The pool is free — the token cost is decided by the consumption budgets
+  // downstream — and `LCX_NEWS_WIRE_POOL_MAX` caps the fetch so a fifty-source list
+  // cannot become an unbounded one.
+  const pool = resolveNewsWireSources(process.env);
   const sources: { provider: string; fetch: NewsWireFetch }[] = [
     // The licensed wire first: it carries symbols and the widest company coverage.
     ...(apiKeyId && apiSecretKey
@@ -70,41 +77,20 @@ function defaultNewsWire(): ((signal: AbortSignal) => Promise<NewsWireResult>) |
       : []),
     // Public feeds add the macro and official voice the licensed wire lacks. Each is
     // its own source, so one being down costs only its own headlines.
-    {
-      provider: "cnbc-top",
-      fetch: createRssNewsWire({
-        provider: "cnbc-top",
-        url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
-      }),
-    },
-    {
-      provider: "cnbc-markets",
-      fetch: createRssNewsWire({
-        provider: "cnbc-markets",
-        url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258",
-      }),
-    },
-    {
-      provider: "fed-press",
-      fetch: createRssNewsWire({
-        provider: "fed-press",
-        url: "https://www.federalreserve.gov/feeds/press_all.xml",
-        maxItems: 20,
-      }),
-    },
-    {
-      provider: "ecb-press",
-      fetch: createRssNewsWire({
-        provider: "ecb-press",
-        url: "https://www.ecb.europa.eu/rss/press.html",
-        maxItems: 20,
-      }),
-    },
+    ...pool.sources.map((spec) => ({
+      provider: spec.provider,
+      fetch: createRssNewsWire(spec),
+    })),
   ];
   if (sources.length === 0) {
     return undefined;
   }
-  const chain = createNewsWireChain(sources);
+  const poolMax = Number.parseInt(process.env.LCX_NEWS_WIRE_POOL_MAX ?? "", 10);
+  const chainOptions: { maxPoolItems?: number } = {};
+  if (Number.isFinite(poolMax) && poolMax > 0) {
+    chainOptions.maxPoolItems = poolMax;
+  }
+  const chain = createNewsWireChain(sources, chainOptions);
   const fetchImpl = createFinanceNativeFetch() as unknown as typeof fetch;
   return (signal) => chain({ signal }, fetchImpl);
 }

@@ -40,6 +40,9 @@ export type NewsWireSourceStatus = Readonly<{
 export type NewsWireResult = Readonly<{
   items: readonly NewsWireItem[];
   sources: readonly NewsWireSourceStatus[];
+  /** Headlines kept after the pool budget; never more than `poolBudget`. */
+  pooled: number;
+  poolBudget: number;
 }>;
 
 export type NewsWireCredentials = Readonly<{
@@ -123,9 +126,11 @@ export function createAlpacaNewsWire(credentials: NewsWireCredentials = {}): New
 }
 
 /**
- * Words that appear in almost every financial headline. Keeping them would make every
- * topic match every item, which is worse than no signal: it would mark a genuinely
- * uncovered move as covered and hide the one opportunity worth finding.
+ * Words that appear in almost every financial headline, and time words that appear in
+ * almost every headline of any kind. Keeping them would make every topic match every
+ * item, which is worse than no signal: it would mark a genuinely uncovered move as
+ * covered and hide the one opportunity worth finding. `year` is here because
+ * "10-year" would otherwise match "30 years ago".
  */
 const STOP_WORDS = new Set([
   "the",
@@ -150,6 +155,7 @@ const STOP_WORDS = new Set([
   "rate",
   "rates",
   "dollar",
+  "dollars",
   "exchange",
   "index",
   "policy",
@@ -164,6 +170,21 @@ const STOP_WORDS = new Set([
   "levels",
   "spread",
   "spreads",
+  "year",
+  "years",
+  "month",
+  "months",
+  "week",
+  "weeks",
+  "day",
+  "days",
+  "quarter",
+  "quarters",
+  "today",
+  "yesterday",
+  "week",
+  "annual",
+  "quarterly",
 ]);
 
 /** Words a headline must share with a topic to count as coverage of that topic. */
@@ -200,6 +221,13 @@ export function matchNewsToTopic(
     return [];
   }
   const symbolHints = new Set((topic.seriesIds ?? []).map((seriesId) => seriesId.toLowerCase()));
+  // Whole-word matching. Substring matching let "year" (from "10-year") hit "30 years
+  // ago" and "gold" hit "golden"; a wider pool makes that mistake cheaper to make and
+  // more expensive to keep, because every false positive marks an uncovered move as
+  // covered.
+  const keywordPatterns = keywords.map(
+    (keyword) => new RegExp(`\\b${keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "u"),
+  );
   return items.filter((item) => {
     // Two separate channels, deliberately:
     //  - a series id is an identifier, so it may match the symbol list or the headline;
@@ -215,7 +243,7 @@ export function matchNewsToTopic(
     ) {
       return true;
     }
-    return keywords.some((keyword) => headline.includes(keyword));
+    return keywordPatterns.some((pattern) => pattern.test(headline));
   });
 }
 
@@ -268,6 +296,113 @@ export function parseRssNewsItems(body: string, provider: string): readonly News
     });
   }
   return items;
+}
+
+/**
+ * The source pool, declared rather than hardcoded at the call site.
+ *
+ * A pool is not a budget. Fetching four hundred headlines costs four small HTTP reads
+ * and no tokens at all: the token cost is decided later, by how many of them reach a
+ * prompt. So the pool is allowed to be generous while every consumer keeps its own hard
+ * ceiling, and `maxPoolItems` is the backstop that stops a misconfigured fifty-source
+ * list from becoming an unbounded fetch.
+ */
+export type NewsWireSourceSpec = Readonly<{
+  provider: string;
+  url: string;
+  maxItems: number;
+}>;
+
+export const DEFAULT_NEWS_WIRE_SOURCES: readonly NewsWireSourceSpec[] = Object.freeze([
+  {
+    provider: "cnbc-top",
+    url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
+    maxItems: 60,
+  },
+  {
+    provider: "cnbc-markets",
+    url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258",
+    maxItems: 60,
+  },
+  {
+    provider: "fed-press",
+    url: "https://www.federalreserve.gov/feeds/press_all.xml",
+    maxItems: 30,
+  },
+  {
+    provider: "ecb-press",
+    url: "https://www.ecb.europa.eu/rss/press.html",
+    maxItems: 30,
+  },
+  {
+    provider: "reuters-business",
+    url: "https://www.reutersagency.com/feed/?best-topics=business&post_type=best",
+    maxItems: 40,
+  },
+  {
+    provider: "marketwatch-top",
+    url: "https://feeds.marketwatch.com/marketwatch/topstories/",
+    maxItems: 40,
+  },
+  {
+    provider: "ft-world",
+    url: "https://www.ft.com/rss/home",
+    maxItems: 30,
+  },
+  {
+    provider: "imf-news",
+    url: "https://www.imf.org/en/News/rss?Language=ENG",
+    maxItems: 20,
+  },
+]);
+
+/**
+ * Resolve the pool from the environment.
+ *
+ * `LCX_NEWS_WIRE_SOURCES` replaces the default list when it parses as an array of
+ * `{provider,url,maxItems}`. Replacing rather than extending is deliberate: an operator
+ * who wants a different pool should get exactly that pool, not a union they did not ask
+ * for. An invalid value falls back to the default and is reported by the caller.
+ */
+export function resolveNewsWireSources(env: Record<string, string | undefined>): {
+  sources: readonly NewsWireSourceSpec[];
+  overridden: boolean;
+} {
+  const raw = env.LCX_NEWS_WIRE_SOURCES?.trim();
+  if (!raw) {
+    return { sources: DEFAULT_NEWS_WIRE_SOURCES, overridden: false };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      return { sources: DEFAULT_NEWS_WIRE_SOURCES, overridden: false };
+    }
+    const sources: NewsWireSourceSpec[] = [];
+    for (const entry of parsed) {
+      if (typeof entry !== "object" || entry === null) {
+        continue;
+      }
+      const record = entry as { provider?: unknown; url?: unknown; maxItems?: unknown };
+      if (typeof record.provider !== "string" || typeof record.url !== "string") {
+        continue;
+      }
+      sources.push({
+        provider: record.provider,
+        url: record.url,
+        maxItems:
+          typeof record.maxItems === "number" && record.maxItems > 0
+            ? Math.min(Math.floor(record.maxItems), 100)
+            : 30,
+      });
+    }
+    if (sources.length === 0) {
+      return { sources: DEFAULT_NEWS_WIRE_SOURCES, overridden: false };
+    }
+    return { sources, overridden: true };
+  } catch {
+    // An unparseable override is not a reason to fetch nothing.
+    return { sources: DEFAULT_NEWS_WIRE_SOURCES, overridden: false };
+  }
 }
 
 /** A public RSS feed as a wire source. */
@@ -326,8 +461,9 @@ export function dedupeNewsItems(items: readonly NewsWireItem[]): readonly NewsWi
  */
 export function createNewsWireChain(
   sources: readonly Readonly<{ provider: string; fetch: NewsWireFetch }>[],
-  options: { limit?: number } = {},
+  options: { limit?: number; maxPoolItems?: number } = {},
 ): (params: { signal: AbortSignal }, fetchImpl: typeof fetch) => Promise<NewsWireResult> {
+  const poolBudget = options.maxPoolItems ?? 400;
   return async ({ signal }, fetchImpl) => {
     const settled = await Promise.all(
       sources.map(async (source) => {
@@ -353,7 +489,9 @@ export function createNewsWireChain(
         ? { error: entry.error.slice(0, 120) }
         : {}),
     }));
-    const items = dedupeNewsItems(settled.flatMap((entry) => entry.items));
+    // The pool budget bounds the FETCH, not the prompt. Order is source order, so an
+    // operator ordering their pool gets exactly that order in what survives.
+    const items = dedupeNewsItems(settled.flatMap((entry) => entry.items)).slice(0, poolBudget);
     if (items.length === 0) {
       throw new Error(
         `news wire collected nothing: ${statuses
@@ -363,6 +501,6 @@ export function createNewsWireChain(
           .join(", ")}`,
       );
     }
-    return { items, sources: statuses };
+    return { items, sources: statuses, pooled: items.length, poolBudget };
   };
 }

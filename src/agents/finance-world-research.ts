@@ -352,12 +352,26 @@ export type WorldResearchResult = Readonly<{
    * Optional because artifacts written before the multi-source wire lack it, and a
    * reader must treat an unrecorded coverage as unknown rather than as zero.
    */
-  newsCoverage?: Readonly<{ items: number; sourcesOk: number; sourcesTotal: number }>;
+  newsCoverage?: Readonly<{
+    /** Headlines kept after the pool budget. */
+    items: number;
+    sourcesOk: number;
+    /** Sources declared for this run, including the ones that did not answer. */
+    sourcesTotal: number;
+    /** Hard ceiling on how many headlines the fetch may keep. */
+    poolBudget: number;
+  }>;
   trace: AgentRunTrace;
   assessment: AgentSelfAssessment;
 }>;
 
 const MAX_SUMMARY = 200;
+/**
+ * Citations a topic may contribute to the digest. This is the consumption budget: the
+ * pool can be four hundred headlines and the digest still cites at most three per
+ * topic, so a bigger pool costs fetches, never tokens.
+ */
+export const MAX_CITATIONS_PER_TOPIC = 3;
 
 function summarize(data: Readonly<Record<string, unknown>>): string {
   const text =
@@ -511,12 +525,16 @@ export async function collectWorldResearch(params: {
   const traceEvents: AgentRunTrace["events"][number][] = [];
   let wireItems: NewsWireResult["items"] | undefined;
   let wireSources: readonly NewsWireSourceStatus[] = [];
+  let wirePooled = 0;
+  let wirePoolBudget = 0;
   let wireGap: string | undefined;
   if (params.newsWire !== undefined) {
     try {
       const wire = await params.newsWire(params.signal);
       wireItems = wire.items;
       wireSources = wire.sources;
+      wirePooled = wire.pooled;
+      wirePoolBudget = wire.poolBudget;
       for (const source of wire.sources) {
         traceEvents.push({
           kind: "tool_call",
@@ -557,7 +575,7 @@ export async function collectWorldResearch(params: {
     let newsCount = 0;
     if (wireItems !== undefined) {
       const matchedAll = matchNewsToTopic(wireItems, topic);
-      const matched = matchedAll.slice(0, 3);
+      const matched = matchedAll.slice(0, MAX_CITATIONS_PER_TOPIC);
       newsCount = matchedAll.length;
       for (const item of matched) {
         citations.push({
@@ -640,9 +658,10 @@ export async function collectWorldResearch(params: {
     asOf: params.asOf,
     topics: digests,
     newsCoverage: {
-      items: wireItems?.length ?? 0,
+      items: wirePooled,
       sourcesOk: wireSources.filter((source) => source.status === "ok").length,
       sourcesTotal: wireSources.length,
+      poolBudget: wirePoolBudget,
     },
     trace,
     assessment: assessAgentRun(trace),
@@ -655,13 +674,18 @@ export async function collectWorldResearch(params: {
  * stated in the same list rather than hidden below it.
  */
 export function renderWorldResearchDigest(result: WorldResearchResult): string {
+  const citedTopics = result.topics.filter((digest) => digest.citations.length > 0);
+  const citations = result.topics.reduce((sum, digest) => sum + digest.citations.length, 0);
   const lines: string[] = [
     `# World research digest — ${result.asOf}`,
     "",
     "Collection only: no verdict, no position. Every line below is a record a source",
     "published, with the provider and timestamp that let you check it.",
     result.newsCoverage
-      ? `News coverage: ${result.newsCoverage.items} headline(s) from ${result.newsCoverage.sourcesOk}/${result.newsCoverage.sourcesTotal} source(s).`
+      ? [
+          `News pool: ${result.newsCoverage.items} headline(s) kept from ${result.newsCoverage.sourcesOk}/${result.newsCoverage.sourcesTotal} declared source(s), pool budget ${result.newsCoverage.poolBudget}.`,
+          `Consumption: ${citations} citation(s) across ${citedTopics.length} topic(s), budget ${MAX_CITATIONS_PER_TOPIC} per topic. The pool is free; this line is what it costs.`,
+        ].join("\n")
       : "News coverage: unrecorded (artifact predates the multi-source wire).",
     "",
   ];

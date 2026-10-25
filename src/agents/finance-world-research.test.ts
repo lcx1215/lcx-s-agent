@@ -345,6 +345,8 @@ describe("world research news wire", () => {
           error: "cnbc-top http status 503",
         },
       ],
+      pooled: wireItems.length,
+      poolBudget: 400,
     });
     const result = await collectWorldResearch({
       asOf: "2026-10-25T00:00:00.000Z",
@@ -371,7 +373,12 @@ describe("world research news wire", () => {
     expect(result.trace.events.filter((event) => event.id.startsWith("news_wire:"))).toHaveLength(
       2,
     );
-    expect(result.newsCoverage).toEqual({ items: 4, sourcesOk: 1, sourcesTotal: 2 });
+    expect(result.newsCoverage).toEqual({
+      items: 4,
+      sourcesOk: 1,
+      sourcesTotal: 2,
+      poolBudget: 400,
+    });
     // A partial outage is stated on every topic rather than hidden behind a smaller count.
     expect(wti.gaps.some((gap) => gap.includes("partial coverage"))).toBe(true);
   });
