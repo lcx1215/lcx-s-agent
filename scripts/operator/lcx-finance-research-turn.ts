@@ -22,6 +22,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
  */
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { buildAgentReflectionBrief } from "../../src/agents/agent-reflection-brief.js";
 import { reconcileFinanceBrokerHistory } from "../../src/agents/finance-alpaca-history-reconciliation.js";
 import { readFinanceBrokerHistory } from "../../src/agents/finance-alpaca-history-sync.js";
 import { fetchAlpacaVenueState } from "../../src/agents/finance-alpaca-run.js";
@@ -74,6 +75,7 @@ import {
   type FinanceOperatingFacts,
 } from "../../src/agents/finance-value-assessment.js";
 import { createFinanceUncachedFetch } from "../../src/agents/finance-write-transport.js";
+import { readLatestAgentSelfAssessment } from "./lcx-agent-reflect.js";
 
 type Evidence = FinanceResearchEvidence;
 export type FinanceResearchTurnDependencies = Readonly<{
@@ -682,12 +684,22 @@ export async function runFinanceResearchTurn(
         })
       : undefined;
 
+  // The forecast reflection above is about outcomes; this is about the run itself —
+  // whether the last one swallowed failures, spoke without citations, or used half the
+  // evidence it was given. Read from the persisted assessment so a scheduled run and an
+  // operator-triggered run inject the identical block. Absent means a first run, and a
+  // first run is told nothing rather than given a fabricated baseline.
+  const priorAssessment = readLatestAgentSelfAssessment(stateDirectory);
+  const priorRunReflection =
+    priorAssessment === null ? "" : buildAgentReflectionBrief(priorAssessment.assessment).text;
+
   const prompt =
     buildFinanceConclusionPrompt({
       instrument,
       assetClass,
       ...(valueAssessment ? { valueAssessmentId: valueAssessment.receiptId } : {}),
       availableSources: evidence.map((e) => ({ sourceId: e.sourceId, description: e.description })),
+      ...(priorRunReflection.length > 0 ? { priorRunReflection } : {}),
       question:
         historicalBook +
         "\n" +

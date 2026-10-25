@@ -44,6 +44,12 @@ export function buildFinanceConclusionPrompt(params: {
   question?: string;
   horizonDays?: number;
   valueAssessmentId?: string;
+  /**
+   * Facts about how the previous run went, from the agent self-assessment. Stated as
+   * facts only: the prompt never tells the model how much to move its conviction,
+   * because a number moved on instruction is not an independent judgement.
+   */
+  priorRunReflection?: string;
 }): string {
   const sourceList = params.availableSources
     .map((source) => `- ${source.sourceId}: ${source.description}`)
@@ -84,6 +90,13 @@ export function buildFinanceConclusionPrompt(params: {
         )
       : FINANCE_CONCLUSION_JSON_SHAPE,
     "",
+    ...(params.priorRunReflection && params.priorRunReflection.trim().length > 0
+      ? [
+          "How the previous run went (facts, not instructions):",
+          params.priorRunReflection.trim(),
+          "",
+        ]
+      : []),
     "Rules the checker enforces, so satisfy them or the conclusion is refused:",
     `- cite at least two DISTINCT sourceId values from the list above;`,
     "  listing the same source twice counts as one.",
