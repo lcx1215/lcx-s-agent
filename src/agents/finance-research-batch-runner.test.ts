@@ -300,28 +300,80 @@ describe("finance research batch runner", () => {
   // The receipt's own status separates "the fetch worked" from "the fetch returned
   // usable evidence". A record whose timestamp is unparseable, or which lies after
   // the requested `asOf`, is out of the requested window, so the collection receipt
-  // reports `needs_review` rather than `ready`. A record that is merely stale or
-  // low-quality is still in-window: the receipt stays `ready`, and it is the job
-  // status plus the committee evidence that refuse to promote it.
+  // reports `needs_review` rather than `ready`. An unknown-delay reading or a
+  // contradiction is invalid provenance at the job level, so the record never reaches
+  // the committee. An old-but-in-window headline is neither: it is reported as an age
+  // warning and still promoted, because age is relevance and the source genuinely
+  // returns headlines that old.
   it.each([
-    [[news({ sourceTimestamp: OLD })], "ready"],
-    [[news({ sourceTimestamp: "invalid" })], "needs_review"],
-    [[news({ sourceTimestamp: "2026-09-09T12:00:00Z" })], "needs_review"],
-    [[news({ delayStatus: "manual_or_unknown" })], "ready"],
-    [[news(), news({ data: { title: "Contradictory revision" } })], "ready"],
+    // records, receipt status, job status, promoted to committee?
+    [[news({ sourceTimestamp: OLD })], "ready", "needs_review", false],
+    [[news({ sourceTimestamp: "invalid" })], "needs_review", "needs_review", false],
+    // Dated after the requested cutoff: the look-ahead guard, not an age policy.
+    [[news({ sourceTimestamp: "2026-09-09T12:00:00Z" })], "needs_review", "needs_review", false],
+    [[news({ delayStatus: "manual_or_unknown" })], "ready", "needs_review", false],
+    [[news(), news({ data: { title: "Contradictory revision" } })], "ready", "needs_review", false],
   ] as const)(
     "does not promote invalid, stale, or contradictory collection records",
-    async (records, receiptStatus) => {
+    async (records, receiptStatus, jobStatus, promoted) => {
       const base = options(async () => response(records));
       const packet = await runFinanceResearchBatch({
         ...base,
         targets: [{ ...base.targets[0], realtime: false }],
       });
-      expect(packet.jobs[0].status).toBe("needs_review");
+      expect(packet.jobs[0].status).toBe(jobStatus);
       expect(packet.jobs[0].receipt?.status).toBe(receiptStatus);
-      expect(JSON.parse(packet.committeeEvidence[1].text).data).toBeUndefined();
+      const data = JSON.parse(packet.committeeEvidence[1].text).data;
+      if (promoted) {
+        expect(data).toBeDefined();
+      } else {
+        expect(data).toBeUndefined();
+      }
     },
   );
+
+  // The measured reason for the split: the live news source returns headlines 55 to 238
+  // hours old, so a 24-hour window classified most valid articles as invalid provenance
+  // and starved the quality gate — 28 of 36 missing-evidence entries on the last night
+  // run. Age is now reported, not blocking, and only for news.
+  it("reports old headlines as an age note, not as invalid provenance", async () => {
+    const base = options(async () => response([news({ sourceTimestamp: "2026-09-01T12:00:00Z" })]));
+    const packet = await runFinanceResearchBatch({
+      ...base,
+      includeReviewEvidence: true,
+      targets: [{ ...base.targets[0], realtime: false }],
+    });
+    // The job is still marked for review — a reader must be able to see the wire was
+    // thin — but with the age prefix, which the run-level missingEvidence can tell
+    // apart from a genuine provenance defect.
+    expect(packet.jobs[0]?.status).toBe("needs_review");
+    expect(packet.jobs[0]?.freshnessWarnings.join(" ")).toContain("older_than_requested_window");
+    expect(packet.jobs[0]?.freshnessWarnings.join(" ")).not.toContain(
+      "stale_or_invalid_collection_provenance",
+    );
+    // The record still reaches the committee as review data: withholding it was the
+    // starvation. An aged-news job is `needs_review`, so the verified-evidence slot
+    // (`data`) stays empty by design — the receipt travels in `reviewData` instead,
+    // labelled unverified, while the run-level gate can tell an age note from a
+    // provenance defect and stop treating old headlines as missing evidence.
+    expect(JSON.parse(packet.committeeEvidence[1].text).reviewData).toBeDefined();
+  });
+
+  // The look-ahead guard is the part that must never move: a headline dated after the
+  // requested cutoff is exactly the defect the age window was never about.
+  it("still withholds a headline dated after the requested cutoff", async () => {
+    const future = new Date(Date.parse(AS_OF) + 6 * 3_600_000).toISOString();
+    const base = options(async () => response([news({ sourceTimestamp: future })]));
+    const packet = await runFinanceResearchBatch({
+      ...base,
+      targets: [{ ...base.targets[0], realtime: false }],
+    });
+    expect(packet.jobs[0]?.status).toBe("needs_review");
+    expect(packet.jobs[0]?.freshnessWarnings.join(" ")).toContain(
+      "stale_or_invalid_collection_provenance",
+    );
+    expect(JSON.parse(packet.committeeEvidence[1].text).data).toBeUndefined();
+  });
 
   it("does not reject a record merely because we fetched it after a historical asOf", async () => {
     // `observedAt` is when *we* fetched. For a historical `asOf` that is always later, so bounding

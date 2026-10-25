@@ -2270,9 +2270,7 @@ describe("finance research runner", () => {
       ),
     ).toBe(true);
     expect(
-      result.missingEvidence.some((item) =>
-        item.includes("stale_or_invalid_collection_provenance"),
-      ),
+      result.missingEvidence.some((item) => item.includes("older_than_requested_window")),
     ).toBe(true);
   });
   it.each(["committee", "quality"])(

@@ -254,17 +254,35 @@ function assessReceipt(receipt: SourceReceipt, job: PlannedJob) {
     const sourceTimestampMs = Date.parse(record.sourceTimestamp);
     const observedAtMs = Date.parse(record.observedAt);
     const age = (Date.parse(job.request.asOf) - sourceTimestampMs) / 60_000;
-    if (
+    // Provenance is a validity question, and only these conditions answer it: the record
+    // must be timestamped, must not be from after the requested cutoff (the look-ahead
+    // guard), must name its source, and must not be an unknown-delay reading.
+    //
+    // Age is a relevance question, and it is not one for news. Measured against the live
+    // source: headlines arrive 55 to 238 hours old, so a 24-hour window classified most
+    // valid articles as invalid provenance and starved the quality gate — 28 of 36
+    // missing-evidence entries on the last night run. A price or a bar is the opposite:
+    // a stale quote is wrong evidence, so the window keeps gating there.
+    const invalidProvenance =
       !Number.isFinite(age) ||
       !Number.isFinite(sourceTimestampMs) ||
       !Number.isFinite(observedAtMs) ||
       sourceTimestampMs > futureTimestampLimitMs ||
       observedAtMs > observedAtLimitMs ||
-      age > job.freshnessMaxMinutes ||
       record.delayStatus === "manual_or_unknown" ||
-      !record.sourceUrlOrArtifact?.trim()
-    ) {
+      !record.sourceUrlOrArtifact?.trim();
+    if (invalidProvenance) {
       freshnessWarnings.push(`stale_or_invalid_collection_provenance:${key}`);
+    } else if (age > job.freshnessMaxMinutes) {
+      // Age-only, and only for news: reported with its own prefix so the job is marked
+      // needs_review and its evidence is labelled unverified, while the run-level
+      // missingEvidence can tell the two apart and not treat a headline's age as a
+      // data-quality defect. Quotes and bars keep the blocking label.
+      freshnessWarnings.push(
+        job.request.collection === "news"
+          ? `older_than_requested_window:${key}`
+          : `stale_or_invalid_collection_provenance:${key}`,
+      );
     }
     const content = JSON.stringify(record.data);
     if (seen.has(key) && seen.get(key) !== content) {
