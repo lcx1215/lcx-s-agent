@@ -136,6 +136,11 @@ import {
   type FinanceStateDir,
 } from "../../src/agents/finance-state-dir.js";
 import { readFinanceStrategyRuleLedger } from "../../src/agents/finance-strategy-rule-ledger.js";
+import {
+  composeResearchAskWithOpenQuestions,
+  planFinanceThinkingCycle,
+  renderFinanceThinkingCycle,
+} from "../../src/agents/finance-thinking-cycle.js";
 import { createFinanceTradeDecisionReviewer } from "../../src/agents/finance-trade-decision-review.js";
 import {
   createFinanceTradeReviewFinancialCapabilities,
@@ -144,6 +149,7 @@ import {
 } from "../../src/agents/finance-trade-review-evidence.js";
 import { runFinanceTuningLifecycle } from "../../src/agents/finance-tuning-lifecycle.js";
 import { FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME } from "../../src/agents/finance-universe-selection.js";
+import { readLatestWorldOpportunities } from "../../src/agents/finance-world-opportunity-context.js";
 import { createFinanceWriteTransport } from "../../src/agents/finance-write-transport.js";
 import { buildDetachedServeEnv } from "../../src/cli/serve-detach.js";
 import { loadConfig } from "../../src/config/config.js";
@@ -4240,6 +4246,13 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
     return;
   }
   const etDate = financeEtClock(new Date()).date;
+  // The overnight scan asks the day a question. Opt-in: only an ask file that contains
+  // the placeholder is filled, so an operator who never asked for this keeps their text
+  // byte-for-byte and the target extraction from the ask is untouched.
+  const composed = composeResearchAskWithOpenQuestions({
+    ask: plan.ask,
+    opportunities: readLatestWorldOpportunities(root.directory)?.opportunities ?? [],
+  });
   const record = readPremarketResearchAttempt(root.directory, etDate);
   if (record === null && premarketResearchStartedDate === etDate) {
     // In-process guard for a failed marker write: nothing durable says we started.
@@ -4257,7 +4270,7 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
     "tsx",
     PREMARKET_RESEARCH_SCRIPT,
     "--ask",
-    plan.ask,
+    composed.ask,
     "--as-of",
     new Date().toISOString(),
     "--finance-state-dir",
@@ -4478,6 +4491,9 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
           execution: state.lastRun.execution ?? { outcome: "unknown_legacy_run" },
         }
       : null,
+    // The 24-hour thinking cycle: which phase we are in, which step is due, and which
+    // hand-off between phases did not happen.
+    thinking: planFinanceThinkingCycle({ directory: root.directory, at }),
     // Premarket research runs detached once per ET date, so its state is only visible
     // here if it is read back: attempts, how the last one ended, and whether a quota
     // resume is pending.
@@ -4529,6 +4545,7 @@ function status(root: FinanceStateDir, configError: string | null, json: boolean
               (slot.researchFailureClass ? `; research-failure=${slot.researchFailureClass}` : ""),
           ),
           `lastRun: ${JSON.stringify(report.lastRun)}`,
+          renderFinanceThinkingCycle(report.thinking),
           `premarket: etDate=${report.premarket.etDate} attempts=${report.premarket.attempts} outcome=${report.premarket.outcome}` +
             (report.premarket.failureClass ? `; failure=${report.premarket.failureClass}` : "") +
             (report.premarket.resumeDue ? "; resume=due" : ""),
