@@ -128,6 +128,8 @@ type Options = {
   portfolioContextPath?: string;
   portfolioPlanOut?: string;
   controllerEvidencePath?: string;
+  /** Questions handed over by the overnight world scan, as a JSON file. */
+  openQuestionsPath?: string;
   controllerHandoffPath?: string;
   controllerHandoffSha256?: string;
   controllerResearchScope: boolean;
@@ -151,6 +153,7 @@ function usage(): string {
     "",
     "Options:",
     `  --ask TEXT                         natural-language research question (max ${MAX_RESEARCH_ASK_BYTES} UTF-8 bytes)`,
+    `  --open-questions PATH              overnight questions to test, as JSON {openQuestions:[{label,falsifier}]} (max 3)`,
     "  --as-of ISO                        observation cutoff (default: now)",
     `  --horizon-months N                 horizon for the research plan (default: 6, max: ${MAX_HORIZON_MONTHS})`,
     "  --decision-mode MODE               research_only|strategy_candidate|conditional_trade_candidate",
@@ -249,6 +252,9 @@ export function parseArgs(args: readonly string[]): Options {
     const arg = args[index];
     if (arg === "--ask") {
       options.ask = readValue(args, index, arg);
+      index += 1;
+    } else if (arg === "--open-questions") {
+      options.openQuestionsPath = readValue(args, index, arg);
       index += 1;
     } else if (arg === "--as-of") {
       options.asOf = readValue(args, index, arg);
@@ -1011,6 +1017,54 @@ export async function publishResearchCapitalOutcome(
   return undefined;
 }
 
+/**
+ * Read the questions the overnight scan handed to this run.
+ *
+ * A malformed file throws instead of returning an empty list: a silently dropped hand-off
+ * would look exactly like a scan that found nothing, which is the one failure this bridge
+ * exists to prevent. Each question is bounded, and its falsifier travels with it, because
+ * a question without its own killer is an assertion in disguise.
+ */
+export async function readOpenQuestions(filePath: string): Promise<readonly string[]> {
+  const parsed: unknown = JSON.parse(await fs.readFile(filePath, "utf8"));
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : (() => {
+        const record = parsed as { openQuestions?: unknown } | null;
+        return record !== null && Array.isArray(record?.openQuestions)
+          ? (record.openQuestions as unknown[])
+          : null;
+      })();
+  if (entries === null) {
+    throw new Error("open questions file needs an array or { openQuestions: [...] }");
+  }
+  const questions: string[] = [];
+  for (const entry of entries.slice(0, 3)) {
+    if (typeof entry === "string") {
+      const trimmed = entry.trim();
+      if (trimmed.length > 0) {
+        questions.push(trimmed.slice(0, 240));
+      }
+      continue;
+    }
+    if (typeof entry !== "object" || entry === null) {
+      continue;
+    }
+    const record = entry as { label?: unknown; falsifier?: unknown };
+    const label = typeof record.label === "string" ? record.label.trim() : "";
+    if (label.length === 0) {
+      continue;
+    }
+    const falsifier = typeof record.falsifier === "string" ? record.falsifier.trim() : "";
+    questions.push(
+      falsifier.length > 0
+        ? `${label.slice(0, 160)} Falsifier: ${falsifier.slice(0, 120)}`
+        : label.slice(0, 200),
+    );
+  }
+  return questions;
+}
+
 /** Read once, bind original bytes, then reuse the parsed controller inputs. */
 export async function readControllerResearchInput(
   options: Pick<
@@ -1197,6 +1251,11 @@ export async function run(options: Options): Promise<{
       );
     }
   }
+  // The overnight questions are questions, not findings: they cannot select instruments,
+  // and targets still come from the ask or the controller scope above.
+  const openQuestions = options.openQuestionsPath
+    ? await readOpenQuestions(options.openQuestionsPath)
+    : [];
   const input: FinanceResearchRunInput = {
     ask,
     asOf,
@@ -1206,6 +1265,7 @@ export async function run(options: Options): Promise<{
     controllerEvidence: [...(strategyScope?.evidence ?? []), ...suppliedControllerEvidence],
     ...(controllerHandoff ? { controllerHandoff } : {}),
     ...(controllerRuleUse ? { controllerRuleUse } : {}),
+    ...(openQuestions.length > 0 ? { openQuestions } : {}),
     ...(strategyScope
       ? {
           targets: buildDefaultFinanceResearchTargets(

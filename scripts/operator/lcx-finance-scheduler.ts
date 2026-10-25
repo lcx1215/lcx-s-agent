@@ -4268,6 +4268,10 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
       `thinking cycle not recorded: ${error instanceof Error ? error.message : String(error)}\n`,
     );
   }
+  // The same plan carries the overnight questions, so the child reads them from it
+  // directly rather than from a second file that could disagree with the first.
+  const thinkingCyclePath = path.join(root.directory, `thinking-cycle-${etDate}.json`);
+  const thinkingCycleReadable = fs.existsSync(thinkingCyclePath);
   const record = readPremarketResearchAttempt(root.directory, etDate);
   if (record === null && premarketResearchStartedDate === etDate) {
     // In-process guard for a failed marker write: nothing durable says we started.
@@ -4288,6 +4292,9 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
     composed.ask,
     "--as-of",
     new Date().toISOString(),
+    // Only when the plan is on disk: a missing file would abort the child, and a run that
+    // never starts is worse than a run that starts without the questions.
+    ...(thinkingCycleReadable ? ["--open-questions", thinkingCyclePath] : []),
     "--finance-state-dir",
     root.directory,
     "--live",

@@ -11,6 +11,7 @@ import {
   buildControllerNightResearchTargets,
   run,
   readControllerResearchInput,
+  readOpenQuestions,
 } from "../../scripts/operator/lcx-finance-research-run.ts";
 import {
   FINANCE_NIGHT_RESEARCH_SCOPE_EVIDENCE_ID,
@@ -867,4 +868,66 @@ it("registers the complete written research and keeps disabled indexing separate
   } finally {
     await fs.rm(workspaceDir, { recursive: true, force: true });
   }
+});
+
+describe("open questions hand-off", () => {
+  it("reads the day plan's shape and keeps the falsifier with the question", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "open-questions-"));
+    const filePath = path.join(directory, "thinking-cycle.json");
+    await fs.writeFile(
+      filePath,
+      JSON.stringify({
+        etDate: "2026-10-25",
+        openQuestions: [
+          {
+            id: "unpriced:usdcny",
+            kind: "unpriced_move",
+            label: "USD/CNY moved down 2.3σ with no coverage",
+            falsifier: "a data revision would remove the gap",
+            nextCheck: "look for a dated story",
+          },
+        ],
+      }),
+    );
+    const questions = await readOpenQuestions(filePath);
+    expect(questions).toHaveLength(1);
+    expect(questions[0]).toContain("USD/CNY moved down 2.3σ with no coverage");
+    // The falsifier travels with the question, because a question without its killer is
+    // an assertion in disguise.
+    expect(questions[0]).toContain("Falsifier: a data revision would remove the gap");
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  it("accepts a plain array, bounds the list and truncates long entries", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "open-questions-"));
+    const filePath = path.join(directory, "q.json");
+    await fs.writeFile(
+      filePath,
+      JSON.stringify([
+        "first",
+        "second",
+        "third",
+        "fourth must be dropped",
+        { label: "  ", falsifier: "no label" },
+        { label: "x".repeat(400), falsifier: "y".repeat(400) },
+      ]),
+    );
+    const questions = await readOpenQuestions(filePath);
+    expect(questions).toHaveLength(3);
+    expect(questions[2]).toBe("third");
+    // The fifth entry has no label and is skipped; the sixth is truncated.
+    expect(questions).not.toContain("");
+    expect(Buffer.byteLength(questions[0], "utf8")).toBeLessThanOrEqual(300);
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  it("refuses a malformed file instead of silently dropping the hand-off", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "open-questions-"));
+    const filePath = path.join(directory, "q.json");
+    await fs.writeFile(filePath, JSON.stringify({ nothing: true }));
+    await expect(readOpenQuestions(filePath)).rejects.toThrow(/open questions file needs/);
+    await fs.writeFile(filePath, "not json");
+    await expect(readOpenQuestions(filePath)).rejects.toThrow();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
 });
