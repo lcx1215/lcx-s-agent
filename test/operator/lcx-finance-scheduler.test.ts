@@ -6443,4 +6443,12 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   expect(stderrMessages.join("")).toContain(
     "premarket research started pid=999999990 etDate=2026-10-26 attempt=2",
   );
+  // The hand-off reaches the child as a file argument, never as prose in the ask.
+  const spawnedArgs = mocks.spawn.mock.calls.at(-1)![1] as string[];
+  const flagIndex = spawnedArgs.indexOf("--open-questions");
+  expect(flagIndex).toBeGreaterThan(-1);
+  const handedPath = spawnedArgs[flagIndex + 1];
+  expect(fs.existsSync(handedPath)).toBe(true);
+  const handed = JSON.parse(fs.readFileSync(handedPath, "utf8"));
+  expect(Array.isArray(handed.openQuestions)).toBe(true);
 });
