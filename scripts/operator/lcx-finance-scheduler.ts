@@ -4253,6 +4253,21 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
     ask: plan.ask,
     opportunities: readLatestWorldOpportunities(root.directory)?.opportunities ?? [],
   });
+  // The day plan is rewritten every tick, before any early return: it is the one place
+  // that says which thinking is due and which hand-off is still open. Writing it only
+  // when a research run starts would leave it missing exactly when it is needed — on a
+  // day whose research already ran.
+  try {
+    fs.writeFileSync(
+      path.join(root.directory, `thinking-cycle-${etDate}.json`),
+      `${JSON.stringify(planFinanceThinkingCycle({ directory: root.directory, at: new Date() }), null, 2)}\n`,
+      { mode: 0o600 },
+    );
+  } catch (error) {
+    process.stderr.write(
+      `thinking cycle not recorded: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
   const record = readPremarketResearchAttempt(root.directory, etDate);
   if (record === null && premarketResearchStartedDate === etDate) {
     // In-process guard for a failed marker write: nothing durable says we started.
