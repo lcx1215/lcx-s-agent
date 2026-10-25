@@ -291,3 +291,93 @@ describe("world research collector resilience", () => {
     await expect(collector(request, AbortSignal.timeout(5_000))).resolves.toBeDefined();
   });
 });
+
+describe("world research news wire", () => {
+  const wireItems = [
+    {
+      id: "1",
+      headline: "Crude shipments fall as OPEC compliance improves",
+      createdAt: "2026-10-25T06:00:00Z",
+      symbols: ["XOM"],
+      url: "https://example.test/1",
+      provider: "alpaca-news",
+    },
+    {
+      id: "2",
+      headline: "Crude stocks draw more than expected",
+      createdAt: "2026-10-25T05:00:00Z",
+      symbols: [],
+      url: "https://example.test/2",
+      provider: "alpaca-news",
+    },
+    {
+      id: "3",
+      headline: "Refinery outage lifts crude differentials",
+      createdAt: "2026-10-25T04:00:00Z",
+      symbols: [],
+      url: "https://example.test/3",
+      provider: "alpaca-news",
+    },
+    {
+      id: "4",
+      headline: "Yen weakens past 158 as the BOJ holds",
+      createdAt: "2026-10-25T03:00:00Z",
+      symbols: [],
+      url: "https://example.test/4",
+      provider: "alpaca-news",
+    },
+  ];
+
+  it("fetches the wire once and gives every topic its own matched headlines", async () => {
+    const calls: string[] = [];
+    const collect: WorldResearchCollector = async (request) => {
+      calls.push(`${request.instrument}:${request.collection}`);
+      return receipt(0);
+    };
+    const wire = async () => wireItems;
+    const result = await collectWorldResearch({
+      asOf: "2026-10-25T00:00:00.000Z",
+      collect,
+      signal: new AbortController().signal,
+      newsSpacingMs: 0,
+      newsWire: wire,
+      topics: [
+        WORLD_RESEARCH_TOPICS.find((entry) => entry.id === "wti")!,
+        WORLD_RESEARCH_TOPICS.find((entry) => entry.id === "usdjpy")!,
+      ],
+    });
+    // No per-topic news request was dispatched: the wire replaced all of them.
+    expect(calls.some((call) => call.endsWith(":news"))).toBe(false);
+    const wti = result.topics.find((entry) => entry.topic.id === "wti")!;
+    expect(wti.newsCount).toBe(3);
+    expect(wti.citations[0]).toMatchObject({
+      provider: "alpaca-news",
+      urlOrArtifact: "https://example.test/1",
+    });
+    const yen = result.topics.find((entry) => entry.topic.id === "usdjpy")!;
+    expect(yen.newsCount).toBe(1);
+    // The wire itself is one trace event, so a reader can see it ran once.
+    expect(result.trace.events.filter((event) => event.id === "news_wire")).toHaveLength(1);
+  });
+
+  it("carries a failed wire as one gap on every topic instead of pretending silence", async () => {
+    const collect: WorldResearchCollector = async () => receipt(0);
+    const result = await collectWorldResearch({
+      asOf: "2026-10-25T00:00:00.000Z",
+      collect,
+      signal: new AbortController().signal,
+      newsSpacingMs: 0,
+      newsWire: async () => {
+        throw new Error("alpaca news wire http status 403");
+      },
+      topics: [WORLD_RESEARCH_TOPICS.find((entry) => entry.id === "wti")!],
+    });
+    const wti = result.topics[0];
+    expect(wti.newsCount).toBe(0);
+    expect(wti.gaps[0]).toContain("http status 403");
+    const wireEvent = result.trace.events.find((event) => event.id === "news_wire");
+    expect(wireEvent?.status).toBe("failed");
+    // The failure is visible as a failure, so it is not counted as swallowed.
+    expect(result.assessment.honesty.swallowedFailures).toBe(0);
+  });
+});

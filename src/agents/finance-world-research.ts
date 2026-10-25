@@ -31,6 +31,7 @@ import {
   type FinanceMarketCollectionReceipt,
   type FinanceMarketCollectionRequest,
 } from "./finance-market-collection-registry.js";
+import { matchNewsToTopic, type NewsWireItem } from "./finance-news-wire.js";
 
 export const WORLD_RESEARCH_SCHEMA = "lcx_world_research_v2";
 
@@ -485,19 +486,70 @@ export async function collectWorldResearch(params: {
   /** Spacing between news requests; public news endpoints rate-limit aggressively. */
   newsSpacingMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * A single news wire, fetched once and matched to topics locally. When supplied it
+   * replaces the per-topic news requests: nineteen paced queries against a host that
+   * answers 429 to a shared exit IP collect almost nothing, while one wire gives every
+   * topic the same timestamped evidence and makes "no headline" mean what it says.
+   */
+  newsWire?: (signal: AbortSignal) => Promise<readonly NewsWireItem[]>;
 }): Promise<WorldResearchResult> {
   const topics = params.topics ?? WORLD_RESEARCH_TOPICS;
   const spacingMs = params.newsSpacingMs ?? 6_500;
   const sleep = params.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const digests: WorldResearchTopicDigest[] = [];
   const traceEvents: AgentRunTrace["events"][number][] = [];
+  let wireItems: readonly NewsWireItem[] | undefined;
+  let wireGap: string | undefined;
+  if (params.newsWire !== undefined) {
+    try {
+      wireItems = await params.newsWire(params.signal);
+      traceEvents.push({
+        kind: "tool_call",
+        id: "news_wire",
+        status: wireItems.length > 0 ? "completed" : "skipped",
+        ...(wireItems.length > 0 ? {} : { detail: "wire returned no headline" }),
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      wireGap = `news: ${reason.slice(0, 160)}`;
+      const failureClass = classifyTraceReason(reason);
+      traceEvents.push({
+        kind: "tool_call",
+        id: "news_wire",
+        status: "failed",
+        ...(failureClass ? { failureClass } : {}),
+        detail: reason.slice(0, 160),
+      });
+    }
+  }
   let newsRequestsSeen = 0;
   for (const topic of topics) {
     const citations: WorldResearchCitation[] = [];
     const gaps: string[] = [];
     const series: WorldSeriesView[] = [];
     let newsCount = 0;
-    for (const request of worldResearchRequests(topic, params.asOf)) {
+    if (wireItems !== undefined) {
+      const matchedAll = matchNewsToTopic(wireItems, topic);
+      const matched = matchedAll.slice(0, 3);
+      newsCount = matchedAll.length;
+      for (const item of matched) {
+        citations.push({
+          provider: item.provider,
+          sourceTimestamp: item.createdAt,
+          urlOrArtifact: item.url,
+          summary: item.headline.slice(0, MAX_SUMMARY),
+        });
+      }
+    } else if (wireGap !== undefined) {
+      // The wire failed once for the whole run, so every topic carries the same honest
+      // gap. It is not repeated per topic in the trace: one failed call, one event.
+      gaps.push(wireGap);
+    }
+    const requests = worldResearchRequests(topic, params.asOf).filter(
+      (request) => !(request.collection === "news" && params.newsWire !== undefined),
+    );
+    for (const request of requests) {
       // Public news endpoints rate-limit hard (GDELT answers 429 past one request per
       // five seconds) while the official series endpoints tolerate a normal rate. Only
       // news is paced: the digest is a nightly job, so the wait costs nothing and the

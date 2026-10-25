@@ -15,10 +15,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveFinanceCredentialEnv } from "../../src/agents/finance-credential-env.js";
+import { createFinanceNativeFetch } from "../../src/agents/finance-live-market-source.js";
 import {
   createFinanceMarketCollectionRegistry,
   resolveFinanceMarketCollectionRegistryOptionsFromEnv,
 } from "../../src/agents/finance-market-collection-registry.js";
+import { createAlpacaNewsWire, type NewsWireItem } from "../../src/agents/finance-news-wire.js";
 import {
   renderWorldOpportunities,
   scanWorldOpportunities,
@@ -43,6 +45,28 @@ function readJsonFile(filePath: string): unknown {
   return JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
 }
 
+/**
+ * The licensed news wire, bound to the same proxy-aware fetch the finance adapters use.
+ *
+ * Without credentials this returns undefined rather than a wire that throws on every
+ * run: a missing key is a coverage fact ("no news source"), and a permanent error would
+ * bury it under noise. The fetch is `createFinanceNativeFetch` so the request follows
+ * the declared egress route — the public news hosts are only reachable through it.
+ */
+function defaultNewsWire():
+  | ((signal: AbortSignal) => Promise<readonly NewsWireItem[]>)
+  | undefined {
+  const env = resolveFinanceCredentialEnv(process.env);
+  const apiKeyId = env.ALPACA_API_KEY_ID?.trim();
+  const apiSecretKey = env.ALPACA_API_SECRET_KEY?.trim();
+  if (!apiKeyId || !apiSecretKey) {
+    return undefined;
+  }
+  const wire = createAlpacaNewsWire({ apiKeyId, apiSecretKey });
+  const fetchImpl = createFinanceNativeFetch() as unknown as typeof fetch;
+  return (signal) => wire({ limit: 50, signal }, fetchImpl);
+}
+
 export async function runWorldResearchOnce(params: {
   directory: string;
   asOf: string;
@@ -50,6 +74,8 @@ export async function runWorldResearchOnce(params: {
   signal?: AbortSignal;
   /** Test seam: a collector stub instead of the registered adapters. */
   collect?: ReturnType<typeof createWorldResearchCollector>;
+  /** Test seam: a wire stub instead of the licensed news feed. */
+  newsWire?: (signal: AbortSignal) => Promise<readonly NewsWireItem[]>;
 }): Promise<{
   writtenPath: string;
   digestPath: string;
@@ -69,10 +95,12 @@ export async function runWorldResearchOnce(params: {
         ),
       ),
     );
+  const newsWire = params.newsWire ?? defaultNewsWire();
   const result = await collectWorldResearch({
     asOf: params.asOf,
     collect,
     topics,
+    ...(newsWire ? { newsWire } : {}),
     // A wider lens means more news requests; give the run room to pace them.
     signal: params.signal ?? AbortSignal.timeout(900_000),
   });
