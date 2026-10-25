@@ -71,6 +71,7 @@ import {
   FINANCE_TRADE_REVIEW_INITIAL_MODEL_CALLS,
   FINANCE_TRADE_REVIEW_MAX_MODEL_CALLS,
 } from "./finance-trade-review-evidence.js";
+import { buildFinanceWorldOpportunityContext } from "./finance-world-opportunity-context.js";
 
 type Controller = Required<
   Pick<
@@ -981,6 +982,13 @@ export async function executeFinanceIntradayDecision(params: {
       // Local evidence reads also consume the quote lease. Reuse the original
       // freshness gate before spending model budget, and report the actual age.
       const reviewAtMs = now();
+      // Context only: the world scan informs the reviewer and grants it nothing. The
+      // builder returns undefined when no scan exists, so a first run adds no section.
+      const worldContext = buildFinanceWorldOpportunityContext({
+        directory: params.directory,
+        instruments: [input.instrument],
+        asOf: new Date(reviewAtMs).toISOString(),
+      });
       const reviewQuoteIssue = executionQuoteIssue(quote, reviewAtMs);
       if (reviewQuoteIssue !== null) {
         const outcome = await appendOutcome({
@@ -1010,6 +1018,7 @@ export async function executeFinanceIntradayDecision(params: {
         ...(accountEconomics ? { accountEconomics } : {}),
         ...(decisionHistory ? { decisionHistory } : {}),
         trackRecord,
+        ...(worldContext ? { worldContext } : {}),
         asOf: new Date(reviewAtMs).toISOString(),
         signalAnchor: input.signalId,
         ruleIds: [input.strategyRule],

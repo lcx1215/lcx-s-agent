@@ -20,7 +20,13 @@ import {
   createFinanceMarketCollectionRegistry,
   resolveFinanceMarketCollectionRegistryOptionsFromEnv,
 } from "../../src/agents/finance-market-collection-registry.js";
-import { createAlpacaNewsWire, type NewsWireItem } from "../../src/agents/finance-news-wire.js";
+import {
+  createAlpacaNewsWire,
+  createNewsWireChain,
+  createRssNewsWire,
+  type NewsWireFetch,
+  type NewsWireResult,
+} from "../../src/agents/finance-news-wire.js";
 import {
   renderWorldOpportunities,
   scanWorldOpportunities,
@@ -53,18 +59,54 @@ function readJsonFile(filePath: string): unknown {
  * bury it under noise. The fetch is `createFinanceNativeFetch` so the request follows
  * the declared egress route — the public news hosts are only reachable through it.
  */
-function defaultNewsWire():
-  | ((signal: AbortSignal) => Promise<readonly NewsWireItem[]>)
-  | undefined {
+function defaultNewsWire(): ((signal: AbortSignal) => Promise<NewsWireResult>) | undefined {
   const env = resolveFinanceCredentialEnv(process.env);
   const apiKeyId = env.ALPACA_API_KEY_ID?.trim();
   const apiSecretKey = env.ALPACA_API_SECRET_KEY?.trim();
-  if (!apiKeyId || !apiSecretKey) {
+  const sources: { provider: string; fetch: NewsWireFetch }[] = [
+    // The licensed wire first: it carries symbols and the widest company coverage.
+    ...(apiKeyId && apiSecretKey
+      ? [{ provider: "alpaca-news", fetch: createAlpacaNewsWire({ apiKeyId, apiSecretKey }) }]
+      : []),
+    // Public feeds add the macro and official voice the licensed wire lacks. Each is
+    // its own source, so one being down costs only its own headlines.
+    {
+      provider: "cnbc-top",
+      fetch: createRssNewsWire({
+        provider: "cnbc-top",
+        url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
+      }),
+    },
+    {
+      provider: "cnbc-markets",
+      fetch: createRssNewsWire({
+        provider: "cnbc-markets",
+        url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258",
+      }),
+    },
+    {
+      provider: "fed-press",
+      fetch: createRssNewsWire({
+        provider: "fed-press",
+        url: "https://www.federalreserve.gov/feeds/press_all.xml",
+        maxItems: 20,
+      }),
+    },
+    {
+      provider: "ecb-press",
+      fetch: createRssNewsWire({
+        provider: "ecb-press",
+        url: "https://www.ecb.europa.eu/rss/press.html",
+        maxItems: 20,
+      }),
+    },
+  ];
+  if (sources.length === 0) {
     return undefined;
   }
-  const wire = createAlpacaNewsWire({ apiKeyId, apiSecretKey });
+  const chain = createNewsWireChain(sources);
   const fetchImpl = createFinanceNativeFetch() as unknown as typeof fetch;
-  return (signal) => wire({ limit: 50, signal }, fetchImpl);
+  return (signal) => chain({ signal }, fetchImpl);
 }
 
 export async function runWorldResearchOnce(params: {
@@ -75,7 +117,7 @@ export async function runWorldResearchOnce(params: {
   /** Test seam: a collector stub instead of the registered adapters. */
   collect?: ReturnType<typeof createWorldResearchCollector>;
   /** Test seam: a wire stub instead of the licensed news feed. */
-  newsWire?: (signal: AbortSignal) => Promise<readonly NewsWireItem[]>;
+  newsWire?: (signal: AbortSignal) => Promise<NewsWireResult>;
 }): Promise<{
   writtenPath: string;
   digestPath: string;
@@ -111,6 +153,7 @@ export async function runWorldResearchOnce(params: {
   const latest = path.join(params.directory, "world-research-latest.json");
   const digestPath = path.join(params.directory, `world-research-${etDate}.md`);
   const opportunitiesPath = path.join(params.directory, `world-opportunities-${etDate}.json`);
+  const opportunitiesLatest = path.join(params.directory, "world-opportunities-latest.json");
   const payload = `${JSON.stringify(result, null, 2)}\n`;
   fs.writeFileSync(dated, payload, { mode: 0o600 });
   fs.writeFileSync(latest, payload, { mode: 0o600 });
@@ -119,20 +162,19 @@ export async function runWorldResearchOnce(params: {
     `${renderWorldResearchDigest(result)}\n${renderWorldOpportunities(opportunities)}`,
     { mode: 0o600 },
   );
-  fs.writeFileSync(
-    opportunitiesPath,
-    `${JSON.stringify(
-      {
-        schemaVersion: "lcx_world_opportunities_v1",
-        asOf: params.asOf,
-        boundary: "opportunity_candidates_not_orders",
-        opportunities,
-      },
-      null,
-      2,
-    )}\n`,
-    { mode: 0o600 },
-  );
+  const opportunitiesPayload = `${JSON.stringify(
+    {
+      schemaVersion: "lcx_world_opportunities_v1",
+      asOf: params.asOf,
+      boundary: "opportunity_candidates_not_orders",
+      opportunities,
+    },
+    null,
+    2,
+  )}\n`;
+  fs.writeFileSync(opportunitiesPath, opportunitiesPayload, { mode: 0o600 });
+  // A pointer the trade reviewer can read without knowing today's ET date.
+  fs.writeFileSync(opportunitiesLatest, opportunitiesPayload, { mode: 0o600 });
   return {
     writtenPath: dated,
     digestPath,

@@ -334,7 +334,18 @@ describe("world research news wire", () => {
       calls.push(`${request.instrument}:${request.collection}`);
       return receipt(0);
     };
-    const wire = async () => wireItems;
+    const wire = async () => ({
+      items: wireItems,
+      sources: [
+        { provider: "alpaca-news", status: "ok" as const, count: wireItems.length },
+        {
+          provider: "cnbc-top",
+          status: "failed" as const,
+          count: 0,
+          error: "cnbc-top http status 503",
+        },
+      ],
+    });
     const result = await collectWorldResearch({
       asOf: "2026-10-25T00:00:00.000Z",
       collect,
@@ -356,8 +367,13 @@ describe("world research news wire", () => {
     });
     const yen = result.topics.find((entry) => entry.topic.id === "usdjpy")!;
     expect(yen.newsCount).toBe(1);
-    // The wire itself is one trace event, so a reader can see it ran once.
-    expect(result.trace.events.filter((event) => event.id === "news_wire")).toHaveLength(1);
+    // One trace event per source, so a reader can see which feeds answered.
+    expect(result.trace.events.filter((event) => event.id.startsWith("news_wire:"))).toHaveLength(
+      2,
+    );
+    expect(result.newsCoverage).toEqual({ items: 4, sourcesOk: 1, sourcesTotal: 2 });
+    // A partial outage is stated on every topic rather than hidden behind a smaller count.
+    expect(wti.gaps.some((gap) => gap.includes("partial coverage"))).toBe(true);
   });
 
   it("carries a failed wire as one gap on every topic instead of pretending silence", async () => {

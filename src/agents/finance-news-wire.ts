@@ -29,6 +29,19 @@ export type NewsWireFetch = (
   fetchImpl: typeof fetch,
 ) => Promise<readonly NewsWireItem[]>;
 
+/** One source's outcome, so a reader can tell "nothing happened" from "we could not look". */
+export type NewsWireSourceStatus = Readonly<{
+  provider: string;
+  status: "ok" | "failed";
+  count: number;
+  error?: string;
+}>;
+
+export type NewsWireResult = Readonly<{
+  items: readonly NewsWireItem[];
+  sources: readonly NewsWireSourceStatus[];
+}>;
+
 export type NewsWireCredentials = Readonly<{
   apiKeyId?: string;
   apiSecretKey?: string;
@@ -204,4 +217,152 @@ export function matchNewsToTopic(
     }
     return keywords.some((keyword) => headline.includes(keyword));
   });
+}
+
+/** Decode the handful of entities that actually appear in RSS titles. */
+function decodeEntities(text: string): string {
+  return text
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function tagText(block: string, tag: string): string | undefined {
+  const match = block.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, "i"));
+  return match?.[1] === undefined ? undefined : decodeEntities(match[1]);
+}
+
+/**
+ * Parse RSS items out of a feed body.
+ *
+ * Deliberately small: a full XML parser would be a dependency for four tags, and a
+ * malformed item should drop out rather than fail the feed. An item with no usable date
+ * is dropped, because an undated headline cannot be weighed against a print.
+ */
+export function parseRssNewsItems(body: string, provider: string): readonly NewsWireItem[] {
+  const items: NewsWireItem[] = [];
+  for (const match of body.matchAll(/<item[\s>][\s\S]*?<\/item>/gi)) {
+    const block = match[0];
+    const headline = tagText(block, "title");
+    const rawDate = tagText(block, "pubDate") ?? tagText(block, "dc:date");
+    if (headline === undefined || headline.length === 0 || rawDate === undefined) {
+      continue;
+    }
+    const parsed = Date.parse(rawDate);
+    if (!Number.isFinite(parsed)) {
+      continue;
+    }
+    items.push({
+      id: `${provider}:${new Date(parsed).toISOString()}:${headline.slice(0, 48)}`,
+      headline,
+      createdAt: new Date(parsed).toISOString(),
+      symbols: [],
+      url: tagText(block, "link") ?? "",
+      provider,
+    });
+  }
+  return items;
+}
+
+/** A public RSS feed as a wire source. */
+export function createRssNewsWire(options: {
+  provider: string;
+  url: string;
+  /** Feeds are unpaginated; the cap keeps one noisy feed from swamping the wire. */
+  maxItems?: number;
+}): NewsWireFetch {
+  return async ({ signal }, fetchImpl) => {
+    const response = await fetchImpl(options.url, {
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; LCX Agent research-only)" },
+      signal,
+    });
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`${options.provider} http status ${response.status}`);
+    }
+    const items = parseRssNewsItems(await response.text(), options.provider);
+    if (items.length === 0) {
+      throw new Error(`${options.provider} returned no dated item`);
+    }
+    return items.slice(0, options.maxItems ?? 40);
+  };
+}
+
+/** Same headline twice is the same story; compare on a normalised form. */
+function headlineKey(headline: string): string {
+  return headline
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .slice(0, 120);
+}
+
+export function dedupeNewsItems(items: readonly NewsWireItem[]): readonly NewsWireItem[] {
+  const seen = new Set<string>();
+  const kept: NewsWireItem[] = [];
+  for (const item of items) {
+    const key = headlineKey(item.headline);
+    if (key.length === 0 || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    kept.push(item);
+  }
+  return kept;
+}
+
+/**
+ * A wire made of several sources.
+ *
+ * Each source succeeds or fails on its own: a feed that is down must not cost the
+ * others' headlines, and the failure has to be visible in `sources` rather than folded
+ * into a smaller item count. Only when every source fails does this throw, because then
+ * there is genuinely no wire.
+ */
+export function createNewsWireChain(
+  sources: readonly Readonly<{ provider: string; fetch: NewsWireFetch }>[],
+  options: { limit?: number } = {},
+): (params: { signal: AbortSignal }, fetchImpl: typeof fetch) => Promise<NewsWireResult> {
+  return async ({ signal }, fetchImpl) => {
+    const settled = await Promise.all(
+      sources.map(async (source) => {
+        try {
+          const items = await source.fetch({ limit: options.limit ?? 50, signal }, fetchImpl);
+          return { provider: source.provider, status: "ok" as const, count: items.length, items };
+        } catch (error) {
+          return {
+            provider: source.provider,
+            status: "failed" as const,
+            count: 0,
+            items: [] as readonly NewsWireItem[],
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }),
+    );
+    const statuses: NewsWireSourceStatus[] = settled.map((entry) => ({
+      provider: entry.provider,
+      status: entry.status,
+      count: entry.count,
+      ...("error" in entry && entry.error !== undefined
+        ? { error: entry.error.slice(0, 120) }
+        : {}),
+    }));
+    const items = dedupeNewsItems(settled.flatMap((entry) => entry.items));
+    if (items.length === 0) {
+      throw new Error(
+        `news wire collected nothing: ${statuses
+          .map(
+            (entry) => `${entry.provider}=${entry.status}${entry.error ? `(${entry.error})` : ""}`,
+          )
+          .join(", ")}`,
+      );
+    }
+    return { items, sources: statuses };
+  };
 }

@@ -56,12 +56,18 @@ function digest(params: {
 function resultOf(
   topics: readonly WorldResearchTopicDigest[],
   asOf = "2026-10-10T00:00:00.000Z",
+  newsCoverage: { items: number; sourcesOk: number; sourcesTotal: number } = {
+    items: 60,
+    sourcesOk: 3,
+    sourcesTotal: 4,
+  },
 ): WorldResearchResult {
   return {
     schemaVersion: "lcx_world_research_v2",
     boundary: "world_research_collection_only_no_verdict",
     asOf,
     topics,
+    newsCoverage,
     trace: { runId: "t", asOf, events: [] },
     assessment: {
       runId: "t",
@@ -168,5 +174,35 @@ describe("world opportunity scan", () => {
     );
     expect(found).toEqual([]);
     expect(renderWorldOpportunities(found)).toContain("None.");
+  });
+});
+
+describe("opportunity coverage confidence", () => {
+  const values = [100, 100.4, 99.8, 100.2, 99.9, 100.1, 100.3, 99.7, 130];
+
+  it("marks silence as weak evidence when the wire was thin", () => {
+    const thin = scanWorldOpportunities(
+      resultOf([digest({ id: "copper", values, newsCount: 0 })], "2026-10-10T00:00:00.000Z", {
+        items: 4,
+        sourcesOk: 1,
+        sourcesTotal: 5,
+      }),
+    ).find((entry) => entry.kind === "unpriced_move")!;
+    expect(thin.coverage?.confidence).toBe("low");
+    expect(thin.coverage?.note).toContain("silence is weak evidence");
+    expect(thin.label).toContain("(thin wire)");
+  });
+
+  it("treats silence as real when the wire was wide", () => {
+    const wide = scanWorldOpportunities(
+      resultOf([digest({ id: "copper", values, newsCount: 0 })], "2026-10-10T00:00:00.000Z", {
+        items: 120,
+        sourcesOk: 4,
+        sourcesTotal: 4,
+      }),
+    ).find((entry) => entry.kind === "unpriced_move")!;
+    expect(wide.coverage?.confidence).toBe("high");
+    expect(wide.coverage?.note).toBeUndefined();
+    expect(wide.label).not.toContain("thin wire");
   });
 });

@@ -31,7 +31,11 @@ import {
   type FinanceMarketCollectionReceipt,
   type FinanceMarketCollectionRequest,
 } from "./finance-market-collection-registry.js";
-import { matchNewsToTopic, type NewsWireItem } from "./finance-news-wire.js";
+import {
+  matchNewsToTopic,
+  type NewsWireResult,
+  type NewsWireSourceStatus,
+} from "./finance-news-wire.js";
 
 export const WORLD_RESEARCH_SCHEMA = "lcx_world_research_v2";
 
@@ -343,6 +347,12 @@ export type WorldResearchResult = Readonly<{
   boundary: "world_research_collection_only_no_verdict";
   asOf: string;
   topics: readonly WorldResearchTopicDigest[];
+  /**
+   * How much news the run actually had: a thin wire weakens every "no coverage" claim.
+   * Optional because artifacts written before the multi-source wire lack it, and a
+   * reader must treat an unrecorded coverage as unknown rather than as zero.
+   */
+  newsCoverage?: Readonly<{ items: number; sourcesOk: number; sourcesTotal: number }>;
   trace: AgentRunTrace;
   assessment: AgentSelfAssessment;
 }>;
@@ -492,24 +502,40 @@ export async function collectWorldResearch(params: {
    * answers 429 to a shared exit IP collect almost nothing, while one wire gives every
    * topic the same timestamped evidence and makes "no headline" mean what it says.
    */
-  newsWire?: (signal: AbortSignal) => Promise<readonly NewsWireItem[]>;
+  newsWire?: (signal: AbortSignal) => Promise<NewsWireResult>;
 }): Promise<WorldResearchResult> {
   const topics = params.topics ?? WORLD_RESEARCH_TOPICS;
   const spacingMs = params.newsSpacingMs ?? 6_500;
   const sleep = params.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const digests: WorldResearchTopicDigest[] = [];
   const traceEvents: AgentRunTrace["events"][number][] = [];
-  let wireItems: readonly NewsWireItem[] | undefined;
+  let wireItems: NewsWireResult["items"] | undefined;
+  let wireSources: readonly NewsWireSourceStatus[] = [];
   let wireGap: string | undefined;
   if (params.newsWire !== undefined) {
     try {
-      wireItems = await params.newsWire(params.signal);
-      traceEvents.push({
-        kind: "tool_call",
-        id: "news_wire",
-        status: wireItems.length > 0 ? "completed" : "skipped",
-        ...(wireItems.length > 0 ? {} : { detail: "wire returned no headline" }),
-      });
+      const wire = await params.newsWire(params.signal);
+      wireItems = wire.items;
+      wireSources = wire.sources;
+      for (const source of wire.sources) {
+        traceEvents.push({
+          kind: "tool_call",
+          id: `news_wire:${source.provider}`,
+          status: source.status === "ok" ? "completed" : "failed",
+          ...(source.status === "ok"
+            ? {}
+            : { detail: (source.error ?? "source failed").slice(0, 160) }),
+        });
+      }
+      const failed = wire.sources.filter((source) => source.status === "failed");
+      if (failed.length > 0) {
+        // Partial coverage is stated, not hidden: a topic with no headline means less
+        // when two of five feeds were unreachable.
+        wireGap = `news: partial coverage, ${failed
+          .map((source) => `${source.provider} ${source.error ?? "failed"}`)
+          .join("; ")
+          .slice(0, 140)}`;
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       wireGap = `news: ${reason.slice(0, 160)}`;
@@ -541,9 +567,11 @@ export async function collectWorldResearch(params: {
           summary: item.headline.slice(0, MAX_SUMMARY),
         });
       }
-    } else if (wireGap !== undefined) {
-      // The wire failed once for the whole run, so every topic carries the same honest
-      // gap. It is not repeated per topic in the trace: one failed call, one event.
+    }
+    if (wireGap !== undefined) {
+      // Partial or total wire failure is carried on every topic: a topic with no
+      // headline means less when two of five feeds were unreachable. The per-source
+      // trace events already say which ones failed, so this is not duplicated there.
       gaps.push(wireGap);
     }
     const requests = worldResearchRequests(topic, params.asOf).filter(
@@ -611,6 +639,11 @@ export async function collectWorldResearch(params: {
     boundary: "world_research_collection_only_no_verdict",
     asOf: params.asOf,
     topics: digests,
+    newsCoverage: {
+      items: wireItems?.length ?? 0,
+      sourcesOk: wireSources.filter((source) => source.status === "ok").length,
+      sourcesTotal: wireSources.length,
+    },
     trace,
     assessment: assessAgentRun(trace),
   };
@@ -627,6 +660,9 @@ export function renderWorldResearchDigest(result: WorldResearchResult): string {
     "",
     "Collection only: no verdict, no position. Every line below is a record a source",
     "published, with the provider and timestamp that let you check it.",
+    result.newsCoverage
+      ? `News coverage: ${result.newsCoverage.items} headline(s) from ${result.newsCoverage.sourcesOk}/${result.newsCoverage.sourcesTotal} source(s).`
+      : "News coverage: unrecorded (artifact predates the multi-source wire).",
     "",
   ];
   for (const digest of result.topics) {

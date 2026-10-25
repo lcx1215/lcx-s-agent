@@ -44,6 +44,7 @@ import {
   type FinanceTradeReviewFailureCode,
   type FinanceTradeReviewToolEvidence,
 } from "./finance-trade-review-evidence.js";
+import type { FinanceWorldOpportunityContext } from "./finance-world-opportunity-context.js";
 import { ModelAdapterError, type ModelCallRequest } from "./logical-agent-model-router.js";
 
 export const FINANCE_TRADE_DECISION_REVIEW_SCHEMA = "lcx_finance_trade_decision_review_v1" as const;
@@ -110,6 +111,11 @@ export type FinanceDailyTradeDecisionReviewRequest = Readonly<{
   decisionHistory?: FinanceDailyDecisionHistory;
   decisionContext?: FinanceThesisDecisionContext;
   accountEconomics?: FinanceAccountEconomicFeedback;
+  /**
+   * Opportunity candidates from the overnight world scan, mapped through declared proxy
+   * funds. Context only: it cannot satisfy the two-source rule or authorize an order.
+   */
+  worldContext?: FinanceWorldOpportunityContext;
   candidates: readonly FinanceTradeDecisionCandidate[];
 }>;
 
@@ -175,6 +181,8 @@ export type FinanceIntradayTradeDecisionReviewRequest = Readonly<{
   decisionContext?: FinanceThesisDecisionContext;
   decisionHistory?: FinanceDailyDecisionHistory;
   accountEconomics?: FinanceAccountEconomicFeedback;
+  /** Context only; see the daily packet field of the same name. */
+  worldContext?: FinanceWorldOpportunityContext;
   /**
    * The reviewer's own past forecast record, rendered from the latest night-review
    * reflection. Historical statistics across scored calls — never current market or
@@ -488,7 +496,8 @@ export function isValidFinanceTradeDecisionReviewResult(
   );
 }
 
-function reviewPrompt(payload: unknown): string {
+/** Exported for tests: the prompt is the seam where packet context reaches the model. */
+export function reviewPrompt(payload: unknown): string {
   const intraday =
     isRecord(payload) && payload.schemaVersion === FINANCE_INTRADAY_TRADE_DECISION_REVIEW_SCHEMA;
   const schemaVersion = intraday
@@ -593,6 +602,12 @@ function reviewPrompt(payload: unknown): string {
     payload.toolEvidence.some((value) => isRecord(value) && value.action === "broker_fill_feedback")
       ? [
           "Consume broker_fill_feedback as historical instrument FIFO accounting only. Cash reconciliation does not prove fee allocation; netMatchedPnl=null and zero closed matches do not establish profitable trading. recordedCashFeePnlBounds bound only possible allocation of recorded cash fees; never substitute them for exact or full-cost net profit, add instrument ranges, or make a new trading gate from them. reportedAssetFeeValuation is broker qty-times-price source valuation, not a cash charge or allocated closed-lot cost; never subtract it again or infer a fee order link. These results are not strategy attribution, account return or expected return for the candidate. State how the supported result or limitation affects your judgment without inventing a veto requirement.",
+        ]
+      : []),
+    ...(isRecord(payload) && isRecord(payload.worldContext)
+      ? [
+          "When worldContext is supplied, it lists opportunity candidates the overnight world scan found for topics whose declared proxy fund is this instrument (GLD holds gold, USO holds WTI futures, TLT holds long Treasuries). It is background, not evidence for this candidate: it is not a current quote, it does not satisfy the two-source requirement, it cannot raise conviction, and it never authorizes an order. Each entry is a hypothesis with a falsifier and a next check; if supplied packet facts already satisfy the falsifier, say so in the rationale. Its absence, or a note that the scan is stale, means no fresh world context — not that nothing is happening in the world.",
+          `World opportunity context: ${JSON.stringify(payload.worldContext)}`,
         ]
       : []),
     "Deterministic opportunity context (not proof of positive expected return):",

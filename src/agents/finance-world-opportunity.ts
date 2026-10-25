@@ -43,12 +43,26 @@ export type WorldOpportunity = Readonly<{
   kind: WorldOpportunityKind;
   label: string;
   strength: "weak" | "moderate";
+  /** Topic ids this candidate came from; the only supported way to map it to an instrument. */
+  topics: readonly string[];
   /** The facts that create the gap, each naming its provider and date. */
   evidence: readonly string[];
   /** What would prove this is not an opportunity. */
   falsifier: string;
   /** The cheapest next check, phrased as an action rather than a hope. */
   nextCheck: string;
+  /**
+   * How much the news leg actually saw. Only set for signals that read silence as
+   * evidence: a thin wire makes "no coverage" weak, and saying so is the difference
+   * between an information gap and our own blind spot.
+   */
+  coverage?: Readonly<{
+    confidence: "high" | "low";
+    headlines: number;
+    sourcesOk: number;
+    sourcesTotal: number;
+    note?: string;
+  }>;
 }>;
 
 /** A move this large against the series' own history is worth explaining. */
@@ -62,6 +76,9 @@ const NARRATIVE_MIN_NEWS = 3;
 const MIN_POINTS = 8;
 /** Days after which an official print is too old to call a current view. */
 const STALE_DAYS = 10;
+/** Below this the wire is too thin to treat silence as evidence of no coverage. */
+const WIRE_MIN_HEADLINES = 30;
+const WIRE_MIN_SOURCES = 2;
 
 function mean(values: readonly number[]): number {
   return values.reduce((sum, value) => sum + value, 0) / values.length;
@@ -168,6 +185,21 @@ export function scanWorldOpportunities(
   options: { asOf?: Date; staleDays?: number } = {},
 ): readonly WorldOpportunity[] {
   const asOf = options.asOf ?? new Date(result.asOf);
+  // An artifact from before the multi-source wire has no coverage field. Unknown
+  // coverage is treated as thin, never as wide: silence must earn its confidence.
+  const wire = result.newsCoverage ?? { items: 0, sourcesOk: 0, sourcesTotal: 0 };
+  const wireConfident = wire.items >= WIRE_MIN_HEADLINES && wire.sourcesOk >= WIRE_MIN_SOURCES;
+  const newsCoverage = {
+    confidence: wireConfident ? ("high" as const) : ("low" as const),
+    headlines: wire.items,
+    sourcesOk: wire.sourcesOk,
+    sourcesTotal: wire.sourcesTotal,
+    ...(wireConfident
+      ? {}
+      : {
+          note: `wire had ${wire.items} headline(s) from ${wire.sourcesOk}/${wire.sourcesTotal} source(s), so silence is weak evidence`,
+        }),
+  };
   const staleDays = options.staleDays ?? STALE_DAYS;
   const opportunities: WorldOpportunity[] = [];
   const ordered: { opportunity: WorldOpportunity; score: number }[] = [];
@@ -185,6 +217,7 @@ export function scanWorldOpportunities(
         opportunity: {
           id: `stale:${digest.topic.id}`,
           kind: "stale_view",
+          topics: [digest.topic.id],
           label: `${digest.topic.label}: our newest print is ${Math.floor(ageDays)} days old`,
           strength: ageDays > staleDays * 3 ? "moderate" : "weak",
           evidence: [
@@ -221,6 +254,7 @@ export function scanWorldOpportunities(
                 opportunity: {
                   id: `disagree:${digest.topic.id}:${left.provider}:${right.provider}:${point.date}`,
                   kind: "source_disagreement",
+                  topics: [digest.topic.id],
                   label: `${digest.topic.label}: ${left.provider} and ${right.provider} disagree by ${(relative * 100).toFixed(1)}%`,
                   strength: relative > 0.05 ? "moderate" : "weak",
                   evidence: [
@@ -246,12 +280,14 @@ export function scanWorldOpportunities(
         opportunity: {
           id: `unpriced:${digest.topic.id}`,
           kind: "unpriced_move",
-          label: `${digest.topic.label} moved ${z >= 0 ? "up" : "down"} ${Math.abs(z).toFixed(1)}σ with no coverage`,
+          topics: [digest.topic.id],
+          label: `${digest.topic.label} moved ${z >= 0 ? "up" : "down"} ${Math.abs(z).toFixed(1)}σ with no coverage${wireConfident ? "" : " (thin wire)"}`,
           strength: strengthOf(z),
           evidence: seriesEvidence(digest, view, z),
           falsifier:
             "if the move is a data revision or the news leg is simply thin for this topic, there is no gap to trade",
           nextCheck: `look for a dated story explaining the ${latest.date} print before treating it as under-covered`,
+          coverage: newsCoverage,
         },
       });
     }
@@ -265,7 +301,8 @@ export function scanWorldOpportunities(
         opportunity: {
           id: `narrative:${digest.topic.id}`,
           kind: "narrative_without_tape",
-          label: `${digest.topic.label}: ${digest.newsCount} stories, flat tape`,
+          topics: [digest.topic.id],
+          label: `${digest.topic.label}: ${digest.newsCount} stories, flat tape${wireConfident ? "" : " (thin wire)"}`,
           strength: digest.newsCount >= NARRATIVE_MIN_NEWS * 2 ? "moderate" : "weak",
           evidence: [
             `${digest.newsCount} news records in the digest`,
@@ -297,6 +334,7 @@ export function scanWorldOpportunities(
       opportunity: {
         id: `spread:${pair.left}:${pair.right}`,
         kind: "relative_value_spread",
+        topics: [pair.left, pair.right],
         label: `${pair.label} at ${fmt(latest.value)} ${pair.unit}, ${z >= 0 ? "+" : ""}${z.toFixed(1)}σ vs its own history`,
         strength: strengthOf(z),
         evidence: [
