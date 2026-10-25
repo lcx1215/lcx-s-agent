@@ -17,6 +17,9 @@ import {
   financeResearchProcessEnv,
   financeResearchPreflightRetryDue,
   financeResearchQuotaResumeDue,
+  readPremarketResearchAttempt,
+  premarketResearchResumeDue,
+  startPremarketResearch,
   readFinanceResearchFailure,
   inspectFinanceSchedulerStatus,
   inspectFinanceResearchReceiptPersistence,
@@ -6343,4 +6346,101 @@ it("clears a stale guard whose pid now belongs to another process without killin
   expect(mocks.killTree).not.toHaveBeenCalledWith(process.pid, expect.anything());
   expect(stderrMessages.join("")).toContain("is not this refresh");
   expect(universeRefreshSpawns()).toHaveLength(1);
+});
+
+it("reads a premarket attempt's outcome from the stdout it captured", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-premarket-attempt-"));
+  fs.writeFileSync(
+    path.join(directory, "premarket-research-2026-10-26.json"),
+    `${JSON.stringify({ startedAt: "2026-10-26T04:00:00.000Z", pid: 11, etDate: "2026-10-26", attempts: 1 })}\n`,
+  );
+  // A compact failure is what the child prints when it aborts before producing a receipt.
+  fs.writeFileSync(
+    path.join(directory, "premarket-research-2026-10-26.attempt-1.stdout.json"),
+    `${JSON.stringify({ failure: { failureClass: "provider_billing", enteredStage: "research_draft" } })}\n`,
+  );
+  const attempt = readPremarketResearchAttempt(directory, "2026-10-26")!;
+  expect(attempt.attempts).toBe(1);
+  expect(attempt.outcome).toBe("failed");
+  expect(attempt.failureClass).toBe("provider_billing");
+  // No record for a date that never ran is null, not a fabricated attempt zero.
+  expect(readPremarketResearchAttempt(directory, "2026-10-27")).toBeNull();
+});
+
+it("resumes a premarket run only when the provider stopped it, after the backoff", () => {
+  const base = {
+    schemaVersion: "lcx_premarket_research_attempt_v1" as const,
+    etDate: "2026-10-26",
+    attempts: 1,
+    startedAt: "2026-10-26T04:00:00.000Z",
+    pid: 11,
+    outcome: "failed" as const,
+    failureClass: "provider_billing",
+    completedAt: "2026-10-26T04:01:00.000Z",
+  };
+  // First resume waits the 30 min backoff from the end of the attempt.
+  expect(premarketResearchResumeDue(base, new Date("2026-10-26T04:20:00.000Z"))).toBe(false);
+  expect(premarketResearchResumeDue(base, new Date("2026-10-26T04:31:00.000Z"))).toBe(true);
+  // A run that produced a receipt is never replayed: it may have persisted theses.
+  expect(
+    premarketResearchResumeDue(
+      { ...base, outcome: "receipt" },
+      new Date("2026-10-26T09:00:00.000Z"),
+    ),
+  ).toBe(false);
+  // An ordinary research failure is not a quota pause.
+  expect(
+    premarketResearchResumeDue(
+      { ...base, failureClass: "model_response" },
+      new Date("2026-10-26T09:00:00.000Z"),
+    ),
+  ).toBe(false);
+  // Attempts are bounded, so a provider that never admits us cannot loop all day.
+  expect(
+    premarketResearchResumeDue({ ...base, attempts: 5 }, new Date("2026-10-26T09:00:00.000Z")),
+  ).toBe(false);
+});
+
+it("spawns premarket attempt 2 only after the quota backoff and captures each attempt separately", () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-10-26T12:00:00.000Z"));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-premarket-resume-"));
+  mocks.spawn.mockImplementation(() => fakeDetachedChild(999_999_990));
+  const root = { directory, source: "explicit" as const };
+  const options = { researchPlan: { ask: "what matters this week" } } as never;
+
+  startPremarketResearch(root, options);
+  expect(mocks.spawn).toHaveBeenCalledTimes(1);
+  const recordPath = path.join(directory, "premarket-research-2026-10-26.json");
+  expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).attempts).toBe(1);
+  // The child's stdout is captured per attempt, not appended to the shared log.
+  expect(
+    fs.existsSync(path.join(directory, "premarket-research-2026-10-26.attempt-1.stdout.json")),
+  ).toBe(true);
+
+  // Same tick again: nothing new is spawned while the attempt has no outcome.
+  startPremarketResearch(root, options);
+  expect(mocks.spawn).toHaveBeenCalledTimes(1);
+
+  // The child aborts on billing. Inside the backoff, still no resume. The attempt's
+  // end is its captured stdout's mtime, which fake Date does not move: set it
+  // explicitly so the backoff is measured against the same clock the test asserts on.
+  const stdoutPath = path.join(directory, "premarket-research-2026-10-26.attempt-1.stdout.json");
+  fs.writeFileSync(
+    stdoutPath,
+    `${JSON.stringify({ failure: { failureClass: "provider_quota" } })}\n`,
+  );
+  const endedAt = new Date("2026-10-26T12:00:00.000Z");
+  fs.utimesSync(stdoutPath, endedAt, endedAt);
+  startPremarketResearch(root, options);
+  expect(mocks.spawn).toHaveBeenCalledTimes(1);
+
+  // Past the 30 min backoff the same ET date is replayed as attempt 2.
+  vi.setSystemTime(new Date("2026-10-26T12:31:00.000Z"));
+  startPremarketResearch(root, options);
+  expect(mocks.spawn).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).attempts).toBe(2);
+  expect(stderrMessages.join("")).toContain(
+    "premarket research started pid=999999990 etDate=2026-10-26 attempt=2",
+  );
 });

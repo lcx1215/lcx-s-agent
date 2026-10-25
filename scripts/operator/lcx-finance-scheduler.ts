@@ -4101,22 +4101,156 @@ function startWorldResearch(root: FinanceStateDir, options: SchedulerOptions): v
 /** ET date whose research this process already started; survives a failed marker write. */
 let premarketResearchStartedDate: string | null = null;
 
+export const PREMARKET_RESEARCH_ATTEMPT_SCHEMA = "lcx_premarket_research_attempt_v1";
+
+/**
+ * One premarket attempt as the scheduler knows it.
+ *
+ * `attempts` counts spawns, not completions. `outcome` is filled on the next tick by
+ * reading the attempt's captured stdout, because the child is detached: the parent
+ * never waits for it, so the only honest record of how it ended is what it printed.
+ */
+export type PremarketResearchAttempt = Readonly<{
+  schemaVersion: typeof PREMARKET_RESEARCH_ATTEMPT_SCHEMA;
+  etDate: string;
+  attempts: number;
+  startedAt: string;
+  pid: number | null;
+  /** `receipt` means the child produced a research receipt; `failed` means it aborted. */
+  outcome?: "receipt" | "failed";
+  failureClass?: string;
+  completedAt?: string;
+}>;
+
+function premarketAttemptStdoutPath(directory: string, etDate: string, attempt: number): string {
+  return path.join(directory, `premarket-research-${etDate}.attempt-${attempt}.stdout.json`);
+}
+
+/**
+ * Read one attempt's captured stdout. A compact failure is the only shape that
+ * qualifies for a resume: the child writes a receipt only after the research ran, so
+ * "failed" proves nothing downstream (theses, strategy drafts) was persisted.
+ */
+function readPremarketAttemptOutcome(
+  directory: string,
+  etDate: string,
+  attempt: number,
+): Pick<PremarketResearchAttempt, "outcome" | "failureClass" | "completedAt"> | null {
+  const file = premarketAttemptStdoutPath(directory, etDate, attempt);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    // Still running, or the file was never written: no outcome yet, not a failure.
+    return null;
+  }
+  if (!isObjectRecord(parsed)) {
+    return null;
+  }
+  const completedAt = fs.statSync(file).mtime.toISOString();
+  const failure = isObjectRecord(parsed.failure) ? parsed.failure : undefined;
+  if (failure !== undefined) {
+    return {
+      outcome: "failed",
+      ...(typeof failure.failureClass === "string" ? { failureClass: failure.failureClass } : {}),
+      completedAt,
+    };
+  }
+  if (typeof parsed.runId === "string" || typeof parsed.status === "string") {
+    return { outcome: "receipt", completedAt };
+  }
+  return null;
+}
+
+/** The persisted attempt record for one ET date, with its outcome refreshed from stdout. */
+export function readPremarketResearchAttempt(
+  directory: string,
+  etDate: string,
+): PremarketResearchAttempt | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(
+      fs.readFileSync(path.join(directory, `premarket-research-${etDate}.json`), "utf8"),
+    );
+  } catch {
+    return null;
+  }
+  if (!isObjectRecord(parsed)) {
+    return null;
+  }
+  const attempts = typeof parsed.attempts === "number" ? parsed.attempts : 1;
+  const startedAt = typeof parsed.startedAt === "string" ? parsed.startedAt : "";
+  const outcome = readPremarketAttemptOutcome(directory, etDate, attempts);
+  return {
+    schemaVersion: PREMARKET_RESEARCH_ATTEMPT_SCHEMA,
+    etDate,
+    attempts,
+    startedAt,
+    pid: typeof parsed.pid === "number" ? parsed.pid : null,
+    ...outcome,
+  };
+}
+
+/**
+ * A premarket run that stopped because the provider was not admitting us is replayed
+ * on the same ET date: premarket research is read-only (it can write a thesis, but only
+ * after a receipt exists, and a quota stop happens before any receipt), so a resume
+ * cannot repeat a venue action or a persisted thesis. Bounded attempts, exponential
+ * backoff, and only for the classes that mean "ask again later".
+ */
+export function premarketResearchResumeDue(record: PremarketResearchAttempt, at: Date): boolean {
+  if (record.attempts >= FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS) {
+    return false;
+  }
+  if (record.outcome !== "failed") {
+    return false;
+  }
+  if (!FINANCE_RESEARCH_QUOTA_FAILURE_CLASSES.includes(String(record.failureClass))) {
+    return false;
+  }
+  const endedAt = Date.parse(record.completedAt ?? record.startedAt);
+  if (!Number.isFinite(endedAt)) {
+    return false;
+  }
+  const delay =
+    FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS[
+      Math.min(record.attempts, FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS.length) - 1
+    ];
+  return at.getTime() - endedAt >= delay;
+}
+
+function writePremarketResearchAttempt(directory: string, record: PremarketResearchAttempt): void {
+  fs.writeFileSync(
+    path.join(directory, `premarket-research-${record.etDate}.json`),
+    `${JSON.stringify(record)}\n`,
+    { mode: 0o600 },
+  );
+}
+
 /**
  * Research is the input the intraday chain was missing: with an empty thesis ledger
  * the reviewer can only see price structure. Run it once per ET date, detached, so a
  * long research cycle never blocks or delays a trading tick. A failed start is
- * reported and does not affect scheduling.
+ * reported and does not affect scheduling. A run that stopped on provider billing or
+ * quota is replayed under the same bounded backoff the day cycle uses.
  */
-function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions): void {
+export function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions): void {
   const plan = options.researchPlan;
   if (!plan?.ask) {
     return;
   }
   const etDate = financeEtClock(new Date()).date;
-  const marker = path.join(root.directory, `premarket-research-${etDate}.json`);
-  if (premarketResearchStartedDate === etDate || fs.existsSync(marker)) {
+  const record = readPremarketResearchAttempt(root.directory, etDate);
+  if (record === null && premarketResearchStartedDate === etDate) {
+    // In-process guard for a failed marker write: nothing durable says we started.
     return;
   }
+  if (record !== null && !premarketResearchResumeDue(record, new Date())) {
+    return;
+  }
+  const attempt = (record?.attempts ?? 0) + 1;
+  const stdoutPath = premarketAttemptStdoutPath(root.directory, etDate, attempt);
+  const capture = fs.openSync(stdoutPath, "w", 0o600);
   const log = fs.openSync(path.join(root.directory, "premarket-research.log"), "a", 0o600);
   const args = [
     "--import",
@@ -4163,7 +4297,9 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
     const child = spawn(process.execPath, args, {
       cwd: REPO_ROOT,
       detached: true,
-      stdio: ["ignore", log, log],
+      // stdout carries the single JSON object that says how the run ended; capturing it
+      // per attempt is what lets the next tick decide whether a resume is safe.
+      stdio: ["ignore", capture, log],
     });
     // A fork failure arrives as an asynchronous 'error' event (also in the test double
     // that returns no pid); without a listener it crashes the scheduler.
@@ -4176,14 +4312,19 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
     }
     child.unref();
     premarketResearchStartedDate = etDate;
-    process.stderr.write(`premarket research started pid=${pid} etDate=${etDate}\n`);
-    // The marker is the cross-restart guard. A failure to record it must not be
+    process.stderr.write(
+      `premarket research started pid=${pid} etDate=${etDate} attempt=${attempt}\n`,
+    );
+    // The record is the cross-restart guard. A failure to record it must not be
     // reported as a failed start, and the in-process date still prevents a duplicate.
     try {
-      fs.writeFileSync(
-        marker,
-        `${JSON.stringify({ startedAt: new Date().toISOString(), pid, etDate })}\n`,
-      );
+      writePremarketResearchAttempt(root.directory, {
+        schemaVersion: PREMARKET_RESEARCH_ATTEMPT_SCHEMA,
+        etDate,
+        attempts: attempt,
+        startedAt: new Date().toISOString(),
+        pid,
+      });
     } catch (error) {
       process.stderr.write(
         `premarket research marker not written: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -4195,6 +4336,7 @@ function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions
     );
   } finally {
     // Same descriptor rule as the universe refresh: the child holds the duplicate.
+    fs.closeSync(capture);
     fs.closeSync(log);
   }
 }
@@ -4336,6 +4478,28 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
           execution: state.lastRun.execution ?? { outcome: "unknown_legacy_run" },
         }
       : null,
+    // Premarket research runs detached once per ET date, so its state is only visible
+    // here if it is read back: attempts, how the last one ended, and whether a quota
+    // resume is pending.
+    premarket: (() => {
+      const attempt = readPremarketResearchAttempt(root.directory, clock.date);
+      if (attempt === null) {
+        return {
+          etDate: clock.date,
+          attempts: 0,
+          outcome: "not_started",
+          failureClass: null,
+          resumeDue: false,
+        };
+      }
+      return {
+        etDate: clock.date,
+        attempts: attempt.attempts,
+        outcome: attempt.outcome ?? "running",
+        failureClass: attempt.failureClass ?? null,
+        resumeDue: premarketResearchResumeDue(attempt, at),
+      };
+    })(),
   };
 }
 
@@ -4365,6 +4529,9 @@ function status(root: FinanceStateDir, configError: string | null, json: boolean
               (slot.researchFailureClass ? `; research-failure=${slot.researchFailureClass}` : ""),
           ),
           `lastRun: ${JSON.stringify(report.lastRun)}`,
+          `premarket: etDate=${report.premarket.etDate} attempts=${report.premarket.attempts} outcome=${report.premarket.outcome}` +
+            (report.premarket.failureClass ? `; failure=${report.premarket.failureClass}` : "") +
+            (report.premarket.resumeDue ? "; resume=due" : ""),
           "Process presence is not proof of healthy scheduling; running without an owner requires reconciliation.",
         ].join("\n") + "\n",
   );
