@@ -634,11 +634,16 @@ export function createFinanceTradeDecisionReviewer(
   dependencies: ReviewerDependencies = {},
 ): FinanceTradeDecisionReviewer {
   const taskObjective = dependencies.taskObjective;
+  // The task objective is the research ask. It grew past the old 4096-byte bound
+  // (ops/prompts/finance-research-ask.md is ~4.8 KB) when the two-classifier paragraph
+  // was added, so every intraday review failed instantly with prompt_input_invalid and
+  // no order could ever be placed. The bound still guards against an unbounded objective;
+  // 8192 leaves headroom for the ask to evolve without re-breaking execution.
   const invalidObjective =
     taskObjective !== undefined &&
     (typeof taskObjective !== "string" ||
       !taskObjective.trim() ||
-      Buffer.byteLength(taskObjective, "utf8") > 4096);
+      Buffer.byteLength(taskObjective, "utf8") > 8192);
   if (invalidObjective) {
     return async () => ({
       status: "failed",

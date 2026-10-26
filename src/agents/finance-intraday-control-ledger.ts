@@ -349,6 +349,13 @@ const IntradayReviewRequestSchema = z
         .strict(),
     ),
     decisionContext: FinanceThesisDecisionContextSchema.optional(),
+    // Advisory background built internally by buildFinanceWorldOpportunityContext and only
+    // rendered to the reviewer as JSON. Declared here as an opaque optional value on purpose:
+    // the key was missing entirely, so `.strict()` rejected every intraday request and 650
+    // executions were silently refused as `intraday_execution_unexpected_error` from
+    // 2026-10-01. A nested schema would have to track a type that changes with the world scan;
+    // the decision-bearing fields above stay strict, this context does not.
+    worldContext: z.unknown().optional(),
     candidates: z.array(IntradayReviewCandidateSchema).length(1),
   })
   .strict();

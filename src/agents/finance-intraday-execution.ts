@@ -1579,6 +1579,24 @@ export async function executeFinanceIntradayDecision(params: {
       ...reviewHistory(),
     });
   } catch (error) {
+    // An unexpected throw used to be recorded as a bare `intraday_execution_unexpected_error`
+    // with the stage and nothing else — 650 such refusals accumulated since 2026-10-01 with no
+    // way to see what actually threw. Surface the message once, without changing the outcome.
+    if (
+      !(error instanceof FinanceExecutionSafetyUncertainError) &&
+      !(error instanceof FinanceExecutionSafetyTerminalFailureError) &&
+      !(error instanceof FinanceExecutionSafetyFactsError) &&
+      !(error instanceof PreparationDeadlineError) &&
+      !(error instanceof AlpacaSafetyQuoteReadError) &&
+      !(error instanceof FinanceAccountReadError) &&
+      !signal.aborted
+    ) {
+      process.stderr.write(
+        `[intraday-execution] unexpected error at stage=${stage}: ${
+          error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+        }\n`,
+      );
+    }
     const uncertain = error instanceof FinanceExecutionSafetyUncertainError;
     const terminalFailure = error instanceof FinanceExecutionSafetyTerminalFailureError;
     const attempt = uncertain || terminalFailure ? error.attempt : undefined;

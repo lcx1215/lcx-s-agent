@@ -1478,7 +1478,7 @@ it("binds the trusted economic objective into the actual adapter payload and rec
     taskObjectiveSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
   });
 });
-it.each(["", "中".repeat(1366)])(
+it.each(["", "中".repeat(2731)])(
   "rejects invalid UTF8 objectives locally without creating or invoking an adapter",
   async (taskObjective) => {
     const factory = vi.fn(() => adapter(null));
