@@ -108,6 +108,9 @@ vi.mock("../src/agents/finance-outcome-backfill.js", async (importOriginal) => {
   };
 });
 vi.mock("../src/config/config.js", () => ({
+  // A full module replacement has to carry the state root too: the finance modules read
+  // STATE_DIR from here, and a missing export turns this whole probe into "no tests".
+  STATE_DIR: path.join(os.tmpdir(), "lcx-vitest-night-scheduler-state"),
   loadConfig: () => {
     transport.configReads++;
     throw new Error("private night probe forbids live configuration");

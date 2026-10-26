@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
+import { CANONICAL_STATE_DIRNAME } from "../infra/canonical-identity.js";
 import {
   autoMigrateLegacyStateDir,
   autoMigrateLegacyState,
@@ -93,8 +94,11 @@ type StateDirMigrationResult = Awaited<ReturnType<typeof autoMigrateLegacyStateD
 const DIR_LINK_TYPE = process.platform === "win32" ? "junction" : "dir";
 
 function getStateDirMigrationPaths(root: string) {
+  // The canonical root is `.lcx`; these cases used to hard-code the upstream `.openclaw`
+  // name, which is neither the target nor a legacy name here, so every case actually
+  // exercised "rename an unrelated dir" and asserted the wrong outcome (2026-10-26).
   return {
-    targetDir: path.join(root, ".openclaw"),
+    targetDir: path.join(root, CANONICAL_STATE_DIRNAME),
     legacyDir: path.join(root, ".clawdbot"),
   };
 }

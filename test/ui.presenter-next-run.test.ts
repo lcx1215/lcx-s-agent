@@ -10,7 +10,10 @@ describe("formatNextRun", () => {
   it("includes weekday and relative time", () => {
     const ts = Date.UTC(2026, 1, 23, 15, 0, 0);
     const out = formatNextRun(ts);
-    expect(out).toMatch(/^[A-Za-z]{3}, /);
+    // The presenter deliberately uses the runtime locale, so assert the composition
+    // against the same formatter instead of an English-only regex ("周一" on this host).
+    const weekday = new Date(ts).toLocaleDateString(undefined, { weekday: "short" });
+    expect(out.startsWith(`${weekday}, `)).toBe(true);
     expect(out).toContain("(");
     expect(out).toContain(")");
   });

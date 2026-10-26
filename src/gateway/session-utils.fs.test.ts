@@ -667,7 +667,11 @@ describe("resolveSessionTranscriptCandidates", () => {
   test("keeps an existing compatibility state root in the fallback", async () => {
     const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), "lcx-session-home-"));
     try {
+      // An empty compatibility directory is deliberately not authoritative: only a config or a
+      // known core state namespace keeps the legacy root active. The fixture carries the config
+      // this case is about, so the fallback really exercises the compatibility root.
       await fs.promises.mkdir(path.join(home, ".openclaw"), { recursive: true });
+      await fs.promises.writeFile(path.join(home, ".openclaw", "openclaw.json"), "{}", "utf8");
       vi.stubEnv("OPENCLAW_HOME", home);
       const candidates = resolveSessionTranscriptCandidates("sess-legacy", undefined);
       expect(candidates[candidates.length - 1]).toBe(

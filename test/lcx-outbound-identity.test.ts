@@ -205,6 +205,10 @@ function repoTextFiles(): string[] {
     ".workbuddy-ai",
     ".next",
     "coverage",
+    // Machine-local runtime evidence, git-ignored (`.gitignore`: `/state/`): receipts that
+    // quote upstream PR numbers while reviewing them are provenance, and scanning ignored
+    // data made this rule fail on this host only (2026-10-26).
+    "state",
   ]);
   const out: string[] = [];
   const walk = (dir: string): void => {

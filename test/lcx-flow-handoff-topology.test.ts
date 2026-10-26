@@ -484,7 +484,7 @@ describe("factory topology describes original source without inventing consumers
       "scripts/operator/lcx-central-agent.ts",
       "buildPerception",
     );
-    expect(perception).toContain("buildFinanceAutomaticLifecycleFeedback({ observedAt })");
+    expect(perception).toContain("buildFinanceAutomaticLifecycleFeedback()");
     const scene = find("finance_automatic_paper_trading_waterflow");
     expect(scene.feedbackEdges).toContainEqual([
       "strategy_rule_ledger",
@@ -614,20 +614,24 @@ describe("factory topology describes original source without inventing consumers
   });
 
   it("checks installed host writer source when present; absent source remains unverified", async (context) => {
+    // The installed loop no longer carries the receipt program inline: it execs the writer in
+    // the repo, so the writer's own source is what proves which evidence it reads.
+    const writer = await fs.readFile(
+      "scripts/operator/lcx-local-operator-receipt-writer.cjs",
+      "utf8",
+    );
+    expect(writer).toContain("readJson(process.env.NODE_GOVERNANCE_FILE)");
+    expect(writer).toContain("readJson(process.env.NODE_CONTEXT_RECOVERY_FILE)");
+    expect(writer).not.toContain("readJson(process.env.NODE_FAILURE_TRACE_FILE)");
+    expect(writer).toContain("Boolean(trainingSupervisor.ok)");
+    expect(writer).toContain("readJson(process.env.NODE_EXAM_FILE)");
+
     const host = await readProcessOwnerSource("host-installed:lcx-local-operator-loop.sh");
     if (!host) {
       context.skip();
       return;
     }
-    expect(host).toContain(
-      "const governanceAutopilot = readJson(process.env.NODE_GOVERNANCE_FILE)",
-    );
-    expect(host).toContain(
-      "const contextRecovery = readJson(process.env.NODE_CONTEXT_RECOVERY_FILE)",
-    );
-    expect(host).not.toContain("readJson(process.env.NODE_FAILURE_TRACE_FILE)");
-    expect(host).toContain("Boolean(trainingSupervisor.ok)");
-    expect(host).toContain("const exam = readJson(process.env.NODE_EXAM_FILE)");
+    expect(host).toContain("lcx-local-operator-receipt-writer.cjs");
   });
 
   it("keeps loop siblings feeding the host writer and missing digest consumer explicit", () => {

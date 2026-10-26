@@ -84,8 +84,9 @@ describe("gateway tool", () => {
             payload?: { kind?: string; doctorHint?: string | null };
           };
           expect(parsed.payload?.kind).toBe("restart");
+          // The hint names the binary this CLI actually is; this product's name is `lcx`.
           expect(parsed.payload?.doctorHint).toBe(
-            "Run: openclaw --profile isolated doctor --non-interactive",
+            "Run: lcx --profile isolated doctor --non-interactive",
           );
 
           expect(kill).not.toHaveBeenCalled();

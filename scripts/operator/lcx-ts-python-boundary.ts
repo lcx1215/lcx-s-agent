@@ -128,6 +128,12 @@ const PYTHON_POLICIES: Record<string, Omit<PythonFilePolicy, "path">> = {
     reason: "离线 JSONL 推理工作进程只加载模型和返回文本；生命周期、取消和工具权限由 TS 主人控制。",
     targetTsOwner: "src/agents/local-text-worker.ts",
   },
+  "scripts/operator/lcx-finance-ledger-archive.py": {
+    role: "keep_python_engine",
+    plainRole: "保留",
+    reason: "账本归档只做批量数据库搬运与校验；何时归档、保留多少行由 TS 财务主人决定。",
+    targetTsOwner: "src/agents/finance-position-ledger.ts",
+  },
   "skills/test_lcx_skill_ownership.py": {
     role: "keep_python_engine",
     plainRole: "保留",
