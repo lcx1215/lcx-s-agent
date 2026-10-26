@@ -48,6 +48,9 @@ non-destructive restart; only an unevidenced job nobody stopped is force-replace
 | 15  | launchd reports "running" for a job that produced no evidence      | Observed 2026-10-24: a scheduler ran for an hour with no pid file, no lock and no log line — it never got past boot — while launchd kept the job `running`. Plain `kickstart` is a no-op for a running job, so nothing replaced it and the book was silently stopped                       | The watchdog now forces `kickstart -k` when the job has no keyed evidence (pid file or port). Residual: detection waits for a watchdog tick (≤30 s) and for the pid file/port to be absent; a job that writes evidence and then stops working is row 2's stall path instead                                                                                                                                                                                                                                                                                                         |
 | 16  | Detached universe refresh outlives its scheduler                   | The stale-snapshot check spawned a new detached selector on every tick instead of once per refresh: 38 orphans were observed, SIGTERM did not stop them, and they held 10–25% CPU. A standalone snapshot without an attempt receipt also made the intraday chain refuse the whole universe | The scheduler keeps one in-flight refresh (exit/error clears it), gates other processes with `universe-refresh.json` (an old guard is identity-checked before any kill), and reaps its child on shutdown, holding the grace so the SIGKILL escalation can fire. `--write-receipt` binds the snapshot. Residual: premarket research intentionally outlives the scheduler (bounded by its own 30-minute timeout and per-ET-date marker), and a long bootstrap refresh can still overlap a canonical selection, which at worst fails that attempt while the bound snapshot stays valid |
 
+| 17 | A kickstart timeout read as a failed launch | `launchctl kickstart` blocks until the job is running, so a cold tsx boot can outlive the 5 s wait. The timeout is now an unfinished wait: deploy falls through to the identity wait instead of reporting `launch did not take`. Observed 2026-10-26: two timeouts were logged while the scheduler booted healthy, and the deploy receipt recorded a false FAILED | the timeout still costs the identity wait's window; a genuinely hung launch now surfaces as `runtime identity missing` after 120 s rather than immediately |
+| 18 | A status check that restarts | `lcx-deploy.ts` ignored unrecognised flags, so `--status` (the documented verification verb) ran a full deploy and restarted both services: an unrequested restart of a trading loop. Unknown flags are refused (exit 2) and `--status` now prints pid, identity pid, code vs HEAD, port holder and health commit without touching a process | the read-only view shows the identity/HEAD mismatch by design after a tooling-only commit; the scheduler's own `--status` is authoritative for relevance (`relevantCommits`, `drift`) |
+
 ## Deploying (one command, self-proving)
 
 ```sh
@@ -102,6 +105,9 @@ idempotent; it no longer needs to guess who owns the services.
 ## Verifying what is actually running
 
 - `--status` on the scheduler: pid, `runtimeIdentity.currentGitHead`, `commitDrift`.
+- `--status` on the deploy tool (`tsx scripts/operator/lcx-deploy.ts --status`): pid,
+  identity pid, code vs HEAD, port holder and health commit for both services, without
+  restarting anything. An unrecognised flag is refused instead of running a deploy.
 - `GET http://127.0.0.1:8788/healthz`: the commit the listener loaded.
 - `tail ~/.openclaw/logs/lcx-service-watchdog.log`: the relaunch lifecycle when the
   watchdogs own supervision — `dead; relaunched` (spawned), `launch confirmed; the
