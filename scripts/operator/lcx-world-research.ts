@@ -11,7 +11,6 @@
  * Topics come from the default lens, `--watchlist <file>`, or `--topic "..."` repeated;
  * the watchlist file replaces the lens, extra topics append to it.
  */
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -55,6 +54,7 @@ import {
   type WorldResearchResult,
   type WorldResearchTopic,
 } from "../../src/agents/finance-world-research.js";
+import { createResidentLocalClassifier } from "../../src/agents/local-specialist-client.js";
 
 /**
  * The scheduler spawns this script without the serve process's `--env-file`, so
@@ -135,49 +135,6 @@ function defaultNewsWire(): ((signal: AbortSignal) => Promise<NewsWireResult>) |
   return (signal) => chain({ signal }, fetchImpl);
 }
 
-/**
- * Start the resident local specialist for one annotation batch.
- *
- * The service loads Qwen3.5-2B-4bit lazily on the first request and is stopped
- * after the batch so it does not hold memory between runs. Any failure returns
- * undefined: annotation is advisory and must never fail the research run.
- */
-async function createLocalClassifier(
-  signal: AbortSignal,
-): Promise<
-  { classify: (text: string) => Promise<LocalLabelResult>; stop: () => Promise<void> } | undefined
-> {
-  try {
-    const { createLocalSpecialistTool, startLocalSpecialistService } =
-      await import("../../src/agents/tools/local-specialist-tool.js");
-    const service = await startLocalSpecialistService();
-    const tool = createLocalSpecialistTool();
-    return {
-      classify: async (text) => {
-        const result = await tool.execute(
-          `annotate:${randomUUID()}`,
-          { task: "classify", text, labels: [...NEWS_ANNOTATION_LABELS] },
-          signal,
-        );
-        const details = (
-          result as {
-            details?: { status?: string; reason?: string; result?: { label?: unknown } };
-          }
-        ).details;
-        const label = details?.result?.label;
-        return {
-          label: typeof label === "string" ? label : null,
-          status: details?.status ?? "fallback_to_agent",
-          ...(details?.reason ? { reason: details.reason } : {}),
-        };
-      },
-      stop: () => service.stop(),
-    };
-  } catch {
-    return undefined;
-  }
-}
-
 export async function runWorldResearchOnce(params: {
   directory: string;
   asOf: string;
@@ -227,7 +184,11 @@ export async function runWorldResearchOnce(params: {
           const wire = await newsWire(wireSignal);
           const local = params.classify
             ? { classify: params.classify, stop: async () => undefined }
-            : await createLocalClassifier(wireSignal);
+            : await createResidentLocalClassifier({
+                labels: [...NEWS_ANNOTATION_LABELS],
+                signal: wireSignal,
+                localFallback: true,
+              });
           try {
             const outcome = await annotateNewsItems({
               items: wire.items.map((item) => ({

@@ -6,7 +6,10 @@ import {
   readLocalTextWorkerSnapshot,
   type LocalTextWorkerSnapshot,
 } from "../agents/local-text-worker.js";
-import { startLocalSpecialistService } from "../agents/tools/local-specialist-tool.js";
+import {
+  startLocalSpecialistService,
+  createLocalSpecialistTool,
+} from "../agents/tools/local-specialist-tool.js";
 import { shouldRejectBrowserMutation } from "../browser/csrf.js";
 import { agentCommand } from "../commands/agent.js";
 import type { AgentCommandOpts } from "../commands/agent/types.js";
@@ -476,6 +479,61 @@ export function createServeRequestHandler(options: ServeHandlerOptions) {
         tokenRequired: config.token !== undefined,
         ...(localTextWorker ? { localTextWorker } : {}),
       });
+      return;
+    }
+
+    if (pathname === "/local-specialist") {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { ok: false, error: "method not allowed" });
+        return;
+      }
+      if (!isServeRequestAuthorized(req, config.token)) {
+        sendJson(res, 401, { ok: false, error: "unauthorized" });
+        return;
+      }
+      if (!config.token && !isSafeTokenlessServeRequest(req)) {
+        sendJson(res, 403, { ok: false, error: "forbidden request origin or host" });
+        return;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (error) {
+        const message = String(error instanceof Error ? error.message : error);
+        if (message === "PAYLOAD_TOO_LARGE") {
+          sendJson(res, 413, { ok: false, error: "payload too large" });
+        } else {
+          sendJson(res, 400, { ok: false, error: "invalid JSON body" });
+        }
+        return;
+      }
+      const task = readOptionalString(body, "task");
+      const text = readOptionalString(body, "text");
+      const labels = Array.isArray(body.labels)
+        ? body.labels.filter((x): x is string => typeof x === "string")
+        : undefined;
+      if (!task || !text) {
+        sendJson(res, 400, { ok: false, error: "task and text are required" });
+        return;
+      }
+      if (task !== "classify" && task !== "extract" && task !== "clean") {
+        sendJson(res, 400, { ok: false, error: "unsupported task" });
+        return;
+      }
+      try {
+        const tool = createLocalSpecialistTool();
+        const result = await tool.execute(
+          `local-specialist:${randomUUID()}`,
+          { task, text, ...(labels ? { labels } : {}) },
+          AbortSignal.timeout(60_000),
+        );
+        sendJson(res, 200, { ok: true, ...result });
+      } catch (error) {
+        sendJson(res, 502, {
+          ok: false,
+          error: String(error instanceof Error ? error.message : error),
+        });
+      }
       return;
     }
 
