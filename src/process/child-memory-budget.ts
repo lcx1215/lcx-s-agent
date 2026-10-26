@@ -2,7 +2,8 @@ import { execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
-const SAMPLE_INTERVAL_MS = 100;
+export const CHILD_MEMORY_SAMPLE_INTERVAL_MS = 100;
+const SAMPLE_INTERVAL_MS = CHILD_MEMORY_SAMPLE_INTERVAL_MS;
 
 export type ChildMemoryObservation = Readonly<{
   mode: "sampled_process_tree_rss";
@@ -10,6 +11,13 @@ export type ChildMemoryObservation = Readonly<{
   peakBytes: number;
   samples: number;
   sampleIntervalMs: number;
+  /**
+   * Set when the OS observation itself was unavailable (for example `ps` is
+   * restricted in the caller's context). A monitoring outage is not a model
+   * failure: the child still runs under `mx.set_memory_limit`, so consumers
+   * degrade to "unobserved" instead of aborting a valid inference.
+   */
+  degraded?: "memory_observation_unavailable";
 }>;
 
 export class ChildMemoryBudgetError extends Error {
@@ -70,10 +78,18 @@ async function readProcessTreeRss(
   if (process.platform === "win32") {
     throw new ChildMemoryBudgetError("memory_observation_unavailable");
   }
-  const { stdout } = await execFileAsync("ps", ["-axo", "pid=,ppid=,pgid=,rss="], {
-    timeout: 1000,
-    maxBuffer: 4 * 1024 * 1024,
-  });
+  let stdout: string;
+  try {
+    ({ stdout } = await execFileAsync("ps", ["-axo", "pid=,ppid=,pgid=,rss="], {
+      timeout: 1000,
+      maxBuffer: 4 * 1024 * 1024,
+    }));
+  } catch {
+    // The OS observation itself failed (for example `ps` is restricted in the
+    // caller's context). Report the typed observation gap so callers can degrade
+    // instead of misreading it as a model or cleanup failure.
+    throw new ChildMemoryBudgetError("memory_observation_unavailable");
+  }
   return processTreeRssBytes(stdout, pid, includeProcessGroup);
 }
 
@@ -84,7 +100,21 @@ export async function waitForChildMemoryRelease(child: ChildProcess): Promise<vo
   }
   const deadline = Date.now() + 2500;
   while (true) {
-    const bytes = await readProcessTreeRss(child.pid, true);
+    let bytes: number | undefined;
+    try {
+      bytes = await readProcessTreeRss(child.pid, true);
+    } catch (error) {
+      // The release wait is an observation, not the kill: the caller already
+      // signalled the group. Without an OS observation there is nothing left to
+      // wait for, so a monitoring gap must not surface as a cleanup failure.
+      if (
+        error instanceof ChildMemoryBudgetError &&
+        error.code === "memory_observation_unavailable"
+      ) {
+        return;
+      }
+      throw error;
+    }
     // A reaped process, or a zero-RSS zombie awaiting its OS parent, owns no model memory.
     if (bytes === undefined || bytes === 0) {
       return;

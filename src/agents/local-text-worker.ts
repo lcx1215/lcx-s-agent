@@ -5,6 +5,8 @@ import {
   guardChildMemory,
   ChildMemoryBudgetError,
   waitForChildMemoryRelease,
+  CHILD_MEMORY_SAMPLE_INTERVAL_MS,
+  type ChildMemoryObservation,
 } from "../process/child-memory-budget.js";
 import { killProcessTree } from "../process/kill-tree.js";
 import { buildLocalModelProcessEnv } from "./local-model-process-env.js";
@@ -17,6 +19,15 @@ import {
   type LogicalAgentModelAdapter,
   type ModelCallObservation,
 } from "./logical-agent-model-router.js";
+
+/**
+ * A monitoring outage is not a model failure: the resident child still runs under
+ * `mx.set_memory_limit`, so an unobservable budget degrades instead of aborting
+ * the call (or killing the worker).
+ */
+function isObservationUnavailable(error: unknown): boolean {
+  return error instanceof ChildMemoryBudgetError && error.code === "memory_observation_unavailable";
+}
 
 export type LocalTextWorkerSnapshot = {
   pid: number | null;
@@ -293,6 +304,11 @@ export class LocalTextWorker {
       budgetMb,
       includeProcessGroup: process.platform !== "win32",
       onError: (error) => {
+        // Only a measured breach kills the resident worker. An unobservable
+        // budget is a monitoring gap, not evidence that the model overran.
+        if (error.code !== "memory_budget_exceeded") {
+          return;
+        }
         terminalFailure ??= new Error(`local_worker_${error.code}`);
         this.requestKill(terminalFailure);
       },
@@ -304,11 +320,32 @@ export class LocalTextWorker {
     }, timeoutMs);
     try {
       // Measure the full resident process, including already-loaded weights, before another request.
-      await guard.ready;
+      await guard.ready.catch((error: unknown) => {
+        if (!isObservationUnavailable(error)) {
+          throw error;
+        }
+      });
       signal.throwIfAborted();
       child.stdin.write(`${JSON.stringify({ id, prompt, maxTokens, memoryBudgetMb: budgetMb })}\n`);
       const result = await reply;
-      const memory = await guard.stop();
+      let memory: ChildMemoryObservation;
+      try {
+        memory = await guard.stop();
+      } catch (error) {
+        if (!isObservationUnavailable(error)) {
+          throw error;
+        }
+        // Monitoring is unavailable. Record a degraded observation so callers
+        // can see the budget was not measured, without failing the inference.
+        memory = {
+          mode: "sampled_process_tree_rss",
+          budgetBytes: budgetMb * 1024 * 1024,
+          peakBytes: 0,
+          samples: 0,
+          sampleIntervalMs: CHILD_MEMORY_SAMPLE_INTERVAL_MS,
+          degraded: "memory_observation_unavailable",
+        };
+      }
       if (terminalFailure) {
         throw terminalFailure;
       }
@@ -327,11 +364,13 @@ export class LocalTextWorker {
       try {
         await guard.stop();
       } catch (observationError) {
-        failure =
-          terminalFailure ??
-          (observationError instanceof ChildMemoryBudgetError
-            ? new Error(`local_worker_${observationError.code}`)
-            : new Error("local_worker_memory_observation_unavailable"));
+        if (!isObservationUnavailable(observationError)) {
+          failure =
+            terminalFailure ??
+            (observationError instanceof ChildMemoryBudgetError
+              ? new Error(`local_worker_${observationError.code}`)
+              : new Error("local_worker_memory_observation_unavailable"));
+        }
       }
       failure = terminalFailure ?? failure;
       // A valid protocol-level inference failure can reuse loaded weights, as before.

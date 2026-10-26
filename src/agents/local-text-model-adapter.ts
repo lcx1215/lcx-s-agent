@@ -130,6 +130,16 @@ async function terminateChild(child: ChildProcess, closed: Promise<void>): Promi
   killProcessTree(child.pid, { graceMs: 750 });
   try {
     await waitForChildMemoryRelease(child);
+  } catch (error) {
+    // The release wait is an observation, not the kill. When the OS observation
+    // is unavailable (for example `ps` is restricted), the group was already
+    // signalled above, so a monitoring gap must not fail an otherwise valid run.
+    if (
+      !(error instanceof ChildMemoryBudgetError) ||
+      error.code !== "memory_observation_unavailable"
+    ) {
+      throw error;
+    }
   } finally {
     // A failed OS observation cannot skip joining the actual child/pipe lifecycle.
     await closed;
@@ -943,7 +953,12 @@ async function runMlxGenerate(
       budgetMb: runtime.memoryBudgetMb ?? 3072,
       includeProcessGroup: process.platform !== "win32",
       onError: (error) => {
-        void finish(error);
+        // Only a measured budget breach aborts. A missing OS observation (for
+        // example `ps` restricted in the caller's context) is a monitoring gap:
+        // the child still runs under mx.set_memory_limit, so let it complete.
+        if (error.code === "memory_budget_exceeded") {
+          void finish(error);
+        }
       },
     });
     void guard.ready.catch(() => undefined);
@@ -960,11 +975,14 @@ async function runMlxGenerate(
       try {
         memory = await guard.stop();
       } catch (observationError) {
-        error ??= new ChildMemoryBudgetError(
+        const code =
           observationError instanceof ChildMemoryBudgetError
             ? observationError.code
-            : "memory_observation_unavailable",
-        );
+            : "memory_observation_unavailable";
+        // Degrade an unobservable budget; only a measured breach is fatal.
+        if (code === "memory_budget_exceeded") {
+          error ??= new ChildMemoryBudgetError(code);
+        }
       }
       if (generated !== undefined && memory) {
         onGenerated(transportRequestId, generated, memory);
