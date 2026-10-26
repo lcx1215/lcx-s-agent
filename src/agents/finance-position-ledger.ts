@@ -1392,6 +1392,36 @@ function acquirePositionLedgerWriter(directory: string): PositionLedgerWriter {
   }
 }
 
+/**
+ * Dedupe key for broker-history appends.
+ *
+ * The fetch window (`query`) is deliberately excluded: the same broker payload
+ * re-fetched over a different window carries no new information. Including the
+ * window in the key made every sync append a fresh copy of an identical snapshot
+ * (measured 99.7% redundancy: 49,342 `activities` rows for 159 distinct
+ * payloads), which grew the ledger to gigabytes and forced every read to verify
+ * the whole chain.
+ *
+ * The pagination `cursor` is KEPT: distinct pages are distinct observations and
+ * must still append even when their payloads coincide (existing contract, and
+ * measured data shows only 162 distinct payload+cursor pairs, so keeping it
+ * still removes the redundancy).
+ *
+ * Only the append *dedupe* key changes here. The row `ref` still hashes the full
+ * record (sequence + previousRef + body), so the tamper-evident chain is
+ * unchanged.
+ */
+function brokerHistoryContentFingerprint(body: BrokerHistoryBody): string {
+  return caseflowFingerprint({
+    kind: body.kind,
+    accountId: body.accountId,
+    venue: body.venue,
+    stream: body.query.split(":", 1)[0],
+    cursor: body.cursor,
+    payload: body.payload,
+  });
+}
+
 async function appendBrokerHistoryOnTurn(
   directory: string,
   body: BrokerHistoryBody,
@@ -1421,7 +1451,7 @@ async function appendBrokerHistoryOnTurn(
           }
           options.signal?.throwIfAborted();
           const fingerprint =
-            row.proof?.bodyFingerprint ?? caseflowFingerprint(row.readRecord().body);
+            row.proof?.bodyFingerprint ?? brokerHistoryContentFingerprint(row.readRecord().body);
           if (row.proof) {
             row.proof.bodyFingerprint = fingerprint;
           }
@@ -1432,7 +1462,7 @@ async function appendBrokerHistoryOnTurn(
         writer.head = { version, sequence, ref };
       }
       options.signal?.throwIfAborted();
-      const fingerprint = caseflowFingerprint(validated);
+      const fingerprint = brokerHistoryContentFingerprint(validated);
       const match = db
         .prepare("SELECT sequence FROM broker_append_lookup WHERE fingerprint=?")
         .get(fingerprint);
@@ -1448,7 +1478,7 @@ async function appendBrokerHistoryOnTurn(
         if (
           record.sequence !== match.sequence ||
           caseflowFingerprint(raw) !== row.ref ||
-          caseflowFingerprint(record.body) !== fingerprint
+          brokerHistoryContentFingerprint(record.body) !== fingerprint
         ) {
           throw new Error("broker history duplicate integrity mismatch");
         }

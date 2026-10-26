@@ -920,6 +920,52 @@ it("freezes research reconciliation cutoffs while current readers retain superse
   }
 });
 
+it("dedupes identical broker payloads across different query windows", async () => {
+  const directory = await storeDirectory();
+  const accountId = `window-dedupe-${directory}`;
+  const payload = [
+    { id: "fill-1", activity_type: "FILL", quantity: 1 },
+    { id: "fill-2", activity_type: "FILL", quantity: 2 },
+  ];
+  const first = await appendFinanceBrokerHistory(directory, {
+    kind: "broker_history",
+    accountId,
+    venue: "alpaca:paper",
+    query: "activities:2026-01-01T00:00:00Z:2026-02-01T00:00:00Z",
+    cursor: "",
+    payload,
+  });
+  expect(first.appended).toBe(true);
+
+  // Same payload and cursor re-fetched over a different window. This is exactly
+  // the redundancy that grew the ledger to gigabytes: it must not append a
+  // second row, because the payload carries no new information.
+  const repeat = await appendFinanceBrokerHistory(directory, {
+    kind: "broker_history",
+    accountId,
+    venue: "alpaca:paper",
+    query: "activities:2026-01-02T00:00:00Z:2026-02-02T00:00:00Z",
+    cursor: "",
+    payload,
+  });
+  expect(repeat.appended).toBe(false);
+  expect(repeat.record.ref).toBe(first.record.ref);
+
+  // A genuinely new payload must still append: dedupe is content-based, not a cap.
+  const changed = await appendFinanceBrokerHistory(directory, {
+    kind: "broker_history",
+    accountId,
+    venue: "alpaca:paper",
+    query: "activities:2026-01-03T00:00:00Z:2026-02-03T00:00:00Z",
+    cursor: "",
+    payload: [...payload, { id: "fill-3", activity_type: "FILL", quantity: 3 }],
+  });
+  expect(changed.appended).toBe(true);
+
+  const read = await readFinanceBrokerHistoryRecords(directory, accountId, "alpaca:paper");
+  expect(read.records.map((record) => record.sequence)).toEqual([1, 2]);
+});
+
 it("reuses canonical hashing only for byte-identical history, while returning fresh records", async () => {
   const directory = await storeDirectory();
   const body = {
@@ -1055,9 +1101,14 @@ it.each(["duplicate", "new"] as const)(
     }
     const parse = vi.spyOn(JSON, "parse");
     try {
+      // "new" must carry a genuinely different payload: a different fetch window
+      // over the same payload now dedupes by design (see the content-fingerprint
+      // contract), so it would not exercise the new-record path.
       const result = await appendFinanceBrokerHistory(
         directory,
-        operation === "duplicate" ? body : { ...body, query: "activities:new" },
+        operation === "duplicate"
+          ? body
+          : { ...body, payload: [{ id: "fill", note: "y".repeat(4096) }] },
       );
       const decodedHistoryRows = parse.mock.calls.filter(([raw]) => encodings.has(raw));
       expect(decodedHistoryRows).toHaveLength(operation === "duplicate" ? 1 : 0);
@@ -1258,10 +1309,16 @@ it("retains exact broker-observation deduplication and detects tampered predeces
   };
   const first = await appendFinanceBrokerHistory(directory, body);
   expect((await appendFinanceBrokerHistory(directory, body)).appended).toBe(false);
+  // A different fetch window over the same payload is NOT a new observation.
+  // Deduping it is the fix for the 99.7% snapshot redundancy (49,342 activities
+  // rows for 159 distinct payloads) that grew the ledger to gigabytes.
+  expect(
+    (await appendFinanceBrokerHistory(directory, { ...body, query: "activities:window-b" }))
+      .appended,
+  ).toBe(false);
   for (const changed of [
     { accountId: "other-account" },
     { venue: "alpaca:live" },
-    { query: "activities:window-b" },
     { cursor: "page-2" },
     { payload: [{ id: "fill-1", quantity: 2 }] },
     {
