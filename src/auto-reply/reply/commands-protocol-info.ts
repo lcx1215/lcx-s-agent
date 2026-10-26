@@ -217,30 +217,46 @@ function buildCarryoverCueStatusLine(learning: LearningEvidence): string | undef
 
 function readLatestLearningTimeboxEvidence(cfg?: OpenClawConfig): LearningTimeboxEvidence {
   const workspaceDir = resolveWorkspaceRoot(cfg?.agents?.defaults?.workspace);
-  const timeboxDir = path.join(workspaceDir, "memory", "learning-timeboxes");
+  // The neutral adapter writes `external-learning-timeboxes`; the older names keep
+  // historical receipts readable after the Feishu→external rename. Reading only one
+  // name was how a live session receipt turned into "none found".
+  const memoryDir = path.join(workspaceDir, "memory");
+  const timeboxDirs = [
+    path.join(memoryDir, "external-learning-timeboxes"),
+    path.join(memoryDir, "learning-timeboxes"),
+    path.join(memoryDir, "feishu-learning-timeboxes"),
+  ];
   try {
-    const latest = fs
-      .readdirSync(timeboxDir)
-      .filter((name) => name.endsWith(".json") && !name.endsWith(".receipts.jsonl"))
-      .map((name) => {
-        const state = JSON.parse(fs.readFileSync(path.join(timeboxDir, name), "utf-8")) as {
-          sessionId?: string;
-          status?: "running" | "completed" | "failed" | "interrupted";
-          startedAt?: string;
-          deadlineAt?: string;
-          lastHeartbeatAt?: string;
-          iterationsCompleted?: number;
-          iterationsFailed?: number;
-        };
-        return {
-          sessionId: state.sessionId ?? name.replace(/\.json$/u, ""),
-          startedAt: state.startedAt ?? "",
-          status: normalizeLearningTimeboxStatus(state),
-          deadlineAt: state.deadlineAt,
-          lastHeartbeatAt: state.lastHeartbeatAt,
-          iterationsCompleted: state.iterationsCompleted ?? 0,
-          iterationsFailed: state.iterationsFailed ?? 0,
-        };
+    const latest = timeboxDirs
+      .flatMap((timeboxDir) => {
+        let names: string[];
+        try {
+          names = fs.readdirSync(timeboxDir);
+        } catch {
+          return [];
+        }
+        return names
+          .filter((name) => name.endsWith(".json") && !name.endsWith(".receipts.jsonl"))
+          .map((name) => {
+            const state = JSON.parse(fs.readFileSync(path.join(timeboxDir, name), "utf-8")) as {
+              sessionId?: string;
+              status?: "running" | "completed" | "failed" | "interrupted";
+              startedAt?: string;
+              deadlineAt?: string;
+              lastHeartbeatAt?: string;
+              iterationsCompleted?: number;
+              iterationsFailed?: number;
+            };
+            return {
+              sessionId: state.sessionId ?? name.replace(/\.json$/u, ""),
+              startedAt: state.startedAt ?? "",
+              status: normalizeLearningTimeboxStatus(state),
+              deadlineAt: state.deadlineAt,
+              lastHeartbeatAt: state.lastHeartbeatAt,
+              iterationsCompleted: state.iterationsCompleted ?? 0,
+              iterationsFailed: state.iterationsFailed ?? 0,
+            };
+          });
       })
       .toSorted((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
     if (latest?.sessionId) {
@@ -272,7 +288,12 @@ function readLatestWriteFailureEvidence(cfg?: OpenClawConfig): WriteFailureEvide
         return parsed ? [parsed] : [];
       })
       .filter(
-        (entry) => entry.category === "write_edit_failure" && entry.source.startsWith("channel."),
+        (entry) =>
+          entry.category === "write_edit_failure" &&
+          // `external.` is what the neutral external adapter writes now; `channel.` is
+          // what older anomalies on disk carry. Reading only one prefix made a resolved
+          // refactor look like "no failure ever happened".
+          (entry.source.startsWith("external.") || entry.source.startsWith("channel.")),
       )
       .toSorted((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt))[0];
     if (latest) {
@@ -304,7 +325,9 @@ function readLatestSearchHealthEvidence(cfg?: OpenClawConfig): SearchHealthEvide
       .filter(
         (entry) =>
           entry.category === "provider_degradation" &&
-          (entry.source.startsWith("channel.") || entry.source.startsWith("provider.")),
+          (entry.source.startsWith("external.") ||
+            entry.source.startsWith("channel.") ||
+            entry.source.startsWith("provider.")),
       )
       .toSorted((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt))[0];
     if (latest) {
@@ -337,7 +360,8 @@ function readLatestLearningWorkflowRiskEvidence(
       })
       .filter(
         (entry) =>
-          entry.source === "channel.learning_command" &&
+          (entry.source === "external.learning_command" ||
+            entry.source === "channel.learning_command") &&
           (entry.category === "write_edit_failure" ||
             entry.category === "learning_quality_drift" ||
             entry.category === "provider_degradation"),

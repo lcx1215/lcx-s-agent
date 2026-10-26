@@ -321,7 +321,9 @@ describe("commands-protocol-info", () => {
       expect(agentArchitectureReply?.text).toContain("Kimi / MiniMax / DeepSeek");
       expect(agentArchitectureReply?.text).toContain("sessions_spawn / subagents");
       expect(agentArchitectureReply?.text).toContain("not marketing");
-      expect(agentArchitectureReply?.text).toContain("Live External proof still requires");
+      // The neutral external adapter renamed the surface; the sentence still says the same
+      // thing, so the assertion follows the wording the reply actually ships.
+      expect(agentArchitectureReply?.text).toContain("Live external-channel proof still requires");
       expect(agentArchitectureReply?.text).toContain(
         "🦞 Lobster: control_room_main_lane · openclaw_embedded_agent",
       );
