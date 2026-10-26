@@ -32,6 +32,10 @@ vi.mock("../src/agents/finance-outcome-backfill.js", async (importOriginal) => {
   };
 });
 vi.mock("../src/config/config.js", () => ({
+  // The mock replaces the whole module, so every value the imported graph reads at load
+  // time has to exist. Without STATE_DIR the suite fails to load at all — which reads as
+  // "no tests" rather than as a failure, so the probe silently stopped protecting anything.
+  STATE_DIR: path.join(os.tmpdir(), "lcx-vitest-night-calibration-state"),
   loadConfig: () => {
     throw new Error("offline night probe may not read live configuration");
   },

@@ -80,6 +80,9 @@ describe("dashboardCommand", () => {
       bind: "loopback",
       customBindHost: undefined,
       basePath: undefined,
+      // The link builder chooses the scheme from the config, so the caller records it
+      // explicitly; an expectation without it fails on a correct call.
+      tlsEnabled: false,
     });
     expect(copyToClipboardMock).toHaveBeenCalledWith("http://127.0.0.1:18789/#token=abc123");
     expect(openUrlMock).toHaveBeenCalledWith("http://127.0.0.1:18789/#token=abc123");

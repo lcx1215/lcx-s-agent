@@ -74,6 +74,9 @@ vi.mock("../src/process/kill-tree.js", () => ({
   },
 }));
 vi.mock("../src/config/config.js", () => ({
+  // Same rule as the calibration probe: a whole-module mock must carry the values the
+  // imported graph reads at load time, or the suite fails to load and reports no tests.
+  STATE_DIR: path.join(os.tmpdir(), "lcx-vitest-night-review-state"),
   loadConfig: () => {
     transport.forbiddenCalls++;
     throw new Error("private probe cannot load live config");
@@ -139,6 +142,11 @@ async function probe(
     "inspectFinanceResearchReceiptPersistence",
     "describeFinanceCycleExecution",
     "SchedulerProgressBeforeDispatchError",
+    // `fire` classifies the research stop through these two. They are reached on the
+    // night path too, so leaving them out turns the probe into a ReferenceError instead
+    // of a test.
+    "isObjectRecord",
+    "readFinanceResearchFailure",
   ]);
   if (source.includes("function unavailableNightSampleSettlement(")) {
     names.add("unavailableNightSampleSettlement");
