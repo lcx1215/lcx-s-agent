@@ -1,7 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { expectInboundContextContract } from "../../../test/helpers/inbound-contract.js";
 import type { OpenClawConfig } from "../../config/config.js";
+import { setActivePluginRegistry } from "../../plugins/runtime.js";
 import { defaultRuntime } from "../../runtime.js";
+import {
+  createChannelTestPluginBase,
+  createTestRegistry,
+} from "../../test-utils/channel-plugins.js";
 import type { MsgContext } from "../templating.js";
 import { HEARTBEAT_TOKEN, SILENT_REPLY_TOKEN } from "../tokens.js";
 import { finalizeInboundContext } from "./inbound-context.js";
@@ -926,6 +931,18 @@ describe("followup queue collect routing", () => {
   });
 
   it("collects when external-family aliases are routed to the same external channel", async () => {
+    // The collect grouping keys on the routed channel id, and the external channel is an
+    // extension plugin now, so its id only resolves while a registry carries it. Without
+    // one the two aliases look like different channels and the queue drains separately.
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "external",
+          source: "test",
+          plugin: createChannelTestPluginBase({ id: "external", label: "External" }),
+        },
+      ]),
+    );
     const key = `test-collect-external-external-alias-${Date.now()}`;
     const calls: FollowupRun[] = [];
     const done = createDeferred<void>();

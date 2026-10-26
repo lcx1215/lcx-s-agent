@@ -536,6 +536,23 @@ describe("routeReply", () => {
   });
 
   it("fails cleanly for external family routing when external outbound is missing", async () => {
+    // The channel is resolved by the registry now that it is an extension plugin; without
+    // it the reply fails as "Unknown channel", which hides the missing-outbound failure the
+    // test names. Register the channel with no outbound adapter, which is that condition.
+    const externalChannelWithoutOutbound = createOutboundTestPlugin({
+      id: "external",
+      outbound: createExternalOutbound(),
+      label: "External",
+    });
+    setActivePluginRegistry(
+      createRegistry([
+        {
+          pluginId: "external",
+          source: "test",
+          plugin: { ...externalChannelWithoutOutbound, outbound: undefined },
+        },
+      ]),
+    );
     mocks.sendMessageExternal.mockClear();
     const cfg = {
       channels: {},
