@@ -335,7 +335,63 @@ export async function deployServices(expectedCommit: string): Promise<{
   return { commit: expectedCommit, results, verifications };
 }
 
+/**
+ * Read-only counterpart to a deploy: the same proofs (pid, identity, port holder, health
+ * commit) without touching a process. This exists because an unrecognised flag used to be
+ * ignored silently, so `--status` restarted both services — an unrequested restart of a
+ * trading loop, on the one command an operator reaches for to look rather than act
+ * (2026-10-26).
+ */
+async function reportStatus(): Promise<void> {
+  const head = gitHead();
+  process.stdout.write(`HEAD ${head.slice(0, 9)}\n`);
+  for (const service of WATCHDOG_SERVICES) {
+    const pid = readPid(service.pidFile);
+    let identityPid: number | null = null;
+    let identityHead: string | null = null;
+    try {
+      const identity = JSON.parse(readFileSync(identityPathFor(service.label), "utf8")) as {
+        pid?: unknown;
+        gitHead?: unknown;
+      };
+      identityPid = typeof identity.pid === "number" ? identity.pid : null;
+      identityHead = typeof identity.gitHead === "string" ? identity.gitHead : null;
+    } catch {
+      // No identity yet: reported as unknown rather than assumed current.
+    }
+    const holder = service.port === undefined ? null : portHolderPid(service.port);
+    const health = await probeHealth(service.healthUrl);
+    const code =
+      identityHead === null
+        ? "unknown"
+        : `${identityHead.slice(0, 9)}${identityHead.startsWith(head) ? "" : ` (HEAD is ${head.slice(0, 9)})`}`;
+    const pidText = pid === null ? "none" : `${pid}${alive(pid) ? " (alive)" : " (not running)"}`;
+    process.stdout.write(
+      [
+        `${service.label}: pid ${pidText}`,
+        `identity pid ${identityPid ?? "none"}`,
+        `code ${code}`,
+        `port holder ${holder ?? "n/a"}`,
+        `health ${health.ok ? `ok (${health.commit ?? "no-commit"})` : "FAILED"}`,
+      ].join(", ") + "\n",
+    );
+  }
+}
+
 function main(): void {
+  const args = process.argv.slice(2);
+  const unknown = args.filter((arg) => arg !== "--status");
+  if (unknown.length > 0) {
+    process.stderr.write(
+      `unknown argument(s): ${unknown.join(" ")}\nusage: lcx-deploy.ts [--status]\n`,
+    );
+    process.exitCode = 2;
+    return;
+  }
+  if (args.includes("--status")) {
+    void reportStatus();
+    return;
+  }
   const commit = gitHead();
   const dirty = workingTreeDirty();
   if (dirty && process.env.LCX_DEPLOY_ALLOW_DIRTY !== "1") {
