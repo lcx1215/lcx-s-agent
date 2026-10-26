@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   decideWatchdogAction,
   describeLaunchFailure,
+  isLaunchctlTimeout,
   launchdDomainTarget,
   launchdRestartArgs,
   readLogTail,
@@ -122,6 +123,33 @@ describe("describeLaunchFailure", () => {
     expect(
       describeLaunchFailure({ pid: 7, exitedEarly: { code: null, signal: "SIGKILL" } }),
     ).toContain("signal SIGKILL");
+  });
+});
+
+describe("isLaunchctlTimeout", () => {
+  it("recognises our own wait expiring while launchd starts the job", () => {
+    // Verified 2026-10-26: `kickstart` blocks until the job runs, so a cold tsx boot
+    // outlived the 5s wait twice and both were reported as "launch did not take" even
+    // though the scheduler came up healthy and recorded the deployed commit.
+    const timeout: NodeJS.ErrnoException & { killed?: boolean } = new Error(
+      "spawnSync /bin/launchctl ETIMEDOUT",
+    );
+    timeout.code = "ETIMEDOUT";
+    timeout.killed = true;
+    expect(isLaunchctlTimeout(timeout)).toBe(true);
+    expect(isLaunchctlTimeout(Object.assign(new Error("killed"), { killed: true }))).toBe(true);
+  });
+
+  it("keeps a real launch failure reportable", () => {
+    // A missing launchctl or an unknown label must still fail the deploy, not be
+    // excused as a timeout that the identity wait will paper over.
+    const missing: NodeJS.ErrnoException = new Error("spawn /bin/launchctl ENOENT");
+    missing.code = "ENOENT";
+    expect(isLaunchctlTimeout(missing)).toBe(false);
+    expect(
+      isLaunchctlTimeout(Object.assign(new Error("Could not find service"), { status: 113 })),
+    ).toBe(false);
+    expect(isLaunchctlTimeout("ETIMEDOUT")).toBe(false);
   });
 });
 

@@ -348,6 +348,23 @@ export function launchdRestartArgs(label: string, evidencedRunning: boolean): st
 }
 
 /**
+ * Whether a failed `launchctl` call is our own timeout rather than a launch that did not
+ * take. `kickstart` blocks until the job is running, so a cold tsx boot can outlive the
+ * wait; killing the command does not cancel launchd's spawn. Verified 2026-10-26: two
+ * timeouts in a row were reported as "launch did not take" and the retry raced the
+ * identity file of a scheduler that was in fact booting normally.
+ */
+export function isLaunchctlTimeout(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  return (
+    (error as NodeJS.ErrnoException).code === "ETIMEDOUT" ||
+    (error as { killed?: boolean }).killed === true
+  );
+}
+
+/**
  * Restart through whichever owner exists. launchd and a direct spawn must never both
  * run: launchd's KeepAlive starts the service the moment it exits, so a direct spawn
  * afterwards is a duplicate that fights for the scheduler lock or the port.
@@ -382,12 +399,16 @@ export async function restartService(
       timeout: 5_000,
     });
   } catch (error) {
-    return {
-      pid: -1,
-      spawnError: `launchctl kickstart failed: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    };
+    // A timeout only means we stopped waiting; launchd may still be starting the job, so
+    // fall through to the caller's identity wait instead of reporting a failed launch.
+    if (!isLaunchctlTimeout(error)) {
+      return {
+        pid: -1,
+        spawnError: `launchctl kickstart failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      };
+    }
   }
   const observeMs = options.observeMs ?? SERVICE_LAUNCH_OBSERVE_MS;
   if (observeMs > 0) {
