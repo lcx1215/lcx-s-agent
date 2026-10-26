@@ -48,6 +48,8 @@ export type NewsAnnotation = Readonly<{
   localReason?: string;
   clefChoice: string | null;
   clefConfidence: number | null;
+  /** Full option distribution; used to rank by `market_moving` probability. */
+  clefProbabilities?: Readonly<Record<string, number>>;
   clefStatus: "completed_requires_review" | "skipped_budget" | "skipped_unavailable" | "skipped";
   clefReason?: string;
   at: string;
@@ -120,12 +122,14 @@ function buildClefRequest(item: NewsAnnotationItem, label: string | null): ClefR
   };
 }
 
-function readChoice(answer: ClefAnswer | undefined): { choice: string; confidence: number } | null {
+function readChoice(
+  answer: ClefAnswer | undefined,
+): { choice: string; confidence: number; probabilities: Record<string, number> } | null {
   if (!answer || answer.type !== "choice") {
     return null;
   }
   const confidence = Number.isFinite(answer.confidence) ? answer.confidence : 0;
-  return { choice: answer.choice, confidence };
+  return { choice: answer.choice, confidence, probabilities: { ...answer.probabilities } };
 }
 
 export type AnnotateNewsOptions = Readonly<{
@@ -184,6 +188,7 @@ export async function annotateNewsItems(options: AnnotateNewsOptions): Promise<{
 
     let clefChoice: string | null = null;
     let clefConfidence: number | null = null;
+    let clefProbabilities: Record<string, number> | undefined;
     let clefStatus: NewsAnnotation["clefStatus"] = "skipped";
     let clefReason: string | undefined;
 
@@ -211,6 +216,7 @@ export async function annotateNewsItems(options: AnnotateNewsOptions): Promise<{
         if (choice) {
           clefChoice = choice.choice;
           clefConfidence = choice.confidence;
+          clefProbabilities = choice.probabilities;
           clefStatus = "completed_requires_review";
         } else {
           clefStatus = "skipped_unavailable";
@@ -233,6 +239,7 @@ export async function annotateNewsItems(options: AnnotateNewsOptions): Promise<{
       ...(localReason ? { localReason } : {}),
       clefChoice,
       clefConfidence,
+      ...(clefProbabilities ? { clefProbabilities } : {}),
       clefStatus,
       ...(clefReason ? { clefReason } : {}),
       at,
@@ -242,14 +249,9 @@ export async function annotateNewsItems(options: AnnotateNewsOptions): Promise<{
   return { annotations, budget };
 }
 
-// Known noise sorts below "unknown": an unclassified headline might still matter,
-// while a headline clef already called noise should be read last.
-const CLEF_CHOICE_RANK: Readonly<Record<string, number>> = {
-  market_moving: 0,
-  background: 1,
-  noise: 3,
-};
-const NO_CHOICE_RANK = 2;
+function probabilityOf(entry: NewsAnnotation, key: string): number {
+  return entry.clefProbabilities?.[key] ?? 0;
+}
 
 /**
  * Digest section consumed by the research reader.
@@ -267,21 +269,28 @@ export function renderNewsAnnotationDigest(
     return "";
   }
   const ordered = annotations.toSorted((left, right) => {
-    const leftRank = left.clefChoice
-      ? (CLEF_CHOICE_RANK[left.clefChoice] ?? NO_CHOICE_RANK)
-      : NO_CHOICE_RANK;
-    const rightRank = right.clefChoice
-      ? (CLEF_CHOICE_RANK[right.clefChoice] ?? NO_CHOICE_RANK)
-      : NO_CHOICE_RANK;
-    if (leftRank !== rightRank) {
-      return leftRank - rightRank;
+    // Rank by the probability of being market-moving, not by the argmax label:
+    // a low-confidence "market_moving" must not outrank a confident "background".
+    const moving = probabilityOf(right, "market_moving") - probabilityOf(left, "market_moving");
+    if (moving !== 0) {
+      return moving;
+    }
+    const background = probabilityOf(right, "background") - probabilityOf(left, "background");
+    if (background !== 0) {
+      return background;
+    }
+    // Least noise first, so an unclassified headline stays above known noise.
+    const noise = probabilityOf(left, "noise") - probabilityOf(right, "noise");
+    if (noise !== 0) {
+      return noise;
     }
     return (right.clefConfidence ?? 0) - (left.clefConfidence ?? 0);
   });
   const maxItems = Math.max(1, options.maxItems ?? 20);
   const lines = ordered.slice(0, maxItems).map((entry) => {
+    const marketMoving = entry.clefProbabilities?.market_moving;
     const clef = entry.clefChoice
-      ? `${entry.clefChoice} ${(entry.clefConfidence ?? 0).toFixed(2)}`
+      ? `${entry.clefChoice}${marketMoving === undefined ? "" : ` mm=${marketMoving.toFixed(2)}`}`
       : entry.clefStatus;
     return `- [${clef} | ${entry.label ?? "unlabelled"}] ${entry.headline}`;
   });

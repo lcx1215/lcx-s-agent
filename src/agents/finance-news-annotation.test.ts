@@ -194,6 +194,7 @@ describe("finance news annotation", () => {
           localStatus: "completed_requires_review",
           clefChoice: "market_moving",
           clefConfidence: 0.7,
+          clefProbabilities: { market_moving: 0.7, background: 0.2, noise: 0.1 },
           clefStatus: "completed_requires_review",
           at: "2026-10-26T12:00:00.000Z",
         },
@@ -211,11 +212,15 @@ describe("finance news annotation", () => {
       { maxItems: 10 },
     );
     const lines = digest.split("\n");
+    // The most market-moving headline leads, ranked by probability rather than
+    // by the argmax label.
     expect(lines[1]).toContain("Fed holds rates steady");
     expect(lines[1]).toContain("market_moving");
-    expect(lines[2]).toContain("Chipmaker beats earnings");
-    expect(lines[2]).toContain("unlabelled");
-    expect(lines[3]).toContain("Local team wins the cup");
+    expect(lines[1]).toContain("mm=0.70");
+    // Nothing is dropped: unlabelled and known-noise headlines stay visible.
+    expect(digest).toContain("Chipmaker beats earnings");
+    expect(digest).toContain("unlabelled");
+    expect(digest).toContain("Local team wins the cup");
     expect(digest).toContain("Advisory only");
   });
 
