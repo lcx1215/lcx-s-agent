@@ -313,6 +313,15 @@ export type NewsWireSourceSpec = Readonly<{
   maxItems: number;
 }>;
 
+/**
+ * Default RSS wires.
+ *
+ * `reuters-business` and `imf-news` were removed on 2026-10-26: direct probes
+ * returned HTTP 404 (Reuters served a WordPress error page, not a feed) and
+ * HTTP 403 (IMF), so both had been contributing zero headlines while costing two
+ * failed fetches per research run. This is recorded rather than silently dropped
+ * so the removal stays auditable; re-add them if the providers restore feeds.
+ */
 export const DEFAULT_NEWS_WIRE_SOURCES: readonly NewsWireSourceSpec[] = Object.freeze([
   {
     provider: "cnbc-top",
@@ -335,11 +344,6 @@ export const DEFAULT_NEWS_WIRE_SOURCES: readonly NewsWireSourceSpec[] = Object.f
     maxItems: 30,
   },
   {
-    provider: "reuters-business",
-    url: "https://www.reutersagency.com/feed/?best-topics=business&post_type=best",
-    maxItems: 40,
-  },
-  {
     provider: "marketwatch-top",
     url: "https://feeds.marketwatch.com/marketwatch/topstories/",
     maxItems: 40,
@@ -348,11 +352,6 @@ export const DEFAULT_NEWS_WIRE_SOURCES: readonly NewsWireSourceSpec[] = Object.f
     provider: "ft-world",
     url: "https://www.ft.com/rss/home",
     maxItems: 30,
-  },
-  {
-    provider: "imf-news",
-    url: "https://www.imf.org/en/News/rss?Language=ENG",
-    maxItems: 20,
   },
 ]);
 
