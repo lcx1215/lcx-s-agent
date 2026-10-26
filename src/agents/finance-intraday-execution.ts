@@ -276,7 +276,10 @@ function reviewQuoteSnapshot(quote: FinanceDailyCycleExecutionQuote, asOfMs: num
     ...(quote.feed === undefined ? {} : { feed: quote.feed }),
     ...(quote.priceBasis === undefined ? {} : { priceBasis: quote.priceBasis }),
     sourceUrlOrArtifact: quote.sourceUrlOrArtifact,
-    ageMs: asOfMs - Date.parse(quote.referencePriceAt),
+    // A broker quote timestamp can sit a few ms ahead of the local clock (IEX skew), which
+    // made ageMs negative and tripped the receipt schema (`expected number to be >=0`).
+    // Clamp the skew to 0; freshness is still judged against the real quote elsewhere.
+    ageMs: Math.max(0, asOfMs - Date.parse(quote.referencePriceAt)),
     maxAgeMs: quote.maxAgeMs,
   };
 }
