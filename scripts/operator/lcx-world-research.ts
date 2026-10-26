@@ -22,6 +22,7 @@ import {
   createFinanceMarketCollectionRegistry,
   resolveFinanceMarketCollectionRegistryOptionsFromEnv,
 } from "../../src/agents/finance-market-collection-registry.js";
+import { FINANCE_NEWS_ANNOTATION_LATEST } from "../../src/agents/finance-news-annotation-context.js";
 import {
   annotateNewsItems,
   NEWS_ANNOTATION_LABELS,
@@ -186,6 +187,11 @@ export async function runWorldResearchOnce(params: {
   collect?: ReturnType<typeof createWorldResearchCollector>;
   /** Test seam: a wire stub instead of the licensed news feed. */
   newsWire?: (signal: AbortSignal) => Promise<NewsWireResult>;
+  /**
+   * Test seam for the local label pass. Production starts the resident specialist; a
+   * test that only needs the wiring must not load a model to prove the file was read.
+   */
+  classify?: (text: string) => Promise<LocalLabelResult>;
   /** Default on; a caller may disable the advisory annotation pass entirely. */
   annotate?: boolean;
 }): Promise<{
@@ -219,7 +225,9 @@ export async function runWorldResearchOnce(params: {
     newsWire && (params.annotate ?? true)
       ? async (wireSignal: AbortSignal): Promise<NewsWireResult> => {
           const wire = await newsWire(wireSignal);
-          const local = await createLocalClassifier(wireSignal);
+          const local = params.classify
+            ? { classify: params.classify, stop: async () => undefined }
+            : await createLocalClassifier(wireSignal);
           try {
             const outcome = await annotateNewsItems({
               items: wire.items.map((item) => ({
@@ -290,20 +298,26 @@ export async function runWorldResearchOnce(params: {
   const annotationsPath = path.join(params.directory, `world-annotations-${etDate}.json`);
   const hasAnnotations = annotations.length > 0 || annotationSummary !== undefined;
   if (hasAnnotations) {
+    const annotationPayload = `${JSON.stringify(
+      {
+        schemaVersion: NEWS_ANNOTATION_SCHEMA,
+        asOf: params.asOf,
+        boundary: "advisory_annotations_only",
+        summary: annotationSummary,
+        annotations,
+      },
+      null,
+      2,
+    )}\n`;
+    fs.writeFileSync(annotationsPath, annotationPayload, { mode: 0o600 });
+    // A pointer the downstream reader can open without knowing today's ET date. The
+    // dated file stays for operators; without this, the artifact has no consumer.
     fs.writeFileSync(
-      annotationsPath,
-      `${JSON.stringify(
-        {
-          schemaVersion: NEWS_ANNOTATION_SCHEMA,
-          asOf: params.asOf,
-          boundary: "advisory_annotations_only",
-          summary: annotationSummary,
-          annotations,
-        },
-        null,
-        2,
-      )}\n`,
-      { mode: 0o600 },
+      path.join(params.directory, FINANCE_NEWS_ANNOTATION_LATEST),
+      annotationPayload,
+      {
+        mode: 0o600,
+      },
     );
   }
   return {

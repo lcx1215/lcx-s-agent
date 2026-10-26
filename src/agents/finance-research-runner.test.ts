@@ -424,6 +424,56 @@ describe("finance research runner", () => {
     },
   );
 
+  it("hands the ranked wire headlines to a role through userConstraints", async () => {
+    // Measured 2026-10-26: the annotation pass wrote a file nothing read, so the whole
+    // pass — local inference plus budgeted clef calls — changed no decision. This pins
+    // the consumer half: the reviewed headlines must reach the role payload, and beyond
+    // five they are dropped rather than growing the prompt with the wire.
+    const requests: unknown[] = [];
+    const invoker = async (request: unknown) => {
+      requests.push(request);
+      return modelInvoker(request);
+    };
+    const highlights = Array.from({ length: 7 }, (_, index) => ({
+      headline: `Ranked headline ${index}`,
+      relevance: "market_moving",
+      marketMovingProbability: 1 - index / 10,
+      label: "finance",
+    }));
+    const result = await runFinanceResearchRun({
+      input: {
+        ask: "Review the supplied market evidence.",
+        asOf: AS_OF,
+        newsHighlights: highlights,
+      },
+      liveFetch: true,
+      modelInvoker: invoker,
+    });
+    expect(result.status).toBeDefined();
+    // The invoker receives the role payload itself; the router wraps it only for adapters.
+    const payloads = requests.map((request) => {
+      const entry = request as Record<string, unknown>;
+      return (entry.payload as Record<string, unknown> | undefined) ?? entry;
+    });
+    const constrained = payloads
+      .map(
+        (payload) =>
+          (payload.sharedContext as { userConstraints?: Record<string, unknown> } | undefined)
+            ?.userConstraints,
+      )
+      .find((constraints) => Array.isArray(constraints?.financeNewsHighlights));
+    expect(constrained?.financeNewsHighlights).toHaveLength(5);
+    const instructed = payloads.find((payload) =>
+      String(typeof payload.instructions === "string" ? payload.instructions : "").includes(
+        "ranked by an independent relevance model",
+      ),
+    );
+    expect(instructed).toBeDefined();
+    expect(instructed?.instructions).toContain(
+      "any use of it must be verified against the cited source and its timestamp",
+    );
+  });
+
   it.each([
     {
       count: OVER_CAPACITY_ITEMS,

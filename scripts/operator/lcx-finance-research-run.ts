@@ -18,6 +18,7 @@ import {
   type FinanceMarketCollectionRequest,
 } from "../../src/agents/finance-market-collection-registry.ts";
 import { createFinanceModelWorkflow } from "../../src/agents/finance-model-workflow.ts";
+import { readLatestNewsHighlights } from "../../src/agents/finance-news-annotation-context.ts";
 import {
   parseControllerResearchScope,
   readFinanceActiveStrategyResearchScope,
@@ -1256,6 +1257,15 @@ export async function run(options: Options): Promise<{
   const openQuestions = options.openQuestionsPath
     ? await readOpenQuestions(options.openQuestionsPath)
     : [];
+  // The annotation pass has to be read to matter. The state directory is the agreed
+  // hand-off: the freshness window lives in the reader, so a weekend headline cannot
+  // look like today's news, and a run without a state directory simply gets no block.
+  const newsHighlights = options.financeStateDir
+    ? readLatestNewsHighlights({
+        directory: resolveFinanceStateDir({ directory: options.financeStateDir }).directory,
+        asOf,
+      })
+    : [];
   const input: FinanceResearchRunInput = {
     ask,
     asOf,
@@ -1266,6 +1276,7 @@ export async function run(options: Options): Promise<{
     ...(controllerHandoff ? { controllerHandoff } : {}),
     ...(controllerRuleUse ? { controllerRuleUse } : {}),
     ...(openQuestions.length > 0 ? { openQuestions } : {}),
+    ...(newsHighlights.length > 0 ? { newsHighlights } : {}),
     ...(strategyScope
       ? {
           targets: buildDefaultFinanceResearchTargets(

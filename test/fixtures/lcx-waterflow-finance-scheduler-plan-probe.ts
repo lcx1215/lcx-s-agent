@@ -215,6 +215,13 @@ export async function probeOriginalFinanceNightScheduler(params: {
     "refreshFinanceUniverseSelection",
     "preserveUniverseSnapshot",
     "replaceIntradaySystemUniverse",
+    "financeResearchQuotaResumeDue",
+    "financeResearchPreflightRetryDue",
+    "readFinanceResearchFailure",
+    "isObjectRecord",
+    "FINANCE_RESEARCH_QUOTA_FAILURE_CLASSES",
+    "FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS",
+    "FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS",
   ]);
   const processOwner = selectOriginal(path.join(repo, "src/agents/finance-scheduler-process.ts"), [
     "runFinanceCycleProcess",
@@ -297,6 +304,7 @@ export async function probeOriginalFinanceNightScheduler(params: {
     FINANCE_RESEARCH_PORTFOLIO_PLAN_FILENAME,
     OUTPUT_LIMIT: 1024 * 1024,
     FINANCE_SCHEDULER_TICK_MS,
+    FINANCE_TRADING_WEEKDAYS,
     financeEtClock,
     readFinanceSchedulerState,
     writeFinanceSchedulerState,
@@ -404,12 +412,19 @@ type ChildCapture = {
 function selectOriginal(sourcePath: string, names: readonly string[]) {
   const source = fs.readFileSync(sourcePath, "utf8");
   const ast = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true);
-  const declarations = ast.statements.filter(
-    (node) =>
-      (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) &&
-      node.name &&
-      names.includes(node.name.text),
-  );
+  const declarations = ast.statements.filter((node) => {
+    if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name) {
+      return names.includes(node.name.text);
+    }
+    // Module constants a selected function depends on travel with it; extracting only
+    // functions leaves a ReferenceError the moment an owner starts using a constant.
+    if (ts.isVariableStatement(node)) {
+      return node.declarationList.declarations.some(
+        (declaration) => ts.isIdentifier(declaration.name) && names.includes(declaration.name.text),
+      );
+    }
+    return false;
+  });
   if (declarations.length !== names.length) {
     throw new Error(`original owner declarations missing: ${sourcePath}`);
   }
@@ -713,6 +728,11 @@ export async function probeOriginalFinanceSchedulerPlan(params: {
     "isObjectRecord",
     "cycleOutputSucceeded",
     "describeFinanceCycleExecution",
+    "financeResearchQuotaResumeDue",
+    "readFinanceResearchFailure",
+    "FINANCE_RESEARCH_QUOTA_FAILURE_CLASSES",
+    "FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS",
+    "FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS",
   ]);
   const processOwner = selectOriginal(path.join(repo, "src/agents/finance-scheduler-process.ts"), [
     "runFinanceCycleProcess",

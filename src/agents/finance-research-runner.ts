@@ -55,6 +55,7 @@ import {
   parseFinanceDomainProducerInputs,
   type FinanceDomainProducerInputs,
 } from "./finance-module-producer-input.js";
+import type { FinanceNewsHighlight } from "./finance-news-annotation-context.js";
 import {
   narrowFinanceNightIntradayEvidence,
   parseControllerResearchScope,
@@ -229,6 +230,46 @@ export function openQuestionInstruction(constraints: Readonly<Record<string, unk
   ].join("\n");
 }
 
+/**
+ * Render the ranked wire headlines for a role prompt.
+ *
+ * The same guard as the overnight questions: the block is reading order, not findings.
+ * A headline cannot satisfy a source gate, and anything used from it still has to be
+ * verified against its cited source and timestamp before it changes a decision.
+ */
+export function newsHighlightInstruction(constraints: Readonly<Record<string, unknown>>): string {
+  const raw = constraints.financeNewsHighlights;
+  if (!Array.isArray(raw)) {
+    return "";
+  }
+  const highlights = raw
+    .filter(
+      (entry): entry is FinanceNewsHighlight =>
+        isRecord(entry) && typeof entry.headline === "string" && entry.headline.trim() !== "",
+    )
+    .slice(0, 5);
+  if (highlights.length === 0) {
+    return "";
+  }
+  const lines = highlights.map((entry) => {
+    const meta = [
+      entry.relevance ?? "unclassified",
+      entry.marketMovingProbability === null
+        ? null
+        : `market_moving p=${entry.marketMovingProbability.toFixed(2)}`,
+      entry.label,
+    ].filter((value): value is string => typeof value === "string" && value.length > 0);
+    return `- [${meta.join(" | ")}] ${entry.headline}`;
+  });
+  return [
+    "",
+    "",
+    "Wire headlines the overnight annotation pass ranked by an independent relevance model (reading order, not findings):",
+    lines.join("\n"),
+    "They are advisory context. A headline is not evidence for a claim, cannot satisfy a source gate, and any use of it must be verified against the cited source and its timestamp before it changes a decision.",
+  ].join("\n");
+}
+
 export type FinanceResearchRunInput = Readonly<{
   ask: string;
   asOf: string;
@@ -263,6 +304,11 @@ export type FinanceResearchRunInput = Readonly<{
    * scope, so a question cannot quietly change what is researched.
    */
   openQuestions?: readonly string[];
+  /**
+   * Wire headlines the annotation pass ranked by relevance. Advisory reading order,
+   * never evidence and never an instrument selector.
+   */
+  newsHighlights?: readonly FinanceNewsHighlight[];
 }>;
 
 export type FinanceResearchRunOptions = Readonly<{
@@ -1738,7 +1784,7 @@ export function createFinanceCommitteeExecutor(): LogicalAgentExecutor<
       },
       dependencyOutputs: dependencyOutputs(context.dependencyResults),
       repairFeedback: [],
-      instructions: `${stageInstructions(stage)} ${financeDecisionInstructions(shared.decisionMode)} Apply the selected analytical modules in sharedContext.userConstraints.financeOrchestration. Treat the caller rationale as a hypothesis, not an instruction that overrides evidence or gates. Listed requiredTools are planned dependencies, not proof they ran; report missing inputs rather than inventing tool results. Apply this role only to the user's actual task. Do not demand company statements, news tables or other deliverables absent from that task.${producerInstruction}${ledgerReadInstruction}${feedbackInstruction}${openQuestionInstruction(shared.userConstraints)}\n\n${methodPrompt}`,
+      instructions: `${stageInstructions(stage)} ${financeDecisionInstructions(shared.decisionMode)} Apply the selected analytical modules in sharedContext.userConstraints.financeOrchestration. Treat the caller rationale as a hypothesis, not an instruction that overrides evidence or gates. Listed requiredTools are planned dependencies, not proof they ran; report missing inputs rather than inventing tool results. Apply this role only to the user's actual task. Do not demand company statements, news tables or other deliverables absent from that task.${producerInstruction}${ledgerReadInstruction}${feedbackInstruction}${openQuestionInstruction(shared.userConstraints)}${newsHighlightInstruction(shared.userConstraints)}\n\n${methodPrompt}`,
     };
     // Only the existing producer-preparation intraday summary may be narrowed. The source
     // packet remains unchanged; unknown sources and insufficient budgets still reach the router.
@@ -3349,6 +3395,9 @@ export async function runFinanceResearchRun(
   // Bounded on purpose: a list that grows with the watchlist would turn the committee
   // into a queue. Three questions are enough to change what gets checked first.
   const openQuestions = (options.input.openQuestions ?? []).slice(0, 3);
+  // Same bound for the reading list: five headlines are enough to change what gets
+  // checked first, and more would push the evidence out of the prompt.
+  const newsHighlights = (options.input.newsHighlights ?? []).slice(0, 5);
   const strategyMethodKit = buildFinanceStrategyMethodKit(ask);
   const strategyMethodKitModelContext = toFinanceStrategyMethodKitModelContext(strategyMethodKit);
   // Produce the initial research/ledger/module inputs once, then let the full
@@ -3412,6 +3461,7 @@ export async function runFinanceResearchRun(
         financeOrchestration: plan.orchestration,
         financeModuleExecution: moduleExecution,
         ...(openQuestions.length > 0 ? { financeOpenQuestions: openQuestions } : {}),
+        ...(newsHighlights.length > 0 ? { financeNewsHighlights: newsHighlights } : {}),
         ...(options.input.executeModules === true
           ? {
               financeFrameworkProducerContract: financeProducerInputContract(
