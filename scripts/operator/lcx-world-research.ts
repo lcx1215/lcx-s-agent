@@ -11,6 +11,7 @@
  * Topics come from the default lens, `--watchlist <file>`, or `--topic "..."` repeated;
  * the watchlist file replaces the lens, extra topics append to it.
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -20,6 +21,15 @@ import {
   createFinanceMarketCollectionRegistry,
   resolveFinanceMarketCollectionRegistryOptionsFromEnv,
 } from "../../src/agents/finance-market-collection-registry.js";
+import {
+  annotateNewsItems,
+  NEWS_ANNOTATION_LABELS,
+  NEWS_ANNOTATION_SCHEMA,
+  renderNewsAnnotationDigest,
+  renderNewsAnnotationSummary,
+  type LocalLabelResult,
+  type NewsAnnotation,
+} from "../../src/agents/finance-news-annotation.js";
 import {
   createAlpacaNewsWire,
   createNewsWireChain,
@@ -95,6 +105,49 @@ function defaultNewsWire(): ((signal: AbortSignal) => Promise<NewsWireResult>) |
   return (signal) => chain({ signal }, fetchImpl);
 }
 
+/**
+ * Start the resident local specialist for one annotation batch.
+ *
+ * The service loads Qwen3.5-2B-4bit lazily on the first request and is stopped
+ * after the batch so it does not hold memory between runs. Any failure returns
+ * undefined: annotation is advisory and must never fail the research run.
+ */
+async function createLocalClassifier(
+  signal: AbortSignal,
+): Promise<
+  { classify: (text: string) => Promise<LocalLabelResult>; stop: () => Promise<void> } | undefined
+> {
+  try {
+    const { createLocalSpecialistTool, startLocalSpecialistService } =
+      await import("../../src/agents/tools/local-specialist-tool.js");
+    const service = await startLocalSpecialistService();
+    const tool = createLocalSpecialistTool();
+    return {
+      classify: async (text) => {
+        const result = await tool.execute(
+          `annotate:${randomUUID()}`,
+          { task: "classify", text, labels: [...NEWS_ANNOTATION_LABELS] },
+          signal,
+        );
+        const details = (
+          result as {
+            details?: { status?: string; reason?: string; result?: { label?: unknown } };
+          }
+        ).details;
+        const label = details?.result?.label;
+        return {
+          label: typeof label === "string" ? label : null,
+          status: details?.status ?? "fallback_to_agent",
+          ...(details?.reason ? { reason: details.reason } : {}),
+        };
+      },
+      stop: () => service.stop(),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export async function runWorldResearchOnce(params: {
   directory: string;
   asOf: string;
@@ -104,10 +157,13 @@ export async function runWorldResearchOnce(params: {
   collect?: ReturnType<typeof createWorldResearchCollector>;
   /** Test seam: a wire stub instead of the licensed news feed. */
   newsWire?: (signal: AbortSignal) => Promise<NewsWireResult>;
+  /** Default on; a caller may disable the advisory annotation pass entirely. */
+  annotate?: boolean;
 }): Promise<{
   writtenPath: string;
   digestPath: string;
   opportunitiesPath: string;
+  annotationsPath?: string;
   topicsWithCitations: number;
   topics: number;
   opportunities: readonly WorldOpportunity[];
@@ -124,13 +180,47 @@ export async function runWorldResearchOnce(params: {
       ),
     );
   const newsWire = params.newsWire ?? defaultNewsWire();
+  const signal = params.signal ?? AbortSignal.timeout(900_000);
+  let annotations: readonly NewsAnnotation[] = [];
+  let annotationSummary: string | undefined;
+  // Deterministic advisory annotation: every headline the wire returns is labelled
+  // locally and a few are classified by clef, inside its daily call budget. The
+  // wrapper never changes the wire result and never fails the run.
+  const annotatedWire =
+    newsWire && (params.annotate ?? true)
+      ? async (wireSignal: AbortSignal): Promise<NewsWireResult> => {
+          const wire = await newsWire(wireSignal);
+          const local = await createLocalClassifier(wireSignal);
+          try {
+            const outcome = await annotateNewsItems({
+              items: wire.items.map((item) => ({
+                id: item.id,
+                headline: item.headline,
+                ...(item.summary ? { summary: item.summary } : {}),
+              })),
+              directory: params.directory,
+              ...(local ? { classify: local.classify } : {}),
+              signal: wireSignal,
+            });
+            annotations = outcome.annotations;
+            annotationSummary = renderNewsAnnotationSummary(outcome.annotations, outcome.budget);
+          } catch (error) {
+            annotationSummary = `annotations skipped: ${
+              error instanceof Error ? error.message : String(error)
+            }`;
+          } finally {
+            await local?.stop().catch(() => undefined);
+          }
+          return wire;
+        }
+      : newsWire;
   const result = await collectWorldResearch({
     asOf: params.asOf,
     collect,
     topics,
-    ...(newsWire ? { newsWire } : {}),
+    ...(annotatedWire ? { newsWire: annotatedWire } : {}),
     // A wider lens means more news requests; give the run room to pace them.
-    signal: params.signal ?? AbortSignal.timeout(900_000),
+    signal,
   });
   const opportunities = scanWorldOpportunities(result);
   fs.mkdirSync(params.directory, { recursive: true });
@@ -143,9 +233,16 @@ export async function runWorldResearchOnce(params: {
   const payload = `${JSON.stringify(result, null, 2)}\n`;
   fs.writeFileSync(dated, payload, { mode: 0o600 });
   fs.writeFileSync(latest, payload, { mode: 0o600 });
+  // The digest is what the research reader actually reads, so the annotations must
+  // land here — a side file nobody opens would not improve a single decision.
+  const annotationDigest = renderNewsAnnotationDigest(annotations);
   fs.writeFileSync(
     digestPath,
-    `${renderWorldResearchDigest(result)}\n${renderWorldOpportunities(opportunities)}`,
+    [
+      renderWorldResearchDigest(result),
+      renderWorldOpportunities(opportunities),
+      ...(annotationDigest ? [annotationDigest] : []),
+    ].join("\n"),
     { mode: 0o600 },
   );
   const opportunitiesPayload = `${JSON.stringify(
@@ -161,10 +258,30 @@ export async function runWorldResearchOnce(params: {
   fs.writeFileSync(opportunitiesPath, opportunitiesPayload, { mode: 0o600 });
   // A pointer the trade reviewer can read without knowing today's ET date.
   fs.writeFileSync(opportunitiesLatest, opportunitiesPayload, { mode: 0o600 });
+  const annotationsPath = path.join(params.directory, `world-annotations-${etDate}.json`);
+  const hasAnnotations = annotations.length > 0 || annotationSummary !== undefined;
+  if (hasAnnotations) {
+    fs.writeFileSync(
+      annotationsPath,
+      `${JSON.stringify(
+        {
+          schemaVersion: NEWS_ANNOTATION_SCHEMA,
+          asOf: params.asOf,
+          boundary: "advisory_annotations_only",
+          summary: annotationSummary,
+          annotations,
+        },
+        null,
+        2,
+      )}\n`,
+      { mode: 0o600 },
+    );
+  }
   return {
     writtenPath: dated,
     digestPath,
     opportunitiesPath,
+    ...(hasAnnotations ? { annotationsPath } : {}),
     topicsWithCitations: result.topics.filter((entry) => entry.citations.length > 0).length,
     topics: result.topics.length,
     opportunities,
