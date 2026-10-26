@@ -190,10 +190,10 @@ function waitForPreparation<T>(
 const FINANCE_INTRADAY_QUOTE_RESIZE_TOLERANCE = 0.02;
 
 /**
- * How far the execution quote may drift from the reviewed bid/ask before the approve is
- * void. The review takes ~50 s; a liquid name moves a few bps in that window, and an
- * exact bid/ask bound voids the approve on a 2-cent move (0.5 bps on a $368 name). 2 bps
- * absorbs that clock drift while still re-reviewing any larger move.
+ * Slippage allowance on the one side of the book the order actually trades against: a buy
+ * pays the ask, a sell receives the bid. 2 bps absorbs sub-cent clock drift; a larger move
+ * on that side still forces a re-review. The other side is never compared (see
+ * reviewedQuoteComparison) — it does not price the order.
  */
 const FINANCE_INTRADAY_QUOTE_PRICE_BAND = 0.0002;
 
@@ -244,14 +244,20 @@ function reviewedQuoteComparison(
   }
   // Only a reviewer that declared this scope can approve an improved refresh.
   // No price tolerance or authority is inferred for legacy review receipts.
+  // A buy pays the ask and a sell receives the bid: the other side of the book does not
+  // price the order. Requiring both sides no-worse refused every buy whose bid ticked down
+  // while its ask actually improved — the live case was a 6.3 bps ask drop voided by a
+  // bid drop. Compare only the side the order trades against, within the slippage band.
+  const buy = review.request.candidates[0].side === "buy";
   if (
     review.quoteApprovalPolicy === FINANCE_INTRADAY_QUOTE_APPROVAL_POLICY &&
     reviewed.bidPrice !== undefined &&
     reviewed.askPrice !== undefined &&
     quote.bidPrice !== undefined &&
     quote.askPrice !== undefined &&
-    quote.bidPrice >= reviewed.bidPrice * (1 - FINANCE_INTRADAY_QUOTE_PRICE_BAND) &&
-    quote.askPrice <= reviewed.askPrice * (1 + FINANCE_INTRADAY_QUOTE_PRICE_BAND)
+    (buy
+      ? quote.askPrice <= reviewed.askPrice * (1 + FINANCE_INTRADAY_QUOTE_PRICE_BAND)
+      : quote.bidPrice >= reviewed.bidPrice * (1 - FINANCE_INTRADAY_QUOTE_PRICE_BAND))
   ) {
     return { status: "inside_reviewed_bid_ask" };
   }

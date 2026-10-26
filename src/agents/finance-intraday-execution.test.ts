@@ -3059,6 +3059,10 @@ describe("intraday decision execution bridge", () => {
       if (mode === "post_refresh_deadline" && n === 3) {
         clock += 60_000;
       }
+      // A move beyond the 2 bps ask band forces a re-review; a move inside it is absorbed.
+      // These fixtures use 501.2/502 (≈4 bps on the ask) so every mode that expects a
+      // re-review still gets one. `resize`/`inside_resize` keep a smaller drop and expect
+      // the notional resize refusal instead.
       const ask =
         n === 1
           ? 501
@@ -3250,14 +3254,15 @@ describe("intraday decision execution bridge", () => {
     // A completed re-review widens the approved range to the refreshed quote,
     // so a worsened price that the model re-approves reaches the shared gate
     // (which still refuses); only an unavailable re-review keeps the first range.
-    // A move inside the quote band (~2 bps) is absorbed by the review's approval; a move
-    // beyond it still forces a re-review, which is what these two fixtures exercise.
-    { name: "ask worsens beyond the quote band", bid: 499.2, ask: 501.5, reachesGate: true },
-    { name: "bid worsens beyond the quote band", bid: 498.5, ask: 500.8, reachesGate: true },
+    // A move inside the 2 bps ask band is absorbed by the review's approval; an ask move
+    // beyond it forces a re-review (which these fixtures exercise). A bid-only drop does
+    // not price a buy, so those two reach the gate without a re-review.
+    { name: "ask worsens beyond the quote band", bid: 499.2, ask: 501.2, reachesGate: true },
+    { name: "bid worsens beyond the quote band", bid: 495, ask: 500.8, reachesGate: true },
     { name: "upward shift is outside reviewed range", bid: 499.2, ask: 501.2, reachesGate: true },
     {
       name: "downward shift is outside reviewed range",
-      bid: 498.8,
+      bid: 495,
       ask: 500.8,
       reachesGate: true,
     },
@@ -3418,11 +3423,11 @@ describe("intraday decision execution bridge", () => {
         runOrder,
       });
       expect(result.status).toBe("refused");
+      // A buy is priced by the ask only: a bid-only drop does not void the approve and
+      // reaches the gate without a re-review. Only an ask move beyond the band re-reviews.
       const reviewCount = [
         "ask worsens beyond the quote band",
-        "bid worsens beyond the quote band",
         "upward shift is outside reviewed range",
-        "downward shift is outside reviewed range",
       ].includes(fixture.name)
         ? 2
         : 1;
