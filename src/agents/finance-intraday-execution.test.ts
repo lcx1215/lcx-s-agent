@@ -3250,8 +3250,10 @@ describe("intraday decision execution bridge", () => {
     // A completed re-review widens the approved range to the refreshed quote,
     // so a worsened price that the model re-approves reaches the shared gate
     // (which still refuses); only an unavailable re-review keeps the first range.
-    { name: "ask worsens by any amount", bid: 499.2, ask: 501.000001, reachesGate: true },
-    { name: "bid worsens by any amount", bid: 498.999999, ask: 500.8, reachesGate: true },
+    // A move inside the quote band (~2 bps) is absorbed by the review's approval; a move
+    // beyond it still forces a re-review, which is what these two fixtures exercise.
+    { name: "ask worsens beyond the quote band", bid: 499.2, ask: 501.5, reachesGate: true },
+    { name: "bid worsens beyond the quote band", bid: 498.5, ask: 500.8, reachesGate: true },
     { name: "upward shift is outside reviewed range", bid: 499.2, ask: 501.2, reachesGate: true },
     {
       name: "downward shift is outside reviewed range",
@@ -3417,8 +3419,8 @@ describe("intraday decision execution bridge", () => {
       });
       expect(result.status).toBe("refused");
       const reviewCount = [
-        "ask worsens by any amount",
-        "bid worsens by any amount",
+        "ask worsens beyond the quote band",
+        "bid worsens beyond the quote band",
         "upward shift is outside reviewed range",
         "downward shift is outside reviewed range",
       ].includes(fixture.name)

@@ -179,6 +179,49 @@ function waitForPreparation<T>(
   });
 }
 
+/**
+ * How far a refreshed buy may drift in notional before it counts as a different
+ * decision. A buy's share count is derived from the notional cap, so a price move
+ * changes the count while leaving the approved notional intact — requiring the exact
+ * reviewed share count refused every approve the moment the price ticked. 2% keeps
+ * the approved economics while letting the count follow the price. A sell tranche is
+ * an owned-quantity decision and is never widened by this.
+ */
+const FINANCE_INTRADAY_QUOTE_RESIZE_TOLERANCE = 0.02;
+
+/**
+ * How far the execution quote may drift from the reviewed bid/ask before the approve is
+ * void. The review takes ~50 s; a liquid name moves a few bps in that window, and an
+ * exact bid/ask bound voids the approve on a 2-cent move (0.5 bps on a $368 name). 2 bps
+ * absorbs that clock drift while still re-reviewing any larger move.
+ */
+const FINANCE_INTRADAY_QUOTE_PRICE_BAND = 0.0002;
+
+/**
+ * Whether a refreshed quote resized the reviewed intent beyond what the review covers.
+ * An exact share count always passes. A buy may change its count with the price as long
+ * as the executed notional stays within the reviewed notional plus tolerance; a sell
+ * tranche is an owned-quantity decision, so any change is a resize.
+ */
+function resizedReviewedIntent(params: {
+  reviewedQuantity: number;
+  reviewedNotional: number;
+  nextQuantity: number;
+  nextPrice: number;
+  side: string;
+}): boolean {
+  if (params.nextQuantity === params.reviewedQuantity) {
+    return false;
+  }
+  if (params.side !== "buy") {
+    return true;
+  }
+  return (
+    params.nextQuantity * params.nextPrice >
+    params.reviewedNotional * (1 + FINANCE_INTRADAY_QUOTE_RESIZE_TOLERANCE) + 1e-6
+  );
+}
+
 function reviewedQuoteComparison(
   review: FinanceIntradayDecisionReviewReceipt,
   quote: FinanceDailyCycleExecutionQuote,
@@ -207,8 +250,8 @@ function reviewedQuoteComparison(
     reviewed.askPrice !== undefined &&
     quote.bidPrice !== undefined &&
     quote.askPrice !== undefined &&
-    quote.bidPrice >= reviewed.bidPrice &&
-    quote.askPrice <= reviewed.askPrice
+    quote.bidPrice >= reviewed.bidPrice * (1 - FINANCE_INTRADAY_QUOTE_PRICE_BAND) &&
+    quote.askPrice <= reviewed.askPrice * (1 + FINANCE_INTRADAY_QUOTE_PRICE_BAND)
   ) {
     return { status: "inside_reviewed_bid_ask" };
   }
@@ -905,6 +948,9 @@ export async function executeFinanceIntradayDecision(params: {
     // Reject known sizing/price contradictions before spending on discretionary review.
     // The venue path recompiles with the final quote and still owns all safety reservations.
     const preflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
+    // The notional the reviewer approves. A buy's share count may follow the price, but
+    // the executed notional must not exceed this by more than the resize tolerance.
+    const reviewedNotional = preflight.ok ? preflight.intent.quantity * referencePrice : 0;
     if (!preflight.ok) {
       const outcome = await appendOutcome({
         signalId: input.signalId,
@@ -1340,7 +1386,15 @@ export async function executeFinanceIntradayDecision(params: {
           const refreshedPreflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
           if (!refreshedPreflight.ok) {
             refusal = refreshedPreflight.refusals.join("; ");
-          } else if (refreshedPreflight.intent.quantity !== preflight.intent.quantity) {
+          } else if (
+            resizedReviewedIntent({
+              reviewedQuantity: preflight.intent.quantity,
+              reviewedNotional,
+              nextQuantity: refreshedPreflight.intent.quantity,
+              nextPrice: referencePrice,
+              side: input.action,
+            })
+          ) {
             refusal =
               "intraday quote refresh would resize reviewed intent; a new candidate is required";
           } else {
@@ -1422,7 +1476,14 @@ export async function executeFinanceIntradayDecision(params: {
       const finalPreflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
       if (
         !finalPreflight.ok ||
-        (!protectiveExit && finalPreflight.intent.quantity !== preflight.intent.quantity)
+        (!protectiveExit &&
+          resizedReviewedIntent({
+            reviewedQuantity: preflight.intent.quantity,
+            reviewedNotional,
+            nextQuantity: finalPreflight.intent.quantity,
+            nextPrice: referencePrice,
+            side: input.action,
+          }))
       ) {
         const outcome = await appendOutcome({
           signalId: input.signalId,
