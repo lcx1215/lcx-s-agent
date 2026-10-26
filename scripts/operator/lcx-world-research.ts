@@ -13,6 +13,7 @@
  */
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveFinanceCredentialEnv } from "../../src/agents/finance-credential-env.js";
@@ -53,6 +54,34 @@ import {
   type WorldResearchResult,
   type WorldResearchTopic,
 } from "../../src/agents/finance-world-research.js";
+
+/**
+ * The scheduler spawns this script without the serve process's `--env-file`, so
+ * the clef credentials would be absent and every annotation would degrade to
+ * "disabled". Load the same credentials file the serve plist uses, only for keys
+ * that are not already present, so an explicit environment still wins.
+ */
+function loadClefCredentials(): void {
+  if (process.env.LCX_CLEF_ENABLED === "1") {
+    return;
+  }
+  try {
+    const file = path.join(os.homedir(), ".openclaw", "credentials", "clef.env");
+    for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/u)) {
+      const match = /^\s*(LCX_CLEF_[A-Z0-9_]+)\s*=\s*(.*)$/u.exec(line);
+      if (!match) {
+        continue;
+      }
+      const [, key, rawValue] = match;
+      if (process.env[key] !== undefined) {
+        continue;
+      }
+      process.env[key] = rawValue.trim().replace(/^["']|["']$/gu, "");
+    }
+  } catch {
+    // No credentials file: clef stays disabled and annotation degrades honestly.
+  }
+}
 
 export function worldResearchMarkerPath(directory: string, etDate: string): string {
   return path.join(directory, `world-research-${etDate}.json`);
@@ -292,6 +321,7 @@ export async function runWorldResearchOnce(params: {
 export async function runWorldResearchCli(
   argv: readonly string[] = process.argv.slice(2),
 ): Promise<number> {
+  loadClefCredentials();
   let directory = process.env.FINANCE_STATE_DIR?.trim() || "";
   let watchlistPath: string | undefined;
   const extraQueries: string[] = [];
