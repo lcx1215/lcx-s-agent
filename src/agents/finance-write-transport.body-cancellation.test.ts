@@ -137,7 +137,7 @@ it("propagates cancellation cleanup through the original controller account read
   }
 });
 
-it("preserves bounded endpoint/cause/phase through resident reconciliation without leaking raw details or retrying", async () => {
+it("preserves bounded endpoint/cause/phase through resident reconciliation without leaking raw details", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "reconcile-read-cause-"));
   try {
     vi.stubEnv("ALPACA_API_KEY_ID", "PK_SYNTHETIC");
@@ -185,10 +185,41 @@ it("preserves bounded endpoint/cause/phase through resident reconciliation witho
     });
     const diagnostic = JSON.stringify((failure as { diagnostic: unknown }).diagnostic);
     expect(diagnostic).not.toMatch(/SECRET|secret.invalid|private body/);
-    expect(http).toHaveBeenCalledOnce();
+    // The dead connection is retried once; both attempts failed, so the bounded
+    // diagnostic above is what the caller sees.
+    expect(http).toHaveBeenCalledTimes(2);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+it("re-issues a dead keep-alive GET once so a transient reset does not refuse the order", async () => {
+  vi.stubEnv("ALPACA_API_KEY_ID", "PK_SYNTHETIC");
+  vi.stubEnv("ALPACA_API_SECRET_KEY", "SYNTHETIC");
+  const reset = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+  http
+    .mockRejectedValueOnce(reset)
+    .mockResolvedValueOnce(new Response(JSON.stringify({ status: "ACTIVE" }), { status: 200 }));
+  const read = createFinanceUncachedFetch();
+  await expect(
+    read("https://paper-api.alpaca.markets/v2/account", { headers: {} }),
+  ).resolves.toEqual({ status: 200, body: '{"status":"ACTIVE"}' });
+  expect(http).toHaveBeenCalledTimes(2);
+});
+
+it("does not retry a read the caller already cancelled", async () => {
+  vi.stubEnv("ALPACA_API_KEY_ID", "PK_SYNTHETIC");
+  vi.stubEnv("ALPACA_API_SECRET_KEY", "SYNTHETIC");
+  const caller = new AbortController();
+  caller.abort();
+  http.mockRejectedValue(Object.assign(new Error("aborted"), { code: "ECONNRESET" }));
+  await expect(
+    createFinanceUncachedFetch()("https://paper-api.alpaca.markets/v2/account", {
+      headers: {},
+      signal: caller.signal,
+    }),
+  ).rejects.toMatchObject({ name: "FinanceUncachedReadError" });
+  expect(http).toHaveBeenCalledOnce();
 });
 
 const writeIntent: FinanceExecutionIntent = {

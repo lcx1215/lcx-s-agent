@@ -20,7 +20,10 @@
  */
 
 import { Agent, EnvHttpProxyAgent, fetch as undiciFetch } from "undici";
-import { FinanceUncachedReadError } from "./finance-alpaca-safety-transport.js";
+import {
+  FinanceUncachedReadError,
+  financeReadFailureDiagnostic,
+} from "./finance-alpaca-safety-transport.js";
 import { resolveFinanceCredentialEnv } from "./finance-credential-env.js";
 import {
   ALPACA_FINANCE_HTTP_BODY_MAX_BYTES,
@@ -47,6 +50,32 @@ export type FinanceUncachedFetch = (
   url: string,
   init: { headers: Record<string, string>; signal?: AbortSignal },
 ) => Promise<{ status: number; body: string }>;
+
+/**
+ * Transport-level failures that mean "this connection died", not "the broker said no".
+ * A keep-alive socket the venue has already closed surfaces this way on the next GET;
+ * the request never reached the broker, so re-issuing the same read is safe and does
+ * not widen any execution gate: the retried read must still return a complete snapshot
+ * that passes every existing check. Observed refusal family: account/positions/quotes
+ * reads failing with ECONNRESET and refusing otherwise valid Paper orders.
+ */
+const RETRYABLE_READ_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+function isTransientReadFailure(error: unknown): boolean {
+  return financeReadFailureDiagnostic(error)
+    .code.split(",")
+    .some((code) => RETRYABLE_READ_CODES.has(code));
+}
 
 /**
  * Uncached read, for polling mutable server-side state such as an order.
@@ -96,14 +125,31 @@ export function createFinanceUncachedFetch(
     });
     const raw = (env as { LCX_FINANCE_HTTP_PROXY?: unknown }).LCX_FINANCE_HTTP_PROXY;
     const startedAt = performance.now();
-    const response = await undiciFetch(url, {
-      dispatcher: agentFor(typeof raw === "string" ? raw : undefined),
-      method: "GET",
-      headers: init.headers,
-      ...(init.signal ? { signal: init.signal } : {}),
-    }).catch((cause: unknown) => {
-      throw new FinanceUncachedReadError(url, "request", performance.now() - startedAt, cause);
-    });
+    const request = () =>
+      undiciFetch(url, {
+        dispatcher: agentFor(typeof raw === "string" ? raw : undefined),
+        method: "GET",
+        headers: init.headers,
+        ...(init.signal ? { signal: init.signal } : {}),
+      });
+    let response: Awaited<ReturnType<typeof undiciFetch>>;
+    try {
+      response = await request();
+    } catch (cause: unknown) {
+      // One immediate retry only for a dead connection. A cancelled caller is not a
+      // transient failure, and a non-transport error keeps its original diagnosis.
+      if (init.signal?.aborted || !isTransientReadFailure(cause)) {
+        throw new FinanceUncachedReadError(url, "request", performance.now() - startedAt, cause);
+      }
+      response = await request().catch((retryCause: unknown) => {
+        throw new FinanceUncachedReadError(
+          url,
+          "request",
+          performance.now() - startedAt,
+          retryCause,
+        );
+      });
+    }
     return {
       status: response.status,
       body: await readBoundedFinanceResponseText(response, {
