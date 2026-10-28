@@ -1192,6 +1192,22 @@ export async function executeFinanceIntradayDecision(params: {
     let preflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
     if (preflight.ok && shortOpen) {
       const shortQuantityCap = Math.floor(exitNotionalCap / referencePrice);
+      // A short is a new position, so the compiler sizes it from its stop and does not
+      // apply the paper notional caps; this controller bound is the only one. When the
+      // cap cannot fund a single share, clamping to zero would surface as the compiler's
+      // "quantity override must be positive and finite" and hide the real cause.
+      if (shortQuantityCap < 1) {
+        const outcome = await appendOutcome({
+          signalId: input.signalId,
+          status: "refused",
+          reasons: [
+            "account_capacity_precheck_before_model_review",
+            `short entry size reduced from ${preflight.intent.quantity} to 0 within supplied` +
+              ` notional headroom ${exitNotionalCap} at price ${referencePrice}`,
+          ],
+        });
+        return Object.freeze({ status: "refused" as const, outcome: outcome.input });
+      }
       if (preflight.intent.quantity > shortQuantityCap) {
         shortOpenQuantity = shortQuantityCap;
         preflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));

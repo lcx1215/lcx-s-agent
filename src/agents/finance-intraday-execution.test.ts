@@ -517,6 +517,73 @@ describe("intraday decision execution bridge", () => {
     }
   });
 
+  it("names the capacity cause when a short cap cannot fund one share", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-short-cap-zero-"));
+    temporary.push(directory);
+    const strategyBinding = await activeRuleBinding(directory);
+    const decision = (
+      await appendFinanceIntradayDecision(directory, {
+        signalId: "short-open-cap-zero",
+        instrument: "SPY",
+        sessionDate: "2026-09-18",
+        action: "sell",
+        positionEffect: "open",
+        reason: "opening_range_breakdown",
+        referencePrice: 100,
+        referencePriceAt: "2026-09-18T15:00:01.000Z",
+        stopPrice: 102,
+        targetPrice: 96,
+        datasetHeadRef: "c".repeat(64),
+        strategyRule: "opening_range_breakout_long_next_bar_v1",
+        strategyBinding,
+      })
+    ).record;
+    const reviewer = approvingReviewer();
+    const runOrder = vi.fn(async () => ({
+      ok: false as const,
+      refusals: ["fixture final gate refused"],
+    }));
+    const result = await executeFinanceIntradayDecision({
+      directory,
+      decision,
+      controller: {
+        accountId: "paper-account",
+        accountBookProvider: async () => ({
+          accountId: "paper-account",
+          venue: "alpaca:paper" as const,
+          observedAt: "2026-09-18T15:00:01.000Z",
+          expiresAt: "2026-09-18T15:01:01.000Z",
+          equity: 100_000,
+          positions: [],
+        }),
+        executionQuoteProvider: async () => ({
+          referencePrice: 100,
+          referencePriceAt: "2026-09-18T15:00:01.000Z",
+          sourceUrlOrArtifact: "fixture://quote",
+          bidPrice: 99.9,
+          askPrice: 100,
+          maxAgeMs: 30_000,
+        }),
+        createSafetyContext: vi.fn(() => ({ kind: "controller_execution_safety" as const })),
+      },
+      caps: { maxOrderNotional: 50, maxInstrumentNotional: 50, maxOrdersPerRun: 1 },
+      tradeDecisionReviewer: reviewer,
+      now: () => Date.parse("2026-09-18T15:00:02.000Z"),
+      runOrder: runOrder as never,
+    });
+    expect(result).toMatchObject({
+      status: "refused",
+      outcome: {
+        reasons: [
+          "account_capacity_precheck_before_model_review",
+          expect.stringContaining("to 0 within supplied notional headroom 50 at price 99.9"),
+        ],
+      },
+    });
+    expect(reviewer).not.toHaveBeenCalled();
+    expect(runOrder).not.toHaveBeenCalled();
+  });
+
   it.each([
     { delayMs: 10_000, ageMs: 11_000, review: true },
     { delayMs: 29_000, ageMs: 30_000, review: true },
