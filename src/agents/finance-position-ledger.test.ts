@@ -17,6 +17,7 @@ import { syntheticSafetyContext } from "./finance-execution-safety.test-support.
 import {
   advanceFinancePositionProjection,
   appendFinanceExecutionReceipt,
+  appendFinancePositionAdjustment,
   closeFinancePositionLedger,
   appendFinancePositionMark,
   appendFinanceBrokerHistory,
@@ -2475,5 +2476,47 @@ it("keeps latest reconciliation on one snapshot while yielding across an externa
   }
   await expect(readFinanceLatestBrokerReconciliations(directory, options)).rejects.toThrow(
     "broker history chain mismatch",
+  );
+});
+
+it("applies a reconciliation adjustment without inventing a fill or a short", async () => {
+  const directory = await storeDirectory();
+  await appendFinanceExecutionReceipt(directory, receipt({ quantity: 10 }));
+  expect(
+    (await readFinancePositionLedger(directory)).ledger.positions.find(
+      (position) => position.instrument === "AAPL",
+    )?.quantity,
+  ).toBe(10);
+
+  const adjustment = {
+    schemaVersion: "lcx_finance_position_adjustment_v1" as const,
+    adjustmentId: "adj-1",
+    accountId: "account-1",
+    venue: "alpaca:paper",
+    instrument: "AAPL",
+    quantityDelta: -10,
+    reason: "manual_broker_reconciliation" as const,
+    evidenceRef: "broker-snapshot:2026-10-27T07:17:36Z",
+    recordedAt: "2026-10-27T07:30:00.000Z",
+  };
+  expect((await appendFinancePositionAdjustment(directory, adjustment)).appended).toBe(true);
+  // Idempotent on adjustmentId: a replay must not apply the delta twice.
+  expect((await appendFinancePositionAdjustment(directory, adjustment)).appended).toBe(false);
+
+  const after = await readFinancePositionLedger(directory);
+  expect(after.ledger.positions.find((position) => position.instrument === "AAPL")?.quantity).toBe(
+    0,
+  );
+  expect(after.adjustmentRecordCount).toBe(1);
+
+  // A delta that would flip the sign is a data error, not a new short.
+  await appendFinancePositionAdjustment(directory, {
+    ...adjustment,
+    adjustmentId: "adj-2",
+    quantityDelta: 5,
+    recordedAt: "2026-10-27T07:31:00.000Z",
+  });
+  await expect(readFinancePositionLedger(directory)).rejects.toThrow(
+    "position adjustment would flip the position sign",
   );
 });

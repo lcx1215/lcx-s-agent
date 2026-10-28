@@ -1169,7 +1169,7 @@ it("resolves only one compatible active intraday rule and refuses draft or confl
         intervalSeconds: 300,
         feed: "iex",
       }),
-    ).rejects.toThrow("found 2");
+    ).rejects.toThrow("duplicate directions");
   } finally {
     fs.rmSync(conflictingDirectory, { recursive: true, force: true });
   }

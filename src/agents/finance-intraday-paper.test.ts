@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   FINANCE_ALPACA_MARKET_CALENDAR_SOURCE,
@@ -8,13 +11,23 @@ import { caseflowFingerprint } from "./finance-caseflow.js";
 import { financeUsEquityLocalTimeInstant } from "./finance-cycle-schedule.js";
 import type { FinanceIntradayBar } from "./finance-intraday-ledger.js";
 import {
+  FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_FORM,
+  FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE,
+  FINANCE_INTRADAY_OPENING_RANGE_EMITS,
+  FINANCE_INTRADAY_OPENING_RANGE_FORM,
   FINANCE_INTRADAY_OPENING_RANGE_RULE_V2,
   FinanceIntradayReplayInputError,
   financeIntradayPreCloseExitBarMinute,
   financeIntradayExecutionUniverse,
+  resolveFinanceIntradayActiveRuleContract,
   resolveFinanceIntradayPaperExecutionEligibility,
   runFinanceIntradayPaperReplay,
 } from "./finance-intraday-paper.js";
+import { activateImplementedFinanceStrategyRule } from "./finance-strategy-implementation.js";
+import {
+  declareFinanceStrategyRule,
+  readFinanceStrategyRuleLedger,
+} from "./finance-strategy-rule-ledger.js";
 
 function session(
   prices: readonly number[],
@@ -386,5 +399,71 @@ describe("finance intraday paper replay", () => {
     expect(financeIntradayPreCloseExitBarMinute(60)).toBe(958);
     expect(financeIntradayPreCloseExitBarMinute(300)).toBe(950);
     expect(financeIntradayPreCloseExitBarMinute(900)).toBe(930);
+  });
+});
+
+describe("opening-range breakdown short declaration", () => {
+  async function activateBreakdown(
+    overrides: { ruleId?: string; form?: string; formVersion?: string } = {},
+  ) {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "intraday-short-declaration-"));
+    await declareFinanceStrategyRule(directory, {
+      kind: "declared",
+      ruleId: overrides.ruleId ?? FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE,
+      form: overrides.form ?? FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_FORM,
+      formVersion: overrides.formVersion ?? "1",
+      instruments: ["SPY"],
+      emits: FINANCE_INTRADAY_OPENING_RANGE_EMITS,
+      schedule: { kind: "intraday", timezone: "America/New_York" },
+      body: {
+        universe: ["SPY"],
+        frozenRule: { openingRangeBars: 6, rewardRisk: 2 },
+        data: { intervalSeconds: 300, feed: "iex" },
+        paperExecutionEligibility: "paper_contract_only",
+      },
+      observedAt: "2026-09-17T00:00:00Z",
+    });
+    return { directory };
+  }
+
+  it("activates a short contract that mirrors the frozen long parameters", async () => {
+    const { directory } = await activateBreakdown();
+    try {
+      await activateImplementedFinanceStrategyRule(directory, {
+        kind: "activated",
+        ruleId: FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE,
+        observedAt: "2026-09-17T00:01:00Z",
+      });
+      const { ledger } = await readFinanceStrategyRuleLedger(directory);
+      expect(resolveFinanceIntradayActiveRuleContract(ledger.rules[0])).toMatchObject({
+        ruleId: FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE,
+        formVersion: "1",
+        direction: "short",
+        preCloseExitEnabled: true,
+        paperUniverseScope: "static",
+        openingRangeBars: 6,
+        rewardRisk: 2,
+        eligibility: { status: "paper_contract_only", automatedPaperPlacementAllowed: true },
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to activate the breakdown id under the breakout form", async () => {
+    const { directory } = await activateBreakdown({
+      form: FINANCE_INTRADAY_OPENING_RANGE_FORM,
+    });
+    try {
+      await expect(
+        activateImplementedFinanceStrategyRule(directory, {
+          kind: "activated",
+          ruleId: FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE,
+          observedAt: "2026-09-17T00:01:00Z",
+        }),
+      ).rejects.toThrow("has an incompatible contract");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

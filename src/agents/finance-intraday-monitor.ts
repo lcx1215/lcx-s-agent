@@ -22,7 +22,7 @@ import {
 } from "./finance-intraday-control-ledger.js";
 import { readFinanceIntradayLedger } from "./finance-intraday-ledger.js";
 import {
-  FINANCE_INTRADAY_OPENING_RANGE_FORM,
+  FINANCE_INTRADAY_RULE_FORMS,
   financeIntradayPreCloseExitBarMinute,
   financeIntradayBoundSignalId,
   resolveFinanceIntradayActiveRuleContract,
@@ -34,6 +34,7 @@ import {
   receiptsForIntradayStrategy,
 } from "./finance-intraday-position.js";
 import { evaluateFinanceIntradaySignal } from "./finance-intraday-signal.js";
+import { readFinanceResearchPortfolioPlan } from "./finance-portfolio-composition.js";
 import { readFinancePositionRecords } from "./finance-position-ledger.js";
 import { readFinanceResearchEquityUniverseSnapshot } from "./finance-research-runner.js";
 import { readFinanceStrategyRuleLedger } from "./finance-strategy-rule-ledger.js";
@@ -45,11 +46,15 @@ import {
 function decisionForOpenIntradayPosition(params: {
   decisions: Awaited<ReturnType<typeof readFinanceIntradayDecisions>>;
   openLots: Awaited<ReturnType<typeof readFinanceIntradayOwnedPositions>>["openLots"];
+  shortLots: Awaited<ReturnType<typeof readFinanceIntradayOwnedPositions>>["shortLots"];
   instrument: string;
   quantity: number;
 }) {
   const byIntent = new Map<string, { intentId: string; quantity: number }>();
-  for (const lot of params.openLots) {
+  // A long position is attributed through its opening buys, a short through its opening
+  // sells. Comparing the wrong side would attribute another strategy's inventory.
+  const lots = params.quantity >= 0 ? params.openLots : params.shortLots;
+  for (const lot of lots) {
     if (lot.instrument !== params.instrument || lot.quantity <= 1e-6) {
       continue;
     }
@@ -60,7 +65,7 @@ function decisionForOpenIntradayPosition(params: {
   const openLots = [...byIntent.values()];
   if (
     openLots.length !== 1 ||
-    Math.abs(openLots[0].quantity - params.quantity) > 1e-6 ||
+    Math.abs(openLots[0].quantity - Math.abs(params.quantity)) > 1e-6 ||
     !openLots[0].intentId.startsWith("intent:")
   ) {
     return null;
@@ -72,10 +77,11 @@ function decisionForOpenIntradayPosition(params: {
 /** A user-retired intent stays retired; it is never a fill, cancellation or replay.
  * Only a new bar may produce a different decision, under the ordinary execution gates.
  */
-async function priorSellWasExplicitlyRetired(
+async function priorExitWasExplicitlyRetired(
   options: FinanceIntradayMonitorOptions,
   decision: Awaited<ReturnType<typeof readFinanceIntradayDecisions>>[number],
   now: Date,
+  side: "buy" | "sell",
 ): Promise<boolean> {
   if (!options.accountId?.trim()) {
     return false;
@@ -97,7 +103,7 @@ async function priorSellWasExplicitlyRetired(
         claim.binding.venue === "alpaca:paper" &&
         claim.instrument === decision.input.instrument &&
         claim.binding.intent.instrument === decision.input.instrument &&
-        claim.binding.intent.side === "sell" &&
+        claim.binding.intent.side === side &&
         claim.binding.intent.intentId === `intent:${decision.input.signalId}` &&
         claim.binding.intent.decisionRef?.source === "intraday_signal" &&
         claim.binding.intent.decisionRef.id === decision.input.signalId,
@@ -117,7 +123,13 @@ export type FinanceIntradayMonitorOptions = Readonly<{
   feed: "iex" | "sip";
   openingRangeBars: number;
   rewardRisk: number;
+  /** The single declared rule this tick may act for. */
   strategyContract?: FinanceIntradayActiveRuleContract;
+  /**
+   * Every active intraday rule to evaluate. One instrument may be covered by a long and a
+   * short rule; only one actionable entry may be recorded per tick.
+   */
+  strategyContracts?: readonly FinanceIntradayActiveRuleContract[];
   scope?: FinanceIntradayMonitorScope;
   now?: Date;
   signal?: AbortSignal;
@@ -197,6 +209,31 @@ export async function resolveFinanceIntradayCashSession(
   return Object.freeze({ status: "cash_session_open" as const, now, clock, marketSession });
 }
 
+/** The passed contract is a snapshot; every executable field must still match the ledger. */
+function financeIntradayContractMatches(
+  left: FinanceIntradayActiveRuleContract,
+  right: FinanceIntradayActiveRuleContract,
+): boolean {
+  return (
+    left.ruleId === right.ruleId &&
+    left.formVersion === right.formVersion &&
+    left.direction === right.direction &&
+    left.preCloseExitEnabled === right.preCloseExitEnabled &&
+    left.declarationRef === right.declarationRef &&
+    left.activationRef === right.activationRef &&
+    JSON.stringify([...left.instruments].toSorted()) ===
+      JSON.stringify([...right.instruments].toSorted()) &&
+    left.openingRangeBars === right.openingRangeBars &&
+    left.rewardRisk === right.rewardRisk &&
+    left.intervalSeconds === right.intervalSeconds &&
+    left.feed === right.feed &&
+    left.paperUniverseScope === right.paperUniverseScope &&
+    left.eligibility.status === right.eligibility.status &&
+    left.eligibility.automatedPaperPlacementAllowed ===
+      right.eligibility.automatedPaperPlacementAllowed
+  );
+}
+
 export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMonitorOptions) {
   const session = await resolveFinanceIntradayCashSession(options);
   if (session.status !== "cash_session_open") {
@@ -205,64 +242,68 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
   const { now, clock, marketSession } = session;
   const marketOpenAt = Date.parse(marketSession.openAt);
   const marketCloseAt = Date.parse(marketSession.closeAt);
-  if (!options.strategyContract || !options.scope) {
+  const requestedContracts =
+    options.strategyContracts ?? (options.strategyContract ? [options.strategyContract] : []);
+  if (requestedContracts.length === 0 || !options.scope) {
     return Object.freeze({ status: "blocked_missing_strategy_binding" as const, clock });
   }
   const instrument = options.instrument.trim().toUpperCase();
   const strategyRead = await readFinanceStrategyRuleLedger(options.directory);
-  const activeRules = strategyRead.ledger.rules.filter(
+  const requestedIds = new Set(requestedContracts.map((contract) => contract.ruleId));
+  const matchingRules = strategyRead.ledger.rules.filter(
     (rule) =>
-      rule.form === FINANCE_INTRADAY_OPENING_RANGE_FORM &&
+      FINANCE_INTRADAY_RULE_FORMS.includes(
+        rule.form as (typeof FINANCE_INTRADAY_RULE_FORMS)[number],
+      ) &&
+      requestedIds.has(rule.ruleId) &&
       (options.exitOnly
-        ? rule.ruleId === options.strategyContract?.ruleId &&
-          (rule.state === "retired" ||
-            (rule.state === "active" &&
-              rule.body.paperUniverseScope === "fresh_us_equity_selection_v1"))
+        ? rule.state === "active" || rule.state === "retired"
         : rule.state === "active"),
   );
-  if (activeRules.length !== 1) {
+  if (matchingRules.length !== requestedContracts.length) {
     return Object.freeze({
       status: "blocked_active_strategy_missing_or_ambiguous" as const,
       clock,
     });
   }
-  let activeContract: FinanceIntradayActiveRuleContract;
+  let activeContracts: readonly FinanceIntradayActiveRuleContract[];
   try {
-    activeContract = resolveFinanceIntradayActiveRuleContract(activeRules[0], {
-      allowRetiredExit: options.exitOnly,
-    });
+    activeContracts = Object.freeze(
+      matchingRules.map((rule) =>
+        resolveFinanceIntradayActiveRuleContract(rule, {
+          allowRetiredExit: options.exitOnly,
+        }),
+      ),
+    );
   } catch {
     return Object.freeze({ status: "blocked_incompatible_active_strategy" as const, clock });
   }
   if (
-    options.strategyContract.ruleId !== activeContract.ruleId ||
-    options.strategyContract.formVersion !== activeContract.formVersion ||
-    options.strategyContract.preCloseExitEnabled !== activeContract.preCloseExitEnabled ||
-    activeContract.declarationRef !== options.strategyContract.declarationRef ||
-    activeContract.activationRef !== options.strategyContract.activationRef ||
-    JSON.stringify([...activeContract.instruments].toSorted()) !==
-      JSON.stringify([...options.strategyContract.instruments].toSorted()) ||
-    activeContract.openingRangeBars !== options.openingRangeBars ||
-    activeContract.rewardRisk !== options.rewardRisk ||
-    activeContract.intervalSeconds !== options.intervalSeconds ||
-    activeContract.feed !== options.feed ||
-    activeContract.openingRangeBars !== options.strategyContract.openingRangeBars ||
-    activeContract.rewardRisk !== options.strategyContract.rewardRisk ||
-    activeContract.intervalSeconds !== options.strategyContract.intervalSeconds ||
-    activeContract.feed !== options.strategyContract.feed ||
-    activeContract.paperUniverseScope !== options.strategyContract.paperUniverseScope ||
-    activeContract.eligibility.status !== options.strategyContract.eligibility.status ||
-    activeContract.eligibility.automatedPaperPlacementAllowed !==
-      options.strategyContract.eligibility.automatedPaperPlacementAllowed
+    activeContracts.length !== requestedContracts.length ||
+    !requestedContracts.every((requested) =>
+      activeContracts.some((active) => financeIntradayContractMatches(requested, active)),
+    )
   ) {
     return Object.freeze({
       status: "blocked_stale_or_incompatible_strategy_contract" as const,
       clock,
     });
   }
+  // This tick reads one bar interval and feed; rules that disagree cannot share it.
+  if (
+    activeContracts.some(
+      (contract) =>
+        contract.intervalSeconds !== options.intervalSeconds || contract.feed !== options.feed,
+    )
+  ) {
+    return Object.freeze({ status: "blocked_incompatible_active_strategy" as const, clock });
+  }
+  const dynamicContract = activeContracts.some(
+    (contract) => contract.paperUniverseScope === "fresh_us_equity_selection_v1",
+  );
   if (
     options.scope.kind === "strategy_universe" &&
-    !activeContract.instruments.includes(instrument)
+    !activeContracts.some((contract) => contract.instruments.includes(instrument))
   ) {
     return Object.freeze({ status: "blocked_outside_strategy_universe" as const, clock });
   }
@@ -270,9 +311,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
     options.scope.kind === "system_universe" &&
     (!/^[a-f0-9]{64}$/u.test(options.scope.universeSnapshotRef ?? "") ||
       (!options.scope.selectedInstruments?.includes(instrument) &&
-        !(
-          options.exitOnly && activeContract.paperUniverseScope === "fresh_us_equity_selection_v1"
-        )))
+        !(options.exitOnly && dynamicContract)))
   ) {
     return Object.freeze({ status: "blocked_invalid_system_universe_snapshot" as const, clock });
   }
@@ -285,10 +324,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
       if (
         caseflowFingerprint(snapshot) !== options.scope.universeSnapshotRef ||
         JSON.stringify(snapshot.selected) !== JSON.stringify(options.scope.selectedInstruments) ||
-        (!snapshot.selected.includes(instrument) &&
-          !(
-            options.exitOnly && activeContract.paperUniverseScope === "fresh_us_equity_selection_v1"
-          ))
+        (!snapshot.selected.includes(instrument) && !(options.exitOnly && dynamicContract))
       ) {
         return Object.freeze({
           status: "blocked_invalid_system_universe_snapshot" as const,
@@ -310,14 +346,12 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
   }
   if (
     options.scope.kind === "managed_position_exit" &&
-    (!options.exitOnly ||
-      activeContract.paperUniverseScope !== "fresh_us_equity_selection_v1" ||
-      !options.accountId?.trim())
+    (!options.exitOnly || !dynamicContract || !options.accountId?.trim())
   ) {
     return Object.freeze({ status: "blocked_invalid_monitor_scope" as const, clock });
   }
   if (
-    activeContract.paperUniverseScope === "fresh_us_equity_selection_v1" &&
+    dynamicContract &&
     options.scope.kind !== "system_universe" &&
     options.scope.kind !== "managed_position_exit"
   ) {
@@ -392,26 +426,28 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
 
   const dynamicSystemEntry =
     options.scope.kind === "system_universe" &&
-    activeContract.paperUniverseScope === "fresh_us_equity_selection_v1" &&
     options.scope.selectedInstruments?.includes(instrument) === true;
-  const managedDynamicExit =
-    options.exitOnly &&
-    options.scope.kind === "managed_position_exit" &&
-    activeContract.paperUniverseScope === "fresh_us_equity_selection_v1";
-  if (
-    !activeContract.instruments.includes(instrument) &&
-    !dynamicSystemEntry &&
-    !managedDynamicExit
-  ) {
+  const managedDynamicExit = options.exitOnly && options.scope.kind === "managed_position_exit";
+  // A long and a short rule may both cover this instrument. Only contracts that can
+  // actually act here take part; static rules stay inside their declared universe.
+  const applicableContracts = activeContracts.filter(
+    (contract) =>
+      contract.instruments.includes(instrument) ||
+      (contract.paperUniverseScope === "fresh_us_equity_selection_v1" &&
+        (dynamicSystemEntry || managedDynamicExit)),
+  );
+  if (applicableContracts.length === 0) {
+    const observed = activeContracts[0];
     return Object.freeze({
       status: "research_only" as const,
       clock,
       syncReceipt,
       signal: evaluateFinanceIntradaySignal({
         bars: sessionBars,
-        openingRangeBars: options.openingRangeBars,
-        rewardRisk: options.rewardRisk,
-        ...(activeContract.preCloseExitEnabled ? { marketOpenAt: marketSession.openAt } : {}),
+        openingRangeBars: observed.openingRangeBars,
+        rewardRisk: observed.rewardRisk,
+        direction: observed.direction,
+        ...(observed.preCloseExitEnabled ? { marketOpenAt: marketSession.openAt } : {}),
       }),
       datasetHeadRef: intraday.headRef,
       executionAuthority: "none" as const,
@@ -430,15 +466,14 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
   if (options.exitOnly && (!options.accountId || !position)) {
     return Object.freeze({ status: "exit_only_no_owned_position" as const, clock, syncReceipt });
   }
-  if (position && position.quantity < 0) {
-    return Object.freeze({ status: "blocked_short_position" as const, clock, syncReceipt });
-  }
   const decisions = await readFinanceIntradayDecisions(options.directory, { instrument });
   const sessionDecisions = decisions.filter((record) => record.input.sessionDate === clock.date);
   const sessionBuys = sessionDecisions.filter((record) => record.input.action === "buy");
   const sessionSells = sessionDecisions.filter((record) => record.input.action === "sell");
   const latestBar = sessionBars.at(-1)!;
   let entryDecision: (typeof decisions)[number] | null = null;
+  /** The contract that owns the open position, and therefore authorizes its exit. */
+  let owningContract: FinanceIntradayActiveRuleContract | undefined;
   let managedExitProof:
     | {
         accountId: string;
@@ -456,26 +491,33 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
     entryDecision = decisionForOpenIntradayPosition({
       decisions,
       openLots: intradayBook.openLots,
+      shortLots: intradayBook.shortLots,
       instrument,
       quantity: position.quantity,
     });
-    if (managedDynamicExit && entryDecision && options.accountId?.trim()) {
+    owningContract = entryDecision
+      ? activeContracts.find(
+          (contract) =>
+            contract.ruleId === entryDecision!.input.strategyRule &&
+            contract.declarationRef === entryDecision!.input.strategyBinding?.declarationRef &&
+            contract.activationRef === entryDecision!.input.strategyBinding?.activationRef,
+        )
+      : undefined;
+    if (managedDynamicExit && entryDecision && owningContract && options.accountId?.trim()) {
       const entryReceipt = strategyReceipts.find(
         (receipt) =>
           receipt.accountId === options.accountId &&
           receipt.venue === "alpaca:paper" &&
           receipt.instrument === instrument &&
           receipt.intentId === `intent:${entryDecision!.input.signalId}` &&
-          receipt.side === "buy" &&
+          receipt.side === entryDecision!.input.action &&
           receipt.fill.filledQuantity > 0 &&
           receipt.fill.terminalOrderIdentity?.terminal === true &&
           Boolean(receipt.fill.terminalOrderIdentity.orderId.trim()),
       );
       if (
         entryReceipt &&
-        entryDecision.input.strategyRule === activeContract.ruleId &&
-        entryDecision.input.strategyBinding?.declarationRef === activeContract.declarationRef &&
-        entryDecision.input.strategyBinding?.activationRef === activeContract.activationRef &&
+        owningContract.paperUniverseScope === "fresh_us_equity_selection_v1" &&
         entryDecision.input.strategyBinding?.scope === "system_universe"
       ) {
         managedExitProof = {
@@ -488,10 +530,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
     }
     if (
       !entryDecision ||
-      (options.exitOnly &&
-        (entryDecision.input.strategyRule !== activeContract.ruleId ||
-          entryDecision.input.strategyBinding?.declarationRef !== activeContract.declarationRef ||
-          entryDecision.input.strategyBinding?.activationRef !== activeContract.activationRef)) ||
+      !owningContract ||
       !entryDecision.input.stopPrice ||
       !entryDecision.input.targetPrice ||
       !entryDecision.input.strategyBinding ||
@@ -510,25 +549,28 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
         syncReceipt,
       });
     }
-    const priorOpenSell = decisions
+    // A long is retired by selling, a short by buying it back. Only the exit side counts;
+    // a new opening decision in the same direction is not a pending exit.
+    const exitAction = position.quantity > 0 ? ("sell" as const) : ("buy" as const);
+    const priorExit = decisions
       .filter(
-        (record) => record.sequence > entryDecision!.sequence && record.input.action === "sell",
+        (record) =>
+          record.sequence > entryDecision!.sequence &&
+          record.input.action === exitAction &&
+          record.input.positionEffect !== "open",
       )
       .at(-1);
-    if (priorOpenSell) {
-      const outcome = await readFinanceIntradayOutcome(
-        options.directory,
-        priorOpenSell.input.signalId,
-      );
-      const recoveredSellReceipt =
+    if (priorExit) {
+      const outcome = await readFinanceIntradayOutcome(options.directory, priorExit.input.signalId);
+      const recoveredExitReceipt =
         typeof options.accountId === "string" && options.accountId.trim()
           ? strategyReceipts.find(
               (receipt) =>
                 receipt.accountId === options.accountId &&
                 receipt.venue === "alpaca:paper" &&
-                receipt.instrument === priorOpenSell.input.instrument &&
-                receipt.intentId === `intent:${priorOpenSell.input.signalId}` &&
-                receipt.side === "sell" &&
+                receipt.instrument === priorExit.input.instrument &&
+                receipt.intentId === `intent:${priorExit.input.signalId}` &&
+                receipt.side === exitAction &&
                 receipt.fill.filledQuantity > 0 &&
                 receipt.fill.filledQuantity <= receipt.quantity &&
                 receipt.fill.terminalOrderIdentity?.terminal === true &&
@@ -536,32 +578,37 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
             )
           : undefined;
       const completedPartialExit =
-        recoveredSellReceipt !== undefined &&
+        recoveredExitReceipt !== undefined &&
         (outcome?.status === "uncertain" ||
-          (outcome?.status === "placed" && recoveredSellReceipt.receiptId === outcome.receiptId));
-      const explicitlyRetiredSell =
+          (outcome?.status === "placed" && recoveredExitReceipt.receiptId === outcome.receiptId));
+      const explicitlyRetiredExit =
         outcome?.status === "uncertain" &&
-        (await priorSellWasExplicitlyRetired(options, priorOpenSell, now));
+        (await priorExitWasExplicitlyRetired(options, priorExit, now, exitAction));
       if (
         !outcome ||
-        (outcome.status !== "refused" && !completedPartialExit && !explicitlyRetiredSell)
+        (outcome.status !== "refused" && !completedPartialExit && !explicitlyRetiredExit)
       ) {
         return Object.freeze({
           status: outcome
-            ? ("sell_already_terminal" as const)
+            ? exitAction === "sell"
+              ? ("sell_already_terminal" as const)
+              : ("buy_already_terminal" as const)
             : ("decision_pending_execution" as const),
           clock,
           syncReceipt,
-          decision: priorOpenSell,
+          decision: priorExit,
           ...(outcome ? { outcome } : {}),
         });
       }
-      if (Date.parse(latestBar.endAt) <= Date.parse(priorOpenSell.input.referencePriceAt)) {
+      if (Date.parse(latestBar.endAt) <= Date.parse(priorExit.input.referencePriceAt)) {
         return Object.freeze({
-          status: "sell_refused_waiting_for_new_bar" as const,
+          status:
+            exitAction === "sell"
+              ? ("sell_refused_waiting_for_new_bar" as const)
+              : ("buy_refused_waiting_for_new_bar" as const),
           clock,
           syncReceipt,
-          decision: priorOpenSell,
+          decision: priorExit,
           outcome,
         });
       }
@@ -627,65 +674,117 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
   }
   const preCloseBarStartAtMs = Date.parse(preCloseBarStartAt);
   const preCloseBarEndAtMs = preCloseBarStartAtMs + options.intervalSeconds * 1_000;
-  const entryCutoffDue =
-    activeContract.preCloseExitEnabled && now.getTime() >= preCloseBarStartAtMs;
-  const positionUsesPreCloseExit = (() => {
-    if (!entryDecision?.input.strategyBinding) {
-      return false;
-    }
-    const entryRule = strategyRead.ledger.rules.find(
-      (rule) => rule.ruleId === entryDecision.input.strategyRule,
-    );
-    if (!entryRule) {
-      return false;
-    }
-    try {
-      const bound = resolveFinanceIntradayActiveRuleContract(entryRule, { allowRetiredExit: true });
-      return (
-        bound.declarationRef === entryDecision.input.strategyBinding.declarationRef &&
-        bound.activationRef === entryDecision.input.strategyBinding.activationRef &&
-        bound.preCloseExitEnabled
-      );
-    } catch {
-      return false;
-    }
-  })();
-  const positionPreCloseDue = positionUsesPreCloseExit && now.getTime() >= preCloseBarStartAtMs;
+  const entryCutoffDue = (contract: FinanceIntradayActiveRuleContract) =>
+    contract.preCloseExitEnabled && now.getTime() >= preCloseBarStartAtMs;
+  const positionPreCloseDue =
+    (owningContract?.preCloseExitEnabled ?? false) && now.getTime() >= preCloseBarStartAtMs;
   const preCloseBarAvailable =
     positionPreCloseDue &&
     sessionBars.some((bar) => Date.parse(bar.startAt) === preCloseBarStartAtMs);
   const preCloseBarEndMinute = financeEtClock(new Date(preCloseBarEndAtMs)).minutes;
+  const evaluateFor = (contract: FinanceIntradayActiveRuleContract) => {
+    const evaluated = evaluateFinanceIntradaySignal({
+      bars: sessionBars,
+      openingRangeBars: contract.openingRangeBars,
+      rewardRisk: contract.rewardRisk,
+      direction: contract.direction,
+      ...(contract.preCloseExitEnabled ? { marketOpenAt: marketSession.openAt } : {}),
+      ...(position && entryDecision
+        ? {
+            position: {
+              instrument,
+              enteredAt: entryDecision.input.referencePriceAt,
+              entryPrice: position.averageCost,
+              stopPrice: entryDecision.input.stopPrice!,
+              targetPrice: entryDecision.input.targetPrice!,
+              quantity: position.quantity,
+            },
+          }
+        : {}),
+      preCloseExit: positionPreCloseDue && preCloseBarAvailable,
+    });
+    return { ...evaluated, signalId: financeIntradayBoundSignalId(evaluated.signalId, contract) };
+  };
 
-  let signal = evaluateFinanceIntradaySignal({
-    bars: sessionBars,
-    openingRangeBars: options.openingRangeBars,
-    rewardRisk: options.rewardRisk,
-    ...(activeContract.preCloseExitEnabled ? { marketOpenAt: marketSession.openAt } : {}),
-    ...(position && entryDecision
-      ? {
-          position: {
-            instrument,
-            enteredAt: entryDecision.input.referencePriceAt,
-            entryPrice: position.averageCost,
-            stopPrice: entryDecision.input.stopPrice!,
-            targetPrice: entryDecision.input.targetPrice!,
-            quantity: position.quantity,
-          },
+  let contract: FinanceIntradayActiveRuleContract;
+  let signal: ReturnType<typeof evaluateFor>;
+  if (position) {
+    contract = owningContract!;
+    signal = evaluateFor(contract);
+  } else {
+    // Flat: every applicable rule may propose an entry, but the tick records at most one.
+    // Two simultaneous entries would race the same book, so the conflict blocks instead.
+    const evaluations = applicableContracts.map((candidate) => ({
+      contract: candidate,
+      signal: evaluateFor(candidate),
+    }));
+    const actionable = evaluations.filter((entry) => entry.signal.action !== "hold");
+    const permitted = actionable.filter((entry) => !entryCutoffDue(entry.contract));
+    if (permitted.length > 1) {
+      // The research portfolio plan already declares how co-owned entry signals resolve.
+      // No plan, or an explicit "block" policy, preserves the historical deadlock-on-conflict:
+      // the tick records nothing rather than race two entries against one book. A
+      // "budget_weighted" policy instead lets the higher-allocated rule take the tick; the
+      // per-strategy capital budget is still enforced downstream in execution, so this only
+      // decides *which* rule may propose — not how much notional it may use.
+      const plan = await readFinanceResearchPortfolioPlan(options.directory);
+      if (plan?.conflictPolicy !== "budget_weighted") {
+        return Object.freeze({
+          status: "blocked_conflicting_entry_signals" as const,
+          clock,
+          syncReceipt,
+          signals: Object.freeze(permitted.map((entry) => entry.signal)),
+        });
+      }
+      const budgetByRule = new Map(
+        plan.allocations.map((allocation) => [allocation.strategyId, allocation.budgetFraction]),
+      );
+      const winner = permitted.toSorted((left, right) => {
+        const leftBudget = budgetByRule.get(left.contract.ruleId) ?? 0;
+        const rightBudget = budgetByRule.get(right.contract.ruleId) ?? 0;
+        if (rightBudget !== leftBudget) {
+          return rightBudget - leftBudget;
         }
-      : {}),
-    preCloseExit: positionPreCloseDue && preCloseBarAvailable,
-  });
-  signal = { ...signal, signalId: financeIntradayBoundSignalId(signal.signalId, activeContract) };
+        // Deterministic tie-break so the same plan always resolves the same way.
+        return left.contract.ruleId < right.contract.ruleId
+          ? -1
+          : left.contract.ruleId > right.contract.ruleId
+            ? 1
+            : 0;
+      })[0];
+      contract = winner.contract;
+      signal = winner.signal;
+    } else if (permitted.length === 1) {
+      contract = permitted[0].contract;
+      signal = permitted[0].signal;
+    } else if (actionable.length > 0) {
+      return Object.freeze({
+        status: "entry_cutoff_reached" as const,
+        clock,
+        syncReceipt,
+        signal: actionable[0].signal,
+      });
+    } else {
+      contract = evaluations[0].contract;
+      signal = evaluations[0].signal;
+    }
+  }
   let priceNormalization: UsEquityPriceNormalizationProvenance | undefined;
-  if (signal.action === "buy" && signal.stopPrice !== undefined) {
+  // A flat tick may propose an entry in either direction. A short entry is a `sell` that
+  // opens inventory, so it needs the same tick/clearance contract as a long entry.
+  if (
+    !position &&
+    (signal.action === "buy" || signal.positionEffect === "open") &&
+    signal.stopPrice !== undefined
+  ) {
     const normalized = normalizeUsEquityProtectionPrices({
       instrument,
       assetClass: "us_equity",
-      side: "buy",
+      side: signal.action === "sell" ? "sell" : "buy",
       entryPrice: signal.referencePrice,
       stopPrice: signal.stopPrice,
       ...(signal.targetPrice === undefined ? {} : { targetPrice: signal.targetPrice }),
-      rewardRisk: options.rewardRisk,
+      rewardRisk: contract.rewardRisk,
     });
     if (!normalized.ok) {
       return Object.freeze({
@@ -723,15 +822,18 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
         signal,
       });
     }
-    if (entryCutoffDue) {
+    if (!position && entryCutoffDue(contract)) {
       return Object.freeze({ status: "entry_cutoff_reached" as const, clock, syncReceipt, signal });
     }
     return Object.freeze({ status: "no_signal" as const, clock, syncReceipt, signal });
   }
-  if (options.exitOnly && signal.action !== "sell") {
+  const exitAction = position && position.quantity > 0 ? ("sell" as const) : ("buy" as const);
+  // A long exit carries no `positionEffect`; a short cover does. Only an entry
+  // (a sell that opens a short) is disqualified in an exit-only tick.
+  if (options.exitOnly && (signal.action !== exitAction || signal.positionEffect === "open")) {
     return Object.freeze({ status: "exit_only_no_exit_signal" as const, clock, syncReceipt });
   }
-  if (signal.action === "buy" && entryCutoffDue) {
+  if (!position && entryCutoffDue(contract)) {
     return Object.freeze({ status: "entry_cutoff_reached" as const, clock, syncReceipt, signal });
   }
   if (signal.reason === "no_trigger") {
@@ -742,22 +844,23 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
     instrument,
     sessionDate: clock.date,
     action: signal.action,
+    ...(signal.positionEffect === undefined ? {} : { positionEffect: signal.positionEffect }),
     reason: signal.reason,
     referencePrice: signal.referencePrice,
     referencePriceAt: signal.referencePriceAt,
     ...(signal.stopPrice === undefined ? {} : { stopPrice: signal.stopPrice }),
     ...(signal.targetPrice === undefined ? {} : { targetPrice: signal.targetPrice }),
     datasetHeadRef: intraday.headRef,
-    strategyRule: activeContract.ruleId,
+    strategyRule: contract.ruleId,
     strategyBinding: {
-      declarationRef: activeContract.declarationRef,
-      activationRef: activeContract.activationRef,
-      declaredInstruments: [...activeContract.instruments],
+      declarationRef: contract.declarationRef,
+      activationRef: contract.activationRef,
+      declaredInstruments: [...contract.instruments],
       parameters: {
-        openingRangeBars: activeContract.openingRangeBars,
-        rewardRisk: activeContract.rewardRisk,
-        intervalSeconds: activeContract.intervalSeconds,
-        feed: activeContract.feed,
+        openingRangeBars: contract.openingRangeBars,
+        rewardRisk: contract.rewardRisk,
+        intervalSeconds: contract.intervalSeconds,
+        feed: contract.feed,
       },
       marketSession,
       scope: options.scope.kind,

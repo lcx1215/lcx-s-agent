@@ -21,7 +21,9 @@ export type FinanceSchedulerCycleStage = (typeof FINANCE_SCHEDULER_CYCLE_STAGES)
 
 export const FINANCE_SCHEDULER_INTRADAY_MONITOR_STATUSES = [
   "blocked_active_strategy_missing_or_ambiguous",
+  "blocked_conflicting_entry_signals",
   "blocked_incompatible_active_strategy",
+  "blocked_incomplete_opening_range",
   "blocked_invalid_market_calendar",
   "blocked_invalid_monitor_scope",
   "blocked_invalid_system_universe_snapshot",
@@ -64,6 +66,7 @@ export type FinanceSchedulerIntradayLastTick = Readonly<{
   action?: "buy" | "sell" | "hold";
   reason?:
     | "opening_range_breakout"
+    | "opening_range_breakdown"
     | "opening_range_stop"
     | "reward_target"
     | "pre_close"
@@ -118,6 +121,7 @@ const FINANCE_SCHEDULER_INTRADAY_OUTCOME_MONITOR_STATUSES = new Set([
 const FINANCE_SCHEDULER_INTRADAY_ACTIONS = new Set(["buy", "sell", "hold"]);
 const FINANCE_SCHEDULER_INTRADAY_REASONS = new Set([
   "opening_range_breakout",
+  "opening_range_breakdown",
   "opening_range_stop",
   "reward_target",
   "pre_close",
@@ -197,6 +201,7 @@ export function normalizeFinanceSchedulerIntradayLastTick(
       ((action !== "buy" && action !== "sell") ||
         referenceTime === undefined ||
         (reason !== "opening_range_breakout" &&
+          reason !== "opening_range_breakdown" &&
           reason !== "opening_range_stop" &&
           reason !== "reward_target" &&
           reason !== "pre_close"))) ||

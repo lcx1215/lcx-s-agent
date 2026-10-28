@@ -15,6 +15,11 @@ import {
   readFinanceIntradayOutcomes,
   type FinanceIntradayOutcomeRecord,
 } from "./finance-intraday-control-ledger.js";
+import {
+  conditionFinanceRiskFraction,
+  financeEdgeCohortFromMethod,
+  shouldBlockFinanceEntry,
+} from "./finance-intraday-edge.js";
 import { readFinancePaperEconomicWindow } from "./finance-paper-economic-window.js";
 import {
   projectFinancePositions,
@@ -1405,7 +1410,18 @@ function projectFinanceBrokerAccountResearchSummary(params: {
                   netMatchedPnl: account.netMatchedPnl,
                   methodPerformance: {
                     ...account.methodPerformance,
-                    methods: account.methodPerformance.methods.slice(0, 3),
+                    methods: account.methodPerformance.methods.slice(0, 3).map((method) => {
+                      // One compact label so the night review (and the research it
+                      // feeds) sees the same gate the execution layer applies. The
+                      // numeric evidence is already in the cohort fields beside it.
+                      const cohort = financeEdgeCohortFromMethod(method);
+                      const blocked = shouldBlockFinanceEntry({ cohort }).blocked;
+                      const multiplier = conditionFinanceRiskFraction({ cohort }).multiplier;
+                      return {
+                        ...method,
+                        edgeGate: blocked ? "blocked" : multiplier < 1 ? "reduced" : "clear",
+                      };
+                    }),
                     omittedMethods: Math.max(0, account.methodPerformance.methods.length - 3),
                   },
                   buyFills: account.buyFills,

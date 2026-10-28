@@ -179,6 +179,10 @@ export type FinanceExecutionSafetyFacts = Readonly<{
   reservedSellQuantity?: number;
   protectiveOrderIds?: readonly string[];
   protectiveOrders?: readonly FinanceExecutionProtectiveOrderClaim[];
+  /** Buy-to-cover quantity reserved by a short's protective stop. */
+  reservedBuyQuantity?: number;
+  protectiveBuyOrderIds?: readonly string[];
+  protectiveBuyOrders?: readonly FinanceExecutionProtectiveOrderClaim[];
   openOrderIds: readonly string[];
   unresolvedOrderIds: readonly string[];
   account: Readonly<{
@@ -186,6 +190,8 @@ export type FinanceExecutionSafetyFacts = Readonly<{
     tradingBlocked: boolean;
     equity: number;
     availableCash: number;
+    /** Observed broker buying power; required only by the margin risk model. */
+    buyingPower?: number;
     peakEquity: number;
     currency: string;
     grossExposure: number;
@@ -202,12 +208,23 @@ export type FinanceExecutionSafetyPolicy = Readonly<{
   quantityDifferenceIsolation?: FinanceQuantityDifferenceIsolation;
   planId: string;
   revision: string;
-  riskModel: "fully_funded_unhedged_spot";
+  /**
+   * `fully_funded_unhedged_spot` is the original no-leverage model. `margin_unhedged_spot`
+   * is only issued when the local cycle policy carries a durable margin authorization; it
+   * swaps the cash funding bound for a policy-bounded share of observed buying power.
+   */
+  riskModel: "fully_funded_unhedged_spot" | "margin_unhedged_spot";
+  /** Fraction of observed buying power deployable; paired with the margin risk model. */
+  buyingPowerUtilizationFraction?: number;
+  /** Explicit local-policy short authorization; absent keeps the long-only semantics. */
+  shortAuthorized?: boolean;
   authorizedSide: FinanceOrderSide;
   authorizedQuantity: number;
   expiresAt: string;
   maxPortfolioDrawdownFraction: number;
   maxGrossExposure: number;
+  /** When present, the gross cap is this multiple of live equity instead of the fixed value. */
+  maxGrossExposureEquityMultiple?: number;
   maxAccountAgeMs: number;
   maxQuoteAgeMs: number;
   maxInstrumentEvidenceAgeMs: number;
@@ -452,6 +469,7 @@ export type FinanceExecutionSafetyClaim = {
     budget: FinanceRiskBudget;
     reconciliation?: FinanceExecutionReconciliation;
     protectiveOrders?: readonly FinanceExecutionProtectiveOrderClaim[];
+    protectiveBuyOrders?: readonly FinanceExecutionProtectiveOrderClaim[];
     positionQuantity?: number;
   }>;
   fill?: FinanceExecutionFill;
@@ -767,7 +785,8 @@ export async function withFinanceExecutionSafety(params: {
     !text(binding.venue) ||
     !text(policy.planId) ||
     !text(policy.revision) ||
-    policy.riskModel !== "fully_funded_unhedged_spot"
+    (policy.riskModel !== "fully_funded_unhedged_spot" &&
+      policy.riskModel !== "margin_unhedged_spot")
   ) {
     return refuse("execution_safety_risk_model_or_binding_unsupported");
   }
@@ -888,7 +907,7 @@ export async function withFinanceExecutionSafety(params: {
         typeof instrumentEvidence.fullyPaid !== "boolean" ||
         !instrumentEvidence.fullyPaid ||
         typeof instrumentEvidence.marginEnabled !== "boolean" ||
-        instrumentEvidence.marginEnabled ||
+        (instrumentEvidence.marginEnabled && policy.riskModel !== "margin_unhedged_spot") ||
         typeof instrumentEvidence.hedged !== "boolean" ||
         instrumentEvidence.hedged ||
         !ageOkay(instrumentEvidence.observedAt, policy.maxInstrumentEvidenceAgeMs) ||
@@ -924,7 +943,7 @@ export async function withFinanceExecutionSafety(params: {
       if (
         typeof facts.positionQuantity !== "number" ||
         !Number.isFinite(facts.positionQuantity) ||
-        facts.positionQuantity < 0 ||
+        (facts.positionQuantity < 0 && policy.shortAuthorized !== true) ||
         facts.account?.status !== "ACTIVE" ||
         typeof facts.account.tradingBlocked !== "boolean" ||
         facts.account.tradingBlocked
@@ -969,28 +988,87 @@ export async function withFinanceExecutionSafety(params: {
         }
       }
 
+      const shortPosition = facts.positionQuantity < 0;
+      const positionSize = Math.abs(facts.positionQuantity);
       const reservedSellQuantity = facts.reservedSellQuantity ?? 0;
+      const reservedBuyQuantity = facts.reservedBuyQuantity ?? 0;
+      const shortOpen =
+        intent.side === "sell" &&
+        policy.shortAuthorized === true &&
+        intent.positionEffect === "open" &&
+        facts.positionQuantity <= 0;
+      const reducing =
+        (intent.side === "sell" &&
+          facts.positionQuantity > 0 &&
+          intent.quantity <= facts.positionQuantity) ||
+        (intent.side === "buy" && shortPosition && intent.quantity <= positionSize);
+      if (
+        intent.positionEffect === "open" &&
+        intent.side === "sell" &&
+        (policy.shortAuthorized !== true || facts.positionQuantity > 0)
+      ) {
+        return refuse("execution_safety_short_open_not_authorized");
+      }
+      if (intent.side === "sell" && !reducing && !shortOpen) {
+        return refuse("execution_safety_spot_cannot_open_or_cross_short");
+      }
+      // A long sell must not exceed held inventory; a short cover must not exceed the
+      // short size. Opening a short is exempt from the sell bound.
+      const exceedsInventory =
+        (intent.side === "sell" &&
+          !shortOpen &&
+          intent.quantity > facts.positionQuantity - reservedSellQuantity) ||
+        (intent.side === "buy" &&
+          shortPosition &&
+          intent.quantity > positionSize - reservedBuyQuantity);
+      // Whole-position coverage may be split across several stops (for example after
+      // an add). Every stop must cover the position before a sell may cancel them.
+      const wholePositionProtection =
+        intent.side === "sell" &&
+        facts.protectiveOrders !== undefined &&
+        facts.protectiveOrders.length > 0 &&
+        facts.protectiveOrders.every(
+          (order) =>
+            order.id.trim() !== "" && Number.isFinite(order.quantity) && order.quantity > 0,
+        ) &&
+        new Set(facts.protectiveOrders.map((order) => order.id)).size ===
+          facts.protectiveOrders.length &&
+        facts.protectiveOrders.reduce((sum, order) => sum + order.quantity, 0) ===
+          facts.positionQuantity &&
+        reservedSellQuantity === facts.positionQuantity;
+      // Covering a short is symmetric: buy-to-cover stops reserve short inventory, and
+      // the cover may retire them only when together they cover the whole short.
+      const wholePositionBuyProtection =
+        intent.side === "buy" &&
+        shortPosition &&
+        facts.protectiveBuyOrders !== undefined &&
+        facts.protectiveBuyOrders.length > 0 &&
+        facts.protectiveBuyOrders.every(
+          (order) =>
+            order.id.trim() !== "" && Number.isFinite(order.quantity) && order.quantity > 0,
+        ) &&
+        new Set(facts.protectiveBuyOrders.map((order) => order.id)).size ===
+          facts.protectiveBuyOrders.length &&
+        facts.protectiveBuyOrders.reduce((sum, order) => sum + order.quantity, 0) ===
+          positionSize &&
+        reservedBuyQuantity === positionSize;
       if (
         !Number.isFinite(reservedSellQuantity) ||
         reservedSellQuantity < 0 ||
-        reservedSellQuantity > facts.positionQuantity ||
-        (intent.side === "sell" &&
-          intent.quantity > facts.positionQuantity - reservedSellQuantity &&
+        !Number.isFinite(reservedBuyQuantity) ||
+        reservedBuyQuantity < 0 ||
+        reservedSellQuantity > Math.max(0, facts.positionQuantity) ||
+        reservedBuyQuantity > Math.max(0, -facts.positionQuantity) ||
+        (exceedsInventory &&
           !(
             params.supportsProtectedReduction === true &&
             params.venue === "alpaca:paper" &&
-            facts.protectiveOrders?.length === 1 &&
-            facts.protectiveOrders[0].quantity === facts.positionQuantity &&
-            reservedSellQuantity === facts.positionQuantity
+            (wholePositionProtection || wholePositionBuyProtection)
           ))
       ) {
         return refuse(
           "execution_safety_protection_change_requires_terminal_cancel_and_fresh_position",
         );
-      }
-      const reducing = intent.side === "sell" && intent.quantity <= facts.positionQuantity;
-      if (intent.side === "sell" && !reducing) {
-        return refuse("execution_safety_spot_cannot_open_or_cross_short");
       }
       const notional =
         intent.quantity *
@@ -1036,7 +1114,10 @@ export async function withFinanceExecutionSafety(params: {
       }
       const exposureIssue = financeExecutionGrossExposureIssue({
         grossExposure: facts.account.grossExposure,
-        maxGrossExposure: policy.maxGrossExposure,
+        maxGrossExposure:
+          policy.maxGrossExposureEquityMultiple !== undefined
+            ? facts.account.equity * policy.maxGrossExposureEquityMultiple
+            : policy.maxGrossExposure,
         notional,
         uncertaintyReserve,
         reducing,
@@ -1045,12 +1126,26 @@ export async function withFinanceExecutionSafety(params: {
         return refuse(exposureIssue);
       }
       if (!reducing) {
+        const marginAuthorized = policy.riskModel === "margin_unhedged_spot";
+        const utilization = policy.buyingPowerUtilizationFraction;
+        // Fully-funded mode keeps the original observed-cash bound. Margin mode swaps it
+        // for the policy-bounded share of observed buying power; the gross-exposure cap
+        // checked above still bounds total leverage.
+        const fundingBudget = marginAuthorized
+          ? (facts.account.buyingPower ?? Number.NaN) * (utilization ?? Number.NaN) -
+            uncertaintyReserve
+          : facts.account.availableCash - uncertaintyReserve;
         if (
           !positive(facts.account.equity - uncertaintyReserve) ||
           !positive(facts.account.peakEquity) ||
           facts.account.peakEquity < facts.account.equity ||
-          !Number.isFinite(facts.account.availableCash) ||
-          facts.account.availableCash - uncertaintyReserve < notional ||
+          (marginAuthorized
+            ? !Number.isFinite(facts.account.buyingPower) ||
+              (facts.account.buyingPower ?? 0) < 0 ||
+              !positive(utilization) ||
+              (utilization ?? 0) > 1
+            : !Number.isFinite(facts.account.availableCash)) ||
+          fundingBudget < notional ||
           !positive(policy.maxPortfolioDrawdownFraction) ||
           policy.maxPortfolioDrawdownFraction > 1
         ) {
@@ -1084,7 +1179,7 @@ export async function withFinanceExecutionSafety(params: {
           budget.maxInstrumentNotional !== undefined &&
           Math.max(
             instrumentUsed,
-            facts.positionQuantity *
+            Math.abs(facts.positionQuantity) *
               Math.max(intent.referencePrice, intent.limitPrice ?? intent.referencePrice),
           ) +
             notional >
@@ -1112,6 +1207,12 @@ export async function withFinanceExecutionSafety(params: {
           ...(facts.reconciliation ? { reconciliation: facts.reconciliation } : {}),
           ...(facts.protectiveOrders
             ? { protectiveOrders: facts.protectiveOrders, positionQuantity: facts.positionQuantity }
+            : {}),
+          ...(facts.protectiveBuyOrders
+            ? {
+                protectiveBuyOrders: facts.protectiveBuyOrders,
+                positionQuantity: facts.positionQuantity,
+              }
             : {}),
         },
       };
@@ -1442,27 +1543,31 @@ export async function retireFinancePaperExecutionClaim(params: {
 
 /** Durable JSON must be checked before any resolver can infer unreserved size. */
 function validRecoveryProtection(binding: NonNullable<FinanceExecutionSafetyClaim["binding"]>) {
-  const { protectiveOrders, positionQuantity } = binding;
+  const { protectiveOrders, protectiveBuyOrders, positionQuantity, policy } = binding;
   if (
     positionQuantity !== undefined &&
-    (!Number.isFinite(positionQuantity) || positionQuantity < 0)
+    (!Number.isFinite(positionQuantity) ||
+      (positionQuantity < 0 && policy.shortAuthorized !== true))
   ) {
     return false;
   }
-  if (protectiveOrders === undefined) {
+  // A long is protected by sell stops; a short by buy-to-cover stops.
+  const shortPosition = positionQuantity !== undefined && positionQuantity < 0;
+  const orders = shortPosition ? protectiveBuyOrders : protectiveOrders;
+  if (orders === undefined) {
     return true;
   }
-  if (!Array.isArray(protectiveOrders)) {
+  if (!Array.isArray(orders)) {
     return false;
   }
-  if (!protectiveOrders.length) {
+  if (!orders.length) {
     return true;
   }
-  if (positionQuantity === undefined || positionQuantity <= 0) {
+  if (positionQuantity === undefined || positionQuantity === 0) {
     return false;
   }
   if (
-    !protectiveOrders.every((order) => {
+    !orders.every((order) => {
       if (!order || typeof order !== "object") {
         return false;
       }
@@ -1475,15 +1580,18 @@ function validRecoveryProtection(binding: NonNullable<FinanceExecutionSafetyClai
           ? order.limitPrice === undefined
           : type === "stop_limit" &&
             positive(order.limitPrice) &&
-            order.limitPrice <= order.stopPrice)
+            (shortPosition
+              ? order.limitPrice >= order.stopPrice
+              : order.limitPrice <= order.stopPrice))
       );
     })
   ) {
     return false;
   }
+  const size = Math.abs(positionQuantity);
   return (
-    new Set(protectiveOrders.map((order) => order.id)).size === protectiveOrders.length &&
-    protectiveOrders.reduce((sum, order) => sum + order.quantity, 0) <= positionQuantity
+    new Set(orders.map((order) => order.id)).size === orders.length &&
+    orders.reduce((sum, order) => sum + order.quantity, 0) <= size
   );
 }
 

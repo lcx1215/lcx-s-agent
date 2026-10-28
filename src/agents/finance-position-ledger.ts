@@ -157,6 +157,7 @@ function applyFill(position: MutablePosition, signedQuantity: number, fillPrice:
 export function projectFinancePositions(params: {
   receipts: readonly FinanceExecutionReceipt[];
   marks?: readonly FinancePositionMark[];
+  adjustments?: readonly FinancePositionAdjustment[];
 }): FinancePositionLedger {
   const ordered = params.receipts.toSorted((left, right) =>
     left.recordedAt === right.recordedAt
@@ -203,6 +204,34 @@ export function projectFinancePositions(params: {
     } else {
       venueFillCount += 1;
     }
+  }
+
+  // Reconciliation corrections run after every fill, so they describe the final broker-vs-ledger
+  // gap rather than an intraday intermediate state. They never invent a price or a fill.
+  const orderedAdjustments = (params.adjustments ?? []).toSorted((left, right) =>
+    left.recordedAt === right.recordedAt
+      ? left.adjustmentId.localeCompare(right.adjustmentId)
+      : left.recordedAt.localeCompare(right.recordedAt),
+  );
+  for (const adjustment of orderedAdjustments) {
+    const instrument = normalizeInstrument(adjustment.instrument);
+    const position = byInstrument.get(instrument) ?? {
+      instrument,
+      quantity: 0,
+      averageCost: 0,
+      realizedPnl: 0,
+    };
+    const next = position.quantity + adjustment.quantityDelta;
+    // A correction may flatten a position but must not flip its sign; a sign flip would
+    // manufacture the short this ledger explicitly refuses to invent.
+    if ((next < 0 && position.quantity >= 0) || (next > 0 && position.quantity <= 0)) {
+      throw new Error("position adjustment would flip the position sign");
+    }
+    position.quantity = Math.abs(next) < 1e-9 ? 0 : next;
+    if (position.quantity === 0) {
+      position.averageCost = 0;
+    }
+    byInstrument.set(instrument, position);
   }
 
   const marks = new Map<string, FinancePositionMark>();
@@ -366,12 +395,38 @@ const FinanceExecutionReceiptRecordSchema = z
   .strict();
 
 /**
- * The record body. `kind` doubles as the SQL discriminator, and the two variants carry the
- * only two things this ledger accumulates: what was filled, and what it was worth later.
+ * A deliberate, auditable quantity correction when the broker no longer holds inventory the
+ * ledger still carries (for example a manual liquidation the system never saw). It records a
+ * delta and its evidence, not a fill: no venue reference, no price, no invented realized PnL.
+ */
+const FinancePositionAdjustmentRecordSchema = z
+  .object({
+    schemaVersion: z.literal("lcx_finance_position_adjustment_v1"),
+    adjustmentId: Text,
+    accountId: Text,
+    venue: Text,
+    instrument: Text,
+    quantityDelta: z
+      .number()
+      .finite()
+      .refine((value) => value !== 0, { message: "adjustment delta must be nonzero" }),
+    reason: z.literal("manual_broker_reconciliation"),
+    evidenceRef: Text,
+    recordedAt: z.string().datetime(),
+  })
+  .strict();
+export type FinancePositionAdjustment = z.infer<typeof FinancePositionAdjustmentRecordSchema>;
+
+/**
+ * The record body. `kind` doubles as the SQL discriminator. Receipts and marks carry what was
+ * filled and what it was worth later; an adjustment carries a reconciliation correction.
  */
 const FinancePositionRecordBodySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("receipt"), receipt: FinanceExecutionReceiptRecordSchema }).strict(),
   z.object({ kind: z.literal("mark"), mark: FinancePositionMarkRecordSchema }).strict(),
+  z
+    .object({ kind: z.literal("adjustment"), adjustment: FinancePositionAdjustmentRecordSchema })
+    .strict(),
 ]);
 
 export type FinancePositionRecordBody = z.infer<typeof FinancePositionRecordBodySchema>;
@@ -399,6 +454,7 @@ export type FinancePositionRecordsRead = Readonly<{
   records: readonly FinancePositionRecord[];
   receipts: readonly FinanceExecutionReceipt[];
   marks: readonly FinancePositionMark[];
+  adjustments: readonly FinancePositionAdjustment[];
   /** `ref` of the newest record, i.e. the chain head at read time. `null` for an empty ledger. */
   headRef: string | null;
 }>;
@@ -414,9 +470,11 @@ export type FinancePositionLedgerRead = Readonly<{
    */
   receipts: readonly FinanceExecutionReceipt[];
   marks: readonly FinancePositionMark[];
+  adjustments: readonly FinancePositionAdjustment[];
   recordCount: number;
   receiptRecordCount: number;
   markRecordCount: number;
+  adjustmentRecordCount: number;
   headRef: string | null;
 }>;
 
@@ -674,6 +732,23 @@ export async function appendFinancePositionMark(
   );
 }
 
+/**
+ * Record one reconciliation correction. Idempotent on `adjustmentId`: replaying the same
+ * correction never applies the delta twice.
+ */
+export async function appendFinancePositionAdjustment(
+  directory: string,
+  adjustment: FinancePositionAdjustment,
+): Promise<FinancePositionRecordAppend> {
+  const parsed = FinancePositionAdjustmentRecordSchema.parse(adjustment);
+  return appendRecord(
+    directory,
+    { kind: "adjustment", adjustment: parsed },
+    `adjustment:${parsed.adjustmentId}`,
+    parsed.recordedAt,
+  );
+}
+
 /** Open the ledger read-only, or `null` when no database file exists yet. */
 async function openReadOnly(directory: string): Promise<PositionDatabase | null> {
   try {
@@ -721,6 +796,9 @@ export async function readFinancePositionRecords(
     marks: Object.freeze(
       records.flatMap((item) => (item.body.kind === "mark" ? [item.body.mark] : [])),
     ),
+    adjustments: Object.freeze(
+      records.flatMap((item) => (item.body.kind === "adjustment" ? [item.body.adjustment] : [])),
+    ),
     headRef: read.headRef,
   });
 }
@@ -736,6 +814,7 @@ async function reduceVerifiedPositionRecords<T>(
   let recordCount = 0;
   let receiptRecordCount = 0;
   let markRecordCount = 0;
+  let adjustmentRecordCount = 0;
   let headRef: string | null = null;
   const db = await openReadOnly(directory);
   try {
@@ -748,8 +827,10 @@ async function reduceVerifiedPositionRecords<T>(
         recordCount += 1;
         if (record.body.kind === "receipt") {
           receiptRecordCount += 1;
-        } else {
+        } else if (record.body.kind === "mark") {
           markRecordCount += 1;
+        } else {
+          adjustmentRecordCount += 1;
         }
         headRef = record.ref;
         value = reduce(value, record);
@@ -761,7 +842,14 @@ async function reduceVerifiedPositionRecords<T>(
       }
     }
     options.signal?.throwIfAborted();
-    return { value, recordCount, receiptRecordCount, markRecordCount, headRef };
+    return {
+      value,
+      recordCount,
+      receiptRecordCount,
+      markRecordCount,
+      adjustmentRecordCount,
+      headRef,
+    };
   } finally {
     if (db?.isTransaction) {
       db.exec("ROLLBACK");
@@ -785,34 +873,53 @@ export async function readFinancePositionLedger(
   const cutoff = asOf.length === 0 ? undefined : Date.parse(asOf);
   const read = await reduceVerifiedPositionRecords(
     directory,
-    { receipts: [] as FinanceExecutionReceipt[], marks: [] as FinancePositionMark[] },
+    {
+      receipts: [] as FinanceExecutionReceipt[],
+      marks: [] as FinancePositionMark[],
+      adjustments: [] as FinancePositionAdjustment[],
+    },
     (state, record) => {
       if (record.body.kind === "receipt") {
         const receipt = record.body.receipt;
         if (cutoff === undefined || Date.parse(receipt.fill.filledAt) <= cutoff) {
           state.receipts.push(receipt);
         }
-      } else {
+      } else if (record.body.kind === "mark") {
         const mark = record.body.mark;
         if (cutoff === undefined || Date.parse(mark.at) <= cutoff) {
           state.marks.push(mark);
+        }
+      } else {
+        const adjustment = record.body.adjustment;
+        if (cutoff === undefined || Date.parse(adjustment.recordedAt) <= cutoff) {
+          state.adjustments.push(adjustment);
         }
       }
       return state;
     },
     options,
   );
-  const { receipts: consideredReceipts, marks: consideredMarks } = read.value;
+  const {
+    receipts: consideredReceipts,
+    marks: consideredMarks,
+    adjustments: consideredAdjustments,
+  } = read.value;
   // The projection lets the last mark per instrument win, so sorting by time makes "last"
   // mean "latest"; a stable sort keeps append order as the tie-break.
   const orderedMarks = consideredMarks.toSorted((left, right) => left.at.localeCompare(right.at));
   return Object.freeze({
-    ledger: projectFinancePositions({ receipts: consideredReceipts, marks: orderedMarks }),
+    ledger: projectFinancePositions({
+      receipts: consideredReceipts,
+      marks: orderedMarks,
+      adjustments: consideredAdjustments,
+    }),
     receipts: Object.freeze(consideredReceipts),
     marks: Object.freeze(orderedMarks),
+    adjustments: Object.freeze(consideredAdjustments),
     recordCount: read.recordCount,
     receiptRecordCount: read.receiptRecordCount,
     markRecordCount: read.markRecordCount,
+    adjustmentRecordCount: read.adjustmentRecordCount,
     headRef: read.headRef,
   });
 }
@@ -992,7 +1099,11 @@ export async function readFinanceAccountPositionLedger(
   }
   const read = await reduceVerifiedPositionRecords(
     directory,
-    { receipts: [] as FinanceExecutionReceipt[], unassignedReceiptCount: 0 },
+    {
+      receipts: [] as FinanceExecutionReceipt[],
+      adjustments: [] as FinancePositionAdjustment[],
+      unassignedReceiptCount: 0,
+    },
     (state, record) => {
       if (record.body.kind === "receipt") {
         const receipt = record.body.receipt;
@@ -1002,15 +1113,22 @@ export async function readFinanceAccountPositionLedger(
         if (receipt.accountId === scope.accountId && receipt.venue === scope.venue) {
           state.receipts.push(receipt);
         }
+      } else if (
+        record.body.kind === "adjustment" &&
+        record.body.adjustment.accountId === scope.accountId &&
+        record.body.adjustment.venue === scope.venue
+      ) {
+        state.adjustments.push(record.body.adjustment);
       }
       return state;
     },
     options,
   );
-  const { receipts, unassignedReceiptCount } = read.value;
+  const { receipts, adjustments, unassignedReceiptCount } = read.value;
   return Object.freeze({
-    ledger: projectFinancePositions({ receipts }),
+    ledger: projectFinancePositions({ receipts, adjustments }),
     receipts: Object.freeze(receipts),
+    adjustments: Object.freeze(adjustments),
     historyStatus:
       receipts.length === 0 ? ("missing" as const) : ("recorded_history_only" as const),
     excludedReceiptCount: read.receiptRecordCount - receipts.length,

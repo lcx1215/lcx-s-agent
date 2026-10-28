@@ -64,6 +64,9 @@ export const FinanceTradeReviewContractStageSchema = z.enum([
   "broker_exit_feedback_scope",
   "broker_exit_response_facts",
   "unexpected_broker_exit_response",
+  "risk_fraction_scope",
+  "risk_fraction_decision",
+  "risk_fraction",
   "candidate_coverage",
 ]);
 export type FinanceTradeReviewContractStage = z.infer<typeof FinanceTradeReviewContractStageSchema>;

@@ -164,6 +164,46 @@ describe("finance intraday control ledger", () => {
     expect(records[0]?.input).toEqual(input);
   });
 
+  it("accepts an explicit short open or cover and rejects mismatched position effects", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-control-short-"));
+    temporary.push(directory);
+    const shortOpen = {
+      ...input,
+      signalId: "intraday-short-open",
+      action: "sell" as const,
+      positionEffect: "open" as const,
+      stopPrice: 102,
+      targetPrice: 96,
+    };
+    expect((await appendFinanceIntradayDecision(directory, shortOpen)).record.input).toEqual(
+      shortOpen,
+    );
+    const cover = {
+      ...input,
+      signalId: "intraday-short-cover",
+      action: "buy" as const,
+      positionEffect: "close" as const,
+      stopPrice: undefined,
+    };
+    expect((await appendFinanceIntradayDecision(directory, cover)).record.input).toEqual(cover);
+    await expect(
+      appendFinanceIntradayDecision(directory, {
+        ...input,
+        signalId: "intraday-buy-open",
+        action: "buy",
+        positionEffect: "open",
+      }),
+    ).rejects.toThrow("only a sell can open a short");
+    await expect(
+      appendFinanceIntradayDecision(directory, {
+        ...input,
+        signalId: "intraday-sell-close",
+        action: "sell",
+        positionEffect: "close",
+      }),
+    ).rejects.toThrow("only a buy can cover a short");
+  });
+
   it("reads a set of outcomes from one historical cutoff", async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-outcomes-"));
     temporary.push(directory);

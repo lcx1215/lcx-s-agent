@@ -131,8 +131,11 @@ not a request for more caution; each names a concrete check.
   an unavailable brain remains unavailable.
 - `gateway` is the resident WebSocket/channel control plane; `serve` is independent
   daemon-free HTTP. State the observed entry and coverage. Observed on this host
-  (2026-10-24): the gateway LaunchAgent has been disabled since 2026-09-16 and
-  `serve` (loopback:8788) is the only live entry. Daemon-free capabilities
+  (2026-10-28): the gateway LaunchAgent has been disabled since 2026-09-16; the live
+  entries are `serve` (loopback:8788, agent/tool entry) and the finance scheduler
+  LaunchAgent `ai.lcx.finance.scheduler` (`--loop`, the only process that places
+  Paper orders). Earlier wording that called `serve` the only live entry predates the
+  scheduler lane. Daemon-free capabilities
   reuse existing handlers through generic process-local provider seams; missing
   optional capabilities degrade instead of aborting otherwise valid runs.
 - Resident deployment requires detached execution and available supervision;

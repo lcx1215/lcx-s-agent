@@ -103,13 +103,60 @@ describe("broker profit feedback", () => {
       netMatchedPnl: null,
     });
   });
-  it("does not invent a cost basis for sells with missing buys", () => {
-    expect(summarizeFinanceBrokerFills([fill("1", "sell", "1", "100")], true).issues).toContain(
-      "unmatched_sell_or_short_position",
-    );
+  it("treats a sell from flat as an open short lot, not a fabricated long cost basis", () => {
+    expect(summarizeFinanceBrokerFills([fill("1", "sell", "1", "100")], true)).toMatchObject({
+      status: "no_closed_matches",
+      netMatchedPnl: null,
+      openLotCount: 1,
+      issues: [],
+    });
+    expect(
+      summarizeFinanceBrokerFills([fill("1", "sell", "3", "50")], true, { includeOpenLots: true })
+        .openLots,
+    ).toEqual([
+      expect.objectContaining({ instrument: "SPY", side: "short", quantity: 3, price: 50 }),
+    ]);
     expect(() => summarizeFinanceBrokerFills([fill("1", "buy", "", "100")], true)).toThrow(
       "invalid activity number",
     );
+  });
+  it("matches a short round trip and signs its P&L from the sell entry", () => {
+    const rows = [fill("1", "sell", "10", "100"), fill("2", "buy", "10", "95")];
+    const result = summarizeFinanceBrokerFills(rows, true, { includeMatchedLots: true });
+    expect(result).toMatchObject({
+      matchedLotCount: 1,
+      openLotCount: 0,
+      grossMatchedPnl: 50,
+      netMatchedPnl: 50,
+      status: "matched",
+      issues: [],
+    });
+    expect(result.matchedLots?.[0]).toMatchObject({
+      side: "short",
+      entryPrice: 100,
+      exitPrice: 95,
+      quantity: 10,
+      grossPnl: 50,
+    });
+  });
+  it("keeps long and short round trips separate inside one instrument history", () => {
+    const rows = [
+      fill("1", "buy", "10", "100"),
+      fill("2", "sell", "10", "110"),
+      fill("3", "sell", "10", "120"),
+      fill("4", "buy", "10", "115"),
+    ];
+    const result = summarizeFinanceBrokerFills(rows, true, { includeMatchedLots: true });
+    expect(result).toMatchObject({
+      matchedLotCount: 2,
+      openLotCount: 0,
+      grossMatchedPnl: 150,
+      netMatchedPnl: 150,
+    });
+    expect(result.matchedLots?.map((lot) => [lot.side, lot.grossPnl])).toEqual([
+      ["long", 100],
+      ["short", 50],
+    ]);
   });
   it("counts REST partial-fill executions with the same canonical type contract", () => {
     const partial = { ...fill("1", "buy", "1", "100"), type: "partial_fill" };
@@ -1026,4 +1073,75 @@ it.each([
       netMatchedPnl: mode === "unverified_cost" ? null : mode === "partial" ? 10 : 5,
     });
   }
+});
+
+it("attributes a short round trip to the sell-open decision that opened it", () => {
+  const rows = [
+    { ...fill("1", "sell", "2", "100"), order_id: "entry" },
+    { ...fill("2", "buy", "2", "95"), order_id: "exit" },
+  ];
+  const fifo = summarizeFinanceBrokerFills(rows, true, { includeMatchedLots: true });
+  expect(fifo.matchedLots?.[0]).toMatchObject({ side: "short", grossPnl: 10 });
+  const receipt: FinanceExecutionReceipt = {
+    schemaVersion: "lcx_finance_execution_receipt_v1",
+    receiptId: "short-entry-receipt",
+    accountId: "paper",
+    intentId: "intent:short-signal",
+    decisionRef: { source: "intraday_signal", id: "short-signal" },
+    runAuthorizationId: "fixture",
+    adapterId: "alpaca",
+    adapterKind: "venue",
+    venue: "alpaca:paper",
+    instrument: "SPY",
+    side: "sell",
+    orderType: "market",
+    quantity: 2,
+    referencePrice: 100,
+    referencePriceAt: "2026-09-20T10:00:00Z",
+    notional: 200,
+    fill: {
+      filledQuantity: 2,
+      fillPrice: 100,
+      filledAt: "2026-09-20T10:01:00Z",
+      venueRef: "alpaca:paper:entry",
+      terminalOrderIdentity: { orderId: "entry", terminal: true },
+    },
+    executionAuthority: "declared_execution_adapter_required",
+    recordedAt: "2026-09-20T10:01:01Z",
+  };
+  const result = attributeFinanceBrokerMatchedLots({
+    lots: fifo.matchedLots ?? [],
+    receipts: [receipt],
+    accountId: "paper",
+    asOf: "2026-09-20T11:00:00Z",
+    costsVerified: true,
+    decisions: [
+      {
+        ref: "d".repeat(64),
+        recordedAt: "2026-09-20T10:00:00Z",
+        input: {
+          signalId: "short-signal",
+          instrument: "SPY",
+          action: "sell",
+          positionEffect: "open",
+          strategyRule: "opening_range_breakdown_short_v1",
+          strategyBinding: { declarationRef: "a".repeat(64), activationRef: "b".repeat(64) },
+        },
+      },
+    ],
+  });
+  expect(result.methods[0]).toMatchObject({
+    ruleId: "opening_range_breakdown_short_v1",
+    matchedLotCount: 1,
+    grossMatchedPnl: 10,
+    netMatchedPnl: 10,
+    grossWinCount: 1,
+    grossLossCount: 0,
+    meanGrossPnlPerMatchedLot: 10,
+    netPnlMean: 10,
+    netPnlWinRate: 1,
+    edgeTrend: "unknown",
+    halfLifeLotsEstimate: null,
+  });
+  expect(result.unattributedMatchedLotCount).toBe(0);
 });

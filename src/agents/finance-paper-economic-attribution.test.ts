@@ -69,7 +69,12 @@ function receipt(
     recordedAt: at,
   };
 }
-function decision(id: string, action: "buy" | "sell", at: string) {
+function decision(
+  id: string,
+  action: "buy" | "sell",
+  at: string,
+  positionEffect?: "open" | "close",
+) {
   return {
     ref: id.repeat(64),
     recordedAt: at,
@@ -77,6 +82,7 @@ function decision(id: string, action: "buy" | "sell", at: string) {
       signalId: id,
       instrument: "SPY",
       action,
+      ...(positionEffect === undefined ? {} : { positionEffect }),
       strategyRule: "test-rule",
       strategyBinding: {
         declarationRef: "d".repeat(64),
@@ -149,6 +155,35 @@ it("rebases inherited partial exits, joins new entry and exit decisions, and lea
   expect(r.fees.periodConfirmedReportedCashFees).toBe(3);
   expect(r.fees.historicalReportedCashFees).toBe(3);
   expect(r.modelBill).toBeNull();
+});
+it("attributes a short round trip through its sell entry and buy-back exit, with short-signed P&L", () => {
+  const entryAt = "2026-10-15T05:30:00.000Z",
+    exitAt = "2026-10-15T05:40:00.000Z";
+  const r = attributeFinancePaperEconomics({
+    accountId: "paper",
+    anchor: { at: from, equity: 2000, ref: "opening" },
+    opening: snapshot(from, 2000, 0, 0),
+    closing: snapshot(through, 2100, 0, 0),
+    closingRef: "closing",
+    activities: [
+      fill("short-entry", "sell", 10, 120, entryAt),
+      fill("short-cover", "buy", 10, 110, exitAt),
+    ],
+    receipts: [
+      receipt("short-entry", "sell", 10, 120, entryAt),
+      receipt("short-cover", "buy", 10, 110, exitAt),
+    ],
+    decisions: [
+      decision("short-entry", "sell", "2026-10-15T05:29:00.000Z", "open"),
+      decision("short-cover", "buy", "2026-10-15T05:39:00.000Z", "close"),
+    ],
+  });
+  expect(r.cohorts.newDecisions.realizedGrossPnl).toBe(100);
+  expect(r.attributedGrossPnl).toBe(100);
+  expect(r.accountEquityChange).toBe(100);
+  expect(r.unallocatedPnl).toBe(0);
+  expect(r.issues).not.toContain("post_anchor_entry_decision_unverified");
+  expect(r.issues).not.toContain("fifo_position_quantity_mismatch:SPY");
 });
 it.each(["foreign", "duplicate", "quantity", "late", "old_decision"])(
   "keeps %s entry lineage outside new decisions",

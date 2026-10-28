@@ -176,6 +176,228 @@ it.each([
   },
 );
 
+it("funds a buy from buying power only when the policy authorizes margin", async () => {
+  // Observed cash cannot fund the 100-unit buy; buying power can.
+  const funded = await fixture();
+  const fundedFacts = {
+    ...funded.facts,
+    account: { ...funded.facts.account, availableCash: 50, buyingPower: 10_000 },
+  };
+  const cashRefusal = await placeFinanceOrder({
+    ...funded.request,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...funded.input,
+      readFacts: async () => fundedFacts,
+    }),
+  });
+  expect(cashRefusal.status).toBe("refused");
+  expect(cashRefusal.refusalReasons).toContain(
+    "execution_safety_funding_and_survival_facts_required",
+  );
+
+  // The same cash position is funded by the policy-bounded share of buying power.
+  const margin = await fixture();
+  const marginFacts = {
+    ...margin.facts,
+    account: { ...margin.facts.account, availableCash: 50, buyingPower: 10_000 },
+    instrumentEvidence: { ...margin.facts.instrumentEvidence, marginEnabled: true },
+  };
+  const placed = await placeFinanceOrder({
+    ...margin.request,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...margin.input,
+      readFacts: async () => marginFacts,
+      policy: {
+        ...margin.input.policy,
+        riskModel: "margin_unhedged_spot",
+        buyingPowerUtilizationFraction: 1,
+      },
+    }),
+  });
+  expect(placed.status).toBe("placed");
+});
+
+it("refuses a margin buy when buying power is absent or its fraction is invalid", async () => {
+  const missing = await fixture();
+  const missingFacts = {
+    ...missing.facts,
+    account: { ...missing.facts.account, availableCash: 50 },
+    instrumentEvidence: { ...missing.facts.instrumentEvidence, marginEnabled: true },
+  };
+  const noBuyingPower = await placeFinanceOrder({
+    ...missing.request,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...missing.input,
+      readFacts: async () => missingFacts,
+      policy: {
+        ...missing.input.policy,
+        riskModel: "margin_unhedged_spot",
+        buyingPowerUtilizationFraction: 1,
+      },
+    }),
+  });
+  expect(noBuyingPower.status).toBe("refused");
+  expect(noBuyingPower.refusalReasons).toContain(
+    "execution_safety_funding_and_survival_facts_required",
+  );
+
+  const over = await fixture();
+  const overFacts = {
+    ...over.facts,
+    account: { ...over.facts.account, availableCash: 50, buyingPower: 10_000 },
+    instrumentEvidence: { ...over.facts.instrumentEvidence, marginEnabled: true },
+  };
+  const overDeployed = await placeFinanceOrder({
+    ...over.request,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...over.input,
+      readFacts: async () => overFacts,
+      policy: {
+        ...over.input.policy,
+        riskModel: "margin_unhedged_spot",
+        buyingPowerUtilizationFraction: 1.5,
+      },
+    }),
+  });
+  expect(overDeployed.status).toBe("refused");
+  expect(overDeployed.refusalReasons).toContain(
+    "execution_safety_funding_and_survival_facts_required",
+  );
+});
+
+it("scales the gross-exposure cap by live equity when a multiple is declared", async () => {
+  // Fixed cap 100 with gross 500 + notional 100 => 600 > 100, refused.
+  const fixed = await fixture();
+  const fixedFacts = {
+    ...fixed.facts,
+    account: { ...fixed.facts.account, grossExposure: 500 },
+  };
+  const refused = await placeFinanceOrder({
+    ...fixed.request,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...fixed.input,
+      policy: { ...fixed.input.policy, maxGrossExposure: 100 },
+      readFacts: async () => fixedFacts,
+    }),
+  });
+  expect(refused.status).toBe("refused");
+  expect(refused.refusalReasons).toContain("execution_safety_portfolio_exposure_exceeded");
+
+  // 2 × equity 10,000 = 20,000, so the same 600 passes the gross gate.
+  const scaled = await fixture();
+  const scaledFacts = {
+    ...scaled.facts,
+    account: { ...scaled.facts.account, grossExposure: 500 },
+  };
+  const placed = await placeFinanceOrder({
+    ...scaled.request,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...scaled.input,
+      policy: {
+        ...scaled.input.policy,
+        maxGrossExposure: 100,
+        maxGrossExposureEquityMultiple: 2,
+      },
+      readFacts: async () => scaledFacts,
+    }),
+  });
+  expect(placed.status).toBe("placed");
+});
+
+it("opens a short only under explicit short authorization", async () => {
+  const f = await fixture();
+  const facts = {
+    ...f.facts,
+    positionQuantity: 0,
+    account: { ...f.facts.account, availableCash: 50, buyingPower: 10_000 },
+    instrumentEvidence: { ...f.facts.instrumentEvidence, marginEnabled: true },
+  };
+  const shortIntent = {
+    ...f.input.intent,
+    side: "sell" as const,
+    positionEffect: "open" as const,
+  };
+  const marginPolicy = {
+    ...f.input.policy,
+    riskModel: "margin_unhedged_spot" as const,
+    buyingPowerUtilizationFraction: 1,
+    authorizedSide: "sell" as const,
+  };
+
+  const refused = await placeFinanceOrder({
+    ...f.request,
+    intent: shortIntent,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...f.input,
+      intent: shortIntent,
+      policy: marginPolicy,
+      readFacts: async () => facts,
+    }),
+  });
+  expect(refused.status).toBe("refused");
+  expect(refused.refusalReasons).toContain("execution_safety_short_open_not_authorized");
+
+  // A sell that would cross zero without the explicit open flag gets the legacy reason.
+  const implicit = { ...f.input.intent, side: "sell" as const };
+  const implicitRefused = await placeFinanceOrder({
+    ...f.request,
+    intent: implicit,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...f.input,
+      intent: implicit,
+      policy: marginPolicy,
+      readFacts: async () => facts,
+    }),
+  });
+  expect(implicitRefused.refusalReasons).toContain(
+    "execution_safety_spot_cannot_open_or_cross_short",
+  );
+
+  const placed = await placeFinanceOrder({
+    ...f.request,
+    intent: shortIntent,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...f.input,
+      intent: shortIntent,
+      policy: { ...marginPolicy, shortAuthorized: true },
+      readFacts: async () => facts,
+    }),
+  });
+  expect(placed.status).toBe("placed");
+});
+
+it("covers a short as a reducing buy", async () => {
+  const f = await fixture();
+  const facts = {
+    ...f.facts,
+    positionQuantity: -1,
+    reservedBuyQuantity: 0,
+    account: { ...f.facts.account, availableCash: 50, buyingPower: 10_000 },
+    instrumentEvidence: { ...f.facts.instrumentEvidence, marginEnabled: true },
+  };
+  const coverIntent = {
+    ...f.input.intent,
+    side: "buy" as const,
+    positionEffect: "close" as const,
+  };
+  const placed = await placeFinanceOrder({
+    ...f.request,
+    intent: coverIntent,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...f.input,
+      intent: coverIntent,
+      policy: {
+        ...f.input.policy,
+        riskModel: "margin_unhedged_spot",
+        buyingPowerUtilizationFraction: 1,
+        shortAuthorized: true,
+      },
+      readFacts: async () => facts,
+    }),
+  });
+  expect(placed.status).toBe("placed");
+});
+
 async function seedAlpacaPendingClaim(
   f: Awaited<ReturnType<typeof fixture>>,
   venue = "alpaca:paper",
@@ -1477,6 +1699,159 @@ it("passes a protected reduction plan only to its declared capable paper venue a
   });
   expect(claims[0].binding?.protectiveOrders).toEqual(protection);
 });
+
+it.each([
+  {
+    name: "several stops covering the whole position",
+    protectiveOrders: [
+      { id: "stop-4", quantity: 4, stopPrice: 90 },
+      { id: "stop-1", quantity: 1, stopPrice: 95 },
+    ],
+    expected: "placed" as const,
+  },
+  {
+    name: "stops covering only part of the position",
+    protectiveOrders: [{ id: "stop-4", quantity: 4, stopPrice: 90 }],
+    expected: "refused" as const,
+  },
+  {
+    name: "duplicate stop identities covering the position",
+    protectiveOrders: [
+      { id: "stop-4", quantity: 4, stopPrice: 90 },
+      { id: "stop-4", quantity: 1, stopPrice: 95 },
+    ],
+    expected: "refused" as const,
+  },
+])("sells inventory held by $name: $expected", async ({ protectiveOrders, expected }) => {
+  const f = await fixture();
+  const intent = { ...f.input.intent, side: "sell" as const, quantity: 5 };
+  const execute = vi.fn(async () => ({
+    filledQuantity: 5,
+    fillPrice: 100,
+    filledAt: new Date().toISOString(),
+    venueRef: "alpaca:paper:sale",
+    terminalOrderIdentity: { orderId: "sale", terminal: true as const },
+  }));
+  const adapter = {
+    ...f.adapter,
+    kind: "venue" as const,
+    venue: "alpaca:paper",
+    supportsProtectedReduction: true,
+    execute,
+  };
+  const result = await placeFinanceOrder({
+    ...f.request,
+    adapters: [adapter],
+    intent,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...f.input,
+      venue: adapter.venue,
+      intent,
+      policy: { ...f.input.policy, authorizedSide: "sell" as const },
+      readFacts: async () => ({
+        ...f.facts,
+        venue: adapter.venue,
+        reservedSellQuantity: 5,
+        protectiveOrders,
+      }),
+    }),
+  });
+  expect(result.status).toBe(expected);
+  if (expected === "refused") {
+    expect(result).toMatchObject({
+      refusalReasons: [
+        "execution_safety_protection_change_requires_terminal_cancel_and_fresh_position",
+      ],
+    });
+  }
+  expect(execute).toHaveBeenCalledTimes(expected === "placed" ? 1 : 0);
+});
+
+it.each([
+  {
+    name: "buy-to-cover stops covering the whole short",
+    protectiveBuyOrders: [
+      { id: "cover-4", quantity: 4, stopPrice: 110 },
+      { id: "cover-1", quantity: 1, stopPrice: 105 },
+    ],
+    reservedBuyQuantity: 5,
+    expected: "placed" as const,
+  },
+  {
+    name: "buy-to-cover stops covering only part of the short",
+    protectiveBuyOrders: [{ id: "cover-4", quantity: 4, stopPrice: 110 }],
+    reservedBuyQuantity: 5,
+    expected: "refused" as const,
+  },
+  {
+    name: "duplicate buy-to-cover identities covering the short",
+    protectiveBuyOrders: [
+      { id: "cover-4", quantity: 4, stopPrice: 110 },
+      { id: "cover-4", quantity: 1, stopPrice: 105 },
+    ],
+    reservedBuyQuantity: 5,
+    expected: "refused" as const,
+  },
+])(
+  "covers a short held by $name: $expected",
+  async ({ protectiveBuyOrders, reservedBuyQuantity, expected }) => {
+    const f = await fixture();
+    const facts = {
+      ...f.facts,
+      positionQuantity: -5,
+      reservedBuyQuantity,
+      protectiveBuyOrders,
+      account: { ...f.facts.account, availableCash: 50, buyingPower: 10_000 },
+      instrumentEvidence: { ...f.facts.instrumentEvidence, marginEnabled: true },
+    };
+    const intent = {
+      ...f.input.intent,
+      side: "buy" as const,
+      positionEffect: "close" as const,
+      quantity: 5,
+    };
+    const execute = vi.fn(async () => ({
+      filledQuantity: 5,
+      fillPrice: 100,
+      filledAt: new Date().toISOString(),
+      venueRef: "alpaca:paper:cover",
+      terminalOrderIdentity: { orderId: "cover", terminal: true as const },
+    }));
+    const adapter = {
+      ...f.adapter,
+      kind: "venue" as const,
+      venue: "alpaca:paper",
+      supportsProtectedReduction: true,
+      execute,
+    };
+    const result = await placeFinanceOrder({
+      ...f.request,
+      adapters: [adapter],
+      intent,
+      safetyContext: createFinanceExecutionSafetyContext({
+        ...f.input,
+        venue: adapter.venue,
+        intent,
+        policy: {
+          ...f.input.policy,
+          riskModel: "margin_unhedged_spot",
+          buyingPowerUtilizationFraction: 1,
+          shortAuthorized: true,
+        },
+        readFacts: async () => ({ ...facts, venue: adapter.venue }),
+      }),
+    });
+    expect(result.status).toBe(expected);
+    if (expected === "refused") {
+      expect(result).toMatchObject({
+        refusalReasons: [
+          "execution_safety_protection_change_requires_terminal_cancel_and_fresh_position",
+        ],
+      });
+    }
+    expect(execute).toHaveBeenCalledTimes(expected === "placed" ? 1 : 0);
+  },
+);
 
 it.each(["cash", "exposure", "drawdown", "quarantine", "missing_policy", "missing_scope"])(
   "enforces %s in the shared exit when historical differences are isolated",

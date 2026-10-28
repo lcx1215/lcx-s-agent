@@ -1,6 +1,6 @@
 import { validateFinanceDailyStrategyDeclaration } from "./finance-daily-strategy.js";
 import {
-  FINANCE_INTRADAY_OPENING_RANGE_FORM,
+  FINANCE_INTRADAY_RULE_FORMS,
   validateFinanceIntradayRuleDeclaration,
 } from "./finance-intraday-paper.js";
 import {
@@ -11,7 +11,7 @@ import {
 
 /** Dispatch by implemented form, never by a frozen list of strategy identities. */
 export function validateFinanceStrategyImplementation(rule: FinanceStrategyRule) {
-  if (rule.form === FINANCE_INTRADAY_OPENING_RANGE_FORM) {
+  if (FINANCE_INTRADAY_RULE_FORMS.some((form) => form === rule.form)) {
     return {
       owner: "finance-intraday-paper",
       contract: validateFinanceIntradayRuleDeclaration(rule),

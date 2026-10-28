@@ -493,6 +493,24 @@ const CORE_TOOL_DEFINITIONS: CoreToolDefinition[] = [
     includeInOpenClawGroup: true,
   },
   {
+    id: "finance_strategy_rule_lifecycle",
+    label: "finance_strategy_rule_lifecycle",
+    description:
+      "Declare, activate or retire a strategy rule in the append-only ledger. Activation requires an implemented form; retirement only removes authority. Never places an order or edits policy",
+    sectionId: "memory",
+    profiles: ["coding"],
+    includeInOpenClawGroup: true,
+  },
+  {
+    id: "finance_market_regime_read",
+    label: "finance_market_regime_read",
+    description:
+      "Classify a numeric series into latent market regimes using a Gaussian HMM. Returns the current regime rank label only (lowest…highest, no bull/bear/volatile semantics), its posterior, per-state occupancy, and fit quality. Read-only and strategy-agnostic.",
+    sectionId: "memory",
+    profiles: ["coding"],
+    includeInOpenClawGroup: true,
+  },
+  {
     id: "finance_thesis_ledger_read",
     label: "finance_thesis_ledger_read",
     description:

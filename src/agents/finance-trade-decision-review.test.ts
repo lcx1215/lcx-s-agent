@@ -143,6 +143,7 @@ const intradayRequest: FinanceIntradayTradeDecisionReviewRequest = {
       },
       intradayOwnedQuantity: 0,
       brokerPositionQuantity: 0,
+      riskFractionRange: { min: 0, max: 0.01 },
       executionQuote: {
         referencePrice: 501,
         referencePriceAt: "2026-09-23T19:29:59.000Z",
@@ -1048,6 +1049,40 @@ describe("configured finance trade decision reviewer", () => {
     )(intradayRequest, new AbortController().signal);
     expect(forged).toMatchObject({ status: "failed", failureCode: "output_contract" });
     expect(forged).not.toHaveProperty("quoteApprovalPolicy");
+  });
+
+  it("admits a model risk fraction only inside the host range and only on approve", async () => {
+    const output = (decision: "approve" | "veto", extra: Record<string, unknown> = {}) => ({
+      schemaVersion: intradayRequest.schemaVersion,
+      decisions: [
+        {
+          candidateId: intradayRequest.candidates[0].candidateId,
+          decision,
+          rationale: "Fixture decision with a numeric proposal.",
+          ...extra,
+        },
+      ],
+    });
+    const review = (payload: unknown) =>
+      createFinanceTradeDecisionReviewer({}, { adapterFactory: () => adapter(payload) })(
+        intradayRequest,
+        new AbortController().signal,
+      );
+    const accepted = await review(output("approve", { riskFraction: 0.004 }));
+    expect(accepted).toMatchObject({ status: "completed" });
+    expect(accepted.decisions?.[0]?.riskFraction).toBe(0.004);
+    expect(isValidFinanceTradeDecisionReviewResult(accepted, intradayRequest)).toBe(true);
+    expect(await review(output("approve", { riskFraction: 0.02 }))).toMatchObject({
+      status: "failed",
+      outputContractStage: "risk_fraction",
+    });
+    expect(await review(output("veto", { riskFraction: 0.004 }))).toMatchObject({
+      status: "failed",
+      outputContractStage: "risk_fraction_decision",
+    });
+    expect(await review(output("approve", { riskFraction: Number.NaN }))).toMatchObject({
+      status: "failed",
+    });
   });
 
   it.each([

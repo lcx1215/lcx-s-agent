@@ -796,16 +796,22 @@ describe("same-attempt original finance modules to queued reply", () => {
             request.evidence.some((entry) => entry.id === body?.id && entry.text === body.text),
           ),
         ).toBe(true);
-        expect(
-          producer.qualityRequests.some((request) => {
+        // The quality request's sharedContext carries the *slimmed* module execution
+        // (qualityModuleInput drops dispatched-call readbacks to stay under the model
+        // input cap), so assert identity propagation, not exact JSON of the raw node.
+        // sharedContext is a generic model-context bag (Readonly<Record<string, unknown>>),
+        // and the same field carries the full receipt on other paths, so read the slimmed
+        // shape through a narrow cast here rather than widening the contract type.
+        const learningInQuality = producer.qualityRequests
+          .flatMap((request) => {
             const execution = request.sharedContext?.financeModuleExecution as
-              | { nodes: unknown[] }
+              | { nodes?: Array<{ nodeId: string; moduleId: string }> }
               | undefined;
-            return execution?.nodes.some(
-              (node) => JSON.stringify(node) === JSON.stringify(learning),
-            );
-          }),
-        ).toBe(true);
+            return execution?.nodes ?? [];
+          })
+          .find((node) => node.moduleId === "finance_learning_memory");
+        expect(learningInQuality).toBeDefined();
+        expect(learningInQuality?.nodeId).toBe(learning?.nodeId);
         expect(tracker?.data.status).toBe("verified");
         expect(sample.auditCalls).toHaveLength(1);
         expect(sample.auditCalls[0].caller?.runId).toBe(event?.runId);

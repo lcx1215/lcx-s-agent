@@ -84,6 +84,8 @@ export type AlpacaExecutionAdapterOptions = {
   fillPoll?: { timeoutMs?: number; intervalMs?: number };
 };
 
+type AlpacaProtectionClaim = NonNullable<FinanceExecutionSafetyFacts["protectiveOrders"]>[number];
+
 type AlpacaOrderResponse = {
   id?: unknown;
   status?: unknown;
@@ -528,6 +530,8 @@ export async function restoreAlpacaPaperProtection(options: {
   intent: FinanceExecutionIntent;
   quantity: number;
   stopPrice: number;
+  /** The side of the reducing order; the protective order carries the same side. */
+  side?: "sell" | "buy";
   /** Omitted only for legacy stop protection claims. */
   orderType?: "stop" | "stop_limit";
   limitPrice?: number;
@@ -537,6 +541,7 @@ export async function restoreAlpacaPaperProtection(options: {
   postJson: NonNullable<AlpacaExecutionAdapterOptions["postJson"]>;
 }) {
   const { intent, quantity, stopPrice, headers, signal, read } = options;
+  const side = options.side ?? "sell";
   const orderType = options.orderType ?? "stop";
   if (
     !Number.isFinite(quantity) ||
@@ -548,7 +553,7 @@ export async function restoreAlpacaPaperProtection(options: {
     (orderType === "stop_limit" &&
       (!Number.isFinite(options.limitPrice) ||
         options.limitPrice! <= 0 ||
-        options.limitPrice! > stopPrice))
+        (side === "buy" ? options.limitPrice! < stopPrice : options.limitPrice! > stopPrice)))
   ) {
     throw new Error("invalid protective order restoration intent");
   }
@@ -556,7 +561,7 @@ export async function restoreAlpacaPaperProtection(options: {
   const matchesProtectionIdentity = (stop: Record<string, unknown>) =>
     stop.client_order_id === clientId &&
     stop.symbol === intent.instrument &&
-    stop.side === "sell" &&
+    stop.side === side &&
     stop.type === orderType &&
     stop.time_in_force === "gtc" &&
     asFiniteNumber(stop.qty) === quantity &&
@@ -587,7 +592,7 @@ export async function restoreAlpacaPaperProtection(options: {
             body: JSON.stringify({
               client_order_id: clientId,
               symbol: intent.instrument,
-              side: "sell",
+              side,
               type: orderType,
               time_in_force: "gtc",
               qty: String(quantity),
@@ -641,7 +646,7 @@ export async function recoverAlpacaPaperProtectedReduction(options: {
   accountId: string;
   intent: FinanceExecutionIntent;
   positionQuantity: number;
-  protection: NonNullable<FinanceExecutionSafetyFacts["protectiveOrders"]>[number];
+  protections: readonly AlpacaProtectionClaim[];
   credentials: { keyId: string; secret: string };
   read: FinanceUncachedFetch;
   signal: AbortSignal;
@@ -649,12 +654,15 @@ export async function recoverAlpacaPaperProtectedReduction(options: {
   /** Read-only recovery may confirm a closed old position, but cannot restore protection. */
   allowProtectionRestore?: boolean;
 }): Promise<FinanceExecutionFill | undefined> {
-  const { intent, protection, positionQuantity, signal, read } = options;
+  const { intent, protections, positionQuantity, signal, read } = options;
   if (
-    intent.side !== "sell" ||
+    (intent.side !== "sell" && !(intent.side === "buy" && intent.positionEffect === "close")) ||
     !Number.isFinite(positionQuantity) ||
     positionQuantity <= 0 ||
-    protection.quantity !== positionQuantity ||
+    !protections.length ||
+    new Set(protections.map((order) => order.id)).size !== protections.length ||
+    protections.some((order) => !Number.isFinite(order.quantity) || order.quantity <= 0) ||
+    protections.reduce((sum, order) => sum + order.quantity, 0) !== positionQuantity ||
     intent.quantity > positionQuantity
   ) {
     throw new Error("invalid protected reduction recovery binding");
@@ -670,28 +678,38 @@ export async function recoverAlpacaPaperProtectedReduction(options: {
   };
   const get = (pathname: string) =>
     bounded(() => read(`${PAPER_HOST}${pathname}`, { headers, signal }), signal);
-  const prior = await get(`/v2/orders/${encodeURIComponent(protection.id)}`);
-  if (prior.status !== 200) {
-    throw new Error("original protection recovery read unavailable");
+  for (const protection of protections) {
+    const prior = await get(`/v2/orders/${encodeURIComponent(protection.id)}`);
+    if (prior.status !== 200) {
+      throw new Error("original protection recovery read unavailable");
+    }
+    const old = JSON.parse(prior.body) as Record<string, unknown>;
+    const orderType = protection.orderType ?? "stop";
+    if (
+      old.id !== protection.id ||
+      old.symbol !== intent.instrument ||
+      old.side !== intent.side ||
+      old.type !== orderType ||
+      old.time_in_force !== "gtc" ||
+      old.status !== "canceled" ||
+      asFiniteNumber(old.qty) !== protection.quantity ||
+      asFiniteNumber(old.filled_qty) !== 0 ||
+      asFiniteNumber(old.stop_price) !== protection.stopPrice ||
+      (orderType === "stop_limit"
+        ? asFiniteNumber(old.limit_price) !== protection.limitPrice
+        : old.limit_price !== undefined && old.limit_price !== null)
+    ) {
+      throw new Error("original protection recovery identity or terminal state mismatch");
+    }
   }
-  const old = JSON.parse(prior.body) as Record<string, unknown>;
-  const orderType = protection.orderType ?? "stop";
-  if (
-    old.id !== protection.id ||
-    old.symbol !== intent.instrument ||
-    old.side !== "sell" ||
-    old.type !== orderType ||
-    old.time_in_force !== "gtc" ||
-    old.status !== "canceled" ||
-    asFiniteNumber(old.qty) !== protection.quantity ||
-    asFiniteNumber(old.filled_qty) !== 0 ||
-    asFiniteNumber(old.stop_price) !== protection.stopPrice ||
-    (orderType === "stop_limit"
-      ? asFiniteNumber(old.limit_price) !== protection.limitPrice
-      : old.limit_price !== undefined && old.limit_price !== null)
-  ) {
-    throw new Error("original protection recovery identity or terminal state mismatch");
-  }
+  // One merged stop is restored deliberately; the venue protection identity is fixed
+  // per intent, so a replacement set would collide with its client order id.
+  const tightest = protections.reduce((best, order) =>
+    (intent.side === "buy" ? order.stopPrice < best.stopPrice : order.stopPrice > best.stopPrice)
+      ? order
+      : best,
+  );
+  const orderType = tightest.orderType ?? "stop";
   const remaining = positionQuantity - fill.filledQuantity;
   const verifyPosition = async () => {
     const response = await get(`/v2/positions/${encodeURIComponent(intent.instrument)}`);
@@ -704,7 +722,7 @@ export async function recoverAlpacaPaperProtectedReduction(options: {
     const position = JSON.parse(response.body) as Record<string, unknown>;
     if (
       position.symbol !== intent.instrument ||
-      position.side !== "long" ||
+      position.side !== (intent.side === "buy" ? "short" : "long") ||
       asFiniteNumber(position.qty) !== remaining
     ) {
       throw new Error("protected recovery position changed");
@@ -740,9 +758,10 @@ export async function recoverAlpacaPaperProtectedReduction(options: {
     await restoreAlpacaPaperProtection({
       intent,
       quantity: remaining,
-      stopPrice: protection.stopPrice,
+      stopPrice: tightest.stopPrice,
+      side: intent.side,
       orderType,
-      ...(protection.limitPrice === undefined ? {} : { limitPrice: protection.limitPrice }),
+      ...(tightest.limitPrice === undefined ? {} : { limitPrice: tightest.limitPrice }),
       headers,
       signal,
       read,
@@ -778,12 +797,39 @@ export function createAlpacaExecutionAdapter(
       facts?: FinanceExecutionSafetyFacts,
     ): Promise<FinanceExecutionFill> => {
       signal.throwIfAborted();
+      const longProtections = facts?.protectiveOrders ?? [];
+      // A long is protected by sell stops, a short by buy-to-cover stops. The reducing
+      // order carries the same side as the protection it must retire.
+      const shortPosition = facts !== undefined && facts.positionQuantity < 0;
+      const protections = shortPosition ? (facts?.protectiveBuyOrders ?? []) : longProtections;
+      const positionSize = facts === undefined ? 0 : Math.abs(facts.positionQuantity);
+      const reservedReductionQuantity = shortPosition
+        ? (facts?.reservedBuyQuantity ?? 0)
+        : (facts?.reservedSellQuantity ?? 0);
+      const wholePositionProtection =
+        facts !== undefined &&
+        positionSize > 0 &&
+        protections.length > 0 &&
+        protections.every(
+          (order) =>
+            order.id.trim() !== "" && Number.isFinite(order.quantity) && order.quantity > 0,
+        ) &&
+        new Set(protections.map((order) => order.id)).size === protections.length &&
+        protections.reduce((sum, order) => sum + order.quantity, 0) === positionSize &&
+        reservedReductionQuantity === positionSize;
       if (
         mode === "paper" &&
-        intent.side === "sell" &&
-        facts?.protectiveOrders?.length === 1 &&
-        intent.quantity > facts.positionQuantity - (facts.reservedSellQuantity ?? 0)
+        facts !== undefined &&
+        protections.length > 0 &&
+        (shortPosition ? intent.side === "buy" : intent.side === "sell") &&
+        intent.quantity > positionSize - reservedReductionQuantity
       ) {
+        // A sell that consumes reserved protection is only safe when every stop
+        // together covers the whole position; partial books stay refused rather
+        // than cancelling protection the sell does not retire.
+        if (!wholePositionProtection) {
+          throw new Error("protected reduction requires whole-position protection coverage");
+        }
         if (!options.cancelOrder || !options.postJson) {
           throw new Error("protected reduction transport unavailable");
         }
@@ -831,19 +877,24 @@ export function createAlpacaExecutionAdapter(
         if (account.id !== facts.accountId) {
           throw new Error("protected reduction account mismatch");
         }
-        const protection = facts.protectiveOrders[0];
-        const protectionType = protection.orderType ?? "stop";
+        const protectionsById = new Map(protections.map((order) => [order.id, order]));
         return executeFinanceProtectedReduction({
           instrument: intent.instrument,
-          positionQuantity: facts.positionQuantity,
-          sellQuantity: intent.quantity,
-          protection,
+          positionQuantity: positionSize,
+          reduceQuantity: intent.quantity,
+          side: intent.side,
+          protections,
           signal: reductionSignal,
-          readStop: async () => {
-            const order = await get(`/v2/orders/${encodeURIComponent(protection.id)}`);
+          readStop: async (id) => {
+            const protection = protectionsById.get(id);
+            if (!protection) {
+              throw new Error("protection identity mismatch");
+            }
+            const protectionType = protection.orderType ?? "stop";
+            const order = await get(`/v2/orders/${encodeURIComponent(id)}`);
             if (
               order.type !== protectionType ||
-              order.side !== "sell" ||
+              order.side !== intent.side ||
               order.time_in_force !== "gtc" ||
               [order.qty, order.stop_price, order.filled_qty].some(
                 (value) => asFiniteNumber(value) === undefined,
@@ -867,13 +918,13 @@ export function createAlpacaExecutionAdapter(
                 : {}),
             };
           },
-          cancelStop: async () => {
+          cancelStop: async (id) => {
             const response = await boundedWrite(
               () =>
-                options.cancelOrder!(
-                  `${PAPER_HOST}/v2/orders/${encodeURIComponent(protection.id)}`,
-                  { headers, signal: reductionSignal },
-                ),
+                options.cancelOrder!(`${PAPER_HOST}/v2/orders/${encodeURIComponent(id)}`, {
+                  headers,
+                  signal: reductionSignal,
+                }),
               reductionSignal,
             );
             if (![200, 204].includes(response.status)) {
@@ -896,7 +947,10 @@ export function createAlpacaExecutionAdapter(
               throw new Error("protected position unavailable");
             }
             const position = JSON.parse(response.body) as Record<string, unknown>;
-            if (position.symbol !== intent.instrument || position.side !== "long") {
+            if (
+              position.symbol !== intent.instrument ||
+              position.side !== (shortPosition ? "short" : "long")
+            ) {
               throw new Error("protected position identity mismatch");
             }
             return Number(position.qty);
@@ -926,6 +980,7 @@ export function createAlpacaExecutionAdapter(
           restoreProtection: async (quantity, stopPrice, orderType, limitPrice) => {
             await restoreAlpacaPaperProtection({
               intent,
+              side: intent.side,
               quantity,
               stopPrice,
               orderType,
@@ -1093,14 +1148,16 @@ export function createAlpacaExecutionAdapter(
         // has done its real job before this line; whether the order carries one is a different
         // question.
         //
-        // For a sell it must not. Two independent reasons: Alpaca requires a sell's `stop_loss`
-        // to sit ABOVE the market (below is a 422), and a sell here is a reduction — the legs
-        // would be acting on a position the order just flattened. Sending it anyway would turn
-        // the exit path into a guaranteed rejection, i.e. a book that can enter and never leave.
-        //
-        // This system declares no short selling, so "sell" means "reduce". If shorting is ever
-        // admitted, that needs its own flag on the intent, not a bracket inferred from a side.
-        if (intent.stopPrice !== undefined && intent.side === "buy" && !isCrypto) {
+        // Both a long entry (buy) and a short entry (sell with `positionEffect: "open"`)
+        // attach the declared stop. A reduction or a cover must not: the legs would act on a
+        // position the order is closing, and Alpaca requires a sell entry's `stop_loss` to sit
+        // ABOVE the market (below is a 422), which only the short-open case satisfies.
+        const attachesProtection =
+          intent.stopPrice !== undefined &&
+          !isCrypto &&
+          intent.positionEffect !== "close" &&
+          (intent.side === "buy" || intent.positionEffect === "open");
+        if (attachesProtection) {
           // OTO attaches the declared stop without inventing a take-profit threshold.
           body.order_class = "oto";
           body.stop_loss = { stop_price: String(intent.stopPrice) };

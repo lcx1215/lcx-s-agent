@@ -285,6 +285,7 @@ it.each([
           contract: {
             ruleId: "fixture-dynamic-rule",
             formVersion: "3",
+            direction: "long",
             preCloseExitEnabled: true,
             declarationRef: "a".repeat(64),
             activationRef: "b".repeat(64),

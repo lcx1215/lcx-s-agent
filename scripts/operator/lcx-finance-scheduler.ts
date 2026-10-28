@@ -51,6 +51,7 @@ import { FINANCE_RISK_BUDGET_ANY_INSTRUMENT } from "../../src/agents/finance-exe
 import { FinanceExecutionSafetyFactsError } from "../../src/agents/finance-execution-safety.js";
 import { runFinanceHistoricalPositionMaintenance } from "../../src/agents/finance-historical-position-maintenance.js";
 import { initializeFinanceIntradayControlLedger } from "../../src/agents/finance-intraday-control-ledger.js";
+import { runFinanceIntradayEdgeRetirement } from "../../src/agents/finance-intraday-edge-retirement.js";
 import { executeFinanceIntradayDecision } from "../../src/agents/finance-intraday-execution.js";
 import { readFinanceIntradayLedger } from "../../src/agents/finance-intraday-ledger.js";
 import {
@@ -58,7 +59,7 @@ import {
   runFinanceIntradayMonitorTick,
 } from "../../src/agents/finance-intraday-monitor.js";
 import {
-  FINANCE_INTRADAY_OPENING_RANGE_FORM,
+  FINANCE_INTRADAY_RULE_FORMS,
   financeIntradayExecutionUniverse,
   resolveFinanceIntradayActiveRuleContract,
   type FinanceIntradayActiveRuleContract,
@@ -206,6 +207,8 @@ type IntradayMonitorConfig = Readonly<{
   openingRangeBars: number;
   rewardRisk: number;
   strategyContract?: FinanceIntradayActiveRuleContract;
+  /** Every active intraday rule; at most one long and one short share this tick. */
+  strategyContracts?: readonly FinanceIntradayActiveRuleContract[];
   scope?: FinanceIntradayMonitorScope;
 }>;
 
@@ -808,6 +811,25 @@ async function runNightResearchReview(params: {
   } catch (error) {
     process.stderr.write(
       `night reflection unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+  // The loop's action half: a rule that stays blocked for several consecutive nights is
+  // retired with its evidence instead of being re-evaluated forever. It only appends a
+  // retirement; exits keep working through the retired-exit lane.
+  try {
+    const retirement = await runFinanceIntradayEdgeRetirement({
+      directory: params.context.root.directory,
+      asOf: reviewAsOf,
+    });
+    if (retirement.retired.length > 0) {
+      process.stderr.write(
+        `[${new Date().toISOString()}] intraday edge retirement retired=${retirement.retired.join(",")} ` +
+          `evaluated=${retirement.evaluated} skipped=${retirement.skipped.length}\n`,
+      );
+    }
+  } catch (error) {
+    process.stderr.write(
+      `intraday edge retirement unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
     );
   }
   try {
@@ -1555,7 +1577,11 @@ function replaceIntradaySystemUniverse(
     return;
   }
 
-  if (!snapshot || !current.strategyContract) {
+  const contracts =
+    current.strategyContracts ??
+    (current.strategyContract ? [current.strategyContract] : ([] as const));
+
+  if (!snapshot || contracts.length === 0) {
     const nextIntraday = {
       ...current,
       // Retain the last observed symbols for non-execution monitoring, but remove
@@ -1563,7 +1589,7 @@ function replaceIntradaySystemUniverse(
       executionInstruments: [],
       place: false,
       placementEligibility: current.placementRequested
-        ? current.strategyContract?.eligibility.status === "paper_contract_only"
+        ? contracts.some((contract) => contract.eligibility.status === "paper_contract_only")
           ? "paper_contract_only"
           : "universe_unavailable"
         : "not_requested",
@@ -1574,11 +1600,18 @@ function replaceIntradaySystemUniverse(
     return;
   }
 
-  const dynamicUniverse =
-    current.strategyContract.paperUniverseScope === "fresh_us_equity_selection_v1";
-  const executionCandidates = financeIntradayExecutionUniverse(
-    current.strategyContract,
-    snapshot.selected,
+  const dynamicUniverse = contracts.some(
+    (contract) => contract.paperUniverseScope === "fresh_us_equity_selection_v1",
+  );
+  const executionCandidates = Object.freeze([
+    ...new Set(
+      contracts.flatMap((contract) =>
+        financeIntradayExecutionUniverse(contract, snapshot.selected),
+      ),
+    ),
+  ]);
+  const eligibleContracts = contracts.filter(
+    (contract) => contract.eligibility.automatedPaperPlacementAllowed,
   );
   const executionBindingUnchanged =
     JSON.stringify([...executionCandidates].toSorted()) ===
@@ -1586,18 +1619,18 @@ function replaceIntradaySystemUniverse(
   const keepPlacement =
     current.placementRequested &&
     (dynamicUniverse || executionBindingUnchanged) &&
-    current.strategyContract.eligibility.automatedPaperPlacementAllowed &&
+    eligibleContracts.length > 0 &&
     executionCandidates.length > 0;
   const placementEligibility: IntradayMonitorConfig["placementEligibility"] =
     !current.placementRequested
       ? "not_requested"
-      : !current.strategyContract.eligibility.automatedPaperPlacementAllowed
-        ? current.strategyContract.eligibility.status
+      : eligibleContracts.length === 0
+        ? contracts[0].eligibility.status
         : executionCandidates.length === 0
           ? "instrument_scope_mismatch"
           : !dynamicUniverse && !executionBindingUnchanged
             ? "universe_unavailable"
-            : current.strategyContract.eligibility.status;
+            : eligibleContracts[0].eligibility.status;
 
   context.options = {
     ...context.options,
@@ -1875,10 +1908,55 @@ export async function recoverFinanceUniverseIfNeeded(
 }
 
 /**
- * Resolve the supported ORB runtime universe from its explicit active rule event. The strategy
- * ledger's top-level `instruments` field is authoritative; nested replay metadata is only checked
- * for disagreement and never used to supply the execution universe.
+ * Resolve the active intraday contracts. A long and a short rule may coexist; each
+ * direction is admitted at most once, and all must share this scheduler's data contract.
  */
+export async function resolveActiveIntradayRules(
+  directory: string,
+  config: Pick<
+    IntradayMonitorConfig,
+    "openingRangeBars" | "rewardRisk" | "intervalSeconds" | "feed"
+  >,
+): Promise<readonly FinanceIntradayActiveRuleContract[]> {
+  const { ledger } = await readFinanceStrategyRuleLedger(directory);
+  const activeIntradayRules = ledger.rules.filter(
+    (rule) =>
+      rule.state === "active" && FINANCE_INTRADAY_RULE_FORMS.some((form) => form === rule.form),
+  );
+  if (activeIntradayRules.length === 0 || activeIntradayRules.length > 2) {
+    throw new Error(
+      `active intraday rule resolution requires one long and at most one short rule; found ${activeIntradayRules.length}`,
+    );
+  }
+  const contracts = activeIntradayRules.map((rule) =>
+    resolveFinanceIntradayActiveRuleContract(rule),
+  );
+  if (new Set(contracts.map((contract) => contract.direction)).size !== contracts.length) {
+    throw new Error("active intraday rule resolution found duplicate directions");
+  }
+  if (
+    contracts.some(
+      (contract) =>
+        contract.intervalSeconds !== config.intervalSeconds || contract.feed !== config.feed,
+    )
+  ) {
+    const ids = contracts.map((contract) => contract.ruleId).join(", ");
+    throw new Error(
+      `active intraday strategies ${ids} have parameters incompatible with scheduler settings`,
+    );
+  }
+  return Object.freeze(
+    contracts.toSorted((left, right) =>
+      left.direction === right.direction
+        ? left.ruleId.localeCompare(right.ruleId)
+        : left.direction === "long"
+          ? -1
+          : 1,
+    ),
+  );
+}
+
+/** The primary (long-first) contract, retained for callers that run a single rule. */
 export async function resolveActiveIntradayRule(
   directory: string,
   config: Pick<
@@ -1886,22 +1964,7 @@ export async function resolveActiveIntradayRule(
     "openingRangeBars" | "rewardRisk" | "intervalSeconds" | "feed"
   >,
 ): Promise<FinanceIntradayActiveRuleContract> {
-  const { ledger } = await readFinanceStrategyRuleLedger(directory);
-  const activeIntradayRules = ledger.rules.filter(
-    (rule) => rule.state === "active" && rule.form === FINANCE_INTRADAY_OPENING_RANGE_FORM,
-  );
-  if (activeIntradayRules.length !== 1) {
-    throw new Error(
-      `active intraday rule resolution requires exactly one ${FINANCE_INTRADAY_OPENING_RANGE_FORM} rule; found ${activeIntradayRules.length}`,
-    );
-  }
-  const contract = resolveFinanceIntradayActiveRuleContract(activeIntradayRules[0]);
-  if (contract.intervalSeconds !== config.intervalSeconds || contract.feed !== config.feed) {
-    throw new Error(
-      `active intraday strategy ${contract.ruleId} has parameters incompatible with scheduler settings`,
-    );
-  }
-  return contract;
+  return (await resolveActiveIntradayRules(directory, config))[0];
 }
 
 function numericExtra(args: readonly string[], flag: string): number {
@@ -2866,6 +2929,7 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
               maxInstrumentNotional: numericExtra(args, "--max-instrument-notional"),
               maxOrdersPerRun: numericExtra(args, "--max-orders"),
             },
+            capsFromEquity: true,
             signal: context.signal,
           });
           {
@@ -2905,9 +2969,9 @@ async function resolveIntradayRuntimeOptions(
 ): Promise<SchedulerOptions> {
   let runtimeOptions = options;
   if (options.command === "loop" && options.intraday) {
-    let strategyContract: FinanceIntradayActiveRuleContract | undefined;
+    let contracts: readonly FinanceIntradayActiveRuleContract[] = [];
     try {
-      strategyContract = await resolveActiveIntradayRule(directory, options.intraday);
+      contracts = await resolveActiveIntradayRules(directory, options.intraday);
     } catch (error) {
       process.stderr.write(
         `intraday strategy resolution unavailable; monitoring and placement disabled: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -2921,18 +2985,24 @@ async function resolveIntradayRuntimeOptions(
           place: false,
           placementEligibility: "active_rule_unavailable",
           strategyContract: undefined,
+          strategyContracts: undefined,
           scope: undefined,
         },
       };
     }
+    const strategyContract = contracts[0];
     if (strategyContract) {
+      const union = (lists: readonly (readonly string[])[]) =>
+        Object.freeze([
+          ...new Set(lists.flatMap((list) => list.map((instrument) => instrument.toUpperCase()))),
+        ]);
       let instruments: readonly string[] = [];
       let executionInstruments: readonly string[] = [];
       let scope: FinanceIntradayMonitorScope | undefined;
       let universeUnavailable = false;
       if (options.intraday.instrumentSource === "active_rule") {
-        instruments = strategyContract.instruments;
-        executionInstruments = strategyContract.instruments;
+        instruments = union(contracts.map((contract) => contract.instruments));
+        executionInstruments = instruments;
         scope = { kind: "strategy_universe" };
       } else if (options.intraday.instrumentSource === "explicit") {
         instruments = options.intraday.instruments;
@@ -2945,9 +3015,12 @@ async function resolveIntradayRuntimeOptions(
           );
           assertUniverseSnapshotNotSupersededByFailure(directory, snapshot);
           instruments = snapshot.selected;
-          executionInstruments = financeIntradayExecutionUniverse(
-            strategyContract,
-            snapshot.selected,
+          // Placement follows the union of every contract's own Paper universe; each
+          // contract still filters its entries inside the monitor.
+          executionInstruments = union(
+            contracts.map((contract) =>
+              financeIntradayExecutionUniverse(contract, snapshot.selected),
+            ),
           );
           scope = {
             kind: "system_universe",
@@ -2964,6 +3037,9 @@ async function resolveIntradayRuntimeOptions(
           );
         }
       }
+      const eligibleContracts = contracts.filter(
+        (contract) => contract.eligibility.automatedPaperPlacementAllowed,
+      );
       const placementEligibility = !options.intraday.placementRequested
         ? "not_requested"
         : options.intraday.instrumentSource === "explicit"
@@ -2973,13 +3049,13 @@ async function resolveIntradayRuntimeOptions(
             : options.intraday.instrumentSource === "system_universe" &&
                 executionInstruments.length === 0
               ? "instrument_scope_mismatch"
-              : strategyContract.eligibility.status;
+              : (eligibleContracts[0] ?? contracts[0]).eligibility.status;
       const place =
         options.intraday.placementRequested &&
         options.intraday.instrumentSource !== "explicit" &&
         !universeUnavailable &&
         executionInstruments.length > 0 &&
-        strategyContract.eligibility.automatedPaperPlacementAllowed;
+        eligibleContracts.length > 0;
       runtimeOptions = {
         ...options,
         intraday: {
@@ -2993,6 +3069,7 @@ async function resolveIntradayRuntimeOptions(
           place,
           placementEligibility,
           strategyContract,
+          strategyContracts: contracts,
           ...(scope ? { scope } : {}),
         },
       };
@@ -3384,6 +3461,9 @@ async function runTradingTickOnAccountLane(
           openingRangeBars: context.options.intraday.openingRangeBars,
           rewardRisk: context.options.intraday.rewardRisk,
           strategyContract: context.options.intraday.strategyContract!,
+          strategyContracts: context.options.intraday.strategyContracts ?? [
+            context.options.intraday.strategyContract!,
+          ],
           scope: context.options.intraday.scope!,
           ...(context.resolveMarketSession
             ? { resolveMarketSession: context.resolveMarketSession }
@@ -3448,6 +3528,7 @@ async function runTradingTickOnAccountLane(
                 ),
                 maxOrdersPerRun: numericExtra(context.options.extraArgs, "--max-orders"),
               },
+              capsFromEquity: true,
               tradeDecisionReviewer: createIntradayTradeDecisionReviewer(
                 context.options.researchPlan?.ask,
                 {

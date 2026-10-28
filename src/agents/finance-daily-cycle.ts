@@ -50,7 +50,11 @@ import {
   FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES,
   financeMonthlyTrendReturn,
 } from "./finance-daily-strategy.js";
-import { freshExecutionCapacity } from "./finance-execution-capacity.js";
+import {
+  accountCeilingCaps,
+  capacityFundingBudget,
+  freshExecutionCapacity,
+} from "./finance-execution-capacity.js";
 export { annualisedVol } from "./finance-daily-strategy.js";
 import {
   financeExecutionResearchLineageSchema,
@@ -218,6 +222,10 @@ export type FinanceDailyAccountBook = Readonly<{
     uncertaintyReserve: number;
     /** Fresh fully-funded cash; omitted only by legacy read-only callers. */
     availableCash?: number;
+    /** Observed broker buying power; present only when the policy authorizes margin. */
+    buyingPower?: number;
+    /** Policy fraction of buying power deployable; paired with buyingPower. */
+    buyingPowerUtilizationFraction?: number;
   }>;
 }>;
 
@@ -232,6 +240,8 @@ export type FinanceDailyCycleParams = Readonly<{
   equity: number;
   asOf: string;
   caps: FinanceDailyCycleCaps;
+  /** Derive the per-order ceiling from account equity instead of the declared caps. */
+  capsFromEquity?: boolean;
   runAuthorizationId: string;
   /** Absolute weight difference that must be exceeded before a position is touched. */
   rebalanceBand?: number;
@@ -759,6 +769,10 @@ export async function runFinanceDailyCycle(
   params: FinanceDailyCycleParams,
 ): Promise<FinanceDailyCycleReport> {
   const asOf = params.asOf;
+  // Production opts into deriving the per-order ceiling from the account instead of a
+  // frozen startup constant; callers that declare explicit caps keep them.
+  const caps =
+    params.capsFromEquity === true ? accountCeilingCaps(params.caps, params.equity) : params.caps;
   if (params.trendStrategies && !params.portfolioPlan) {
     throw new Error("multiple strategy inputs require an explicit portfolio budget");
   }
@@ -1235,15 +1249,13 @@ export async function runFinanceDailyCycle(
         ? Math.max(
             0,
             Math.floor(
-              (params.caps.maxInstrumentNotional -
+              (caps.maxInstrumentNotional -
                 heldInstrumentNotional(target.instrument, target.close)) *
                 100,
             ) / 100,
           )
         : Number.POSITIVE_INFINITY;
-    const notional = Number(
-      Math.min(desiredNotional, params.caps.maxOrderNotional, headroom).toFixed(2),
-    );
+    const notional = Number(Math.min(desiredNotional, caps.maxOrderNotional, headroom).toFixed(2));
     if (delta > 0 && desiredNotional >= 0.01 && headroom < 0.01) {
       refusals.push(
         `${target.instrument}: instrument exposure at declared cap; target remains unmet`,
@@ -1412,13 +1424,16 @@ export async function runFinanceDailyCycle(
       : undefined;
   if (capacity) {
     const eligible = new Set(reviewCandidates.map((candidate) => candidate.instrument));
+    // Margin mode uses the policy-bounded share of observed buying power as the cash
+    // equivalent; fully-funded mode keeps the stricter observed-cash bound.
+    const cashBudget = capacityFundingBudget(capacity);
     let remaining = Math.max(
       0,
       Math.min(
         capacity.maxGrossExposure - capacity.grossExposure - capacity.uncertaintyReserve,
-        capacity.availableCash === undefined
+        cashBudget === undefined
           ? Number.POSITIVE_INFINITY
-          : capacity.availableCash - capacity.uncertaintyReserve,
+          : cashBudget - capacity.uncertaintyReserve,
       ),
     );
     // Allocate the observed funds in the same priority as execution, before review.
@@ -1512,7 +1527,7 @@ export async function runFinanceDailyCycle(
       ruleIds: strategyDefinitions.map((strategy) => strategy.ruleId),
       equity,
       rebalanceBand: band,
-      caps: params.caps,
+      caps,
       ...(accountBook ? { positionBookObservedAt: accountBook.observedAt } : {}),
       reconciliation: {
         status: reconciliation?.status ?? "unverified",
@@ -1821,9 +1836,9 @@ export async function runFinanceDailyCycle(
         budget: {
           automation: "unattended",
           allowedInstruments: instruments,
-          maxOrderNotional: params.caps.maxOrderNotional,
-          maxInstrumentNotional: params.caps.maxInstrumentNotional,
-          maxOrdersPerRun: params.caps.maxOrdersPerRun,
+          maxOrderNotional: caps.maxOrderNotional,
+          maxInstrumentNotional: caps.maxInstrumentNotional,
+          maxOrdersPerRun: caps.maxOrdersPerRun,
         },
         instruments,
         ordersPlacedThisRun: placed.length,

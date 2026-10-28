@@ -292,16 +292,26 @@ export async function recoverFinanceResearchHistory(control: FinanceResearchExec
         }
         const intent = claim.binding.intent;
         const read = createFinanceUncachedFetch({ directory: control.stateDirectory });
-        const originalQuantity = claim.binding.positionQuantity;
-        const protection = claim.binding.protectiveOrders;
+        const shortPosition =
+          claim.binding.positionQuantity !== undefined && claim.binding.positionQuantity < 0;
+        const protection = shortPosition
+          ? claim.binding.protectiveBuyOrders
+          : claim.binding.protectiveOrders;
+        const originalQuantity =
+          claim.binding.positionQuantity === undefined
+            ? undefined
+            : Math.abs(claim.binding.positionQuantity);
         if (
-          intent.side === "sell" &&
+          (shortPosition ? intent.side === "buy" : intent.side === "sell") &&
           protection?.length &&
           (originalQuantity === undefined ||
             intent.quantity >
               originalQuantity - protection.reduce((sum, order) => sum + order.quantity, 0))
         ) {
-          if (originalQuantity === undefined || protection.length !== 1) {
+          if (
+            originalQuantity === undefined ||
+            protection.reduce((sum, order) => sum + order.quantity, 0) !== originalQuantity
+          ) {
             return undefined;
           }
           // Research history has read authority only. Protection restoration
@@ -310,7 +320,7 @@ export async function recoverFinanceResearchHistory(control: FinanceResearchExec
             accountId: claim.binding.accountId,
             intent,
             positionQuantity: originalQuantity,
-            protection: protection[0],
+            protections: protection,
             credentials: { keyId: env.ALPACA_API_KEY_ID, secret: env.ALPACA_API_SECRET_KEY },
             read,
             signal,

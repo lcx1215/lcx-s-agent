@@ -122,6 +122,12 @@ export type FinanceExecutionIntent = Readonly<{
   targetWeightAuthorization?: FinanceExecutionTargetWeightAuthorization;
   instrument: string;
   side: FinanceOrderSide;
+  /**
+   * Explicit open/close intent. Absent keeps the legacy long-only semantics: a sell
+   * reduces a long and may not cross zero. `"open"` on a sell is the only way to open a
+   * short, and `"close"` on a buy is the only way to cover one.
+   */
+  positionEffect?: "open" | "close";
   orderType: FinanceOrderType;
   quantity: number;
   /** Required by `limit` and rejected by `market`; a silent default would change the order. */

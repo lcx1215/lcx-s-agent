@@ -7,7 +7,10 @@ import {
 } from "./finance-alpaca-run.js";
 import { AlpacaSafetyQuoteReadError } from "./finance-alpaca-safety-provider.js";
 import { FinanceAccountReadError } from "./finance-alpaca-safety-transport.js";
-import { readFinanceBrokerExitFeedback } from "./finance-broker-profit-feedback.js";
+import {
+  readFinanceBrokerExitFeedback,
+  readFinanceBrokerProfitFeedback,
+} from "./finance-broker-profit-feedback.js";
 import { caseflowFingerprint } from "./finance-caseflow.js";
 import {
   executionQuoteIssue,
@@ -16,7 +19,11 @@ import {
   type FinanceDailyCycleExecutionQuote,
 } from "./finance-daily-cycle.js";
 import { readFinanceDailyDecisionHistory } from "./finance-daily-decision-history.js";
-import { freshExecutionCapacity } from "./finance-execution-capacity.js";
+import {
+  accountCeilingCaps,
+  capacityFundingBudget,
+  freshExecutionCapacity,
+} from "./finance-execution-capacity.js";
 import {
   financeExecutionGrossExposureIssue,
   FinanceExecutionSafetyFactsError,
@@ -35,7 +42,12 @@ import {
   type FinanceIntradayOutcomeInput,
 } from "./finance-intraday-control-ledger.js";
 import {
-  FINANCE_INTRADAY_OPENING_RANGE_FORM,
+  conditionFinanceRiskFraction,
+  financeEdgeCohortFromMethod,
+  shouldBlockFinanceEntry,
+} from "./finance-intraday-edge.js";
+import {
+  FINANCE_INTRADAY_RULE_FORMS,
   type FinanceIntradayActiveRuleContract,
   resolveFinanceIntradayActiveRuleContract,
   summarizeFinanceIntradayRule,
@@ -44,6 +56,7 @@ import {
   readFinanceIntradayOwnedPositions,
   receiptsForIntradayStrategy,
 } from "./finance-intraday-position.js";
+import { DEFAULT_FINANCE_CLASS_RULES } from "./finance-mandate.js";
 import {
   readFinanceResearchPortfolioPlan,
   financeStrategyCapitalBudget,
@@ -203,14 +216,19 @@ const FINANCE_INTRADAY_QUOTE_PRICE_BAND = 0.0002;
  * as the executed notional stays within the reviewed notional plus tolerance; a sell
  * tranche is an owned-quantity decision, so any change is a resize.
  */
-function resizedReviewedIntent(params: {
+export function resizedReviewedIntent(params: {
   reviewedQuantity: number;
   reviewedNotional: number;
   nextQuantity: number;
   nextPrice: number;
   side: string;
+  /** True only when the review itself carried a smaller size proposal. */
+  allowShrink?: boolean;
 }): boolean {
   if (params.nextQuantity === params.reviewedQuantity) {
+    return false;
+  }
+  if (params.allowShrink === true && params.nextQuantity < params.reviewedQuantity) {
     return false;
   }
   if (params.side !== "buy") {
@@ -295,12 +313,14 @@ async function managedDynamicExitProofIssue(
   if (!proof) {
     return "dynamic-universe exit is missing its managed-position proof";
   }
+  const expectedExitAction = proof.positionQuantity > 0 ? "sell" : "buy";
+  const expectedEntryAction = proof.positionQuantity > 0 ? "buy" : "sell";
   if (
     contract.paperUniverseScope !== "fresh_us_equity_selection_v1" ||
-    decision.input.action !== "sell" ||
+    decision.input.action !== expectedExitAction ||
     !["opening_range_stop", "reward_target", "pre_close"].includes(decision.input.reason) ||
     proof.accountId !== accountId ||
-    proof.positionQuantity <= 0
+    proof.positionQuantity === 0
   ) {
     return "dynamic-universe exit proof is outside the opted-in Paper exit contract";
   }
@@ -310,7 +330,7 @@ async function managedDynamicExitProofIssue(
   const entry = decisions.find((record) => record.ref === proof.entryDecisionRef);
   if (
     !entry ||
-    entry.input.action !== "buy" ||
+    entry.input.action !== expectedEntryAction ||
     entry.input.instrument !== decision.input.instrument ||
     entry.input.strategyRule !== contract.ruleId ||
     entry.input.strategyBinding?.scope !== "system_universe" ||
@@ -330,7 +350,7 @@ async function managedDynamicExitProofIssue(
     entryReceipt.accountId !== accountId ||
     entryReceipt.instrument !== decision.input.instrument ||
     entryReceipt.intentId !== `intent:${entry.input.signalId}` ||
-    entryReceipt.side !== "buy" ||
+    entryReceipt.side !== expectedEntryAction ||
     entryReceipt.fill.filledQuantity <= 0 ||
     entryReceipt.fill.terminalOrderIdentity?.terminal !== true ||
     !entryReceipt.fill.terminalOrderIdentity.orderId.trim()
@@ -368,7 +388,7 @@ async function managedDynamicExitProofIssue(
       ?.quantity ?? 0;
   if (
     !Number.isFinite(currentQuantity) ||
-    currentQuantity <= 0 ||
+    currentQuantity === 0 ||
     Math.abs(currentQuantity - proof.positionQuantity) > 1e-6
   ) {
     return "dynamic-universe exit proof does not match the canonical current owned quantity";
@@ -391,7 +411,8 @@ async function strategyBindingIssue(
   }
   if (
     binding.scope === "managed_position_exit" &&
-    (decision.input.action !== "sell" || binding.managedExitProof === undefined)
+    (binding.managedExitProof === undefined ||
+      decision.input.action !== (binding.managedExitProof.positionQuantity > 0 ? "sell" : "buy"))
   ) {
     return "managed-position scope only authorizes a proven existing-position exit";
   }
@@ -413,20 +434,26 @@ async function strategyBindingIssue(
     return marketSessionIssue ?? "intraday decision is outside its bound market-calendar session";
   }
   const { ledger } = await readFinanceStrategyRuleLedger(directory);
+  const protectiveExitDecision =
+    (decision.input.action === "sell" && decision.input.positionEffect !== "open") ||
+    (decision.input.action === "buy" && decision.input.positionEffect === "close");
   const retiredExit =
-    decision.input.action === "sell" &&
+    protectiveExitDecision &&
     ["opening_range_stop", "reward_target", "pre_close"].includes(decision.input.reason) &&
     ledger.rules.some(
       (rule) => rule.ruleId === decision.input.strategyRule && rule.state === "retired",
     );
+  // The decision names its own rule and activation; the tick may run several rules over
+  // one instrument, so "exactly one active rule" is no longer the binding identity.
   const matching = ledger.rules.filter(
     (rule) =>
-      rule.form === FINANCE_INTRADAY_OPENING_RANGE_FORM &&
-      (retiredExit
-        ? rule.ruleId === decision.input.strategyRule && rule.state === "retired"
-        : rule.state === "active"),
+      FINANCE_INTRADAY_RULE_FORMS.includes(
+        rule.form as (typeof FINANCE_INTRADAY_RULE_FORMS)[number],
+      ) &&
+      rule.ruleId === decision.input.strategyRule &&
+      (retiredExit ? rule.state === "retired" : rule.state === "active"),
   );
-  if (matching.length !== 1 || matching[0]?.ruleId !== decision.input.strategyRule) {
+  if (matching.length !== 1) {
     return "intraday strategy is missing, ambiguous, or no longer active";
   }
   let contract;
@@ -504,8 +531,11 @@ async function strategyBindingIssue(
       ).positions.find((position) => position.instrument === decision.input.instrument)?.quantity ??
       0;
     const owned = await net(boundReceipts);
-    if (owned <= 0 || owned !== (await net(receipts))) {
+    if (owned === 0 || owned !== (await net(receipts))) {
       return "retired strategy exit lacks unambiguous account-bound entry ownership";
+    }
+    if (decision.input.action !== (owned > 0 ? "sell" : "buy")) {
+      return "retired strategy exit action does not retire the owned position";
     }
     // Retirement removes entry authority, not the obligation to close proven inventory.
     // The original declaration, session, quote, broker holding and execution gates still apply.
@@ -534,11 +564,133 @@ async function strategyBindingIssue(
   return contract;
 }
 
+type MeasuredEdgeMethod = Readonly<{
+  ruleId: string;
+  declarationRef: string;
+  activationRef: string;
+  matchedLotCount: number;
+  fullyClosedEntryCount: number;
+  netPnlMean: number | null;
+  netPnlStandardError: number | null;
+  netPnlWinRate: number | null;
+  netMatchedPnl: number | null;
+  edgeTrend?: string;
+}>;
+type MeasuredEdgeReader = (
+  directory: string,
+  asOf: string,
+) => Promise<
+  Readonly<{
+    status: string;
+    accounts?: readonly Readonly<{
+      methodPerformance?: Readonly<{ methods: readonly MeasuredEdgeMethod[] }>;
+    }>[];
+  }>
+>;
+
+const readMeasuredEdge: MeasuredEdgeReader = async (directory, asOf) => {
+  const feedback = await readFinanceBrokerProfitFeedback(directory, asOf);
+  if (feedback.status !== "present" || !Array.isArray(feedback.accounts)) {
+    return { status: feedback.status };
+  }
+  return {
+    status: feedback.status,
+    accounts: feedback.accounts.flatMap((account) =>
+      "methodPerformance" in account
+        ? [{ methodPerformance: { methods: account.methodPerformance.methods } }]
+        : [],
+    ),
+  };
+};
+
+/**
+ * The host's measured-edge judgement for this exact rule version.
+ *
+ * Returns undefined when there is nothing trustworthy to condition on. A missing broker
+ * read is a diagnostic gap, never a trading halt. The reviewer receives the same
+ * verdict and trend, so the thinking chain and the sizing chain judge one number set.
+ */
+export type MeasuredEdge = Readonly<{
+  multiplier: number;
+  verdict: string;
+  trend: string;
+  /** True when the optimistic bound of the measured cohort is still negative. */
+  blocked: boolean;
+  blockReason: string;
+}>;
+
+export async function measureEdge(
+  directory: string,
+  input: FinanceIntradayDecisionRecord["input"],
+  read: MeasuredEdgeReader = readMeasuredEdge,
+): Promise<MeasuredEdge | undefined> {
+  const binding = input.strategyBinding;
+  if (!binding) {
+    return undefined;
+  }
+  try {
+    const feedback = await read(directory, new Date().toISOString());
+    if (feedback.status !== "present") {
+      return undefined;
+    }
+    const methods = (feedback.accounts ?? []).flatMap(
+      (account) => account.methodPerformance?.methods ?? [],
+    );
+    const method = methods.find(
+      (candidate) =>
+        candidate.ruleId === input.strategyRule &&
+        candidate.declarationRef === binding.declarationRef &&
+        candidate.activationRef === binding.activationRef,
+    );
+    if (!method) {
+      return undefined;
+    }
+    const conditioned = conditionFinanceRiskFraction({
+      cohort: financeEdgeCohortFromMethod(method),
+    });
+    const entryVerdict = shouldBlockFinanceEntry({
+      cohort: financeEdgeCohortFromMethod(method),
+    });
+    if (conditioned.multiplier < 1 || entryVerdict.blocked) {
+      process.stderr.write(
+        `intraday edge conditioning: ${conditioned.verdict} x${conditioned.multiplier} ` +
+          `for ${input.strategyRule}: ${conditioned.reasons.join("; ")}` +
+          `${entryVerdict.blocked ? ` | ${entryVerdict.reason}` : ""}\n`,
+      );
+    }
+    return Object.freeze({
+      multiplier: conditioned.multiplier,
+      verdict: conditioned.verdict,
+      trend: method.edgeTrend ?? "unknown",
+      blocked: entryVerdict.blocked,
+      blockReason: entryVerdict.reason,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/** Backwards-compatible scalar view: only a shrinking multiplier, never a widening one. */
+export async function measuredEdgeRiskFraction(
+  directory: string,
+  input: FinanceIntradayDecisionRecord["input"],
+  read: MeasuredEdgeReader = readMeasuredEdge,
+): Promise<number | undefined> {
+  const measured = await measureEdge(directory, input, read);
+  return measured && measured.multiplier < 1 ? measured.multiplier : undefined;
+}
+
 export async function executeFinanceIntradayDecision(params: {
   directory: string;
   decision: FinanceIntradayDecisionRecord;
   controller: Controller;
-  caps: { maxOrderNotional: number; maxInstrumentNotional: number; maxOrdersPerRun: number };
+  caps: {
+    maxOrderNotional: number;
+    maxInstrumentNotional: number;
+    maxOrdersPerRun: number;
+  };
+  /** Derive the per-order ceiling from account equity instead of the declared caps. */
+  capsFromEquity?: boolean;
   tradeDecisionReviewer?: FinanceTradeDecisionReviewer;
   signal?: AbortSignal;
   now?: () => number;
@@ -707,30 +859,52 @@ export async function executeFinanceIntradayDecision(params: {
     const owned =
       ownedBook.positions.find((position) => position.instrument === input.instrument)?.quantity ??
       0;
-    const sellQuantity = input.strategyBinding?.managedExitProof?.positionQuantity ?? owned;
-    const positionRefused =
-      (input.action === "buy" && owned !== 0) ||
-      (input.action === "sell" &&
-        (sellQuantity <= 0 || sellQuantity > owned || sellQuantity > brokerHeld));
+    const shortOpen = input.action === "sell" && input.positionEffect === "open";
+    const shortCover = input.action === "buy" && input.positionEffect === "close";
+    const shortQuantity = Math.abs(Math.min(0, brokerHeld));
+    // A short entry is a new position from flat; a cover retires an observed short.
+    // Long exits keep the existing owned-tranche quantity.
+    const sellQuantity = shortCover
+      ? shortQuantity
+      : (input.strategyBinding?.managedExitProof?.positionQuantity ?? owned);
+    const positionRefused = shortOpen
+      ? owned !== 0 || brokerHeld !== 0 || input.stopPrice === undefined
+      : shortCover
+        ? owned >= 0 || brokerHeld >= 0 || shortQuantity <= 0 || shortQuantity > Math.abs(owned)
+        : (input.action === "buy" && owned !== 0) ||
+          (input.action === "sell" &&
+            (sellQuantity <= 0 || sellQuantity > owned || sellQuantity > brokerHeld));
     if (positionRefused) {
       const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "refused",
-        reasons: [
-          `position gate refused ${input.action}: intraday-owned quantity ${owned}, ` +
-            `broker-total quantity ${brokerHeld}`,
-        ],
+        reasons: shortOpen
+          ? [
+              `position gate refused short open: intraday-owned ${owned}, broker ${brokerHeld}; ` +
+                "a short entry requires a flat book and a declared stop",
+            ]
+          : shortCover
+            ? [
+                `position gate refused short cover: broker short ${brokerHeld}, ` +
+                  `intraday-owned ${owned}; a cover retires only the owned short`,
+              ]
+            : [
+                `position gate refused ${input.action}: intraday-owned quantity ${owned}, ` +
+                  `broker-total quantity ${brokerHeld}`,
+              ],
       });
       return Object.freeze({ status: "refused" as const, outcome: outcome.input });
     }
     // Only strategy-bound, owned-position reductions bypass discretionary model review.
+    // A cover retires risk and needs the same treatment as a protective long exit.
     const protectiveExit =
-      input.action === "sell" &&
-      ["opening_range_stop", "reward_target", "pre_close"].includes(input.reason);
+      shortCover ||
+      (input.action === "sell" &&
+        ["opening_range_stop", "reward_target", "pre_close"].includes(input.reason));
     let capitalBudget: FinanceStrategyCapitalBudget | undefined;
     let portfolioPlanRef: string | undefined;
     let capitalBudgetFailure = "plan_read";
-    if (input.action === "buy") {
+    if (input.action === "buy" && !shortCover) {
       try {
         const plan = await waitForPreparation(signal, () =>
           readFinanceResearchPortfolioPlan(params.directory),
@@ -862,26 +1036,33 @@ export async function executeFinanceIntradayDecision(params: {
       return Object.freeze({ status: "refused" as const, outcome: outcome.input });
     }
     const capacity =
-      input.action === "buy"
+      (input.action === "buy" && !shortCover) || shortOpen
         ? freshExecutionCapacity(account, params.controller.accountId, now())
         : undefined;
+    const fundingBudget = capacity ? capacityFundingBudget(capacity) : undefined;
     const entryHeadroom = capacity
       ? Math.max(
           0,
           Math.min(
             capacity.maxGrossExposure - capacity.grossExposure - capacity.uncertaintyReserve,
-            capacity.availableCash === undefined
+            fundingBudget === undefined
               ? Number.POSITIVE_INFINITY
-              : capacity.availableCash - capacity.uncertaintyReserve,
+              : fundingBudget - capacity.uncertaintyReserve,
           ),
         )
       : undefined;
     // Size before review from trusted remaining funds. The final locked gate still
     // rereads broker facts; a reviewed discretionary candidate is not resized.
+    // Production opts into deriving the per-order ceiling from the account instead of a
+    // frozen startup constant; callers that declare explicit caps keep them.
+    const caps =
+      params.capsFromEquity === true
+        ? accountCeilingCaps(params.caps, account.equity)
+        : params.caps;
     const orderCaps = {
-      ...params.caps,
+      ...caps,
       maxOrderNotional: Math.min(
-        params.caps.maxOrderNotional,
+        caps.maxOrderNotional,
         entryHeadroom !== undefined && entryHeadroom > 0 ? entryHeadroom : Number.POSITIVE_INFINITY,
         capitalBudget?.availableNotional ?? Number.POSITIVE_INFINITY,
       ),
@@ -905,6 +1086,20 @@ export async function executeFinanceIntradayDecision(params: {
     // an owned tranche; original fill/protection owners retain the remainder.
     // A refreshed quote may shrink this tranche but cannot enlarge it.
     const initialSellQuantity = boundedExitQuantity(referencePrice);
+    // A short entry is a new position, so it cannot reuse the owned-tranche quantity.
+    // The compiler sizes it from the declared stop; this controller bound then keeps
+    // that size inside the unchanged order notional caps before the model reviews it.
+    let shortOpenQuantity: number | undefined;
+    // Filled below for entries only, from this exact rule version's measured net
+    // cohort. Undefined keeps the declared fraction.
+    let riskFractionMultiplier: number | undefined;
+    /** Shared with the review packet so the thinking chain sees the same judgement. */
+    let measuredEdge: MeasuredEdge | undefined;
+    // Model-proposed fraction of equity, set only after an approving review. It
+    // applies to buy entries and short opens; exits and covers stay quantity-bound.
+    let riskFractionOverride: number | undefined;
+    /** The reviewed proposal, so a smaller sell tranche is not mistaken for a resize. */
+    let reviewedRiskFraction: number | undefined;
     const orderRequest = (price: number): FinanceAlpacaRunRequest => ({
       credentialStateDirectory: params.directory,
       createSafetyContext: params.controller.createSafetyContext,
@@ -917,7 +1112,7 @@ export async function executeFinanceIntradayDecision(params: {
         assetClass: "us_equity",
         horizonDays: 1,
         thesis: `${input.strategyRule}: ${input.reason}; dataset ${input.datasetHeadRef}`,
-        ...(input.action === "buy" && input.stopPrice !== undefined
+        ...(input.action === "buy" && !shortCover && input.stopPrice !== undefined
           ? {
               invalidationPrice: input.stopPrice,
               targetPrice: input.targetPrice,
@@ -925,11 +1120,13 @@ export async function executeFinanceIntradayDecision(params: {
                 ? { priceNormalization: input.strategyBinding.priceNormalization }
                 : {}),
             }
-          : {}),
+          : shortOpen && input.stopPrice !== undefined
+            ? { invalidationPrice: input.stopPrice, targetPrice: input.targetPrice }
+            : {}),
       },
       market: { referencePrice: price, referencePriceAt: quote.referencePriceAt },
       equity: account.equity,
-      ...(input.action === "buy"
+      ...(input.action === "buy" && !shortCover
         ? {
             committedInstrumentNotional: Math.max(
               Math.abs(
@@ -948,15 +1145,58 @@ export async function executeFinanceIntradayDecision(params: {
       },
       instruments: [input.instrument],
       strategyClass: "A",
-      ...(input.action === "sell"
-        ? { quantityOverride: Math.min(initialSellQuantity, boundedExitQuantity(price)) }
-        : {}),
+      ...(shortOpen
+        ? { positionEffect: "open" as const }
+        : shortCover
+          ? { positionEffect: "close" as const }
+          : {}),
+      ...(shortOpen
+        ? shortOpenQuantity === undefined
+          ? {}
+          : { quantityOverride: shortOpenQuantity }
+        : input.action === "sell" || shortCover
+          ? { quantityOverride: Math.min(initialSellQuantity, boundedExitQuantity(price)) }
+          : {}),
+      ...(riskFractionMultiplier === undefined ? {} : { riskFractionMultiplier }),
+      ...(riskFractionOverride === undefined ? {} : { riskFractionOverride }),
       mode: "paper",
       signal,
     });
+    // Conditional sizing applies to new entries only; exits and covers are bound to the
+    // owned quantity. A missing cohort leaves the declared fraction untouched.
+    if ((input.action === "buy" && !shortCover) || shortOpen) {
+      measuredEdge = await measureEdge(params.directory, input);
+      riskFractionMultiplier =
+        measuredEdge !== undefined && measuredEdge.multiplier < 1
+          ? measuredEdge.multiplier
+          : undefined;
+      // Ruthless only where the evidence is one-sided: a rule whose optimistic bound is
+      // still negative does not get a smaller order, it gets no new order. Exits and
+      // covers are untouched, so an open position can still be retired.
+      if (measuredEdge?.blocked) {
+        const outcome = await appendOutcome({
+          signalId: input.signalId,
+          status: "refused",
+          reasons: [`measured_negative_expectancy: ${measuredEdge.blockReason}`],
+          ...reviewHistory(),
+        });
+        return Object.freeze({
+          status: "refused" as const,
+          outcome: outcome.input,
+          ...reviewHistory(),
+        });
+      }
+    }
     // Reject known sizing/price contradictions before spending on discretionary review.
     // The venue path recompiles with the final quote and still owns all safety reservations.
-    const preflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
+    let preflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
+    if (preflight.ok && shortOpen) {
+      const shortQuantityCap = Math.floor(exitNotionalCap / referencePrice);
+      if (preflight.intent.quantity > shortQuantityCap) {
+        shortOpenQuantity = shortQuantityCap;
+        preflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
+      }
+    }
     // The notional the reviewer approves. A buy's share count may follow the price, but
     // the executed notional must not exceed this by more than the resize tolerance.
     const reviewedNotional = preflight.ok ? preflight.intent.quantity * referencePrice : 0;
@@ -972,7 +1212,7 @@ export async function executeFinanceIntradayDecision(params: {
       });
       return Object.freeze({ status: "refused" as const, outcome: outcome.input });
     }
-    if (input.action === "buy") {
+    if ((input.action === "buy" && !shortCover) || shortOpen) {
       if (capacity) {
         const intent = preflight.intent;
         const notional =
@@ -986,8 +1226,7 @@ export async function executeFinanceIntradayDecision(params: {
           reducing: false,
         });
         const fundingIssue =
-          capacity.availableCash !== undefined &&
-          capacity.availableCash - capacity.uncertaintyReserve < notional
+          fundingBudget !== undefined && fundingBudget - capacity.uncertaintyReserve < notional
             ? "execution_safety_funding_and_survival_facts_required"
             : undefined;
         const capacityIssue = issue ?? fundingIssue;
@@ -1078,7 +1317,7 @@ export async function executeFinanceIntradayDecision(params: {
         signalAnchor: input.signalId,
         ruleIds: [input.strategyRule],
         equity: account.equity,
-        caps: params.caps,
+        caps,
         positionBookObservedAt: account.observedAt,
         reconciliation: {
           status: reconciliation?.status ?? "unverified",
@@ -1114,6 +1353,27 @@ export async function executeFinanceIntradayDecision(params: {
             brokerPositionQuantity: brokerHeld,
             plannedQuantity: preflight.intent.quantity,
             plannedNotional: preflight.intent.quantity * referencePrice,
+            // Only a new entry can honour a model-proposed fraction: an exit or a
+            // cover is bound to the owned quantity and must not be resized.
+            ...((input.action === "buy" && !shortCover) || shortOpen
+              ? {
+                  riskFractionRange: {
+                    min: 0,
+                    max: DEFAULT_FINANCE_CLASS_RULES.A.maxRiskPerTradeFraction,
+                  },
+                }
+              : {}),
+            // The same measured-edge judgement that already shrank the plan, disclosed
+            // so the reviewer reasons about the number set it is choosing inside.
+            ...(measuredEdge
+              ? {
+                  measuredEdge: {
+                    multiplier: measuredEdge.multiplier,
+                    verdict: measuredEdge.verdict,
+                    trend: measuredEdge.trend,
+                  },
+                }
+              : {}),
             executionQuote: reviewQuoteSnapshot(quote, reviewAtMs),
           },
         ],
@@ -1300,6 +1560,17 @@ export async function executeFinanceIntradayDecision(params: {
           ...reviewHistory(),
         });
       }
+      // The model's proposed fraction applies to a new entry: buy or short open. The
+      // review validator already bounded it, and the compiler clamps it again to the
+      // class maximum before the edge multiplier shrinks it.
+      if (
+        reviewedDecision?.decision === "approve" &&
+        reviewedDecision.riskFraction !== undefined &&
+        ((input.action === "buy" && !shortCover) || shortOpen)
+      ) {
+        riskFractionOverride = reviewedDecision.riskFraction;
+        reviewedRiskFraction = reviewedDecision.riskFraction;
+      }
     }
     if (signal.aborted) {
       throw new Error("intraday decision was cancelled before execution");
@@ -1402,6 +1673,7 @@ export async function executeFinanceIntradayDecision(params: {
               nextQuantity: refreshedPreflight.intent.quantity,
               nextPrice: referencePrice,
               side: input.action,
+              allowShrink: reviewedRiskFraction !== undefined,
             })
           ) {
             refusal =
@@ -1492,6 +1764,7 @@ export async function executeFinanceIntradayDecision(params: {
             nextQuantity: finalPreflight.intent.quantity,
             nextPrice: referencePrice,
             side: input.action,
+            allowShrink: reviewedRiskFraction !== undefined,
           }))
       ) {
         const outcome = await appendOutcome({
@@ -1552,7 +1825,7 @@ export async function executeFinanceIntradayDecision(params: {
     if (remainingReviewMs !== undefined && now() >= reviewDeadlineAt) {
       throw new PreparationDeadlineError();
     }
-    if (input.action === "buy") {
+    if (input.action === "buy" && !shortCover) {
       let planIssue = false;
       try {
         const plan = await waitForPreparation(

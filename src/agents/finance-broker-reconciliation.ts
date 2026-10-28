@@ -44,6 +44,8 @@ type BrokerSnapshotFacts = {
   positions: readonly Record<string, unknown>[];
   cash: number;
   completeFromInception: boolean;
+  /** Broker-reported accrued_fees; when ~0 it confirms the broker has not charged recognized fees. */
+  accruedFees?: number;
 };
 
 /** Economic events, not order snapshots: never count both receipts and broker fills. */
@@ -205,11 +207,27 @@ function createBrokerActivityAccumulator(asOf?: string) {
         unexplainedQuantity: (actual.get(instrument) ?? 0) - (quantities.get(instrument) ?? 0),
       }))
       .filter((row) => Math.abs(row.unexplainedQuantity) > 1e-10);
-    const cashDifference = input.cash - cash;
+    const rawCashDifference = input.cash - cash;
+    const recognizedFeeCash = fees.reduce((sum, fee) => sum + fee.cash, 0);
+    // The paper broker reports FEE activities but does not always debit them from `cash`
+    // (accrued_fees stays 0). When the broker's own accrued_fees confirms it has not charged
+    // these fees, a cash gap exactly equal to the recognized fees is explained by that
+    // reporting difference; any other gap still blocks. We never invent a fee, and a gap
+    // that merely matches fees while the broker is still settling them (accrued_fees unknown
+    // or non-zero) stays blocked as lag.
+    const accruedFees = input.accruedFees;
+    const feeNonDebitExplained =
+      Number.isFinite(accruedFees) &&
+      Math.abs(accruedFees as number) <= 0.01 &&
+      Math.abs(rawCashDifference + recognizedFeeCash) <= 0.01;
+    const cashDifference = feeNonDebitExplained ? 0 : rawCashDifference;
     if (!input.completeFromInception) {
       issues.push("history_not_complete_from_inception");
     }
-    if (!Number.isFinite(input.cash) || Math.abs(cashDifference) > 0.01) {
+    if (
+      !Number.isFinite(input.cash) ||
+      (Math.abs(rawCashDifference) > 0.01 && !feeNonDebitExplained)
+    ) {
       issues.push("cash_difference");
     }
     return {
@@ -224,6 +242,8 @@ function createBrokerActivityAccumulator(asOf?: string) {
       cashComponents,
       brokerCash: input.cash,
       cashDifference,
+      rawCashDifference,
+      feeNonDebitExplained,
       differences,
       issues,
       // A quantity gap is not evidence of a fee, even when it matches a published rate.
@@ -254,6 +274,12 @@ export function assessFinanceBrokerExecutionReadiness(input: {
   >;
   positions: readonly { instrument: string; quantity: number; marketValue: number }[];
   isolation?: FinanceQuantityDifferenceIsolation;
+  /**
+   * A declared margin authorization makes a negative broker cash balance an expected
+   * debit rather than an unresolved account history. Gross exposure stays bounded by
+   * the policy owner; this assessment only proves the account history is coherent.
+   */
+  marginAuthorized?: boolean;
 }): FinanceExecutionReconciliation {
   const { reconciliation: r, isolation } = input;
   const blocked = (reason: string): FinanceExecutionReconciliation => ({
@@ -266,7 +292,7 @@ export function assessFinanceBrokerExecutionReadiness(input: {
   if (
     r.issues.length ||
     !Number.isFinite(r.brokerCash) ||
-    r.brokerCash < 0 ||
+    (r.brokerCash < 0 && input.marginAuthorized !== true) ||
     !Number.isFinite(r.cashDifference) ||
     Math.abs(r.cashDifference) > 0.01
   ) {
@@ -361,6 +387,19 @@ export async function syncFinanceBrokerReconciliation(
       throw new Error("broker reconciliation GET unavailable");
     }
     return JSON.parse(result.body) as unknown;
+  };
+  const optionalAccountNumber = (value: unknown): number | null => {
+    if (typeof value !== "number" && typeof value !== "string") {
+      return null;
+    }
+    if (
+      typeof value === "string" &&
+      !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/u.test(value.trim())
+    ) {
+      return null;
+    }
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
   };
   const first = (await get("/v2/account")) as Record<string, unknown>;
   if (first.id !== options.accountId || first.currency !== "USD") {
@@ -465,6 +504,7 @@ export async function syncFinanceBrokerReconciliation(
   const result = history.value.finish({
     positions,
     cash: number(last.cash),
+    accruedFees: optionalAccountNumber(last.accrued_fees) ?? undefined,
     completeFromInception:
       feesComplete &&
       !invalidHistoryEventTime &&
@@ -492,19 +532,6 @@ export async function syncFinanceBrokerReconciliation(
     orders,
     new Map(positions.map((row) => [brokerSymbol(row.symbol), number(row.qty)])),
   );
-  const optionalAccountNumber = (value: unknown): number | null => {
-    if (typeof value !== "number" && typeof value !== "string") {
-      return null;
-    }
-    if (
-      typeof value === "string" &&
-      !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/u.test(value.trim())
-    ) {
-      return null;
-    }
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  };
   // Optional in the receipt contract so older snapshots and adapters remain readable.
   const balanceDiagnostics: {
     balanceAsOf?: string | null;

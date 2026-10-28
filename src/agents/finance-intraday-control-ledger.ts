@@ -119,6 +119,7 @@ const FinanceIntradayExecutionSafetyFailureRecord = z
             stage: z.enum(FINANCE_PROTECTED_REDUCTION_STAGES),
             cancellationConfirmed: z.boolean(),
             sellExecutionEntered: z.boolean(),
+            reductionSide: z.enum(["sell", "buy"]).optional(),
             filledQuantity: z.number().finite().nonnegative().optional(),
             protectionRestored: z.boolean(),
             readFailure: ReadFailureSchema.optional(),
@@ -231,7 +232,15 @@ export const FinanceIntradayDecisionInput = z
     instrument: Text,
     sessionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u),
     action: z.enum(["buy", "sell"]),
-    reason: z.enum(["opening_range_breakout", "opening_range_stop", "reward_target", "pre_close"]),
+    /** Explicit short-open/cover intent; absent keeps the legacy reduce-only sell semantics. */
+    positionEffect: z.enum(["open", "close"]).optional(),
+    reason: z.enum([
+      "opening_range_breakout",
+      "opening_range_breakdown",
+      "opening_range_stop",
+      "reward_target",
+      "pre_close",
+    ]),
     referencePrice: z.number().finite().positive(),
     referencePriceAt: Iso,
     stopPrice: z.number().finite().positive().optional(),
@@ -241,7 +250,21 @@ export const FinanceIntradayDecisionInput = z
     /** Optional only for backward reading; the execution owner rejects legacy unbound signals. */
     strategyBinding: StrategyBinding.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((decision, context) => {
+    if (decision.positionEffect === "open" && decision.action !== "sell") {
+      context.addIssue({
+        code: "custom",
+        message: "only a sell can open a short; a buy open is a long entry without this field",
+      });
+    }
+    if (decision.positionEffect === "close" && decision.action !== "buy") {
+      context.addIssue({
+        code: "custom",
+        message: "only a buy can cover a short; a long exit is a sell without this field",
+      });
+    }
+  });
 export type FinanceIntradayDecisionInput = z.infer<typeof FinanceIntradayDecisionInput>;
 
 const RecordSchema = z
@@ -263,6 +286,7 @@ const IntradayReviewCandidateSchema = z
     strategyRule: Text,
     signalReason: z.enum([
       "opening_range_breakout",
+      "opening_range_breakdown",
       "opening_range_stop",
       "reward_target",
       "pre_close",
@@ -289,6 +313,24 @@ const IntradayReviewCandidateSchema = z
     capitalBudget: FinanceStrategyCapitalBudgetSchema.optional(),
     plannedQuantity: z.number().finite().positive().optional(),
     plannedNotional: z.number().finite().positive().optional(),
+    // Host-published range for a model-proposed risk fraction; the decision below
+    // carries the chosen number and the host still clamps and shrinks it.
+    riskFractionRange: z
+      .object({
+        min: z.number().finite().nonnegative(),
+        max: z.number().finite().positive().max(1),
+      })
+      .strict()
+      .optional(),
+    // Host measured-edge judgement; context for the reviewer, never a permission.
+    measuredEdge: z
+      .object({
+        multiplier: z.number().finite().positive().max(1),
+        verdict: Text,
+        trend: Text,
+      })
+      .strict()
+      .optional(),
     intradayOwnedQuantity: z.number().finite(),
     brokerPositionQuantity: z.number().finite(),
     executionQuote: z
@@ -365,6 +407,7 @@ const IntradayReviewDecisionSchema = z
     candidateId: Text,
     decision: z.enum(["approve", "veto"]),
     rationale: Text.max(800),
+    riskFraction: z.number().finite().positive().max(1).optional(),
     expectationGap: FinanceExpectationGapSchema.optional(),
     strategyReassessment: FinanceStrategyReassessmentSchema.optional(),
     strategyFeedbackResponse: FinanceStrategyFeedbackResponseSchema.optional(),

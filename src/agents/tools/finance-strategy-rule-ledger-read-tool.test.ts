@@ -67,6 +67,26 @@ describe("finance_strategy_rule_ledger_read", () => {
     expect(payload.rules?.[0]?.state).toBe("draft");
   });
 
+  it("reads the measured cohort back with the host's block verdict", async () => {
+    const directory = await storeDirectory();
+    await declareFinanceStrategyRule(directory, {
+      kind: "declared",
+      ruleId: "daily-momentum",
+      form: "expression",
+      instruments: ["AAA"],
+      emits: "target_weights",
+      schedule: { kind: "daily", at: "21:30" },
+      body: { expression: "close > sma(close,20)" },
+      observedAt: PAST,
+    });
+    const payload = await read({ directory, includePerformance: true });
+    expect(payload.ok).toBe(true);
+    const performance = payload.performance as Record<string, unknown>;
+    expect(performance.boundary).toBe("measured_matched_lots_not_alpha_proof");
+    // No broker book is seeded here, so the tool must report the gap rather than a zero.
+    expect(["absent", "unavailable"]).toContain(performance.status);
+  });
+
   it("withholds bodies by default and returns them on request", async () => {
     const directory = await storeDirectory();
     await declareFinanceStrategyRule(directory, {

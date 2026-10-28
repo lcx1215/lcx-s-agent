@@ -970,6 +970,9 @@ export async function runFinanceDailyCycleOperator(
           maxInstrumentNotional: options.maxInstrumentNotional,
           maxOrdersPerRun: ordersOverride.value,
         },
+        // The live path derives its per-order ceiling from the account, not from a
+        // frozen startup constant; the strategy's target and the account room decide size.
+        capsFromEquity: true,
         runAuthorizationId: `daily-cycle:${options.asOf.slice(0, 10)}`,
         rebalanceBand: options.band,
         place: options.place,

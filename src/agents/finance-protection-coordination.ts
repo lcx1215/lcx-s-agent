@@ -19,7 +19,13 @@ export function classifyFinanceProtectionOrders(
   now = Date.now(),
 ) {
   const reserved = new Map<string, number>();
+  /** Buy-to-cover stops reserve short inventory; kept separate from long sell stops. */
+  const reservedBuy = new Map<string, number>();
   const protective: (FinanceProtectiveOrder & {
+    instrument: string;
+    orderType: "stop" | "stop_limit";
+  })[] = [];
+  const protectiveBuy: (FinanceProtectiveOrder & {
     instrument: string;
     orderType: "stop" | "stop_limit";
   })[] = [];
@@ -45,6 +51,11 @@ export function classifyFinanceProtectionOrders(
         order.limit_price === undefined || order.limit_price === null
           ? undefined
           : Number(order.limit_price);
+    const held = positions.get(instrument);
+    // A sell stop protects a long; a buy stop protects a short. The sign of the held
+    // quantity decides which one this order can be; anything else stays unresolved.
+    const isLongProtection = order.side === "sell" && held !== undefined && held > 0;
+    const isShortProtection = order.side === "buy" && held !== undefined && held < 0;
     if (
       ![order.qty, order.filled_qty, order.stop_price].every(
         (value) => typeof value === "number" || (typeof value === "string" && value.trim() !== ""),
@@ -52,7 +63,7 @@ export function classifyFinanceProtectionOrders(
       !id.trim() ||
       seen.has(id) ||
       !instrument ||
-      order.side !== "sell" ||
+      (!isLongProtection && !isShortProtection) ||
       (orderType !== "stop" && orderType !== "stop_limit") ||
       (orderType === "stop" && limit !== undefined) ||
       (orderType === "stop_limit" &&
@@ -62,7 +73,7 @@ export function classifyFinanceProtectionOrders(
         ) ||
           !Number.isFinite(limit) ||
           limit! <= 0 ||
-          limit! > stop)) ||
+          (isLongProtection ? limit! > stop : limit! < stop))) ||
       order.status !== "new" ||
       order.time_in_force !== "gtc" ||
       !Number.isFinite(qty) ||
@@ -80,14 +91,15 @@ export function classifyFinanceProtectionOrders(
       continue;
     }
     seen.add(id);
-    const total = (reserved.get(instrument) ?? 0) + qty;
-    const held = positions.get(instrument);
-    if (held === undefined || !Number.isFinite(held) || held < 0 || total > held + 1e-10) {
+    const target = isShortProtection ? reservedBuy : reserved;
+    const total = (target.get(instrument) ?? 0) + qty;
+    const capacity = isShortProtection ? Math.abs(held) : held;
+    if (!Number.isFinite(capacity) || total > capacity + 1e-10) {
       unresolved.push(id);
       continue;
     }
-    reserved.set(instrument, total);
-    protective.push({
+    target.set(instrument, total);
+    (isShortProtection ? protectiveBuy : protective).push({
       id,
       instrument,
       quantity: qty,
@@ -99,9 +111,16 @@ export function classifyFinanceProtectionOrders(
   // Order validity alone says nothing about holdings with no recognized stop.
   // This is observed order coverage, not a guarantee of exit price or loss.
   const coverage = [...positions].map(([instrument, held]) => {
-    const supported = Number.isFinite(held) && held > 0;
-    const recognizedStopQuantity = supported ? Math.min(held, reserved.get(instrument) ?? 0) : 0;
-    const uncoveredQuantity = supported ? Math.max(0, held - recognizedStopQuantity) : null;
+    const size = Math.abs(held);
+    const supported = Number.isFinite(held) && held !== 0;
+    const reservedForSide =
+      held > 0
+        ? (reserved.get(instrument) ?? 0)
+        : held < 0
+          ? (reservedBuy.get(instrument) ?? 0)
+          : 0;
+    const recognizedStopQuantity = supported ? Math.min(size, reservedForSide) : 0;
+    const uncoveredQuantity = supported ? Math.max(0, size - recognizedStopQuantity) : null;
     return {
       instrument,
       positionQuantity: Number.isFinite(held) ? held : null,
@@ -116,20 +135,24 @@ export function classifyFinanceProtectionOrders(
             : ("no_recognized_stop" as const),
     };
   });
-  return { reserved, protective, unresolved, coverage };
+  return { reserved, reservedBuy, protective, protectiveBuy, unresolved, coverage };
 }
 
 export function planFinanceProtectedReduction(input: {
+  /** Absolute size of the position being reduced, never a signed holding. */
   positionQuantity: number;
-  sellQuantity: number;
+  reduceQuantity: number;
+  /** The reducing order's side; sell exits a long, buy covers a short. */
+  side?: "sell" | "buy";
   protective: readonly FinanceProtectiveOrder[];
 }) {
+  const side = input.side ?? "sell";
   const reserved = input.protective.reduce((sum, order) => sum + order.quantity, 0);
   if (
     !Number.isFinite(input.positionQuantity) ||
-    !Number.isFinite(input.sellQuantity) ||
-    input.sellQuantity <= 0 ||
-    input.sellQuantity > input.positionQuantity ||
+    !Number.isFinite(input.reduceQuantity) ||
+    input.reduceQuantity <= 0 ||
+    input.reduceQuantity > input.positionQuantity ||
     reserved > input.positionQuantity ||
     input.protective.some(
       (order) =>
@@ -143,7 +166,11 @@ export function planFinanceProtectedReduction(input: {
         ((order.orderType ?? "stop") === "stop_limit" &&
           (!Number.isFinite(order.limitPrice) ||
             order.limitPrice! <= 0 ||
-            order.limitPrice! > order.stopPrice)),
+            // A sell stop-limit must not chase below its trigger; a buy-to-cover
+            // stop-limit must not cap below its trigger.
+            (side === "buy"
+              ? order.limitPrice! < order.stopPrice
+              : order.limitPrice! > order.stopPrice))),
     )
   ) {
     throw new Error("invalid protected reduction");
@@ -151,14 +178,15 @@ export function planFinanceProtectedReduction(input: {
   const free = input.positionQuantity - reserved;
   return {
     status:
-      input.sellQuantity <= free ? ("ready" as const) : ("protection_change_required" as const),
+      input.reduceQuantity <= free ? ("ready" as const) : ("protection_change_required" as const),
     freeQuantity: free,
-    requestedQuantity: input.sellQuantity,
-    remainingQuantity: input.positionQuantity - input.sellQuantity,
+    requestedQuantity: input.reduceQuantity,
+    remainingQuantity: input.positionQuantity - input.reduceQuantity,
     // Cancellation acknowledgement is not cancellation completion. The controller must
     // re-read fills/positions and re-size, rather than reuse this pre-cancellation amount.
-    conflictingOrderIds: input.sellQuantity > free ? input.protective.map((order) => order.id) : [],
-    requiresTerminalCancellationAndFreshPosition: input.sellQuantity > free,
+    conflictingOrderIds:
+      input.reduceQuantity > free ? input.protective.map((order) => order.id) : [],
+    requiresTerminalCancellationAndFreshPosition: input.reduceQuantity > free,
   };
 }
 
@@ -167,6 +195,8 @@ export const FINANCE_PROTECTED_REDUCTION_STAGES = [
   "cancel_protection",
   "verify_cancellation",
   "verify_position",
+  "execute_reduction",
+  /** Historical long-only name, retained so persisted receipts still parse. */
   "execute_sell",
   "validate_fill",
   "verify_rejected_position",
@@ -176,8 +206,10 @@ export const FINANCE_PROTECTED_REDUCTION_STAGES = [
 export type FinanceProtectedReductionDiagnostic = Readonly<{
   stage: (typeof FINANCE_PROTECTED_REDUCTION_STAGES)[number];
   cancellationConfirmed: boolean;
-  /** The sell callback was entered; this does not attest an HTTP submission. */
+  /** The reduce-side callback was entered; this does not attest an HTTP submission. */
   sellExecutionEntered: boolean;
+  /** Which order reduced the position. Absent only on historical long-only receipts. */
+  reductionSide?: "sell" | "buy";
   filledQuantity?: number;
   protectionRestored: boolean;
   readFailure?: FinanceReadFailureDiagnostic;
@@ -196,6 +228,8 @@ export class FinanceProtectedReductionError extends Error {
       typeof diagnostic.cancellationConfirmed !== "boolean" ||
       typeof diagnostic.sellExecutionEntered !== "boolean" ||
       typeof diagnostic.protectionRestored !== "boolean" ||
+      (diagnostic.reductionSide !== undefined &&
+        !["sell", "buy"].includes(diagnostic.reductionSide)) ||
       (diagnostic.orderRequestState !== undefined &&
         !["not_started", "invoked", "unknown"].includes(diagnostic.orderRequestState)) ||
       (diagnostic.filledQuantity !== undefined &&
@@ -222,6 +256,9 @@ export class FinanceProtectedReductionError extends Error {
       stage: diagnostic.stage,
       cancellationConfirmed: diagnostic.cancellationConfirmed,
       sellExecutionEntered: diagnostic.sellExecutionEntered,
+      ...(diagnostic.reductionSide === undefined
+        ? {}
+        : { reductionSide: diagnostic.reductionSide }),
       ...(diagnostic.filledQuantity === undefined
         ? {}
         : { filledQuantity: diagnostic.filledQuantity }),
@@ -234,16 +271,23 @@ export class FinanceProtectedReductionError extends Error {
 }
 
 /** Runs inside the shared execution account lock and after its durable claim.
- * One whole-position stop is supported; ambiguous/multi-stop books remain unresolved. */
+ * Whole-position coverage by one or more stops is supported: every stop is read,
+ * cancelled and verified before the reducing order, then any remainder is re-armed
+ * as one merged stop at the tightest cancelled stop price. A sell exits a long and
+ * cancels sell stops; a buy covers a short and cancels buy-to-cover stops. Partial or
+ * ambiguous books remain unresolved. */
 export async function executeFinanceProtectedReduction<
   T extends { filledQuantity: number },
 >(options: {
   instrument: string;
+  /** Absolute position size, never a signed holding. */
   positionQuantity: number;
-  sellQuantity: number;
-  protection: FinanceProtectiveOrder;
+  reduceQuantity: number;
+  /** The reducing order's side; defaults to the long-only sell path. */
+  side?: "sell" | "buy";
+  protections: readonly FinanceProtectiveOrder[];
   signal: AbortSignal;
-  readStop: () => Promise<{
+  readStop: (id: string) => Promise<{
     id: string;
     status: string;
     filledQuantity: number;
@@ -253,7 +297,7 @@ export async function executeFinanceProtectedReduction<
     limitPrice?: number;
     instrument: string;
   }>;
-  cancelStop: () => Promise<void>;
+  cancelStop: (id: string) => Promise<void>;
   readPosition: () => Promise<number>;
   execute: () => Promise<T>;
   isDefinitelyRejected?: (error: unknown) => boolean;
@@ -267,16 +311,30 @@ export async function executeFinanceProtectedReduction<
     limitPrice?: number,
   ) => Promise<void>;
 }) {
-  const { protection, signal } = options;
-  const protectionType = protection.orderType ?? "stop";
+  const { protections, signal } = options;
+  const side = options.side ?? "sell";
+  if (
+    !protections.length ||
+    new Set(protections.map((order) => order.id)).size !== protections.length ||
+    protections.reduce((sum, order) => sum + order.quantity, 0) !== options.positionQuantity
+  ) {
+    throw new Error("protected reduction requires whole-position protection coverage");
+  }
   planFinanceProtectedReduction({
     positionQuantity: options.positionQuantity,
-    sellQuantity: options.sellQuantity,
-    protective: [protection],
+    reduceQuantity: options.reduceQuantity,
+    side,
+    protective: protections,
   });
-  if (protection.quantity !== options.positionQuantity) {
-    throw new Error("protected reduction requires one whole-position stop");
-  }
+  // A single merged stop is restored deliberately: the venue protection identity is
+  // fixed per intent, so re-arming several orders would collide with its client id.
+  // A long keeps the highest stop; a short keeps the lowest buy-to-cover trigger.
+  const tightest = protections.reduce((best, order) =>
+    (side === "buy" ? order.stopPrice < best.stopPrice : order.stopPrice > best.stopPrice)
+      ? order
+      : best,
+  );
+  const tightestType = tightest.orderType ?? "stop";
   let stage: FinanceProtectedReductionDiagnostic["stage"] = "read_protection";
   let cancellationConfirmed = false,
     sellExecutionEntered = false,
@@ -288,6 +346,7 @@ export async function executeFinanceProtectedReduction<
       stage,
       cancellationConfirmed,
       sellExecutionEntered,
+      reductionSide: side,
       filledQuantity,
       protectionRestored,
       orderRequestState,
@@ -309,67 +368,76 @@ export async function executeFinanceProtectedReduction<
       );
     }
   };
-  const verify = (stop: Awaited<ReturnType<typeof options.readStop>>) => {
+  const verify = (
+    stop: Awaited<ReturnType<typeof options.readStop>>,
+    protection: FinanceProtectiveOrder,
+  ) => {
     if (
       stop.id !== protection.id ||
       stop.instrument !== options.instrument ||
       stop.quantity !== protection.quantity ||
       stop.stopPrice !== protection.stopPrice ||
-      (stop.orderType ?? "stop") !== protectionType ||
+      (stop.orderType ?? "stop") !== (protection.orderType ?? "stop") ||
       stop.limitPrice !== protection.limitPrice ||
       stop.filledQuantity !== 0
     ) {
       throw failure("protection changed or filled during reduction");
     }
   };
-  const initial = await step("read_protection", async () => {
-    signal.throwIfAborted();
-    return options.readStop();
-  });
-  verify(initial);
-  if (initial.status !== "new") {
-    throw failure("protective stop not ready for cancellation");
-  }
-  await step("cancel_protection", options.cancelStop);
-  for (;;) {
-    const stop = await step("verify_cancellation", async () => {
+  for (const protection of protections) {
+    const initial = await step("read_protection", async () => {
       signal.throwIfAborted();
-      return options.readStop();
+      return options.readStop(protection.id);
     });
-    verify(stop);
-    if (stop.status === "canceled") {
-      cancellationConfirmed = true;
-      break;
+    verify(initial, protection);
+    if (initial.status !== "new") {
+      throw failure("protective stop not ready for cancellation");
     }
-    if (!["new", "pending_cancel"].includes(stop.status)) {
-      throw failure("protective cancellation unresolved");
-    }
-    await step(
-      "verify_cancellation",
-      () =>
-        new Promise<void>((resolve, reject) => {
-          const abort = () => {
-            clearTimeout(timer);
-            reject(signal.reason);
-          };
-          const timer = setTimeout(() => {
-            signal.removeEventListener("abort", abort);
-            resolve();
-          }, 100);
-          signal.addEventListener("abort", abort, { once: true });
-          if (signal.aborted) {
-            abort();
-          }
-        }),
-    );
   }
+  for (const protection of protections) {
+    await step("cancel_protection", () => options.cancelStop(protection.id));
+  }
+  for (const protection of protections) {
+    for (;;) {
+      const stop = await step("verify_cancellation", async () => {
+        signal.throwIfAborted();
+        return options.readStop(protection.id);
+      });
+      verify(stop, protection);
+      if (stop.status === "canceled") {
+        break;
+      }
+      if (!["new", "pending_cancel"].includes(stop.status)) {
+        throw failure("protective cancellation unresolved");
+      }
+      await step(
+        "verify_cancellation",
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const abort = () => {
+              clearTimeout(timer);
+              reject(signal.reason);
+            };
+            const timer = setTimeout(() => {
+              signal.removeEventListener("abort", abort);
+              resolve();
+            }, 100);
+            signal.addEventListener("abort", abort, { once: true });
+            if (signal.aborted) {
+              abort();
+            }
+          }),
+      );
+    }
+  }
+  cancellationConfirmed = true;
   const before = await step("verify_position", options.readPosition);
   if (before !== options.positionQuantity) {
     throw failure("position changed during protective cancellation");
   }
   let result: T;
   try {
-    stage = "execute_sell";
+    stage = "execute_reduction";
     signal.throwIfAborted();
     sellExecutionEntered = true;
     orderRequestState = "unknown";
@@ -385,12 +453,7 @@ export async function executeFinanceProtectedReduction<
         throw failure("rejected sell position changed", error);
       }
       await step("restore_protection", () =>
-        options.restoreProtection(
-          before,
-          protection.stopPrice,
-          protectionType,
-          protection.limitPrice,
-        ),
+        options.restoreProtection(before, tightest.stopPrice, tightestType, tightest.limitPrice),
       );
       protectionRestored = true;
       throw error;
@@ -404,7 +467,7 @@ export async function executeFinanceProtectedReduction<
     !Number.isFinite(remaining) ||
     remaining < 0 ||
     result.filledQuantity < 0 ||
-    result.filledQuantity > options.sellQuantity
+    result.filledQuantity > options.reduceQuantity
   ) {
     throw failure("invalid protected reduction fill");
   }
@@ -417,9 +480,9 @@ export async function executeFinanceProtectedReduction<
       signal.throwIfAborted();
       await options.restoreProtection(
         remaining,
-        protection.stopPrice,
-        protectionType,
-        protection.limitPrice,
+        tightest.stopPrice,
+        tightestType,
+        tightest.limitPrice,
       );
     });
     protectionRestored = true;

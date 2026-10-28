@@ -85,4 +85,45 @@ describe("US equity protective-price normalization", () => {
       ).toBe(false);
     }
   });
+
+  it("rounds a short stop downward and recomputes a downward target at the same reward/risk", () => {
+    const result = normalizeUsEquityProtectionPrices({
+      instrument: "spy",
+      assetClass: "etf",
+      side: "sell",
+      entryPrice: 766.105,
+      stopPrice: 772.109,
+      targetPrice: 754.101,
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.stopPrice).toBe(772.1);
+    expect(result.targetPrice).toBe(754.11);
+    expect(result.provenance).toMatchObject({
+      instrument: "SPY",
+      original: { entryPrice: 766.105, stopPrice: 772.109, targetPrice: 754.101 },
+      normalized: { entryPrice: 766.105, stopPrice: 772.1, targetPrice: 754.11 },
+    });
+    expect((766.105 - result.targetPrice!) / (result.stopPrice - 766.105)).toBeGreaterThanOrEqual(
+      result.provenance.rewardRisk!,
+    );
+  });
+
+  it.each([
+    { entryPrice: 100, stopPrice: 100, targetPrice: 94 },
+    { entryPrice: 100, stopPrice: 99, targetPrice: 94 },
+    { entryPrice: 100, stopPrice: 102, targetPrice: 101 },
+    { entryPrice: 100, stopPrice: 100.004, targetPrice: 94 },
+  ])("rejects a short entry whose rounded protection crosses the entry: %o", (prices) => {
+    expect(
+      normalizeUsEquityProtectionPrices({
+        instrument: "AAPL",
+        assetClass: "us_equity",
+        side: "sell",
+        ...prices,
+      }).ok,
+    ).toBe(false);
+  });
 });

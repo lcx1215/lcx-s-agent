@@ -208,12 +208,14 @@ export function attributeFinancePaperEconomics(params: {
       historicalResidualSymbols.add(symbol);
       continue;
     }
+    const signedLotQuantity = (l: { quantity: number; side: "long" | "short" }) =>
+      l.side === "short" ? -l.quantity : l.quantity;
     const initial = openingLots
       .filter((l) => l.instrument === symbol)
-      .reduce((s, l) => s + l.quantity, 0);
+      .reduce((s, l) => s + signedLotQuantity(l), 0);
     const final = openLots
       .filter((l) => l.instrument === symbol)
-      .reduce((s, l) => s + l.quantity, 0);
+      .reduce((s, l) => s + signedLotQuantity(l), 0);
     if (
       Math.abs(initial - (openingMarks.get(symbol)?.quantity ?? 0)) > 1e-10 ||
       Math.abs(final - (closingMarks.get(symbol)?.quantity ?? 0)) > 1e-10
@@ -222,9 +224,9 @@ export function attributeFinancePaperEconomics(params: {
       issues.add(`fifo_position_quantity_mismatch:${symbol}`);
     }
   }
-  const ambiguousFifo = fifo.issues.some(
-    (i) => i === "ambiguous_same_time_fill_order" || i === "unmatched_sell_or_short_position",
-  );
+  // A sell from flat now opens a short lot instead of an "unmatched" issue, so only
+  // same-timestamp ambiguity still makes the FIFO order unknowable.
+  const ambiguousFifo = fifo.issues.some((i) => i === "ambiguous_same_time_fill_order");
   if (ambiguousFifo) {
     issues.add("fifo_match_order_or_history_incomplete");
   }
@@ -365,18 +367,21 @@ export function attributeFinancePaperEconomics(params: {
     entryActivityId: string;
     entryPrice: number;
     quantity: number;
+    /** Absent means a long lot; a short is opened by a sell and covered by a buy. */
+    side?: "long" | "short";
     exitAt?: string;
     exitOrderId?: string;
     exitActivityId?: string;
     exitPrice?: number;
   }) {
     const inherited = Date.parse(lot.entryAt) <= from;
+    const short = lot.side === "short";
     const entryDecision = inherited
       ? null
-      : decisionFor(lot.entryOrderId, lot.instrument, "buy", lot.entryAt);
+      : decisionFor(lot.entryOrderId, lot.instrument, short ? "sell" : "buy", lot.entryAt);
     const exitDecision =
       lot.exitOrderId && lot.exitAt
-        ? decisionFor(lot.exitOrderId, lot.instrument, "sell", lot.exitAt)
+        ? decisionFor(lot.exitOrderId, lot.instrument, short ? "buy" : "sell", lot.exitAt)
         : null;
     const cohort: Cohort = inherited
       ? "inheritedPositions"
@@ -390,7 +395,7 @@ export function attributeFinancePaperEconomics(params: {
     const mark = lot.exitPrice ?? closingMarks.get(lot.instrument)?.price;
     const grossPnl =
       basis !== undefined && mark !== undefined && !invalid.has(lot.instrument) && !ambiguousFifo
-        ? lot.quantity * (mark - basis)
+        ? lot.quantity * (short ? basis - mark : mark - basis)
         : null;
     const kind = lot.exitAt ? "realized" : "unrealized";
     if (grossPnl === null) {
@@ -432,6 +437,7 @@ export function attributeFinancePaperEconomics(params: {
       entryActivityId: lot.activityId,
       entryPrice: lot.price,
       quantity: lot.quantity,
+      side: lot.side,
     });
   }
   const gross = Object.values(cohorts).reduce(

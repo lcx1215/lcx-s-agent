@@ -35,6 +35,15 @@ export function freshExecutionCapacity(
     capacity.uncertaintyReserve < 0 ||
     (capacity.availableCash !== undefined &&
       (!Number.isFinite(capacity.availableCash) || capacity.availableCash < 0)) ||
+    // Buying power and its policy fraction are a pair: half of it cannot be priced.
+    (capacity.buyingPower === undefined) !==
+      (capacity.buyingPowerUtilizationFraction === undefined) ||
+    (capacity.buyingPower !== undefined &&
+      (!Number.isFinite(capacity.buyingPower) || capacity.buyingPower < 0)) ||
+    (capacity.buyingPowerUtilizationFraction !== undefined &&
+      (!Number.isFinite(capacity.buyingPowerUtilizationFraction) ||
+        capacity.buyingPowerUtilizationFraction <= 0 ||
+        capacity.buyingPowerUtilizationFraction > 1)) ||
     capacity.uncertaintyReserve !== reconciliation.uncertaintyReserve ||
     (reconciliation.status === "ready"
       ? reconciliation.historyStatus !== "reconciled" ||
@@ -48,4 +57,41 @@ export function freshExecutionCapacity(
     return undefined;
   }
   return capacity;
+}
+
+/**
+ * Cash-equivalent budget the capacity authorizes. Margin mode uses the policy-bounded
+ * share of observed buying power; fully-funded mode keeps the stricter observed cash.
+ * `undefined` means no cash basis was observed, so callers keep their previous bound.
+ *
+ * Single source of truth: the daily cycle and the intraday entry/exit paths must size
+ * from the same number, otherwise one path silently undoes the other's authorization.
+ */
+export function capacityFundingBudget(
+  capacity: NonNullable<FinanceDailyAccountBook["executionCapacity"]>,
+): number | undefined {
+  if (capacity.buyingPower !== undefined && capacity.buyingPowerUtilizationFraction !== undefined) {
+    return capacity.buyingPower * capacity.buyingPowerUtilizationFraction;
+  }
+  return capacity.availableCash;
+}
+
+/**
+ * Derive the per-order and per-instrument ceilings from the account itself instead of a
+ * frozen dollar constant: no single order may exceed the account's equity. The real bound
+ * stays the account's own room (gross cap plus `capacityFundingBudget`), and the strategy's
+ * target decides how much of that room to use. An invalid equity keeps the declared caps as
+ * a fallback rather than silently removing the ceiling.
+ */
+export function accountCeilingCaps<
+  T extends { maxOrderNotional: number; maxInstrumentNotional: number },
+>(caps: T, equity: number): T {
+  if (!Number.isFinite(equity) || equity <= 0) {
+    return caps;
+  }
+  return {
+    ...caps,
+    maxOrderNotional: equity,
+    maxInstrumentNotional: equity,
+  };
 }

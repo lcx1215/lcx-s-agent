@@ -49,6 +49,32 @@ const financeAlpacaCyclePolicyFieldsSchema = z
     unhedged: z.literal(true),
     maxPortfolioDrawdownFraction: z.number().min(0).lt(1),
     maxGrossExposure: z.number().positive().finite(),
+    /**
+     * When present, the gross-exposure cap is this multiple of live account equity instead
+     * of the fixed dollar value above. The fixed value stays as the fallback for callers
+     * that do not declare a multiple.
+     */
+    maxGrossExposureEquityMultiple: z.number().positive().finite().optional(),
+    /**
+     * Durable leverage authorization. Absent keeps the fully-funded spot risk model;
+     * present swaps the cash funding bound for a bounded share of observed buying power.
+     * The gross-exposure cap above still bounds total leverage.
+     */
+    marginAuthorization: z
+      .object({
+        riskModel: z.literal("margin_unhedged_spot"),
+        buyingPowerUtilizationFraction: z.number().gt(0).lte(1),
+      })
+      .strict()
+      .optional(),
+    /**
+     * Durable short authorization. Shorting requires margin, so this is only meaningful
+     * alongside `marginAuthorization`; absent keeps the long-only semantics.
+     */
+    shortAuthorization: z
+      .object({ enabled: z.literal(true) })
+      .strict()
+      .optional(),
     quantityDifferenceIsolation: z
       .object({
         instruments: z.array(z.string().regex(/^[A-Z0-9.]+(?:\/[A-Z]+)?$/)).min(1),
@@ -237,6 +263,8 @@ export function createFinanceAlpacaCycleController(options: {
         credentials,
         read,
         diagnostics: true,
+        marginAuthorized: policy.marginAuthorization !== undefined,
+        shortAuthorized: policy.shortAuthorization !== undefined,
         timeoutMs: 20000,
         maxAgeMs: options.maxAgeMs,
         boundQuote,
@@ -311,18 +339,26 @@ export function createFinanceAlpacaCycleController(options: {
             ) {
               return undefined;
             }
-            const { intent, protectiveOrders, positionQuantity } = binding;
-            // A sell that consumed reserved protection cannot become confirmed
+            const { intent, protectiveOrders, protectiveBuyOrders, positionQuantity } = binding;
+            // A long is protected by sell stops, a short by buy-to-cover stops; the
+            // reducing intent carries the same side as the protection it consumed.
+            const shortPosition = positionQuantity !== undefined && positionQuantity < 0;
+            const protections = shortPosition ? protectiveBuyOrders : protectiveOrders;
+            const protectedSize =
+              positionQuantity === undefined ? undefined : Math.abs(positionQuantity);
+            // An order that consumed reserved protection cannot become confirmed
             // until the original canceled stop and the remainder are verified.
             if (
-              intent.side === "sell" &&
-              protectiveOrders?.length &&
-              (positionQuantity === undefined ||
+              (shortPosition ? intent.side === "buy" : intent.side === "sell") &&
+              protections?.length &&
+              (protectedSize === undefined ||
                 intent.quantity >
-                  positionQuantity -
-                    protectiveOrders.reduce((sum, order) => sum + order.quantity, 0))
+                  protectedSize - protections.reduce((sum, order) => sum + order.quantity, 0))
             ) {
-              if (protectiveOrders.length !== 1 || positionQuantity === undefined) {
+              if (
+                protectedSize === undefined ||
+                protections.reduce((sum, order) => sum + order.quantity, 0) !== protectedSize
+              ) {
                 return undefined;
               }
               const remainingAuthorityMs = Date.parse(operationExpiresAt()) - Date.now();
@@ -341,8 +377,8 @@ export function createFinanceAlpacaCycleController(options: {
               return recoverAlpacaPaperProtectedReduction({
                 accountId: policy.accountId,
                 intent,
-                positionQuantity,
-                protection: protectiveOrders[0],
+                positionQuantity: protectedSize,
+                protections,
                 credentials,
                 read,
                 signal,
@@ -463,6 +499,7 @@ export function createFinanceAlpacaCycleController(options: {
       reconciliation: snapshot,
       positions,
       isolation: policy.quantityDifferenceIsolation,
+      marginAuthorized: policy.marginAuthorization !== undefined,
     });
   }
 
@@ -583,9 +620,19 @@ export function createFinanceAlpacaCycleController(options: {
             policyPlanId: policy.planId,
             policyRevision: policy.revision,
             grossExposure: observed.facts.account.grossExposure,
-            maxGrossExposure: policy.maxGrossExposure,
+            maxGrossExposure:
+              policy.maxGrossExposureEquityMultiple !== undefined
+                ? observed.facts.account.equity * policy.maxGrossExposureEquityMultiple
+                : policy.maxGrossExposure,
             uncertaintyReserve: reconciliation.uncertaintyReserve,
             availableCash: observed.facts.account.availableCash,
+            ...(policy.marginAuthorization && observed.facts.account.buyingPower !== undefined
+              ? {
+                  buyingPower: observed.facts.account.buyingPower,
+                  buyingPowerUtilizationFraction:
+                    policy.marginAuthorization.buyingPowerUtilizationFraction,
+                }
+              : {}),
           }),
         };
       } catch (error) {
@@ -667,11 +714,23 @@ export function createFinanceAlpacaCycleController(options: {
         policy: {
           planId: policy.planId,
           revision: policy.revision,
-          riskModel: "fully_funded_unhedged_spot",
+          riskModel: policy.marginAuthorization
+            ? "margin_unhedged_spot"
+            : "fully_funded_unhedged_spot",
+          ...(policy.marginAuthorization
+            ? {
+                buyingPowerUtilizationFraction:
+                  policy.marginAuthorization.buyingPowerUtilizationFraction,
+              }
+            : {}),
           authorizedSide: binding.intent.side,
           authorizedQuantity: binding.intent.quantity,
           expiresAt: authorityExpiresAt,
           maxGrossExposure: policy.maxGrossExposure,
+          ...(policy.maxGrossExposureEquityMultiple === undefined
+            ? {}
+            : { maxGrossExposureEquityMultiple: policy.maxGrossExposureEquityMultiple }),
+          ...(policy.shortAuthorization === undefined ? {} : { shortAuthorized: true }),
           quantityDifferenceIsolation: policy.quantityDifferenceIsolation,
           maxPortfolioDrawdownFraction: policy.maxPortfolioDrawdownFraction,
           maxAccountAgeMs: options.maxAgeMs,

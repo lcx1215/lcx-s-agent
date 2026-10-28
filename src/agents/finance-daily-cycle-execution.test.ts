@@ -47,6 +47,7 @@ vi.mock("./finance-position-ledger.js", () => ({
 }));
 import {
   runFinanceDailyCycle,
+  type FinanceDailyAccountBook,
   type FinanceDailyCycleExecutionQuote,
 } from "./finance-daily-cycle.js";
 const asOf = "2026-09-22T19:30:00.000Z";
@@ -1280,3 +1281,91 @@ it.each([
     }
   },
 );
+it("sizes buys from policy-bounded buying power when observed cash is exhausted", async () => {
+  // The pre-margin behaviour sized every buy to zero here: availableCash=0 made
+  // `remaining` zero, so review reported no executable candidates and placed nothing.
+  const report = await runFinanceDailyCycle({
+    ...params,
+    accountId: "funded-account",
+    executionQuotes: quotes(),
+    accountBookProvider: async () => ({
+      accountId: "funded-account",
+      venue: "alpaca:paper",
+      observedAt: asOf,
+      expiresAt: new Date(Date.parse(asOf) + 60_000).toISOString(),
+      equity: 100000,
+      positions: [],
+      reconciliation: {
+        status: "ready",
+        historyStatus: "reconciled",
+        quarantinedInstruments: [],
+        uncertaintyReserve: 0,
+        reasons: [],
+      },
+      executionCapacity: {
+        source: "controller_account_safety_facts",
+        accountId: "funded-account",
+        venue: "alpaca:paper",
+        observedAt: asOf,
+        expiresAt: new Date(Date.parse(asOf) + 60_000).toISOString(),
+        policyPlanId: "fixture",
+        policyRevision: "6",
+        grossExposure: 0,
+        maxGrossExposure: 300000,
+        uncertaintyReserve: 0,
+        availableCash: 0,
+        buyingPower: 100000,
+        buyingPowerUtilizationFraction: 1,
+      },
+    }),
+  });
+  expect(report.tradeDecisionReview.status).toBe("completed");
+  expect(mocks.order).toHaveBeenCalledTimes(2);
+  expect(report.drift.every((item) => item.notional > 0)).toBe(true);
+  expect(report.drift.map((item) => [item.instrument, item.notional])).toEqual([
+    ["AAPL", 1000],
+    ["MSFT", 1000],
+  ]);
+});
+it("derives the per-order ceiling from account equity instead of the fixed startup cap", async () => {
+  const book: FinanceDailyAccountBook = {
+    accountId: "funded-account",
+    venue: "alpaca:paper",
+    observedAt: asOf,
+    expiresAt: new Date(Date.parse(asOf) + 60_000).toISOString(),
+    equity: 100_000,
+    positions: [],
+    reconciliation: {
+      status: "ready",
+      historyStatus: "reconciled",
+      quarantinedInstruments: [],
+      uncertaintyReserve: 0,
+      reasons: [],
+    },
+    executionCapacity: {
+      source: "controller_account_safety_facts",
+      accountId: "funded-account",
+      venue: "alpaca:paper",
+      observedAt: asOf,
+      expiresAt: new Date(Date.parse(asOf) + 60_000).toISOString(),
+      policyPlanId: "fixture",
+      policyRevision: "6",
+      grossExposure: 0,
+      maxGrossExposure: 300_000,
+      uncertaintyReserve: 0,
+      availableCash: 100_000,
+    },
+  };
+  // The declared 500/1000 caps are deliberately far below the strategy target. If the
+  // fixed startup constants still bound sizing, both orders would be 500. Deriving the
+  // ceiling from the 100k account lets the strategy's own 45% target (45k) size them.
+  const report = await runFinanceDailyCycle({
+    ...params,
+    caps: { maxOrderNotional: 500, maxInstrumentNotional: 1000, maxOrdersPerRun: 2 },
+    capsFromEquity: true,
+    accountId: "funded-account",
+    executionQuotes: quotes(),
+    accountBookProvider: async () => book,
+  });
+  expect(report.drift.map((item) => item.notional)).toEqual([45000, 45000]);
+});

@@ -46,6 +46,7 @@ import { createFinanceLearningCapabilityInspectTool } from "./tools/finance-lear
 import { createFinanceLearningPipelineOrchestratorTool } from "./tools/finance-learning-pipeline-orchestrator-tool.js";
 import { createFinanceLearningRetrievalReviewTool } from "./tools/finance-learning-retrieval-review-tool.js";
 import { createFinanceMarketCollectionRefreshTool } from "./tools/finance-market-collection-refresh-tool.js";
+import { createFinanceMarketRegimeReadTool } from "./tools/finance-market-regime-read-tool.js";
 import { createFinanceOutcomeLedgerReadTool } from "./tools/finance-outcome-ledger-read-tool.js";
 import { createFinancePaperRankPlaceTool } from "./tools/finance-paper-rank-place-tool.js";
 import { createFinancePositionLedgerReadTool } from "./tools/finance-position-ledger-read-tool.js";
@@ -66,6 +67,7 @@ import { createFinanceScopedOverrideTool } from "./tools/finance-scoped-override
 import { createFinanceSourceHealthReadTool } from "./tools/finance-source-health-read-tool.js";
 import { createFinanceSourceSweepReadTool } from "./tools/finance-source-sweep-read-tool.js";
 import { createFinanceStrategyRuleLedgerReadTool } from "./tools/finance-strategy-rule-ledger-read-tool.js";
+import { createFinanceStrategyRuleLifecycleTool } from "./tools/finance-strategy-rule-lifecycle-tool.js";
 import { createFinanceThesisLedgerReadTool } from "./tools/finance-thesis-ledger-read-tool.js";
 import { createFinanceTuningProposalTool } from "./tools/finance-tuning-proposal-tool.js";
 import { createGatewayTool } from "./tools/gateway-tool.js";
@@ -282,6 +284,8 @@ export function createOpenClawTools(options?: {
     createFinanceTuningProposalTool(),
     createFinanceThesisLedgerReadTool({ workspaceDir }),
     createFinanceStrategyRuleLedgerReadTool(),
+    createFinanceStrategyRuleLifecycleTool(),
+    createFinanceMarketRegimeReadTool(),
     createLocalSpecialistTool({ workspaceDir }),
     createResearchDataAutopilotTool({ workspaceDir }),
     createFinanceChartAnalysisTool({

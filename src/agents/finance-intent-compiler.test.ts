@@ -97,6 +97,45 @@ describe("compileExecutionIntent", () => {
     }
   });
 
+  it("shrinks the planned risk fraction by a trusted multiplier and refuses a widening one", () => {
+    const base = { conclusion: equityConclusion, market, equity, runAuthorizationId: "auth-1" };
+    const shrunk = compileExecutionIntent({ ...base, riskFractionMultiplier: 0.5 });
+    expect(shrunk.ok).toBe(true);
+    if (shrunk.ok) {
+      // Half the 1% risk budget: 500 risked over a 5-point stop -> 100 shares.
+      expect(shrunk.intent.quantity).toBe(100);
+    }
+    expect(compileExecutionIntent({ ...base, riskFractionMultiplier: 1.5 })).toMatchObject({
+      ok: false,
+      refusals: ["refuse: risk fraction multiplier must be finite and within (0, 1]"],
+    });
+    expect(compileExecutionIntent({ ...base, riskFractionMultiplier: 0 })).toMatchObject({
+      ok: false,
+    });
+  });
+
+  it("uses a host-judged proposed risk fraction and clamps it to the class maximum", () => {
+    const base = { conclusion: equityConclusion, market, equity, runAuthorizationId: "auth-1" };
+    const proposed = compileExecutionIntent({ ...base, riskFractionOverride: 0.005 });
+    expect(proposed.ok).toBe(true);
+    if (proposed.ok) {
+      // 0.5% of 100k = 500 risked over a 5-point stop -> 100 shares.
+      expect(proposed.intent.quantity).toBe(100);
+      expect(proposed.notes.join()).toContain("proposed 0.50%");
+    }
+    const clamped = compileExecutionIntent({ ...base, riskFractionOverride: 0.05 });
+    expect(clamped.ok).toBe(true);
+    if (clamped.ok) {
+      // The class maximum is 1%, so a 5% proposal cannot widen the order.
+      expect(clamped.intent.quantity).toBe(200);
+      expect(clamped.notes.join()).toContain("clamped to the class maximum");
+    }
+    expect(compileExecutionIntent({ ...base, riskFractionOverride: 0 })).toMatchObject({
+      ok: false,
+      refusals: ["refuse: proposed risk fraction must be finite and within (0, 1]"],
+    });
+  });
+
   it.each(["entry", "authorization"] as const)(
     "retains the %s sizing explanation when whole-share quantity rounds to zero",
     (bound) => {

@@ -124,7 +124,12 @@ export type FinanceIntradayTradeDecisionCandidate = Readonly<{
   instrument: string;
   side: "buy" | "sell";
   strategyRule: string;
-  signalReason: "opening_range_breakout" | "opening_range_stop" | "reward_target" | "pre_close";
+  signalReason:
+    | "opening_range_breakout"
+    | "opening_range_breakdown"
+    | "opening_range_stop"
+    | "reward_target"
+    | "pre_close";
   signalReferencePrice: number;
   signalReferencePriceAt: string;
   stopPrice?: number;
@@ -136,6 +141,16 @@ export type FinanceIntradayTradeDecisionCandidate = Readonly<{
   /** Host preflight values are disclosed for review, never model sizing authority. */
   plannedQuantity?: number;
   plannedNotional?: number;
+  /**
+   * The host-declared range for a model-proposed risk fraction of equity. The model
+   * may choose a number inside it on approve; the host still clamps and may shrink it.
+   */
+  riskFractionRange?: Readonly<{ min: number; max: number }>;
+  /**
+   * The host's measured-edge judgement for this exact rule version. It already shrank
+   * the planned size; it is context for the reviewer, never a permission.
+   */
+  measuredEdge?: Readonly<{ multiplier: number; verdict: string; trend: string }>;
   intradayOwnedQuantity: number;
   brokerPositionQuantity: number;
   executionQuote: Readonly<{
@@ -200,6 +215,11 @@ export type FinanceTradeDecision = Readonly<{
   candidateId: string;
   decision: "approve" | "veto";
   rationale: string;
+  /**
+   * Model-proposed fraction of equity risked to the stop, inside the supplied range.
+   * The host clamps it to the class maximum and may shrink it with measured edge.
+   */
+  riskFraction?: number;
   expectationGap?: FinanceExpectationGap;
   strategyReassessment?: z.infer<typeof FinanceStrategyReassessmentSchema>;
   strategyFeedbackResponse?: z.infer<typeof FinanceStrategyFeedbackResponseSchema>;
@@ -319,6 +339,7 @@ export function parseFinanceTradeDecisionReviewOutput(
             "strategyReassessment",
             "strategyFeedbackResponse",
             "brokerExitResponse",
+            "riskFraction",
           ].includes(key),
       ) ||
       typeof value.candidateId !== "string" ||
@@ -330,6 +351,28 @@ export function parseFinanceTradeDecisionReviewOutput(
       value.rationale.length > 800
     ) {
       return reject("candidate_fields");
+    }
+    if (value.riskFraction !== undefined) {
+      // A number is only admitted where the host published a range for it, and only
+      // on an approve. Outside that it is not a smaller order, it is an unjudged one.
+      if (request.schemaVersion !== FINANCE_INTRADAY_TRADE_DECISION_REVIEW_SCHEMA) {
+        return reject("risk_fraction_scope");
+      }
+      if (value.decision !== "approve") {
+        return reject("risk_fraction_decision");
+      }
+      const range = request.candidates[0].riskFractionRange;
+      if (
+        typeof value.riskFraction !== "number" ||
+        !Number.isFinite(value.riskFraction) ||
+        value.riskFraction <= 0 ||
+        value.riskFraction > 1 ||
+        range === undefined ||
+        value.riskFraction < range.min ||
+        value.riskFraction > range.max
+      ) {
+        return reject("risk_fraction");
+      }
     }
     const expectationGap =
       value.expectationGap === undefined
@@ -426,6 +469,7 @@ export function parseFinanceTradeDecisionReviewOutput(
       candidateId: value.candidateId,
       decision: value.decision,
       rationale: value.rationale.trim(),
+      ...(value.riskFraction === undefined ? {} : { riskFraction: value.riskFraction }),
       ...(expectationGap?.success ? { expectationGap: expectationGap.data } : {}),
       ...(reassessment.data ? { strategyReassessment: reassessment.data } : {}),
       ...(response.data ? { strategyFeedbackResponse: response.data } : {}),
@@ -535,6 +579,8 @@ export function reviewPrompt(payload: unknown): string {
         ]
       : []),
     "You may only approve or veto each exact candidateId. Never add candidates or change instrument, side, quantity, notional, price, stop, target, order type, or timing. Intraday plannedQuantity and plannedNotional, when supplied, come from the host preflight; they disclose the planned order and do not grant model sizing authority.",
+    "On an approve you may also set riskFraction, a number inside candidate.riskFractionRange: the fraction of equity risked to the declared stop. It is not a notional, a share count or a permission; the host clamps it to the class maximum, may shrink it with measured edge, and every funding, notional, quote and reconciliation gate still applies. Omit it to accept the host default. A number outside the range, or any riskFraction on a veto, is rejected as an unjudged number.",
+    "candidate.measuredEdge, when supplied, is the host's measured-edge judgement for this exact rule version: the multiplier already applied to the planned size, the verdict, and the rolling trend. Use it in your rationale; it is context, not a permission, and you cannot override it. Its absence means the realized cohort was insufficient or cost-unverified, not that the edge is positive.",
     ...(isRecord(payload) &&
     isRecord(payload.brokerExitFeedback) &&
     Array.isArray(payload.brokerExitFeedback.entries)

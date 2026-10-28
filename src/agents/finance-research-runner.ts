@@ -2686,9 +2686,27 @@ function qualityTaskScope(plan: FinanceResearchPlan) {
 
 function qualityModuleInput(moduleExecution: FinanceModuleExecutionReceipt) {
   // Final admission flags change after review; these exact call-input fields do not.
+  // Dispatched-call readbacks stay in the module receipt for audit. Embedding them in every
+  // model request duplicated the module output that the matching finance-module evidence
+  // already carries, and that duplication pushed evidence batches past the model input cap.
   return {
     compositionNodeIds: moduleExecution.compositionNodeIds,
-    nodes: moduleExecution.nodes,
+    nodes: moduleExecution.nodes.map((node) => ({
+      nodeId: node.nodeId,
+      moduleId: node.moduleId,
+      requiredToolNames: node.requiredToolNames,
+      dependsOn: node.dependsOn,
+      status: node.status,
+      inputEvidenceIds: node.inputEvidenceIds,
+      outputEvidenceIds: node.outputEvidenceIds,
+      toolCalls: node.toolCalls.map((call) => ({
+        toolName: call.toolName,
+        status: call.status,
+        inputEvidenceIds: call.inputEvidenceIds,
+      })),
+      missingEvidence: node.missingEvidence,
+      ...(node.error === undefined ? {} : { error: node.error }),
+    })),
     outputEvidenceIds: moduleExecution.outputEvidenceIds,
   };
 }
@@ -2846,7 +2864,7 @@ export async function runFinanceResearchQualityReview(
       ...(feedbackContract ? { financeIntradayFeedbackResponseContract: feedbackContract } : {}),
       strategyMethodKit: strategyMethodKitModelContext,
       financeOrchestration: plan.orchestration,
-      financeModuleExecution: moduleExecution,
+      financeModuleExecution: qualityModuleInput(moduleExecution),
       ...(portfolioContext
         ? {
             portfolioAllocationContract: {
@@ -2943,9 +2961,9 @@ export async function runFinanceResearchQualityReview(
         qualityRunId: receipt.runId,
         taskScopeSha256: qualityInputHash(qualityTaskScope(plan)),
         selectedEvidenceSha256: qualityInputHash(qualityRequest.evidence),
-        moduleInputSha256: qualityInputHash(
-          qualityModuleInput(qualityRequest.sharedContext.financeModuleExecution),
-        ),
+        // Hash exactly the module context the model received; the readback rebuilds the
+        // same projection from the retained receipt.
+        moduleInputSha256: qualityInputHash(qualityRequest.sharedContext.financeModuleExecution),
         moduleInputFields: ["compositionNodeIds", "nodes", "outputEvidenceIds"],
       },
     };

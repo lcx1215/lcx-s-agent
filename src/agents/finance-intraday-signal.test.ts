@@ -66,6 +66,78 @@ describe("intraday event signal", () => {
   });
 });
 
+describe("opening-range breakdown short rule", () => {
+  it("opens a short on a close below the opening range with the mirror stop and target", () => {
+    const signal = evaluateFinanceIntradaySignal({
+      bars: bars([100, 100, 100, 98]),
+      openingRangeBars: 3,
+      rewardRisk: 2,
+      direction: "short",
+    });
+    expect(signal).toMatchObject({
+      action: "sell",
+      positionEffect: "open",
+      reason: "opening_range_breakdown",
+      stopPrice: 100,
+      targetPrice: 94,
+    });
+    expect(signal.executionAuthority).toBe("none");
+  });
+
+  it("stays flat above the opening range and never emits a long for a short rule", () => {
+    expect(
+      evaluateFinanceIntradaySignal({
+        bars: bars([100, 101, 100, 102]),
+        openingRangeBars: 3,
+        direction: "short",
+      }),
+    ).toMatchObject({ action: "hold", reason: "no_trigger" });
+  });
+
+  it.each([
+    { high: 105, low: 103, expected: "opening_range_stop" },
+    { high: 103, low: 93, expected: "reward_target" },
+  ])("covers a short at $expected", ({ high, low, expected }) => {
+    const [latest] = bars([100]);
+    const signal = evaluateFinanceIntradaySignal({
+      bars: [{ ...latest, high, low, close: 100 }],
+      direction: "short",
+      position: {
+        instrument: "SPY",
+        enteredAt: latest.endAt,
+        entryPrice: 98,
+        stopPrice: 104,
+        targetPrice: 94,
+        quantity: -10,
+      },
+    });
+    expect(signal).toMatchObject({
+      action: "buy",
+      positionEffect: "close",
+      reason: expected,
+    });
+  });
+
+  it("covers a short before the close", () => {
+    const [latest] = bars([100]);
+    expect(
+      evaluateFinanceIntradaySignal({
+        bars: [{ ...latest, high: 100.5, low: 99.5, close: 100 }],
+        direction: "short",
+        preCloseExit: true,
+        position: {
+          instrument: "SPY",
+          enteredAt: latest.endAt,
+          entryPrice: 98,
+          stopPrice: 104,
+          targetPrice: 94,
+          quantity: -10,
+        },
+      }),
+    ).toMatchObject({ action: "buy", positionEffect: "close", reason: "pre_close" });
+  });
+});
+
 describe("calendar-bound fixed opening window", () => {
   const marketOpenAt = "2026-01-05T14:30:00.000Z";
   const complete = () => bars([100, 100, 100, 100, 100, 100, 102, 103]);

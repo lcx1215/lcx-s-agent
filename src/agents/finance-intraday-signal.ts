@@ -15,8 +15,11 @@ export type FinanceIntradaySignal = Readonly<{
   signalId: string;
   instrument: string;
   action: "buy" | "sell" | "hold";
+  /** A sell may open a short; a buy may cover one. Absent keeps long-only semantics. */
+  positionEffect?: "open" | "close";
   reason:
     | "opening_range_breakout"
+    | "opening_range_breakdown"
     | "opening_range_stop"
     | "reward_target"
     | "pre_close"
@@ -47,9 +50,16 @@ export function evaluateFinanceIntradaySignal(params: {
   preCloseExit?: boolean;
   /** Host calendar binding; legacy callers retain their observed-bar contract. */
   marketOpenAt?: string;
+  /**
+   * Long rules break out above the opening range and exit by selling. Short rules break
+   * down below it and cover by buying. Direction belongs to the declared rule contract,
+   * never to the market data.
+   */
+  direction?: "long" | "short";
 }): FinanceIntradaySignal {
   const openingRangeBars = params.openingRangeBars ?? 6;
   const rewardRisk = params.rewardRisk ?? 2;
+  const direction = params.direction ?? "long";
   if (
     !Number.isInteger(openingRangeBars) ||
     openingRangeBars < 2 ||
@@ -76,13 +86,31 @@ export function evaluateFinanceIntradaySignal(params: {
   let referencePrice = latest.close;
   let stopPrice: number | undefined;
   let targetPrice: number | undefined;
+  let positionEffect: FinanceIntradaySignal["positionEffect"];
   let openingRangeGap: FinanceIntradaySignal["openingRangeGap"];
 
   if (params.position) {
     if (params.position.instrument !== instrument) {
       throw new Error("position instrument mismatch");
     }
-    if (latest.low <= params.position.stopPrice) {
+    if (direction === "short") {
+      // A short is retired by buying it back: the stop is above the entry, the target below.
+      if (latest.high >= params.position.stopPrice) {
+        action = "buy";
+        positionEffect = "close";
+        reason = "opening_range_stop";
+        referencePrice = params.position.stopPrice;
+      } else if (latest.low <= params.position.targetPrice) {
+        action = "buy";
+        positionEffect = "close";
+        reason = "reward_target";
+        referencePrice = params.position.targetPrice;
+      } else if (params.preCloseExit === true) {
+        action = "buy";
+        positionEffect = "close";
+        reason = "pre_close";
+      }
+    } else if (latest.low <= params.position.stopPrice) {
       action = "sell";
       reason = "opening_range_stop";
       referencePrice = params.position.stopPrice;
@@ -136,7 +164,17 @@ export function evaluateFinanceIntradaySignal(params: {
     if (!openingRangeGap && opening.length === openingRangeBars && bars.length > openingRangeBars) {
       const openingHigh = Math.max(...opening.map((bar) => bar.high));
       const openingLow = Math.min(...opening.map((bar) => bar.low));
-      if (latest.close > openingHigh) {
+      if (direction === "short") {
+        // A breakdown is a new short from flat; its stop sits above the opening range and
+        // its target is the mirror of the long reward/risk distance.
+        if (latest.close < openingLow) {
+          action = "sell";
+          positionEffect = "open";
+          reason = "opening_range_breakdown";
+          stopPrice = openingHigh;
+          targetPrice = latest.close - (openingHigh - latest.close) * rewardRisk;
+        }
+      } else if (latest.close > openingHigh) {
         action = "buy";
         reason = "opening_range_breakout";
         stopPrice = openingLow;
@@ -152,6 +190,7 @@ export function evaluateFinanceIntradaySignal(params: {
     reason,
     referencePrice,
     referencePriceAt: latest.endAt,
+    ...(positionEffect === undefined ? {} : { positionEffect }),
     ...(stopPrice === undefined ? {} : { stopPrice }),
     ...(targetPrice === undefined ? {} : { targetPrice }),
     ...(openingRangeGap ? { openingRangeGap } : {}),

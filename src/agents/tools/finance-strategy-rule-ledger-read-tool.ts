@@ -1,4 +1,6 @@
 import { Type } from "@sinclair/typebox";
+import { readFinanceBrokerProfitFeedback } from "../finance-broker-profit-feedback.js";
+import { financeEdgeCohortFromMethod, shouldBlockFinanceEntry } from "../finance-intraday-edge.js";
 import {
   financeRuleReadinessSection,
   readFinanceRuleReadinessState,
@@ -46,6 +48,14 @@ const FinanceStrategyRuleLedgerReadSchema = Type.Object({
         "numbers and no verdict.",
     }),
   ),
+  includePerformance: Type.Optional(
+    Type.Boolean({
+      description:
+        "Include each rule's measured net cohort from broker-matched lots: mean, standard " +
+        "error, win rate, rolling trend, half-life estimate, and whether the host would block " +
+        "new entries on the optimistic bound. Descriptive evidence, not alpha proof.",
+    }),
+  ),
 });
 
 /**
@@ -78,6 +88,7 @@ export function createFinanceStrategyRuleLedgerReadTool(): AnyAgentTool {
       const asOf = readStringParam(params, "asOf");
       const includeBodies = params.includeBodies === true;
       const includeReadiness = params.includeReadiness === true;
+      const includePerformance = params.includePerformance === true;
       const asOfValue = asOf ?? new Date().toISOString();
 
       const state = resolveFinanceStateDir(directory === undefined ? {} : { directory });
@@ -131,6 +142,59 @@ export function createFinanceStrategyRuleLedgerReadTool(): AnyAgentTool {
 
       const status = read.recordCount === 0 ? "empty" : "ready";
 
+      // Read the system's own judgement back to the model: the same cohort that sizes
+      // entries and can block them. A missing broker book is reported, never invented.
+      let performance: Record<string, unknown> | undefined;
+      if (includePerformance) {
+        try {
+          const feedback = await readFinanceBrokerProfitFeedback(state.directory, asOfValue);
+          if (feedback.status === "present" && Array.isArray(feedback.accounts)) {
+            const methods = feedback.accounts.flatMap((account) =>
+              "methodPerformance" in account ? account.methodPerformance.methods : [],
+            );
+            const wanted = new Set(selected.map((rule) => rule.ruleId));
+            performance = {
+              status: "present",
+              asOf: asOfValue,
+              boundary: "measured_matched_lots_not_alpha_proof",
+              rules: methods
+                .filter((method) => wanted.has(method.ruleId))
+                .map((method) => {
+                  const verdict = shouldBlockFinanceEntry({
+                    cohort: financeEdgeCohortFromMethod(method),
+                  });
+                  return {
+                    ruleId: method.ruleId,
+                    declarationRef: method.declarationRef,
+                    activationRef: method.activationRef,
+                    matchedLotCount: method.matchedLotCount,
+                    fullyClosedEntryCount: method.fullyClosedEntryCount,
+                    netPnlMean: method.netPnlMean,
+                    netPnlStandardError: method.netPnlStandardError,
+                    netPnlWinRate: method.netPnlWinRate,
+                    edgeTrend: method.edgeTrend,
+                    halfLifeLotsEstimate: method.halfLifeLotsEstimate,
+                    entryBlocked: verdict.blocked,
+                    entryBlockReason: verdict.reason,
+                  };
+                }),
+            };
+          } else {
+            performance = {
+              status: feedback.status,
+              asOf: asOfValue,
+              boundary: "measured_matched_lots_not_alpha_proof",
+            };
+          }
+        } catch {
+          performance = {
+            status: "unavailable",
+            asOf: asOfValue,
+            boundary: "measured_matched_lots_not_alpha_proof",
+          };
+        }
+      }
+
       return jsonResult({
         ok: true,
         schemaVersion: FINANCE_STRATEGY_RULE_LEDGER_READ_SCHEMA_VERSION,
@@ -170,6 +234,7 @@ export function createFinanceStrategyRuleLedgerReadTool(): AnyAgentTool {
               }),
             )
           : {}),
+        ...(performance ? { performance } : {}),
         authorityNote:
           "Every record in this book carries executionAuthority 'none'. Declaring a rule records " +
           "intent; activating it is a separate owner act; executing it requires a declared " +

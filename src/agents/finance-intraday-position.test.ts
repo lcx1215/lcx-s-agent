@@ -63,13 +63,30 @@ function stop(
 }
 
 describe("intraday inventory with owned native protection fills", () => {
-  it("refuses an excess ordinary sell even when a later buy makes the aggregate positive", () => {
+  it("opens a short tranche when a sell exceeds its owned long lots", () => {
     const entry = receipt("entry", "buy", 2, 100, "2026-10-02T14:00:00Z");
     const excessSell = receipt("excess-sell", "sell", 3, 102, "2026-10-02T14:30:00Z");
     const newEntry = receipt("new-entry", "buy", 2, 120, "2026-10-02T15:00:00Z");
-    expect(() => projectFinanceIntradayOwnedPositions([entry, excessSell, newEntry], [])).toThrow(
-      "intraday sell fill exceeds its existing owned lots",
-    );
+    const projected = projectFinanceIntradayOwnedPositions([entry, excessSell, newEntry], []);
+    // The sell retires the owned long first and opens a one-share short; the later
+    // buy covers that short before opening its own long tranche.
+    expect(projected.positions).toMatchObject([{ instrument: "SPY", quantity: 1 }]);
+    expect(projected.openLots).toMatchObject([
+      { entryReceiptId: newEntry.receiptId, quantity: 1, fillPrice: 120 },
+    ]);
+    expect(projected.shortLots).toEqual([]);
+  });
+
+  it("projects an opening sell as a short with its own cost", () => {
+    const shortEntry = receipt("short-entry", "sell", 4, 80, "2026-10-02T14:00:00Z");
+    const projected = projectFinanceIntradayOwnedPositions([shortEntry], []);
+    expect(projected.positions).toMatchObject([
+      { instrument: "SPY", quantity: -4, averageCost: 80 },
+    ]);
+    expect(projected.shortLots).toMatchObject([
+      { entryReceiptId: shortEntry.receiptId, quantity: 4, fillPrice: 80 },
+    ]);
+    expect(projected.openLots).toEqual([]);
   });
 
   it("keeps a later same-symbol entry bound to its own cost and intent after the old stop closes", () => {

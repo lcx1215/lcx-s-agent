@@ -48,6 +48,17 @@ export type AlpacaSafetyProviderOptions = Readonly<{
   read: FinanceUncachedFetch;
   /** Opt in to a fixed, non-sensitive refusal stage for controller diagnostics. */
   diagnostics?: boolean;
+  /**
+   * Explicit local-policy leverage authorization. Absent keeps the original
+   * fully-funded spot semantics: negative cash and gross exposure above equity are
+   * refused. Only a durable `marginAuthorization` in the cycle policy sets this.
+   */
+  marginAuthorized?: boolean;
+  /**
+   * Explicit local-policy short authorization. Absent keeps the original long-only
+   * semantics: short positions and a nonzero short market value are refused.
+   */
+  shortAuthorized?: boolean;
   /** Previously observed quote only; account state is always fetched again. */
   boundQuote?: AlpacaSafetyQuoteBinding;
   timeoutMs: number;
@@ -794,21 +805,30 @@ export async function readAlpacaPaperSafetyFacts(
             : rawSymbol;
         const qty = numeric(position.qty),
           marketValue = numeric(position.market_value);
+        const positionSide = string(position.side);
+        const shortPosition = positionSide === "short";
         if (
           seen.has(symbol) ||
-          position.side !== "long" ||
+          (positionSide !== "long" && !(options.shortAuthorized === true && shortPosition)) ||
           !["us_equity", "crypto"].includes(string(position.asset_class)) ||
           qty <= 0 ||
-          marketValue < 0
+          (marketValue < 0 && !(options.shortAuthorized === true && shortPosition))
         ) {
           refuse("alpaca_safety_facts_inconsistent");
         }
+        // A short is carried as a negative quantity so the ledger and the safety layer
+        // can tell "reduce a long" from "open or add a short" by sign alone.
+        const signedQuantity = shortPosition ? -qty : qty;
         seen.add(symbol);
-        quantities.set(symbol, qty);
-        accountPositions.push({ instrument: symbol, quantity: qty, marketValue });
-        gross += marketValue;
+        quantities.set(symbol, signedQuantity);
+        accountPositions.push({
+          instrument: symbol,
+          quantity: signedQuantity,
+          marketValue,
+        });
+        gross += Math.abs(marketValue);
         if (symbol === options.instrument) {
-          quantity = qty;
+          quantity = signedQuantity;
         }
       }
       failureStage = "account_arithmetic";
@@ -824,7 +844,10 @@ export async function readAlpacaPaperSafetyFacts(
         MAX_COHERENT_GROSS_SKEW_USD,
         Math.max(0.01, accountGross * COHERENT_GROSS_SKEW_RATE),
       );
-      const cashEquityResidual = cash + longValue - equity;
+      // Alpaca's equity already nets the (negative) short market value, so the residual
+      // must include it once shorts are admitted; long-only keeps the original formula.
+      const cashEquityResidual =
+        cash + longValue + (options.shortAuthorized === true ? shortValue : 0) - equity;
       // Preserve the original one-cent policy while allowing only IEEE-754
       // arithmetic noise, capped at one millionth of a cent, not snapshot drift.
       const cashEquityArithmeticNoise = Math.min(
@@ -835,16 +858,23 @@ export async function readAlpacaPaperSafetyFacts(
       if (equity <= 0) {
         failedConditions.push("equity_non_positive");
       }
-      if (cash < 0) {
+      // Margin borrowing makes cash negative and gross exposure exceed equity by design.
+      // These two conditions stay hard refusals unless a durable local policy explicitly
+      // authorizes margin; the policy's gross cap still bounds the leverage.
+      if (cash < 0 && options.marginAuthorized !== true) {
         failedConditions.push("negative_cash");
       }
-      if (shortValue !== 0) {
+      if (shortValue !== 0 && options.shortAuthorized !== true) {
         failedConditions.push("nonzero_short_value");
       }
-      if (accountGross > equity) {
+      if (accountGross > equity && options.marginAuthorized !== true) {
         failedConditions.push("gross_above_equity");
       }
-      if (Math.abs(gross - longValue) > grossDriftTolerance) {
+      // With shorts admitted, position gross includes |short market value| while the
+      // account's long market value does not; compare against the expected total.
+      const expectedGross =
+        options.shortAuthorized === true ? longValue + Math.abs(shortValue) : longValue;
+      if (Math.abs(gross - expectedGross) > grossDriftTolerance) {
         failedConditions.push("gross_valuation_drift");
       }
       if (Math.abs(cashEquityResidual) > 0.01 + cashEquityArithmeticNoise) {
@@ -923,6 +953,7 @@ export async function readAlpacaPaperSafetyFacts(
       }
       snapshot = retrySnapshot;
       if (
+        options.marginAuthorized !== true &&
         conservativeAccountGross > snapshot.equity &&
         !snapshot.failedConditions.includes("gross_above_equity")
       ) {
@@ -955,6 +986,20 @@ export async function readAlpacaPaperSafetyFacts(
           ...(valuationRetry ? { valuationRetry } : {}),
         };
       }
+      refuse("alpaca_safety_facts_inconsistent");
+    }
+    // Buying power is the margin budget. It is only mandatory when the local policy
+    // explicitly authorizes margin; fully-funded callers never consult it.
+    const rawBuyingPower = account.buying_power;
+    const buyingPower =
+      typeof rawBuyingPower === "number" ||
+      (typeof rawBuyingPower === "string" && rawBuyingPower.trim().length > 0)
+        ? Number(rawBuyingPower)
+        : undefined;
+    if (
+      options.marginAuthorized === true &&
+      (buyingPower === undefined || !Number.isFinite(buyingPower) || buyingPower < 0)
+    ) {
       refuse("alpaca_safety_facts_inconsistent");
     }
     failureStage = "open_order_snapshot";
@@ -1075,6 +1120,11 @@ export async function readAlpacaPaperSafetyFacts(
         protectiveOrders: protection.protective.filter(
           (order) => order.instrument === options.instrument,
         ),
+        reservedBuyQuantity: protection.reservedBuy.get(options.instrument) ?? 0,
+        protectiveBuyOrderIds: protection.protectiveBuy.map((order) => order.id),
+        protectiveBuyOrders: protection.protectiveBuy.filter(
+          (order) => order.instrument === options.instrument,
+        ),
         openOrderIds: [],
         unresolvedOrderIds: [],
         ...(evidence.reconciledThroughClaimId === undefined
@@ -1087,7 +1137,8 @@ export async function readAlpacaPaperSafetyFacts(
           observedAt: new Date(start).toISOString(),
           assetType: crypto ? ("spot_crypto" as const) : ("spot_equity" as const),
           fullyPaid: true,
-          marginEnabled: false,
+          // Reflect the authorized risk model instead of asserting non-marginability.
+          marginEnabled: options.marginAuthorized === true,
           hedged: false,
         },
         account: {
@@ -1095,6 +1146,7 @@ export async function readAlpacaPaperSafetyFacts(
           tradingBlocked: false,
           equity,
           availableCash: cash,
+          ...(buyingPower !== undefined && Number.isFinite(buyingPower) ? { buyingPower } : {}),
           peakEquity: Math.max(evidence.peakEquity, equity),
           currency,
           grossExposure: conservativeAccountGross,

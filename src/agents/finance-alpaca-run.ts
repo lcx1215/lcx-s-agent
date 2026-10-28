@@ -295,6 +295,18 @@ export type FinanceAlpacaRunRequest = Readonly<{
   minConviction?: number;
   /** Trusted controller-only exact quantity for closing an observed venue position. */
   quantityOverride?: number;
+  /**
+   * Trusted controller-only risk-fraction multiplier in (0, 1]. It can only shrink the
+   * planned risk and never comes from model output.
+   */
+  riskFractionMultiplier?: number;
+  /**
+   * Model-proposed risk fraction of equity after host judgement. It replaces the class
+   * default and is clamped to the class maximum; the multiplier still applies.
+   */
+  riskFractionOverride?: number;
+  /** Explicit open/close intent; absent keeps the legacy reduce-only sell semantics. */
+  positionEffect?: "open" | "close";
   /** Required to protect a crypto buy with Alpaca's separate stop-limit order path. */
   protectionLimitPrice?: number;
   committedInstrumentNotional?: number;
@@ -381,6 +393,12 @@ export function compileFinanceAlpacaOrderIntent(
     ...(request.quantityOverride === undefined
       ? {}
       : { quantityOverride: request.quantityOverride }),
+    ...(request.riskFractionMultiplier === undefined
+      ? {}
+      : { riskFractionMultiplier: request.riskFractionMultiplier }),
+    ...(request.riskFractionOverride === undefined
+      ? {}
+      : { riskFractionOverride: request.riskFractionOverride }),
   });
 }
 
@@ -410,6 +428,7 @@ export async function runFinanceAlpacaOrder(
 
   const intent = Object.freeze({
     ...compiled.intent,
+    ...(request.positionEffect === undefined ? {} : { positionEffect: request.positionEffect }),
     ...(request.protectionLimitPrice === undefined
       ? {}
       : { protectionLimitPrice: request.protectionLimitPrice }),
@@ -427,7 +446,7 @@ export async function runFinanceAlpacaOrder(
   const timeInForce =
     request.timeInForce ??
     (request.conclusion.assetClass?.trim().toLowerCase() === "us_equity" &&
-    compiled.intent.side === "buy" &&
+    (compiled.intent.side === "buy" || request.positionEffect === "open") &&
     Number.isInteger(compiled.intent.quantity) &&
     compiled.intent.stopPrice !== undefined
       ? "gtc"

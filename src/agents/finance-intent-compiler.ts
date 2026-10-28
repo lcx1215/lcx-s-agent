@@ -79,6 +79,17 @@ export type CompileExecutionIntentParams = Readonly<{
   runAuthorizationId: string;
   /** Minimum conviction to act. Defaults per class below. */
   minConviction?: number;
+  /**
+   * Trusted controller-only multiplier in (0, 1] applied to the class risk fraction.
+   * It can only shrink the planned risk; the model never supplies it.
+   */
+  riskFractionMultiplier?: number;
+  /**
+   * Model-proposed risk fraction of equity, already judged by the host. It replaces
+   * the class default as the base and is clamped to the class maximum; the edge
+   * multiplier still applies on top. Absent keeps the class default.
+   */
+  riskFractionOverride?: number;
   strategyClass?: FinanceStrategyClass;
   /** Trusted controller-only exact quantity, used to close an observed position without re-sizing. */
   quantityOverride?: number;
@@ -161,11 +172,50 @@ export function compileExecutionIntent(
     refusals.push("refuse: strategy class cannot be determined from the conclusion");
   }
 
+  // Trusted controller input only. A multiplier above one would widen risk, and a
+  // non-finite one would silently produce a NaN size, so both are refused loudly.
+  const riskFractionMultiplier = params.riskFractionMultiplier ?? 1;
+  if (
+    !Number.isFinite(riskFractionMultiplier) ||
+    riskFractionMultiplier <= 0 ||
+    riskFractionMultiplier > 1
+  ) {
+    refusals.push("refuse: risk fraction multiplier must be finite and within (0, 1]");
+  }
+  const riskFractionOverride = params.riskFractionOverride;
+  if (
+    riskFractionOverride !== undefined &&
+    (!Number.isFinite(riskFractionOverride) ||
+      riskFractionOverride <= 0 ||
+      riskFractionOverride > 1)
+  ) {
+    refusals.push("refuse: proposed risk fraction must be finite and within (0, 1]");
+  }
+
   if (refusals.length > 0 || strategyClass === "unknown" || !instrument) {
     return { ok: false, refusals };
   }
 
   const classRules = DEFAULT_FINANCE_CLASS_RULES[strategyClass];
+  // The proposal replaces the class default as the base, never exceeds the class
+  // maximum, and the measured-edge multiplier still shrinks it.
+  const proposedBase = Math.min(
+    riskFractionOverride ?? classRules.maxRiskPerTradeFraction,
+    classRules.maxRiskPerTradeFraction,
+  );
+  const riskFraction = proposedBase * riskFractionMultiplier;
+  const riskFractionSource =
+    riskFractionOverride === undefined
+      ? "declared class fraction"
+      : riskFractionOverride > classRules.maxRiskPerTradeFraction
+        ? `proposed ${(riskFractionOverride * 100).toFixed(2)}% clamped to the class maximum`
+        : `proposed ${(riskFractionOverride * 100).toFixed(2)}%`;
+  // Keep the legacy note verbatim when nothing conditioned the size, and say what
+  // actually moved it when something did.
+  const riskFractionNoteSuffix = () =>
+    riskFractionOverride === undefined && riskFractionMultiplier === 1
+      ? ""
+      : ` (${riskFractionSource}${riskFractionMultiplier === 1 ? "" : ` x ${riskFractionMultiplier} measured-edge`})`;
   const minConviction = params.minConviction ?? DEFAULT_MIN_CONVICTION[strategyClass];
   const conviction = conclusion.conviction;
   if (conviction === undefined || !Number.isFinite(conviction)) {
@@ -275,7 +325,7 @@ export function compileExecutionIntent(
             side: conclusion.direction === "buy" ? "buy" : "sell",
             entryPrice: market.referencePrice,
             stopPrice: stop,
-            riskBudget: equity * classRules.maxRiskPerTradeFraction,
+            riskBudget: equity * riskFraction,
           }).quantity;
         } catch (error) {
           refusals.push(
@@ -283,7 +333,7 @@ export function compileExecutionIntent(
           );
         }
         notes.push(
-          `sized from stop distance ${distance.toFixed(4)} at ${(classRules.maxRiskPerTradeFraction * 100).toFixed(2)}% planned risk; costs excluded and gap loss is not capped`,
+          `sized from stop distance ${distance.toFixed(4)} at ${(riskFraction * 100).toFixed(2)}% planned risk${riskFractionNoteSuffix()}; costs excluded and gap loss is not capped`,
         );
       }
     }
@@ -293,9 +343,9 @@ export function compileExecutionIntent(
         `refuse: class ${strategyClass} needs a stated invalidation condition in place of a price stop`,
       );
     } else {
-      quantity = Math.floor((equity * classRules.maxRiskPerTradeFraction) / market.referencePrice);
+      quantity = Math.floor((equity * riskFraction) / market.referencePrice);
       notes.push(
-        `sized on full position at risk (no price stop) at ${(classRules.maxRiskPerTradeFraction * 100).toFixed(2)}% of equity`,
+        `sized on full position at risk (no price stop) at ${(riskFraction * 100).toFixed(2)}% of equity${riskFractionNoteSuffix()}`,
       );
       // A conclusion for a condition-driven class may still carry an invalidation price. It is not
       // this class's stop, and carrying it as one would contradict both the note above and the

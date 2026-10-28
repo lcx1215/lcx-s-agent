@@ -366,6 +366,157 @@ async function activeRuleBinding(
 }
 
 describe("intraday decision execution bridge", () => {
+  it("refuses a short cover with no observed short and a short open without a declared stop", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-short-gate-"));
+    temporary.push(directory);
+    const strategyBinding = await activeRuleBinding(directory);
+    const cover = (
+      await appendFinanceIntradayDecision(directory, {
+        signalId: "short-cover-flat",
+        instrument: "SPY",
+        sessionDate: "2026-09-18",
+        action: "buy",
+        positionEffect: "close",
+        reason: "opening_range_breakout",
+        referencePrice: 100,
+        referencePriceAt: "2026-09-18T15:00:01.000Z",
+        datasetHeadRef: "c".repeat(64),
+        strategyRule: "opening_range_breakout_long_next_bar_v1",
+        strategyBinding,
+      })
+    ).record;
+    const open = (
+      await appendFinanceIntradayDecision(directory, {
+        signalId: "short-open-no-stop",
+        instrument: "SPY",
+        sessionDate: "2026-09-18",
+        action: "sell",
+        positionEffect: "open",
+        reason: "opening_range_breakout",
+        referencePrice: 100,
+        referencePriceAt: "2026-09-18T15:00:01.000Z",
+        targetPrice: 96,
+        datasetHeadRef: "c".repeat(64),
+        strategyRule: "opening_range_breakout_long_next_bar_v1",
+        strategyBinding,
+      })
+    ).record;
+    const reviewer = approvingReviewer();
+    const runOrder = vi.fn(async () => ({
+      ok: false as const,
+      refusals: ["fixture final gate"],
+    }));
+    const controller = {
+      accountId: "paper-account",
+      accountBookProvider: vi.fn(async () => ({
+        accountId: "paper-account",
+        venue: "alpaca:paper" as const,
+        observedAt: "2026-09-18T15:00:01.000Z",
+        expiresAt: "2026-09-18T15:01:01.000Z",
+        equity: 100_000,
+        positions: [],
+      })),
+      executionQuoteProvider: vi.fn(async () => ({
+        referencePrice: 100,
+        referencePriceAt: "2026-09-18T15:00:01.000Z",
+        sourceUrlOrArtifact: "fixture://quote",
+        bidPrice: 99.9,
+        askPrice: 100,
+        maxAgeMs: 30_000,
+      })),
+      createSafetyContext: vi.fn(() => ({ kind: "controller_execution_safety" as const })),
+    };
+    const request = {
+      directory,
+      controller,
+      caps: { maxOrderNotional: 5000, maxInstrumentNotional: 10_000, maxOrdersPerRun: 1 },
+      tradeDecisionReviewer: reviewer,
+      now: () => Date.parse("2026-09-18T15:00:02.000Z"),
+      runOrder: runOrder as never,
+    };
+    expect(await executeFinanceIntradayDecision({ ...request, decision: cover })).toMatchObject({
+      status: "refused",
+      outcome: { reasons: [expect.stringContaining("position gate refused short cover")] },
+    });
+    expect(await executeFinanceIntradayDecision({ ...request, decision: open })).toMatchObject({
+      status: "refused",
+      outcome: { reasons: [expect.stringContaining("position gate refused short open")] },
+    });
+    expect(reviewer).not.toHaveBeenCalled();
+    expect(runOrder).not.toHaveBeenCalled();
+  });
+
+  it("sizes a short open from its stop inside the order caps and declares the open effect", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-short-open-"));
+    temporary.push(directory);
+    const strategyBinding = await activeRuleBinding(directory);
+    const decision = (
+      await appendFinanceIntradayDecision(directory, {
+        signalId: "short-open-sized",
+        instrument: "SPY",
+        sessionDate: "2026-09-18",
+        action: "sell",
+        positionEffect: "open",
+        reason: "opening_range_breakout",
+        referencePrice: 100,
+        referencePriceAt: "2026-09-18T15:00:01.000Z",
+        stopPrice: 102,
+        targetPrice: 96,
+        datasetHeadRef: "c".repeat(64),
+        strategyRule: "opening_range_breakout_long_next_bar_v1",
+        strategyBinding,
+      })
+    ).record;
+    const reviewer = approvingReviewer();
+    const runOrder = vi.fn<typeof runFinanceAlpacaOrder>(async () => ({
+      ok: false as const,
+      stage: "place" as const,
+      refusals: ["fixture final gate"],
+    }));
+    const result = await executeFinanceIntradayDecision({
+      directory,
+      decision,
+      controller: {
+        accountId: "paper-account",
+        accountBookProvider: async () => ({
+          accountId: "paper-account",
+          venue: "alpaca:paper" as const,
+          observedAt: "2026-09-18T15:00:01.000Z",
+          expiresAt: "2026-09-18T15:01:01.000Z",
+          equity: 100_000,
+          positions: [],
+        }),
+        executionQuoteProvider: async () => ({
+          referencePrice: 100,
+          referencePriceAt: "2026-09-18T15:00:01.000Z",
+          sourceUrlOrArtifact: "fixture://quote",
+          bidPrice: 99.9,
+          askPrice: 100,
+          maxAgeMs: 30_000,
+        }),
+        createSafetyContext: vi.fn(() => ({ kind: "controller_execution_safety" as const })),
+      },
+      caps: { maxOrderNotional: 5000, maxInstrumentNotional: 10_000, maxOrdersPerRun: 1 },
+      tradeDecisionReviewer: reviewer,
+      now: () => Date.parse("2026-09-18T15:00:02.000Z"),
+      runOrder: runOrder as never,
+    });
+    // The fixture adapter refuses at the venue gate; this test owns the sizing channel.
+    expect(result).toMatchObject({ status: "refused" });
+    expect(reviewer).toHaveBeenCalledOnce();
+    expect(runOrder).toHaveBeenCalledOnce();
+    const request = runOrder.mock.calls[0][0];
+    expect(request.positionEffect).toBe("open");
+    expect(request.conclusion.invalidationPrice).toBe(102);
+    const compiled = compileFinanceAlpacaOrderIntent(request);
+    expect(compiled.ok).toBe(true);
+    if (compiled.ok) {
+      expect(compiled.intent.side).toBe("sell");
+      expect(compiled.intent.quantity).toBe(50);
+      expect(compiled.intent.quantity * compiled.intent.referencePrice).toBeLessThanOrEqual(5000);
+    }
+  });
+
   it.each([
     { delayMs: 10_000, ageMs: 11_000, review: true },
     { delayMs: 29_000, ageMs: 30_000, review: true },
@@ -622,6 +773,7 @@ describe("intraday decision execution bridge", () => {
     { mode: "cash", refused: false },
     { mode: "cash_reserve", refused: false },
     { mode: "cash_empty", refused: true },
+    { mode: "margin", refused: false },
     { mode: "cash_below_unit", refused: true },
     { mode: "invalid_cash", refused: false },
     { mode: "equality", refused: false },
@@ -696,6 +848,7 @@ describe("intraday decision execution bridge", () => {
             mode === "available" ||
             mode === "cash" ||
             mode === "cash_empty" ||
+            mode === "margin" ||
             mode === "cash_below_unit" ||
             mode === "invalid_cash" ||
             mode === "final_capacity_changed"
@@ -708,6 +861,13 @@ describe("intraday decision execution bridge", () => {
           uncertaintyReserve: reserve,
           ...(mode === "cash" || mode === "cash_reserve" ? { availableCash: 1250 } : {}),
           ...(mode === "cash_empty" ? { availableCash: 0 } : {}),
+          ...(mode === "margin"
+            ? {
+                availableCash: 0,
+                buyingPower: 100_000,
+                buyingPowerUtilizationFraction: 1,
+              }
+            : {}),
           ...(mode === "cash_below_unit" ? { availableCash: 50 } : {}),
           ...(mode === "invalid_cash" ? { availableCash: Number.NaN } : {}),
         },

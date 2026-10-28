@@ -888,6 +888,60 @@ it.each([
     });
   },
 );
+it("relaxes negative cash and gross-above-equity only under explicit margin authorization", async () => {
+  const f = fixture();
+  // Leveraged state: cash borrowed, gross exposure above equity, arithmetic still coherent.
+  Object.assign(f.account, { cash: "-500", long_market_value: "1500" });
+  f.positions[0].market_value = "1500";
+
+  const funded = await readAlpacaPaperSafetyFacts({ ...f.options, diagnostics: true });
+  expect(funded.ok).toBe(false);
+  if (!funded.ok) {
+    expect(funded.accountArithmetic?.failedConditions).toEqual(
+      expect.arrayContaining(["negative_cash", "gross_above_equity"]),
+    );
+  }
+
+  const margin = await readAlpacaPaperSafetyFacts({
+    ...f.options,
+    diagnostics: true,
+    marginAuthorized: true,
+  });
+  expect(margin.ok).toBe(true);
+  if (margin.ok) {
+    expect(margin.facts.account.buyingPower).toBe(4000);
+    expect(margin.facts.instrumentEvidence.marginEnabled).toBe(true);
+  }
+});
+it("accepts a short position only under explicit short authorization", async () => {
+  const f = fixture();
+  // Short 1 SPY at 100: cash 1100, long 0, short -100, equity 1000 nets to zero.
+  Object.assign(f.account, {
+    cash: "1100",
+    long_market_value: "0",
+    short_market_value: "-100",
+    equity: "1000",
+  });
+  Object.assign(f.positions[0], { side: "short", qty: "1", market_value: "-100" });
+
+  const refused = await readAlpacaPaperSafetyFacts({ ...f.options, diagnostics: true });
+  expect(refused.ok).toBe(false);
+  if (!refused.ok) {
+    expect(refused.reason).toBe("alpaca_safety_facts_inconsistent");
+  }
+
+  const accepted = await readAlpacaPaperSafetyFacts({
+    ...f.options,
+    diagnostics: true,
+    marginAuthorized: true,
+    shortAuthorized: true,
+  });
+  expect(accepted.ok).toBe(true);
+  if (accepted.ok) {
+    expect(accepted.facts.positionQuantity).toBe(-1);
+    expect(accepted.facts.account.buyingPower).toBe(4000);
+  }
+});
 it("keeps tracked equity highs admissible with diagnostics enabled", async () => {
   const f = fixture();
   expect(

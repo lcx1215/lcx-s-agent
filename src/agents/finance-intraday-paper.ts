@@ -16,7 +16,16 @@ export const FINANCE_INTRADAY_OPENING_RANGE_RULE_V2 =
   "opening_range_breakout_long_pre_close_v2" as const;
 export const FINANCE_INTRADAY_OPENING_RANGE_RULE_V3 =
   "opening_range_breakout_long_dynamic_universe_v3" as const;
+export const FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE =
+  "opening_range_breakdown_short_v1" as const;
 export const FINANCE_INTRADAY_OPENING_RANGE_FORM = "intraday_opening_range_breakout" as const;
+export const FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_FORM =
+  "intraday_opening_range_breakdown" as const;
+/** Every implemented intraday form; monitor and exit lanes resolve by this set. */
+export const FINANCE_INTRADAY_RULE_FORMS = [
+  FINANCE_INTRADAY_OPENING_RANGE_FORM,
+  FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_FORM,
+] as const;
 export const FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION = "1" as const;
 export const FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V2 = "2" as const;
 export const FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V3 = "3" as const;
@@ -33,12 +42,16 @@ export type FinanceIntradayPaperExecutionEligibility = Readonly<{
   automatedPaperPlacementAllowed: boolean;
 }>;
 
+export type FinanceIntradayDirection = "long" | "short";
+
 export type FinanceIntradayActiveRuleContract = Readonly<{
   ruleId: string;
   formVersion:
     | typeof FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION
     | typeof FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V2
     | typeof FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V3;
+  /** The declared side of the range: long breaks out above it, short breaks down below it. */
+  direction: FinanceIntradayDirection;
   preCloseExitEnabled: boolean;
   declarationRef: string;
   activationRef: string;
@@ -56,6 +69,7 @@ export type FinanceIntradayActiveRuleContract = Readonly<{
 export const FinanceIntradayRuleSummarySchema = z
   .object({
     ruleId: z.string().min(1),
+    direction: z.enum(["long", "short"]).default("long"),
     declarationRef: z.string().regex(/^[a-f0-9]{64}$/u),
     activationRef: z.string().regex(/^[a-f0-9]{64}$/u),
     intervalSeconds: z.union([z.literal(60), z.literal(300), z.literal(900)]),
@@ -80,6 +94,7 @@ export function summarizeFinanceIntradayRule(
   }
   return FinanceIntradayRuleSummarySchema.parse({
     ruleId: contract.ruleId,
+    direction: contract.direction,
     declarationRef: contract.declarationRef,
     activationRef: contract.activationRef,
     intervalSeconds: contract.intervalSeconds,
@@ -145,17 +160,29 @@ export function resolveFinanceIntradayPaperExecutionEligibility(
 export function validateFinanceIntradayRuleDeclaration(
   rule: FinanceStrategyRule,
 ): Omit<FinanceIntradayActiveRuleContract, "declarationRef" | "activationRef"> {
+  const shortForm = rule.form === FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_FORM;
   const legacyVersion = new Map<string, string>([
     [FINANCE_INTRADAY_OPENING_RANGE_RULE, FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION],
     [FINANCE_INTRADAY_OPENING_RANGE_RULE_V2, FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V2],
     [FINANCE_INTRADAY_OPENING_RANGE_RULE_V3, FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V3],
+    [FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE, FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION],
+  ]).get(rule.ruleId);
+  // A legacy id names one shape. Letting the breakdown id carry the breakout form
+  // would run a long under a short identity, so the pairing is pinned here.
+  const legacyForm = new Map<string, string>([
+    [FINANCE_INTRADAY_OPENING_RANGE_RULE, FINANCE_INTRADAY_OPENING_RANGE_FORM],
+    [FINANCE_INTRADAY_OPENING_RANGE_RULE_V2, FINANCE_INTRADAY_OPENING_RANGE_FORM],
+    [FINANCE_INTRADAY_OPENING_RANGE_RULE_V3, FINANCE_INTRADAY_OPENING_RANGE_FORM],
+    [FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE, FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_FORM],
   ]).get(rule.ruleId);
   const supportedVersion =
     (rule.formVersion === "1" || rule.formVersion === "2" || rule.formVersion === "3") &&
-    (legacyVersion === undefined || legacyVersion === rule.formVersion);
+    (legacyVersion === undefined || legacyVersion === rule.formVersion) &&
+    (legacyForm === undefined || legacyForm === rule.form) &&
+    (!shortForm || rule.formVersion === FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION);
   if (
     !supportedVersion ||
-    rule.form !== FINANCE_INTRADAY_OPENING_RANGE_FORM ||
+    (rule.form !== FINANCE_INTRADAY_OPENING_RANGE_FORM && !shortForm) ||
     rule.emits !== FINANCE_INTRADAY_OPENING_RANGE_EMITS ||
     rule.schedule.kind !== "intraday"
   ) {
@@ -221,17 +248,25 @@ export function validateFinanceIntradayRuleDeclaration(
   if (
     (rule.formVersion === FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V3 &&
       paperUniverseScope !== "fresh_us_equity_selection_v1") ||
-    (rule.formVersion !== FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V3 &&
+    (!shortForm &&
+      rule.formVersion !== FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V3 &&
       paperUniverseScope !== undefined)
   ) {
     throw new Error(`active intraday strategy ${rule.ruleId} has a version/scope mismatch`);
   }
 
-  const resolvedFormVersion = rule.formVersion === "3" ? "3" : rule.formVersion === "2" ? "2" : "1";
+  const resolvedFormVersion = shortForm
+    ? FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION
+    : rule.formVersion === "3"
+      ? "3"
+      : rule.formVersion === "2"
+        ? "2"
+        : "1";
   return Object.freeze({
     ruleId: rule.ruleId,
     formVersion: resolvedFormVersion,
-    preCloseExitEnabled: resolvedFormVersion !== "1",
+    direction: shortForm ? ("short" as const) : ("long" as const),
+    preCloseExitEnabled: shortForm || resolvedFormVersion !== "1",
     instruments: Object.freeze(instruments),
     paperUniverseScope: paperUniverseScope ?? "static",
     openingRangeBars: frozenRule.openingRangeBars,

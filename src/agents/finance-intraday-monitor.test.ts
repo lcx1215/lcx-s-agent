@@ -241,6 +241,58 @@ async function activeContract(
   return resolveFinanceIntradayActiveRuleContract(rule);
 }
 
+async function activeContractWithId(directory: string, ruleId: string) {
+  await declareFinanceStrategyRule(directory, {
+    kind: "declared",
+    ruleId,
+    form: FINANCE_INTRADAY_OPENING_RANGE_FORM,
+    formVersion: FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION,
+    instruments: ["SPY"],
+    emits: FINANCE_INTRADAY_OPENING_RANGE_EMITS,
+    schedule: { kind: "intraday", timezone: "America/New_York" },
+    body: {
+      universe: ["SPY"],
+      frozenRule: { openingRangeBars: 6, rewardRisk: 2 },
+      data: { intervalSeconds: 300, feed: "iex" },
+      measuredResult: { status: "paper_contract_only", executionAuthority: "none" },
+    },
+    observedAt: "2026-09-17T00:00:00Z",
+  });
+  await activateFinanceStrategyRule(directory, {
+    kind: "activated",
+    ruleId,
+    reason: "generic Paper activation must not override machine eligibility",
+    observedAt: "2026-09-17T00:01:00Z",
+  });
+  const read = await readFinanceStrategyRuleLedger(directory);
+  const rule = read.ledger.rules.find((candidate) => candidate.ruleId === ruleId);
+  if (!rule) {
+    throw new Error(`expected active ORB rule ${ruleId}`);
+  }
+  return resolveFinanceIntradayActiveRuleContract(rule);
+}
+
+async function writeBudgetWeightedPlan(
+  directory: string,
+  allocations: Array<{ strategyId: string; budgetFraction: number }>,
+  conflictPolicy: "block" | "budget_weighted" = "budget_weighted",
+): Promise<void> {
+  const plan = {
+    asOf: "2026-09-18T00:00:00.000Z",
+    validUntil: "2099-12-31T00:00:00.000Z",
+    venue: "paper",
+    accountId: "paper-account",
+    conflictPolicy,
+    allocations,
+    candidates: [],
+  };
+  await fs.writeFile(
+    path.join(directory, "research-portfolio-plan-latest.json"),
+    JSON.stringify(plan),
+    "utf8",
+  );
+}
+
 async function seedUncertainPartialSell(
   receiptAccountId?: string,
   outcomeStatus: "uncertain" | "placed" = "uncertain",
@@ -1524,7 +1576,10 @@ describe("resident intraday monitor tick", () => {
     await expect(
       monitorTickWithFixtureCalendar({
         ...base,
-        strategyContract: contract,
+        // A second active rule no longer makes every tick ambiguous: the scheduler
+        // resolves the contract set and the monitor binds only what it is given.
+        // A contract whose rule is absent from the ledger still fails closed.
+        strategyContract: { ...contract, ruleId: "missing_orb_rule" },
         scope: { kind: "strategy_universe" },
       }),
     ).resolves.toMatchObject({ status: "blocked_active_strategy_missing_or_ambiguous" });
@@ -1690,5 +1745,87 @@ describe("resident intraday monitor tick", () => {
     });
     expect(result.status).toBe("blocked_invalid_system_universe_snapshot");
     expect(sync).not.toHaveBeenCalled();
+  });
+});
+
+describe("multi-rule entry conflict resolution via research portfolio plan", () => {
+  it("lets a budget_weighted plan pick the higher-allocated rule instead of deadlocking", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-plan-weighted-"));
+    temporary.push(directory);
+    await seed(directory);
+    const contractA = await activeContractWithId(directory, "orb_long_a");
+    const contractB = await activeContractWithId(directory, "orb_long_b");
+    await writeBudgetWeightedPlan(directory, [
+      { strategyId: "orb_long_a", budgetFraction: 0.7 },
+      { strategyId: "orb_long_b", budgetFraction: 0.3 },
+    ]);
+    const result = await monitorTickWithFixtureCalendar({
+      directory,
+      instrument: "SPY",
+      intervalSeconds: 300,
+      feed: "iex",
+      openingRangeBars: 6,
+      rewardRisk: 2,
+      strategyContracts: [contractA, contractB],
+      scope: { kind: "strategy_universe" },
+      now: new Date("2026-09-18T15:00:00.000Z"),
+      sync: vi.fn(async () => ({}) as never),
+    });
+    expect(result.status).toBe("decision_recorded");
+    const decisions = await readFinanceIntradayDecisions(directory);
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0].input.strategyRule).toBe("orb_long_a");
+  });
+
+  it("still deadlocks on conflicting entries when no portfolio plan is present", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-plan-absent-"));
+    temporary.push(directory);
+    await seed(directory);
+    const contractA = await activeContractWithId(directory, "orb_long_a");
+    const contractB = await activeContractWithId(directory, "orb_long_b");
+    const result = await monitorTickWithFixtureCalendar({
+      directory,
+      instrument: "SPY",
+      intervalSeconds: 300,
+      feed: "iex",
+      openingRangeBars: 6,
+      rewardRisk: 2,
+      strategyContracts: [contractA, contractB],
+      scope: { kind: "strategy_universe" },
+      now: new Date("2026-09-18T15:00:00.000Z"),
+      sync: vi.fn(async () => ({}) as never),
+    });
+    expect(result.status).toBe("blocked_conflicting_entry_signals");
+    expect(await readFinanceIntradayDecisions(directory)).toEqual([]);
+  });
+
+  it("still deadlocks when the plan explicitly blocks instead of weighting", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-plan-block-"));
+    temporary.push(directory);
+    await seed(directory);
+    const contractA = await activeContractWithId(directory, "orb_long_a");
+    const contractB = await activeContractWithId(directory, "orb_long_b");
+    await writeBudgetWeightedPlan(
+      directory,
+      [
+        { strategyId: "orb_long_a", budgetFraction: 0.7 },
+        { strategyId: "orb_long_b", budgetFraction: 0.3 },
+      ],
+      "block",
+    );
+    const result = await monitorTickWithFixtureCalendar({
+      directory,
+      instrument: "SPY",
+      intervalSeconds: 300,
+      feed: "iex",
+      openingRangeBars: 6,
+      rewardRisk: 2,
+      strategyContracts: [contractA, contractB],
+      scope: { kind: "strategy_universe" },
+      now: new Date("2026-09-18T15:00:00.000Z"),
+      sync: vi.fn(async () => ({}) as never),
+    });
+    expect(result.status).toBe("blocked_conflicting_entry_signals");
+    expect(await readFinanceIntradayDecisions(directory)).toEqual([]);
   });
 });

@@ -1,7 +1,7 @@
 import type { FinanceExecutionReceipt } from "./finance-execution-adapter.js";
 import { readFinanceIntradayDecisions } from "./finance-intraday-control-ledger.js";
 import {
-  FINANCE_INTRADAY_OPENING_RANGE_FORM,
+  FINANCE_INTRADAY_RULE_FORMS,
   resolveFinanceIntradayActiveRuleContract,
 } from "./finance-intraday-paper.js";
 import {
@@ -35,6 +35,8 @@ type OpenIntradayLot = {
   entryReceiptId: string;
   intentId: string;
   instrument: string;
+  /** A short lot is opened by a sell and retired by a buy. */
+  side: "long" | "short";
   quantity: number;
   fillPrice: number;
 };
@@ -46,7 +48,8 @@ export function projectFinanceIntradayOwnedPositions(
 ) {
   const receiptIds = new Set(receipts.map((receipt) => receipt.receiptId));
   protectionExits = protectionExits.filter((exit) => receiptIds.has(exit.entryReceiptId));
-  const lots: OpenIntradayLot[] = [];
+  const longLots: OpenIntradayLot[] = [];
+  const shortLots: OpenIntradayLot[] = [];
   const events = [
     ...receipts.map((receipt) => ({
       kind: "receipt" as const,
@@ -69,7 +72,7 @@ export function projectFinanceIntradayOwnedPositions(
   );
   for (const event of events) {
     if (event.kind === "protection") {
-      const lot = lots.find((item) => item.entryReceiptId === event.exit.entryReceiptId);
+      const lot = longLots.find((item) => item.entryReceiptId === event.exit.entryReceiptId);
       if (!lot || event.fill.quantity > lot.quantity + 1e-6) {
         throw new Error("owned protection fill exceeds its remaining entry lot");
       }
@@ -78,17 +81,31 @@ export function projectFinanceIntradayOwnedPositions(
     }
     const { receipt } = event;
     if (receipt.side === "buy") {
-      lots.push({
-        entryReceiptId: receipt.receiptId,
-        intentId: receipt.intentId,
-        instrument: receipt.instrument,
-        quantity: receipt.fill.filledQuantity,
-        fillPrice: receipt.fill.fillPrice,
-      });
+      // A buy retires an existing short first; only the remainder is a new long tranche.
+      let toCover = receipt.fill.filledQuantity;
+      for (const lot of shortLots) {
+        if (lot.instrument !== receipt.instrument || toCover <= 1e-6) {
+          continue;
+        }
+        const covered = Math.min(lot.quantity, toCover);
+        lot.quantity -= covered;
+        toCover -= covered;
+      }
+      if (toCover > 1e-6) {
+        longLots.push({
+          entryReceiptId: receipt.receiptId,
+          intentId: receipt.intentId,
+          instrument: receipt.instrument,
+          side: "long",
+          quantity: toCover,
+          fillPrice: receipt.fill.fillPrice,
+        });
+      }
       continue;
     }
+    // A sell retires an existing long first; the remainder opens a short tranche.
     let toClose = receipt.fill.filledQuantity;
-    for (const lot of lots) {
+    for (const lot of longLots) {
       if (lot.instrument !== receipt.instrument || toClose <= 1e-6) {
         continue;
       }
@@ -97,24 +114,41 @@ export function projectFinanceIntradayOwnedPositions(
       toClose -= closed;
     }
     if (toClose > 1e-6) {
-      throw new Error("intraday sell fill exceeds its existing owned lots");
+      shortLots.push({
+        entryReceiptId: receipt.receiptId,
+        intentId: receipt.intentId,
+        instrument: receipt.instrument,
+        side: "short",
+        quantity: toClose,
+        fillPrice: receipt.fill.fillPrice,
+      });
     }
   }
-  const openLots = lots.filter((lot) => lot.quantity > 1e-6);
+  const openLots = longLots.filter((lot) => lot.quantity > 1e-6);
+  const openShortLots = shortLots.filter((lot) => lot.quantity > 1e-6);
   const positions = projectFinancePositions({ receipts }).positions.map((position) => {
     const exits = protectionExits.filter((exit) => exit.instrument === position.instrument);
     const quantity = Number(
       (position.quantity - exits.reduce((sum, exit) => sum + exit.filledQuantity, 0)).toFixed(6),
     );
     const remaining = openLots.filter((lot) => lot.instrument === position.instrument);
+    const remainingShort = openShortLots.filter((lot) => lot.instrument === position.instrument);
     const cost = remaining.reduce((sum, lot) => sum + lot.quantity * lot.fillPrice, 0);
-    return Object.freeze({
-      instrument: position.instrument,
-      quantity,
-      averageCost: exits.length > 0 ? (quantity > 0 ? cost / quantity : 0) : position.averageCost,
-    });
+    const shortCost = remainingShort.reduce((sum, lot) => sum + lot.quantity * lot.fillPrice, 0);
+    const shortQuantity = remainingShort.reduce((sum, lot) => sum + lot.quantity, 0);
+    const averageCost =
+      exits.length > 0
+        ? quantity > 0
+          ? cost / quantity
+          : 0
+        : quantity >= 0
+          ? position.averageCost
+          : shortQuantity > 0
+            ? shortCost / shortQuantity
+            : position.averageCost;
+    return Object.freeze({ instrument: position.instrument, quantity, averageCost });
   });
-  return Object.freeze({ positions, openLots, protectionExits });
+  return Object.freeze({ positions, openLots, shortLots: openShortLots, protectionExits });
 }
 
 export async function readFinanceIntradayOwnedPositions(params: {
@@ -149,7 +183,12 @@ export async function readFinanceRetiredIntradayExitTargets(directory: string, a
   const book = await readFinanceIntradayOwnedPositions({ directory, accountId, receipts });
   const targets = [];
   for (const rule of ledger.rules) {
-    if (rule.state !== "retired" || rule.form !== FINANCE_INTRADAY_OPENING_RANGE_FORM) {
+    if (
+      rule.state !== "retired" ||
+      !FINANCE_INTRADAY_RULE_FORMS.includes(
+        rule.form as (typeof FINANCE_INTRADAY_RULE_FORMS)[number],
+      )
+    ) {
       continue;
     }
     const contract = resolveFinanceIntradayActiveRuleContract(rule, { allowRetiredExit: true });
@@ -171,13 +210,17 @@ export async function readFinanceRetiredIntradayExitTargets(directory: string, a
     const boundBook = projectFinanceIntradayOwnedPositions(bound, book.protectionExits);
     for (const position of boundBook.positions) {
       if (
-        position.quantity > 0 &&
+        position.quantity !== 0 &&
         (contract.paperUniverseScope === "fresh_us_equity_selection_v1" ||
           contract.instruments.includes(position.instrument)) &&
         position.quantity ===
           book.positions.find((p) => p.instrument === position.instrument)?.quantity
       ) {
-        targets.push({ instrument: position.instrument, quantity: position.quantity, contract });
+        targets.push({
+          instrument: position.instrument,
+          quantity: Math.abs(position.quantity),
+          contract,
+        });
       }
     }
   }
@@ -213,7 +256,12 @@ export async function readFinanceDynamicIntradayExitTargets(
   const selected = new Set(selectedInstruments.map((instrument) => instrument.toUpperCase()));
   const targets = [];
   for (const rule of ledger.rules) {
-    if (rule.state !== "active" || rule.form !== FINANCE_INTRADAY_OPENING_RANGE_FORM) {
+    if (
+      rule.state !== "active" ||
+      !FINANCE_INTRADAY_RULE_FORMS.includes(
+        rule.form as (typeof FINANCE_INTRADAY_RULE_FORMS)[number],
+      )
+    ) {
       continue;
     }
     const contract = resolveFinanceIntradayActiveRuleContract(rule);
@@ -235,12 +283,16 @@ export async function readFinanceDynamicIntradayExitTargets(
     const boundBook = projectFinanceIntradayOwnedPositions(bound, allBook.protectionExits);
     for (const position of boundBook.positions) {
       if (
-        position.quantity > 0 &&
+        position.quantity !== 0 &&
         !selected.has(position.instrument) &&
         position.quantity ===
           allBook.positions.find((item) => item.instrument === position.instrument)?.quantity
       ) {
-        targets.push({ instrument: position.instrument, quantity: position.quantity, contract });
+        targets.push({
+          instrument: position.instrument,
+          quantity: Math.abs(position.quantity),
+          contract,
+        });
       }
     }
   }

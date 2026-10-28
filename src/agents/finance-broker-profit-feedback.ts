@@ -4,6 +4,7 @@ import { caseflowFingerprint } from "./finance-caseflow.js";
 import type { FinanceExecutionReceipt } from "./finance-execution-adapter.js";
 import { FinanceBrokerExitFeedbackSchema } from "./finance-expectation-gap.js";
 import { readFinanceIntradayDecisions } from "./finance-intraday-control-ledger.js";
+import { summarizeFinanceEdgeSeries } from "./finance-intraday-edge.js";
 import { readFinanceOwnedProtectionExitFacts } from "./finance-owned-protection-exits.js";
 import {
   readFinanceBrokerHistoryActivities,
@@ -129,6 +130,8 @@ function reportedAssetFeeValuation(activities: readonly Record<string, unknown>[
 
 export type FinanceBrokerMatchedLot = {
   instrument: string;
+  /** The entry side of this round trip: a long is opened by a buy, a short by a sell. */
+  side: "long" | "short";
   entryActivityId: string;
   exitActivityId: string;
   entryOrderId: string;
@@ -154,6 +157,8 @@ export function summarizeFinanceBrokerFills(
   const lots = new Map<
     string,
     {
+      /** Open inventory is signed by side: a short lot is retired by a buy. */
+      side: "long" | "short";
       quantity: number;
       price: number;
       feePerUnit: number;
@@ -272,24 +277,66 @@ export function summarizeFinanceBrokerFills(
     lots.set(instrument, book);
     if (row.side === "buy") {
       buys++;
-      book.push({
-        quantity,
-        price,
-        feePerUnit,
-        activityId: String(row.id),
-        orderId: order,
-        at: String(row.transaction_time),
-      });
+      let remaining = quantity;
+      // A buy retires open short inventory before it opens a long tranche. Both sides
+      // keep FIFO order; mixing them would attribute a cover's P&L to a long entry.
+      while (remaining > 1e-10) {
+        const lot = book.find((item) => item.side === "short" && item.quantity > 1e-10);
+        if (!lot) {
+          break;
+        }
+        const matched = Math.min(remaining, lot.quantity);
+        if (options.includeMatchedLots) {
+          matchedLots.push({
+            instrument,
+            side: "short",
+            entryActivityId: lot.activityId,
+            exitActivityId: String(row.id),
+            entryOrderId: lot.orderId,
+            exitOrderId: order,
+            entryAt: lot.at,
+            exitAt: String(row.transaction_time),
+            quantity: matched,
+            entryPrice: lot.price,
+            exitPrice: price,
+            grossPnl: matched * (lot.price - price),
+            allocatedCashFees: matched * (lot.feePerUnit + feePerUnit),
+          });
+        }
+        gross += matched * (lot.price - price);
+        allocatedFees += matched * (lot.feePerUnit + feePerUnit);
+        matches++;
+        remaining -= matched;
+        lot.quantity -= matched;
+        if (lot.quantity <= 1e-10) {
+          book.splice(book.indexOf(lot), 1);
+        }
+      }
+      if (remaining > 1e-10) {
+        book.push({
+          side: "long",
+          quantity: remaining,
+          price,
+          feePerUnit,
+          activityId: String(row.id),
+          orderId: order,
+          at: String(row.transaction_time),
+        });
+      }
       continue;
     }
     sells++;
     let remaining = quantity;
-    while (remaining > 1e-10 && book.length) {
-      const lot = book[0],
-        matched = Math.min(remaining, lot.quantity);
+    while (remaining > 1e-10) {
+      const lot = book.find((item) => item.side === "long" && item.quantity > 1e-10);
+      if (!lot) {
+        break;
+      }
+      const matched = Math.min(remaining, lot.quantity);
       if (options.includeMatchedLots) {
         matchedLots.push({
           instrument,
+          side: "long",
           entryActivityId: lot.activityId,
           exitActivityId: String(row.id),
           entryOrderId: lot.orderId,
@@ -309,11 +356,21 @@ export function summarizeFinanceBrokerFills(
       remaining -= matched;
       lot.quantity -= matched;
       if (lot.quantity <= 1e-10) {
-        book.shift();
+        book.splice(book.indexOf(lot), 1);
       }
     }
     if (remaining > 1e-10) {
-      issues.add("unmatched_sell_or_short_position");
+      // A sell without long inventory opens a short tranche; it is inventory, not an
+      // unexplained residual. Its P&L is realized only when a later buy covers it.
+      book.push({
+        side: "short",
+        quantity: remaining,
+        price,
+        feePerUnit,
+        activityId: String(row.id),
+        orderId: order,
+        at: String(row.transaction_time),
+      });
     }
   }
   if (!costsVerified) {
@@ -381,6 +438,7 @@ export function attributeFinanceBrokerMatchedLots(params: {
       signalId: string;
       instrument: string;
       action: string;
+      positionEffect?: string;
       strategyRule: string;
       strategyBinding?: { declarationRef: string; activationRef: string };
     };
@@ -399,6 +457,14 @@ export function attributeFinanceBrokerMatchedLots(params: {
       matchedQuantity: number;
       grossMatchedPnl: number;
       allocatedCashFees: number;
+      grossWinCount: number;
+      grossLossCount: number;
+      grossFlatCount: number;
+      netPnlSum: number;
+      netPnlSumSquares: number;
+      netWinCount: number;
+      /** Bounded, exit-ordered net P&L series for the rolling-edge comparison. */
+      netSeries: number[];
       firstEntryAt: string;
       lastExitAt: string;
       entries: Map<string, { quantity: number; filledQuantity: number; decisionRef: string }>;
@@ -424,12 +490,15 @@ export function attributeFinanceBrokerMatchedLots(params: {
     );
   }
   for (const lot of inScope) {
+    // The entry side is part of the lot identity: a short is opened by a sell and
+    // retired by a buy. Looking only for buys would silently drop every short trade.
+    const entrySide = lot.side === "short" ? "sell" : "buy";
     const receipts = params.receipts.filter(
       (r) =>
         r.accountId === params.accountId &&
         r.venue === "alpaca:paper" &&
         r.adapterKind === "venue" &&
-        r.side === "buy" &&
+        r.side === entrySide &&
         r.instrument === lot.instrument &&
         r.fill.venueRef === `alpaca:paper:${lot.entryOrderId}` &&
         r.fill.filledQuantity + 1e-6 >=
@@ -444,7 +513,10 @@ export function attributeFinanceBrokerMatchedLots(params: {
     const receipt = receipts[0];
     const decisions = params.decisions.filter(
       (d) =>
-        d.input.action === "buy" &&
+        d.input.action === entrySide &&
+        (lot.side === "short"
+          ? d.input.positionEffect === "open"
+          : d.input.positionEffect !== "close") &&
         d.input.instrument === lot.instrument &&
         receipt.intentId === `intent:${d.input.signalId}` &&
         receipt.decisionRef?.source === "intraday_signal" &&
@@ -477,6 +549,13 @@ export function attributeFinanceBrokerMatchedLots(params: {
       matchedQuantity: 0,
       grossMatchedPnl: 0,
       allocatedCashFees: 0,
+      grossWinCount: 0,
+      grossLossCount: 0,
+      grossFlatCount: 0,
+      netPnlSum: 0,
+      netPnlSumSquares: 0,
+      netWinCount: 0,
+      netSeries: [],
       firstEntryAt: lot.entryAt,
       lastExitAt: lot.exitAt,
       entries: new Map<string, { quantity: number; filledQuantity: number; decisionRef: string }>(),
@@ -485,6 +564,24 @@ export function attributeFinanceBrokerMatchedLots(params: {
     method.matchedQuantity += lot.quantity;
     method.grossMatchedPnl += lot.grossPnl;
     method.allocatedCashFees += lot.allocatedCashFees;
+    if (lot.grossPnl > 0) {
+      method.grossWinCount++;
+    } else if (lot.grossPnl < 0) {
+      method.grossLossCount++;
+    } else {
+      method.grossFlatCount++;
+    }
+    const netLot = lot.grossPnl - lot.allocatedCashFees;
+    method.netPnlSum += netLot;
+    method.netPnlSumSquares += netLot * netLot;
+    if (netLot > 0) {
+      method.netWinCount++;
+    }
+    method.netSeries.push(netLot);
+    // Bounded: the rolling comparison only reads the last two windows.
+    if (method.netSeries.length > 200) {
+      method.netSeries.shift();
+    }
     if (Date.parse(lot.entryAt) < Date.parse(method.firstEntryAt)) {
       method.firstEntryAt = lot.entryAt;
     }
@@ -508,25 +605,55 @@ export function attributeFinanceBrokerMatchedLots(params: {
     omittedOutsideCutoffOrInvalidLots: params.lots.length - inScope.length,
     attributedMatchedLotCount: attributed,
     unattributedMatchedLotCount: inScope.length - attributed,
-    methods: [...methods.values()].map(({ entries, ...method }) => ({
-      ...method,
-      entryCount: entries.size,
-      fullyClosedEntryCount: [...entries.values()].filter(
-        (e) => Math.abs(e.quantity - e.filledQuantity) <= 1e-6,
-      ).length,
-      entryDecisionRefs: [...new Set([...entries.values()].map((e) => e.decisionRef))].slice(0, 4),
-      omittedEntryDecisionRefs: Math.max(
-        0,
-        new Set([...entries.values()].map((e) => e.decisionRef)).size - 4,
-      ),
-      netMatchedPnl: params.costsVerified
-        ? method.grossMatchedPnl - method.allocatedCashFees
-        : null,
-      costStatus: params.costsVerified ? "broker_reported_costs_only" : "net_unverified",
-      costScope: "broker_reported_cash_fees_only_excludes_external_llm_tax_fx_costs",
-      sampleBoundary:
-        "partial FIFO matches are not independent trades or evidence of predictive skill",
-    })),
+    methods: [...methods.values()].map(
+      ({ entries, netPnlSum, netPnlSumSquares, netWinCount, netSeries, ...method }) => {
+        const n = method.matchedLotCount;
+        const netPnlMean = n > 0 ? netPnlSum / n : null;
+        const netVariance =
+          n > 1 && netPnlMean !== null
+            ? Math.max(0, (netPnlSumSquares - n * netPnlMean * netPnlMean) / (n - 1))
+            : null;
+        const edgeSeries = summarizeFinanceEdgeSeries(netSeries);
+        return {
+          ...method,
+          // Descriptive only: matched lots can be partial fills, so this is not a
+          // per-trade expectancy and never evidence of predictive skill.
+          meanGrossPnlPerMatchedLot: n === 0 ? null : method.grossMatchedPnl / n,
+          netPnlMean,
+          // Sample dispersion of the matched-lot net P&L. Null below two lots: a
+          // single observation has no spread and must not be treated as a signal.
+          netPnlStandardError: netVariance === null ? null : Math.sqrt(netVariance / n),
+          netPnlWinRate: n > 0 ? netWinCount / n : null,
+          // "Is the edge still there" — the latest window against the one before it.
+          rollingNetPnlMean: edgeSeries.rollingMean,
+          priorNetPnlMean: edgeSeries.priorMean,
+          edgeTrend: edgeSeries.trend,
+          halfLifeLotsEstimate: edgeSeries.halfLifeLotsEstimate,
+          rollingWindowLots: edgeSeries.rollingWindowLots,
+          edgeSeriesBoundary:
+            "last 20 matched lots vs the 20 before; heuristic comparison, not a fitted decay or a significance test",
+          entryCount: entries.size,
+          fullyClosedEntryCount: [...entries.values()].filter(
+            (e) => Math.abs(e.quantity - e.filledQuantity) <= 1e-6,
+          ).length,
+          entryDecisionRefs: [...new Set([...entries.values()].map((e) => e.decisionRef))].slice(
+            0,
+            4,
+          ),
+          omittedEntryDecisionRefs: Math.max(
+            0,
+            new Set([...entries.values()].map((e) => e.decisionRef)).size - 4,
+          ),
+          netMatchedPnl: params.costsVerified
+            ? method.grossMatchedPnl - method.allocatedCashFees
+            : null,
+          costStatus: params.costsVerified ? "broker_reported_costs_only" : "net_unverified",
+          costScope: "broker_reported_cash_fees_only_excludes_external_llm_tax_fx_costs",
+          sampleBoundary:
+            "partial FIFO matches are not independent trades or evidence of predictive skill",
+        };
+      },
+    ),
   };
 }
 

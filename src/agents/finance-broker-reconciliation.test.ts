@@ -366,6 +366,99 @@ describe("canonical account observation", () => {
     expect(snapshot.status).toBe("reconciled");
     expect(snapshot.cashDifference).toBe(0);
   });
+  it("explains a cash gap equal to recognized fees the paper broker did not debit", () => {
+    const result = reconcileFinanceBrokerActivities({
+      activities: [
+        {
+          id: "div-1",
+          activity_type: "DIV",
+          status: "executed",
+          net_amount: "1000",
+          currency: "USD",
+          created_at: "2019-01-02T16:00:00Z",
+        },
+        {
+          id: "fee-1",
+          activity_type: "FEE",
+          activity_sub_type: "REG",
+          status: "executed",
+          net_amount: "-1.37",
+          currency: "USD",
+          created_at: "2019-01-02T17:00:00Z",
+        },
+      ],
+      positions: [],
+      cash: 1000,
+      accruedFees: 0,
+      completeFromInception: true,
+    });
+    // Activities say 998.63; the broker still reports 1000 because accrued_fees confirms
+    // the fee was never charged, so the unexplained residual collapses to zero.
+    expect(result.rawCashDifference).toBeCloseTo(1.37, 6);
+    expect(result.cashDifference).toBeCloseTo(0, 8);
+    expect(result.feeNonDebitExplained).toBe(true);
+    expect(result.status).toBe("reconciled");
+  });
+  it("still blocks a cash gap that the recognized fees do not explain", async () => {
+    const { snapshot } = await reconcile({ cash: "1005" }, undefined, [
+      {
+        id: "div-2",
+        activity_type: "DIV",
+        status: "executed",
+        net_amount: "1000",
+        currency: "USD",
+        created_at: "2019-01-02T16:00:00Z",
+      },
+      {
+        id: "fee-2",
+        activity_type: "FEE",
+        activity_sub_type: "REG",
+        status: "executed",
+        net_amount: "-1.37",
+        currency: "USD",
+        created_at: "2019-01-02T17:00:00Z",
+      },
+    ]);
+    expect(snapshot.status).toBe("unresolved");
+    expect(snapshot.issues).toContain("cash_difference");
+  });
+  it("treats negative broker cash as a margin debit only under declared margin authority", async () => {
+    const { assessFinanceBrokerExecutionReadiness: assess } =
+      await import("./finance-broker-reconciliation.js");
+    const reconciliation = reconcileFinanceBrokerActivities({
+      activities: [
+        {
+          id: "cash",
+          activity_type: "JNLC",
+          status: "executed",
+          currency: "USD",
+          net_amount: "100",
+        },
+        {
+          id: "fill",
+          activity_type: "FILL",
+          type: "fill",
+          side: "buy",
+          symbol: "SPY",
+          qty: "2",
+          price: "100",
+        },
+      ],
+      positions: [{ symbol: "SPY", qty: "2" }],
+      cash: -100,
+      completeFromInception: true,
+    });
+    expect(reconciliation).toMatchObject({
+      status: "reconciled",
+      issues: [],
+      brokerCash: -100,
+      cashDifference: 0,
+    });
+    const positions = [{ instrument: "SPY", quantity: 2, marketValue: 200 }];
+    // Without margin authority a debit balance is still an unresolved funding fact.
+    expect(assess({ reconciliation, positions }).status).toBe("blocked");
+    expect(assess({ reconciliation, positions, marginAuthorized: true }).status).toBe("ready");
+  });
   it("projects only activities for reconciliation without changing account reads", async () => {
     syncMocks.projection.mockClear();
     const { snapshot, read } = await reconcile();

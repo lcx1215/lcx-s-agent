@@ -572,6 +572,8 @@ describe("explicit history sync before daily business", () => {
     cashComponents: { fillCash: 0, feeCash: 0, otherCash: 0 },
     brokerCash: 0,
     cashDifference: 0,
+    rawCashDifference: 0,
+    feeNonDebitExplained: false,
     differences: [],
     issues: [],
     feesInterpreted: true,
