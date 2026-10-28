@@ -764,6 +764,8 @@ export async function readAlpacaPaperSafetyFacts(
       quantities: Map<string, number>;
       accountPositions: { instrument: string; quantity: number; marketValue: number }[];
       accountGross: number;
+      /** What position gross should be given the account's long and short market values. */
+      expectedGross: number;
       grossDriftTolerance: number;
       coherentDriftTolerance: number;
       cashEquityResidual: number;
@@ -803,7 +805,10 @@ export async function readAlpacaPaperSafetyFacts(
           position.asset_class === "crypto" && /^[A-Z0-9]+USD$/.test(rawSymbol)
             ? `${rawSymbol.slice(0, -3)}/USD`
             : rawSymbol;
-        const qty = numeric(position.qty),
+        // Alpaca signs `qty` (negative for a short) and repeats the direction in `side`.
+        // Reading qty as a magnitude rejects every real short snapshot, which blocks the
+        // whole account rather than one order. Take size from qty, direction from side.
+        const qty = Math.abs(numeric(position.qty)),
           marketValue = numeric(position.market_value);
         const positionSide = string(position.side);
         const shortPosition = positionSide === "short";
@@ -811,7 +816,7 @@ export async function readAlpacaPaperSafetyFacts(
           seen.has(symbol) ||
           (positionSide !== "long" && !(options.shortAuthorized === true && shortPosition)) ||
           !["us_equity", "crypto"].includes(string(position.asset_class)) ||
-          qty <= 0 ||
+          qty === 0 ||
           (marketValue < 0 && !(options.shortAuthorized === true && shortPosition))
         ) {
           refuse("alpaca_safety_facts_inconsistent");
@@ -894,6 +899,7 @@ export async function readAlpacaPaperSafetyFacts(
         quantities,
         accountPositions,
         accountGross,
+        expectedGross,
         grossDriftTolerance,
         coherentDriftTolerance,
         cashEquityResidual,
@@ -910,8 +916,10 @@ export async function readAlpacaPaperSafetyFacts(
       ({ account, positions } = await readAccountPositionSnapshot());
       let retrySnapshot = inspectAccountPositionSnapshot();
       conservativeAccountGross = Math.max(firstSnapshot.accountGross, retrySnapshot.accountGross);
-      const firstGrossDrift = Math.abs(firstSnapshot.gross - firstSnapshot.longValue);
-      const retryGrossDrift = Math.abs(retrySnapshot.gross - retrySnapshot.longValue);
+      // Drift is measured against what gross should be; with shorts admitted the
+      // account's long market value alone is not that expectation.
+      const firstGrossDrift = Math.abs(firstSnapshot.gross - firstSnapshot.expectedGross);
+      const retryGrossDrift = Math.abs(retrySnapshot.gross - retrySnapshot.expectedGross);
       const cashStable = sameCashToCent(firstSnapshot.cash, retrySnapshot.cash);
       const quantitiesStable = samePositionQuantities(
         firstSnapshot.quantities,
@@ -976,7 +984,7 @@ export async function readAlpacaPaperSafetyFacts(
             positionGross: finite(snapshot.gross),
             longMarketValue: longValue,
             accountGross: finite(conservativeAccountGross),
-            grossDrift: finite(Math.abs(gross - longValue)),
+            grossDrift: finite(Math.abs(gross - snapshot.expectedGross)),
             grossDriftTolerance: snapshot.grossDriftTolerance,
             cashEquityResidual: finite(snapshot.cashEquityResidual),
             cashEquityTolerance: 0.01,

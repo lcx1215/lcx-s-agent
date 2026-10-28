@@ -922,7 +922,8 @@ it("accepts a short position only under explicit short authorization", async () 
     short_market_value: "-100",
     equity: "1000",
   });
-  Object.assign(f.positions[0], { side: "short", qty: "1", market_value: "-100" });
+  // The broker signs the quantity: a short reports qty "-1", not "1".
+  Object.assign(f.positions[0], { side: "short", qty: "-1", market_value: "-100" });
 
   const refused = await readAlpacaPaperSafetyFacts({ ...f.options, diagnostics: true });
   expect(refused.ok).toBe(false);
@@ -940,6 +941,45 @@ it("accepts a short position only under explicit short authorization", async () 
   if (accepted.ok) {
     expect(accepted.facts.positionQuantity).toBe(-1);
     expect(accepted.facts.account.buyingPower).toBe(4000);
+    expect(accepted.positions).toEqual([{ instrument: "SPY", quantity: -1, marketValue: -100 }]);
+  }
+});
+it("reads a mixed long and short account without refusing the signed short quantity", async () => {
+  const f = fixture();
+  Object.assign(f.account, {
+    cash: "150",
+    long_market_value: "100",
+    short_market_value: "-50",
+    equity: "200",
+  });
+  f.positions.push({
+    symbol: "QQQ",
+    side: "short",
+    qty: "-10",
+    market_value: "-50",
+    asset_class: "us_equity",
+  });
+  const result = await readAlpacaPaperSafetyFacts({
+    ...f.options,
+    diagnostics: true,
+    marginAuthorized: true,
+    shortAuthorized: true,
+  });
+  expect(result.ok).toBe(true);
+  if (result.ok) {
+    expect(result.positions).toEqual([
+      { instrument: "SPY", quantity: 1, marketValue: 100 },
+      { instrument: "QQQ", quantity: -10, marketValue: -50 },
+    ]);
+  }
+});
+it("refuses a zero-quantity position snapshot", async () => {
+  const f = fixture();
+  f.positions[0].qty = "0";
+  const result = await readAlpacaPaperSafetyFacts({ ...f.options, diagnostics: true });
+  expect(result.ok).toBe(false);
+  if (!result.ok) {
+    expect(result.diagnostic).toBe("position_values");
   }
 });
 it("keeps tracked equity highs admissible with diagnostics enabled", async () => {
