@@ -270,7 +270,19 @@ const DATA = "https://data.alpaca.markets";
 export const QUOTE_FORWARD_SKEW_TOLERANCE_MS = 5_000;
 const MAX_GROSS_VALUATION_DRIFT_USD = 0.05;
 const GROSS_VALUATION_DRIFT_RATE = 0.00005;
-const MAX_COHERENT_GROSS_SKEW_USD = 0.6;
+/**
+ * Ceiling for the coherent-skew rate below. A stable second snapshot pair proves cash and
+ * holdings did not move, leaving only each endpoint's own valuation of the same book, so the
+ * rate — not a cent-scale ceiling — is the governing bound.
+ *
+ * Measured 2026-10-29 on a $298.7k gross book ($287.5k short): the account and position
+ * endpoints disagreed by $6.74-$9.32 (0.23-0.31bp) while the smallest holding was $280.78.
+ * The previous $0.60 ceiling was 0.02bp at that size, so it refused ordinary endpoint skew
+ * and left the rescue unreachable for every account above $10k gross. $25 keeps the declared
+ * rate effective through ~$416k gross and still refuses any book genuinely missing a holding,
+ * which costs at least one whole position's market value.
+ */
+const MAX_COHERENT_GROSS_SKEW_USD = 25;
 const COHERENT_GROSS_SKEW_RATE = 0.00006;
 
 function sameCashToCent(left: number, right: number): boolean {

@@ -382,7 +382,7 @@ it("retains the first failed sample when the retry drift alone fits the coherent
       return {
         status: 200,
         body: JSON.stringify([
-          { ...f.positions[0], market_value: positionReads++ === 0 ? "19999" : "19999.9" },
+          { ...f.positions[0], market_value: positionReads++ === 0 ? "19998" : "19999.9" },
         ]),
       };
     }
@@ -394,12 +394,12 @@ it("retains the first failed sample when the retry drift alone fits the coherent
     diagnostic: "account_arithmetic",
     accountArithmetic: {
       failedConditions: ["gross_valuation_drift"],
-      values: { grossDrift: expect.closeTo(0.1, 8), grossDriftTolerance: 0.6 },
+      values: { grossDrift: expect.closeTo(0.1, 8), grossDriftTolerance: 1.2 },
       valuationRetry: {
-        firstGrossDrift: 1,
+        firstGrossDrift: 2,
         retryGrossDrift: expect.closeTo(0.1, 8),
-        firstCoherentTolerance: 0.6,
-        retryCoherentTolerance: 0.6,
+        firstCoherentTolerance: 1.2,
+        retryCoherentTolerance: 1.2,
         cashStable: true,
         quantitiesStable: true,
       },
@@ -454,31 +454,75 @@ it.each(["orders", "asset", "both"] as const)(
     expect(f.read.mock.calls.some(([url]) => url.includes("/quotes/latest"))).toBe(false);
   },
 );
-it("keeps the absolute gross-drift ceiling at sixty cents", async () => {
+it("accepts a stable mixed long/short book whose endpoints value it 0.23bp apart", async () => {
   const f = fixture();
-  f.account.equity = "30000";
-  f.account.cash = "10000";
-  f.account.long_market_value = "20000";
+  f.account.equity = "99396.11";
+  f.account.cash = "375806.03";
+  f.account.long_market_value = "11139.82";
+  f.account.short_market_value = "-287549.74";
+  f.account.buying_power = "400000";
   f.options = {
     ...f.options,
-    diagnostics: true,
-    evidence: { ...f.options.evidence, peakEquity: 30000 },
+    marginAuthorized: true,
+    shortAuthorized: true,
+    evidence: { ...f.options.evidence, peakEquity: 100089.94 },
   };
   f.positions.splice(
     0,
     1,
     {
-      symbol: "BTCUSD",
+      symbol: "SPY",
       side: "long",
-      qty: "0.000399",
-      market_value: "33.3555",
-      asset_class: "crypto",
+      qty: "52",
+      market_value: "11139.82",
+      asset_class: "us_equity",
     },
+    {
+      symbol: "GLD",
+      side: "short",
+      qty: "-740",
+      market_value: "-287556.48",
+      asset_class: "us_equity",
+    },
+  );
+
+  const result = await readAlpacaPaperSafetyFacts(f.options);
+  expect(result.ok).toBe(true);
+  if (!result.ok) {
+    return;
+  }
+  expect(result.facts.account.grossExposure).toBeCloseTo(298696.3, 6);
+  expect(result.facts.positionQuantity).toBe(52);
+});
+it("still refuses a stable book that is missing a whole short holding", async () => {
+  const f = fixture();
+  f.account.equity = "99396.11";
+  f.account.cash = "375806.03";
+  f.account.long_market_value = "11139.82";
+  f.account.short_market_value = "-287549.74";
+  f.account.buying_power = "400000";
+  f.options = {
+    ...f.options,
+    diagnostics: true,
+    marginAuthorized: true,
+    shortAuthorized: true,
+    evidence: { ...f.options.evidence, peakEquity: 100089.94 },
+  };
+  f.positions.splice(
+    0,
+    1,
     {
       symbol: "SPY",
       side: "long",
-      qty: "1",
-      market_value: "19965.9945",
+      qty: "52",
+      market_value: "11139.82",
+      asset_class: "us_equity",
+    },
+    {
+      symbol: "GLD",
+      side: "short",
+      qty: "-480",
+      market_value: "-187549.74",
       asset_class: "us_equity",
     },
   );
@@ -490,9 +534,33 @@ it("keeps the absolute gross-drift ceiling at sixty cents", async () => {
     diagnostic: "account_arithmetic",
     accountArithmetic: {
       failedConditions: ["gross_valuation_drift"],
+      values: { grossDrift: expect.closeTo(100000, 6) },
+      valuationRetry: { cashStable: true, quantitiesStable: true },
+    },
+  });
+});
+it("keeps the absolute coherent-skew ceiling at twenty-five dollars", async () => {
+  const f = fixture();
+  f.account.equity = "600000";
+  f.account.cash = "100000";
+  f.account.long_market_value = "500000";
+  f.options = {
+    ...f.options,
+    diagnostics: true,
+    evidence: { ...f.options.evidence, peakEquity: 600000 },
+  };
+  f.positions[0] = { ...f.positions[0], market_value: "500026" };
+
+  const result = await readAlpacaPaperSafetyFacts(f.options);
+  expect(result).toMatchObject({
+    ok: false,
+    reason: "alpaca_safety_facts_inconsistent",
+    diagnostic: "account_arithmetic",
+    accountArithmetic: {
+      failedConditions: ["gross_valuation_drift"],
       values: {
-        grossDrift: expect.closeTo(0.65, 8),
-        grossDriftTolerance: 0.6,
+        grossDrift: expect.closeTo(26, 8),
+        grossDriftTolerance: 25,
       },
     },
   });
