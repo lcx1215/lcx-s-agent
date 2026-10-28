@@ -1,4 +1,5 @@
 import {
+  alpacaFillDirection,
   createFinanceCashMergerCollector,
   type FinanceCashMerger,
   isAlpacaTradeExecutionType,
@@ -183,7 +184,7 @@ function parseFill(fact: Record<string, unknown>): FinanceBrokerFillObservation 
   const activityId = text(fact.id);
   const orderId = text(fact.order_id);
   const instrument = text(fact.symbol);
-  const side = text(fact.side);
+  const side = alpacaFillDirection(fact.side);
   const executionType = fact.type;
   const quantity = positive(fact.qty);
   const price = positive(fact.price);
@@ -193,7 +194,7 @@ function parseFill(fact: Record<string, unknown>): FinanceBrokerFillObservation 
     !orderId ||
     !isAlpacaTradeExecutionType(executionType) ||
     !instrument ||
-    (side !== "buy" && side !== "sell") ||
+    side === undefined ||
     quantity === undefined ||
     price === undefined ||
     !occurredAt

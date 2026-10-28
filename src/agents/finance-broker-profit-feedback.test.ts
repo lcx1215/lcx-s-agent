@@ -89,6 +89,22 @@ describe("broker profit feedback", () => {
       netMatchedPnl: 5,
     });
   });
+  it("settles a cover against a short lot opened by a sell_short fill", () => {
+    const result = summarizeFinanceBrokerFills(
+      [fill("1", "sell_short", "2", "100"), fill("2", "buy", "2", "90")],
+      true,
+      { includeMatchedLots: true },
+    );
+    expect(result).toMatchObject({
+      buyFills: 1,
+      sellFills: 1,
+      matchedLotCount: 1,
+      openLotCount: 0,
+      grossMatchedPnl: 20,
+      netMatchedPnl: 20,
+    });
+    expect(result.matchedLots?.[0]).toMatchObject({ side: "short", grossPnl: 20 });
+  });
   it("never calls open gains, unverified costs or unattributed fees net profit", () => {
     const rows = [fill("1", "buy", "2", "100"), fill("2", "sell", "1", "110")];
     expect(summarizeFinanceBrokerFills(rows, false).netMatchedPnl).toBeNull();
@@ -166,7 +182,7 @@ describe("broker profit feedback", () => {
       netMatchedPnl: null,
     });
     expect(() => summarizeFinanceBrokerFills([{ ...partial, type: "trade_bust" }], true)).toThrow(
-      "unsupported fill correction or short side",
+      "unsupported fill correction or side",
     );
   });
 });

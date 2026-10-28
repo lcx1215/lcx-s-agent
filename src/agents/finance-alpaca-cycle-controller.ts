@@ -134,6 +134,13 @@ type Controller = Required<
     readiness: FinanceExecutionReconciliation;
     observedAt: string;
     protection?: Awaited<ReturnType<typeof syncFinanceBrokerReconciliation>>["protection"];
+    /**
+     * Concrete causes behind the readiness status. A blocked gate named only by its status
+     * cannot be diagnosed or cleared; these are optional so a diagnostics gap never becomes
+     * a refusal of its own.
+     */
+    issues?: readonly string[];
+    differences?: readonly { instrument: string; unexplainedQuantity: number }[];
   }>;
 };
 
@@ -572,7 +579,13 @@ export function createFinanceAlpacaCycleController(options: {
             startedAt = performance.now();
           },
         });
-        return { readiness, observedAt: snapshot.observedAt, protection: snapshot.protection };
+        return {
+          readiness,
+          observedAt: snapshot.observedAt,
+          protection: snapshot.protection,
+          issues: snapshot.issues,
+          differences: snapshot.differences,
+        };
       } catch (error) {
         if (error instanceof FinanceExecutionSafetyFactsError) {
           throw error;

@@ -1,4 +1,7 @@
-import { isAlpacaTradeExecutionType } from "./finance-alpaca-activity-contract.js";
+import {
+  alpacaFillDirection,
+  isAlpacaTradeExecutionType,
+} from "./finance-alpaca-activity-contract.js";
 import { brokerSymbol } from "./finance-broker-reconciliation.js";
 import { caseflowFingerprint } from "./finance-caseflow.js";
 import type { FinanceExecutionReceipt } from "./finance-execution-adapter.js";
@@ -256,14 +259,15 @@ export function summarizeFinanceBrokerFills(
   );
   const timestamps = new Map<string, string>();
   for (const row of fills) {
+    const direction = alpacaFillDirection(row.side);
     const key = `${brokerSymbol(row.symbol)}:${Date.parse(String(row.transaction_time))}`;
     const previousSide = timestamps.get(key);
-    if (previousSide && previousSide !== row.side) {
+    if (previousSide && previousSide !== direction) {
       issues.add("ambiguous_same_time_fill_order");
     }
-    timestamps.set(key, String(row.side));
-    if (!isAlpacaTradeExecutionType(row.type) || !["buy", "sell"].includes(String(row.side))) {
-      throw new Error("unsupported fill correction or short side");
+    timestamps.set(key, String(direction));
+    if (!isAlpacaTradeExecutionType(row.type) || direction === undefined) {
+      throw new Error("unsupported fill correction or side");
     }
     const instrument = brokerSymbol(row.symbol),
       quantity = numeric(row.qty),
@@ -275,7 +279,7 @@ export function summarizeFinanceBrokerFills(
     const feePerUnit = (orderFees.get(order) ?? 0) / (orderQuantities.get(order) ?? quantity);
     const book = lots.get(instrument) ?? [];
     lots.set(instrument, book);
-    if (row.side === "buy") {
+    if (direction === "buy") {
       buys++;
       let remaining = quantity;
       // A buy retires open short inventory before it opens a long tranche. Both sides

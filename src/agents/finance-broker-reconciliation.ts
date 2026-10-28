@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  alpacaFillDirection,
   createFinanceCashMergerCollector,
   isAlpacaTradeExecutionType,
 } from "./finance-alpaca-activity-contract.js";
@@ -98,7 +99,8 @@ function createBrokerActivityAccumulator(asOf?: string) {
       }
       identities.set(row.id, fingerprint);
       if (row.activity_type === "FILL") {
-        if (!isAlpacaTradeExecutionType(row.type) || !["buy", "sell"].includes(String(row.side))) {
+        const direction = alpacaFillDirection(row.side);
+        if (!isAlpacaTradeExecutionType(row.type) || direction === undefined) {
           throw new Error("unsupported fill correction or side");
         }
         const qty = number(row.qty),
@@ -106,7 +108,7 @@ function createBrokerActivityAccumulator(asOf?: string) {
         if (qty <= 0 || price <= 0) {
           throw new Error("invalid fill");
         }
-        const signed = row.side === "buy" ? qty : -qty;
+        const signed = direction === "buy" ? qty : -qty;
         add(brokerSymbol(row.symbol), signed);
         cash -= signed * price;
         cashComponents.fillCash -= signed * price;

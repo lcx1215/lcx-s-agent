@@ -345,6 +345,56 @@ describe("Alpaca broker history reconciliation", () => {
     expect(result.ordersMissingFillActivityCount).toBe(1);
   });
 
+  it("explains a broker short position with its sell_short fill", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpaca-history-reconcile-"));
+    directories.push(directory);
+    const accountId = "short-sale-account";
+    await appendFinanceBrokerHistory(directory, {
+      kind: "broker_history",
+      accountId,
+      venue: "alpaca:paper",
+      query: "orders:window",
+      cursor: "",
+      payload: [{ id: "order-short", status: "filled", filled_qty: "5" }],
+    });
+    await appendFinanceBrokerHistory(directory, {
+      kind: "broker_history",
+      accountId,
+      venue: "alpaca:paper",
+      query: "activities:window",
+      cursor: "",
+      payload: [
+        {
+          id: "short-fill",
+          activity_type: "FILL",
+          type: "fill",
+          order_id: "order-short",
+          symbol: "MSFT",
+          side: "sell_short",
+          qty: "5",
+          price: "530",
+          transaction_time: "2025-01-02T15:00:00Z",
+        },
+      ],
+    });
+    await appendFinanceBrokerHistory(directory, {
+      kind: "broker_history",
+      accountId,
+      venue: "alpaca:paper",
+      query: "sync_receipt:window",
+      cursor: "",
+      payload: [completeReceipt(accountId)],
+    });
+
+    const result = await reconcileFinanceBrokerHistory(directory, accountId);
+
+    expect(result.invalidFillCount).toBe(0);
+    expect(result.fills[0]).toMatchObject({ side: "sell", quantity: 5 });
+    expect(result.positions).toEqual([
+      { instrument: "MSFT", quantity: -5, averageCost: 530, realizedPnl: 0, appliedUsdFees: 0 },
+    ]);
+  });
+
   it("uses an explicit non-USD fee quantity for the net position without inventing order linkage", async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpaca-history-reconcile-"));
     directories.push(directory);

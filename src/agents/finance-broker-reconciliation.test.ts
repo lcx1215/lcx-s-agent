@@ -180,6 +180,30 @@ describe("broker economic reconciliation", () => {
     expect(result.status).toBe("reconciled");
     expect(result.fees).toHaveLength(2);
   });
+  it("books a short sale at its economic direction instead of rejecting the side", () => {
+    const result = reconcileFinanceBrokerActivities({
+      activities: [
+        {
+          id: "short",
+          activity_type: "FILL",
+          type: "fill",
+          side: "sell_short",
+          symbol: "MSFT",
+          qty: "187",
+          price: "529.81",
+          transaction_time: "2026-10-28T14:14:25.526843Z",
+        },
+      ],
+      positions: [{ symbol: "MSFT", qty: "-187" }],
+      cash: 99074.47,
+      completeFromInception: true,
+    });
+    expect(result.issues).toEqual([]);
+    expect(result.differences).toEqual([]);
+    expect(result.quantities).toEqual([{ instrument: "MSFT", quantity: -187 }]);
+    expect(result.cashDifference).toBeCloseTo(0, 8);
+    expect(result.status).toBe("reconciled");
+  });
   it("refuses partial history, conflicting identities and unhandled corporate actions", () => {
     const result = reconcileFinanceBrokerActivities({
       activities: [

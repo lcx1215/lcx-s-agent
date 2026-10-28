@@ -1428,7 +1428,15 @@ export function describeFinanceCycleExecution(stdout: string, args: readonly str
 
 type AccountReconciliationObservation =
   | { source: "idle" | "stream"; phase: "started"; observedAt: string }
-  | { source: "idle" | "stream"; phase: "readback"; observedAt: string; readiness: string }
+  | {
+      source: "idle" | "stream";
+      phase: "readback";
+      observedAt: string;
+      readiness: string;
+      /** Why the gate reached this status; a bare status cannot be acted on. */
+      reasons?: readonly string[];
+      issues?: readonly string[];
+    }
   | { source: "idle" | "stream"; phase: "failed"; observedAt: string; error: unknown };
 
 type CycleContext = {
@@ -3180,9 +3188,15 @@ export async function reconcileResidentAlpacaAccount(
   try {
     let readiness: string;
     let accountId: string;
+    let reasons: readonly string[] = [];
+    let issues: readonly string[] = [];
+    let differences: readonly { instrument: string; unexplainedQuantity: number }[] = [];
     if (context.intradayController) {
       const refreshed = await context.intradayController.inspectReconciliation(context.signal);
       readiness = refreshed.readiness.status;
+      reasons = refreshed.readiness.reasons;
+      issues = refreshed.issues ?? [];
+      differences = refreshed.differences ?? [];
       accountId = context.intradayController.accountId;
     } else {
       const refreshed = await syncConfiguredAlpacaPaperHistory({
@@ -3190,6 +3204,8 @@ export async function reconcileResidentAlpacaAccount(
         signal: context.signal,
       });
       readiness = refreshed.accountReconciliation.status;
+      issues = refreshed.accountReconciliation.issues;
+      differences = refreshed.accountReconciliation.differences;
       accountId = refreshed.accountId;
     }
     context.signal.throwIfAborted();
@@ -3198,9 +3214,22 @@ export async function reconcileResidentAlpacaAccount(
       phase: "readback",
       observedAt: new Date().toISOString(),
       readiness,
+      reasons,
+      issues,
     });
+    const detail = [
+      reasons.length > 0 ? `reasons=${reasons.join(",")}` : "",
+      issues.length > 0 ? `issues=${issues.join(",")}` : "",
+      differences.length > 0
+        ? `differences=${differences
+            .map((row) => `${row.instrument}:${row.unexplainedQuantity}`)
+            .join(",")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
     process.stdout.write(
-      `[${new Date().toISOString()}] ${source} broker reconciliation=${readiness} account=${accountId}\n`,
+      `[${new Date().toISOString()}] ${source} broker reconciliation=${readiness} account=${accountId}${detail ? ` ${detail}` : ""}\n`,
     );
     await maintainAfterSuccessfulReconciliation(context, readiness);
     return readiness;
@@ -4761,6 +4790,8 @@ export async function runFinanceScheduler(
         lastReadbackAt: null as string | null,
         lastSucceededAt: null as string | null,
         lastReadinessStatus: null as string | null,
+        lastReadinessReasons: null as readonly string[] | null,
+        lastReconciliationIssues: null as readonly string[] | null,
         lastErrorCode: null as string | null,
         lastFailure: null as
           | FinanceAccountReadError["diagnostic"]
@@ -4797,6 +4828,8 @@ export async function runFinanceScheduler(
         } else if (observation.phase === "readback") {
           reconciliation.lastReadbackAt = observation.observedAt;
           reconciliation.lastReadinessStatus = observation.readiness;
+          reconciliation.lastReadinessReasons = observation.reasons ?? [];
+          reconciliation.lastReconciliationIssues = observation.issues ?? [];
           if (observation.readiness === "ready" || observation.readiness === "reconciled") {
             reconciliation.lastSucceededAt = observation.observedAt;
           }

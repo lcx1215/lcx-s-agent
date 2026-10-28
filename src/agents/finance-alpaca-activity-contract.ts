@@ -4,6 +4,27 @@ export function isAlpacaTradeExecutionType(value: unknown): value is AlpacaTrade
   return value === "fill" || value === "partial_fill";
 }
 
+/** The cash/inventory direction of an executed fill. */
+export type AlpacaFillDirection = "buy" | "sell";
+
+/**
+ * Map a broker activity `side` to its economic direction.
+ *
+ * A short sale is still a sale: the broker labels the activity `sell_short`, but it credits
+ * cash and reduces inventory exactly like `sell`. Reading only `buy`/`sell` drops every short
+ * entry from the account books, so the short position looks unexplained and its proceeds look
+ * like a cash difference. Unknown vocabulary still returns `undefined` and stays rejected.
+ */
+export function alpacaFillDirection(side: unknown): AlpacaFillDirection | undefined {
+  if (side === "buy") {
+    return "buy";
+  }
+  if (side === "sell" || side === "sell_short") {
+    return "sell";
+  }
+  return undefined;
+}
+
 export type FinanceCashMerger = Readonly<{
   type: "CMA";
   groupId: string;

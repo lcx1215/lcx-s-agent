@@ -123,7 +123,8 @@ const mocks = vi.hoisted(() => ({
     executionPolicyAuthorizationMode: "until_expiry",
     executionPolicyExpiresAt: "2026-09-30T23:00:00.000Z",
     inspectReconciliation: vi.fn(async () => ({
-      readiness: { status: "reconciled" },
+      readiness: { status: "reconciled", reasons: [] },
+      issues: [],
       observedAt: "2026-09-21T14:59:00.000Z",
       protection: { status: "none" },
     })),
@@ -407,14 +408,15 @@ beforeEach(() => {
     executionPolicyAuthorizationMode: "until_expiry",
     executionPolicyExpiresAt: "2026-09-30T23:00:00.000Z",
     inspectReconciliation: vi.fn(async () => ({
-      readiness: { status: "reconciled" },
+      readiness: { status: "reconciled", reasons: [] },
+      issues: [],
       observedAt: "2026-09-21T14:59:00.000Z",
       protection: { status: "none" },
     })),
   });
   mocks.syncAlpacaHistory.mockResolvedValue({
     accountId: "paper-account",
-    accountReconciliation: { status: "reconciled" },
+    accountReconciliation: { status: "reconciled", issues: [], differences: [] },
   });
   mocks.runSourceHeartbeat.mockResolvedValue({
     checkedProviders: [],
@@ -456,7 +458,8 @@ it("rebinds dynamic v3 controller candidates to the refreshed selected universe"
     executionPolicyAuthorizationMode: "until_expiry",
     executionPolicyExpiresAt: "2026-09-22T23:00:00.000Z",
     inspectReconciliation: vi.fn(async () => ({
-      readiness: { status: "reconciled" },
+      readiness: { status: "reconciled", reasons: [] },
+      issues: [],
       observedAt: "2026-09-22T21:59:00.000Z",
       protection: { status: "none" },
     })),
@@ -1638,7 +1641,8 @@ it("rebinds a long-lived monitor to the universe written by a successful night r
     executionPolicyAuthorizationMode: "until_expiry",
     executionPolicyExpiresAt: loadedPolicyExpiry,
     inspectReconciliation: vi.fn(async () => ({
-      readiness: { status: "reconciled" },
+      readiness: { status: "reconciled", reasons: [] },
+      issues: [],
       observedAt: "2026-09-22T21:59:00.000Z",
       protection: { status: "none" },
     })),
@@ -3460,7 +3464,7 @@ it.each(["reconciled", "ready", "differences", "restricted", "blocked"])(
     );
     mocks.syncAlpacaHistory.mockResolvedValue({
       accountId: "paper-account",
-      accountReconciliation: { status: readiness },
+      accountReconciliation: { status: readiness, issues: [], differences: [] },
     });
     mocks.historicalMaintenance.mockImplementation(async () => {
       expect(mocks.syncAlpacaHistory).toHaveBeenCalledOnce();
@@ -3706,7 +3710,8 @@ it("uses the live intraday controller for bounded idle recovery before monitorin
   const policy = path.join(directory, "alpaca-policy.json");
   fs.writeFileSync(policy, "{}");
   const inspectReconciliation = vi.fn(async () => ({
-    readiness: { status: "reconciled" },
+    readiness: { status: "reconciled", reasons: [] },
+    issues: [],
     observedAt: "2026-09-21T14:59:00.000Z",
     protection: { status: "none" },
   }));
@@ -5679,7 +5684,10 @@ it("publishes real account-lane busy state during the original idle broker readb
     expect(inspectFinanceSchedulerStatus({ directory, source: "explicit" }).progress).toMatchObject(
       { phase: "idle", accountWork: { status: "busy", activeWork: "trading" } },
     );
-    return { accountId: "paper-account", accountReconciliation: { status: "reconciled" } };
+    return {
+      accountId: "paper-account",
+      accountReconciliation: { status: "reconciled", issues: [], differences: [] },
+    };
   });
   mocks.delay.mockImplementationOnce(async () => {
     expect(
@@ -5920,7 +5928,10 @@ it.each([false, true])(
       if (failed) {
         throw new Error("fetch failed");
       }
-      return { accountId: "paper-account", accountReconciliation: { status: "blocked" } };
+      return {
+        accountId: "paper-account",
+        accountReconciliation: { status: "blocked", issues: [], differences: [] },
+      };
     });
     mocks.runIntradayMonitorTick.mockImplementation(async ({ instrument }) => {
       order.push(instrument);
