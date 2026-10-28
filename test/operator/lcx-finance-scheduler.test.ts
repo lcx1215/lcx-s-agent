@@ -26,6 +26,7 @@ import {
   describeFinanceCycleExecution,
   parseFinanceSchedulerArgs,
   resolveActiveIntradayRule,
+  resolveActiveIntradayRules,
   runFinanceRetiredIntradayExitTick,
   runFinanceScheduler,
   recoverFinanceUniverseIfNeeded,
@@ -1165,14 +1166,19 @@ it("resolves only one compatible active intraday rule and refuses draft or confl
   try {
     await activateIntradayRule({}, "alternate_orb_rule", conflictingDirectory);
     await activateIntradayRule({}, FINANCE_INTRADAY_OPENING_RANGE_RULE, conflictingDirectory);
+    // Two long rules must not disable the day: admit one deterministically and record
+    // the surplus rule, so monitoring and placement continue for the admitted contract.
     await expect(
-      resolveActiveIntradayRule(conflictingDirectory, {
+      resolveActiveIntradayRules(conflictingDirectory, {
         openingRangeBars: 6,
         rewardRisk: 2,
         intervalSeconds: 300,
         feed: "iex",
       }),
-    ).rejects.toThrow("duplicate directions");
+    ).resolves.toEqual({
+      contracts: [expect.objectContaining({ ruleId: "alternate_orb_rule" })],
+      skipped: [{ ruleId: FINANCE_INTRADAY_OPENING_RANGE_RULE, reason: "duplicate_direction" }],
+    });
   } finally {
     fs.rmSync(conflictingDirectory, { recursive: true, force: true });
   }

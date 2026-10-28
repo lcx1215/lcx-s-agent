@@ -711,6 +711,8 @@ export async function recoverAlpacaPaperProtectedReduction(options: {
   );
   const orderType = tightest.orderType ?? "stop";
   const remaining = positionQuantity - fill.filledQuantity;
+  // The broker signs a short's qty; the binding carries an absolute size.
+  const expectedRemainingQuantity = intent.side === "buy" ? -remaining : remaining;
   const verifyPosition = async () => {
     const response = await get(`/v2/positions/${encodeURIComponent(intent.instrument)}`);
     if (response.status === 404 && remaining === 0) {
@@ -723,7 +725,7 @@ export async function recoverAlpacaPaperProtectedReduction(options: {
     if (
       position.symbol !== intent.instrument ||
       position.side !== (intent.side === "buy" ? "short" : "long") ||
-      asFiniteNumber(position.qty) !== remaining
+      asFiniteNumber(position.qty) !== expectedRemainingQuantity
     ) {
       throw new Error("protected recovery position changed");
     }
@@ -953,7 +955,8 @@ export function createAlpacaExecutionAdapter(
             ) {
               throw new Error("protected position identity mismatch");
             }
-            return Number(position.qty);
+            // Coordination compares absolute sizes; the broker signs a short's qty.
+            return Math.abs(Number(position.qty));
           },
           isDefinitelyRejected: (error) => error instanceof AlpacaOrderRejectedError,
           describeOrderRequestState: (error) =>

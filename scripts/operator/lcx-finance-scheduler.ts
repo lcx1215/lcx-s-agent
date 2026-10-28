@@ -1918,50 +1918,64 @@ export async function recoverFinanceUniverseIfNeeded(
 /**
  * Resolve the active intraday contracts. A long and a short rule may coexist; each
  * direction is admitted at most once, and all must share this scheduler's data contract.
+ * A surplus or incompatible rule is skipped with a recorded reason instead of disabling
+ * every direction: an ambiguous activation is a bookkeeping problem, not grounds to stop
+ * monitoring the rules that do resolve.
  */
+export type FinanceIntradayRuleSkip = Readonly<{ ruleId: string; reason: string }>;
+
 export async function resolveActiveIntradayRules(
   directory: string,
   config: Pick<
     IntradayMonitorConfig,
     "openingRangeBars" | "rewardRisk" | "intervalSeconds" | "feed"
   >,
-): Promise<readonly FinanceIntradayActiveRuleContract[]> {
+): Promise<
+  Readonly<{
+    contracts: readonly FinanceIntradayActiveRuleContract[];
+    skipped: readonly FinanceIntradayRuleSkip[];
+  }>
+> {
   const { ledger } = await readFinanceStrategyRuleLedger(directory);
   const activeIntradayRules = ledger.rules.filter(
     (rule) =>
       rule.state === "active" && FINANCE_INTRADAY_RULE_FORMS.some((form) => form === rule.form),
   );
-  if (activeIntradayRules.length === 0 || activeIntradayRules.length > 2) {
+  if (activeIntradayRules.length === 0) {
     throw new Error(
-      `active intraday rule resolution requires one long and at most one short rule; found ${activeIntradayRules.length}`,
+      "active intraday rule resolution requires one long and at most one short rule; found 0",
     );
   }
-  const contracts = activeIntradayRules.map((rule) =>
-    resolveFinanceIntradayActiveRuleContract(rule),
-  );
-  if (new Set(contracts.map((contract) => contract.direction)).size !== contracts.length) {
-    throw new Error("active intraday rule resolution found duplicate directions");
+  const skipped: FinanceIntradayRuleSkip[] = [];
+  const compatible = activeIntradayRules
+    .map((rule) => resolveFinanceIntradayActiveRuleContract(rule))
+    .filter((contract) => {
+      if (contract.intervalSeconds === config.intervalSeconds && contract.feed === config.feed) {
+        return true;
+      }
+      skipped.push(Object.freeze({ ruleId: contract.ruleId, reason: "incompatible_parameters" }));
+      return false;
+    });
+  const contracts: FinanceIntradayActiveRuleContract[] = [];
+  for (const direction of ["long", "short"] as const) {
+    const [admitted, ...duplicates] = compatible
+      .filter((contract) => contract.direction === direction)
+      .toSorted((left, right) => left.ruleId.localeCompare(right.ruleId));
+    if (admitted) {
+      contracts.push(admitted);
+    }
+    for (const duplicate of duplicates) {
+      skipped.push(Object.freeze({ ruleId: duplicate.ruleId, reason: "duplicate_direction" }));
+    }
   }
-  if (
-    contracts.some(
-      (contract) =>
-        contract.intervalSeconds !== config.intervalSeconds || contract.feed !== config.feed,
-    )
-  ) {
-    const ids = contracts.map((contract) => contract.ruleId).join(", ");
+  if (contracts.length === 0) {
     throw new Error(
-      `active intraday strategies ${ids} have parameters incompatible with scheduler settings`,
+      `active intraday rule resolution found no compatible rule; skipped=${skipped
+        .map((entry) => `${entry.ruleId}:${entry.reason}`)
+        .join(",")}`,
     );
   }
-  return Object.freeze(
-    contracts.toSorted((left, right) =>
-      left.direction === right.direction
-        ? left.ruleId.localeCompare(right.ruleId)
-        : left.direction === "long"
-          ? -1
-          : 1,
-    ),
-  );
+  return Object.freeze({ contracts: Object.freeze(contracts), skipped: Object.freeze(skipped) });
 }
 
 /** The primary (long-first) contract, retained for callers that run a single rule. */
@@ -1972,7 +1986,7 @@ export async function resolveActiveIntradayRule(
     "openingRangeBars" | "rewardRisk" | "intervalSeconds" | "feed"
   >,
 ): Promise<FinanceIntradayActiveRuleContract> {
-  return (await resolveActiveIntradayRules(directory, config))[0];
+  return (await resolveActiveIntradayRules(directory, config)).contracts[0];
 }
 
 function numericExtra(args: readonly string[], flag: string): number {
@@ -2971,6 +2985,9 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
   }
 }
 
+/** Last skip notice written by the resident loop; suppresses unchanged repeats only. */
+let lastIntradaySkipNotice: string | undefined;
+
 async function resolveIntradayRuntimeOptions(
   directory: string,
   options: SchedulerOptions,
@@ -2979,7 +2996,17 @@ async function resolveIntradayRuntimeOptions(
   if (options.command === "loop" && options.intraday) {
     let contracts: readonly FinanceIntradayActiveRuleContract[] = [];
     try {
-      contracts = await resolveActiveIntradayRules(directory, options.intraday);
+      const resolved = await resolveActiveIntradayRules(directory, options.intraday);
+      contracts = resolved.contracts;
+      // A skipped rule is a durable fact about today's activation, not a silent downgrade;
+      // repeat the notice only when the set changes so a resident loop stays readable.
+      const notice = resolved.skipped.map((entry) => `${entry.ruleId}:${entry.reason}`).join(",");
+      if (notice && notice !== lastIntradaySkipNotice) {
+        process.stdout.write(
+          `[${new Date().toISOString()}] intraday strategy rules skipped ${notice}\n`,
+        );
+      }
+      lastIntradaySkipNotice = notice || undefined;
     } catch (error) {
       process.stderr.write(
         `intraday strategy resolution unavailable; monitoring and placement disabled: ${error instanceof Error ? error.message : String(error)}\n`,

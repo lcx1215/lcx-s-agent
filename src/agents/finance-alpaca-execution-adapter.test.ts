@@ -12,6 +12,8 @@ beforeEach(() => {
 import {
   createAlpacaExecutionAdapter,
   readAlpacaPaperTerminalOrder,
+  recoverAlpacaPaperProtectedReduction,
+  clientOrderIdentity,
   AlpacaOrderUncertainError,
   AlpacaOrderRejectedError,
   type AlpacaExecutionAdapterOptions,
@@ -1643,4 +1645,110 @@ it("bounds noncooperative write cancellation and preserves unknown cleanup witho
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("recovers a partial short cover against the broker's signed short quantity", async () => {
+  const intent: FinanceExecutionIntent = {
+    intentId: "short-cover-recovery",
+    instrument: "GLD",
+    side: "buy",
+    positionEffect: "close",
+    orderType: "market",
+    quantity: 68,
+    referencePrice: 380,
+    referencePriceAt: "2026-10-28T17:44:00.000Z",
+    runAuthorizationId: "test-run",
+    rationale: "synthetic short cover",
+  };
+  const clientId = clientOrderIdentity("paper", intent);
+  const protectionClientId = `${clientId}-protect`;
+  const read = vi.fn(async (url: string) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/v2/account") {
+      return { status: 200, body: JSON.stringify({ id: "account" }) };
+    }
+    if (parsed.pathname === "/v2/orders:by_client_order_id") {
+      if (parsed.searchParams.get("client_order_id") === protectionClientId) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            id: "restored-cover-stop",
+            client_order_id: protectionClientId,
+            symbol: "GLD",
+            side: "buy",
+            type: "stop",
+            time_in_force: "gtc",
+            status: "new",
+            qty: "132",
+            filled_qty: "0",
+            stop_price: "400",
+            limit_price: null,
+          }),
+        };
+      }
+      return {
+        status: 200,
+        body: JSON.stringify({
+          id: "cover-order",
+          client_order_id: clientId,
+          symbol: "GLD",
+          side: "buy",
+          qty: "68",
+          type: "market",
+          time_in_force: "gtc",
+          status: "filled",
+          filled_qty: "68",
+          filled_avg_price: "380",
+          filled_at: "2026-10-28T17:44:05.000Z",
+        }),
+      };
+    }
+    if (parsed.pathname === "/v2/orders/cover-stop") {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          id: "cover-stop",
+          symbol: "GLD",
+          side: "buy",
+          type: "stop",
+          time_in_force: "gtc",
+          status: "canceled",
+          qty: "200",
+          filled_qty: "0",
+          stop_price: "400",
+        }),
+      };
+    }
+    if (parsed.pathname === "/v2/positions/GLD") {
+      // The broker reports a short with side "short" and a negative quantity.
+      return { status: 200, body: JSON.stringify({ symbol: "GLD", side: "short", qty: "-132" }) };
+    }
+    if (parsed.pathname === "/v2/orders" && parsed.searchParams.get("status") === "open") {
+      return { status: 200, body: "[]" };
+    }
+    return { status: 404, body: "{}" };
+  });
+  const postJson = vi.fn(async () => ({ status: 500, body: "{}" }));
+  const fill = await recoverAlpacaPaperProtectedReduction({
+    accountId: "account",
+    intent,
+    positionQuantity: 200,
+    protections: [{ id: "cover-stop", quantity: 200, stopPrice: 400 }],
+    credentials: { keyId: PAPER, secret: SECRET },
+    read,
+    signal: AbortSignal.timeout(2000),
+    allowProtectionRestore: true,
+    postJson,
+  });
+  expect(fill).toMatchObject({ filledQuantity: 68, fillPrice: 380 });
+  expect(postJson).not.toHaveBeenCalled();
+  expect(read.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+    "/v2/account",
+    "/v2/orders:by_client_order_id",
+    "/v2/orders/cover-stop",
+    "/v2/positions/GLD",
+    "/v2/orders",
+    "/v2/orders:by_client_order_id",
+    "/v2/positions/GLD",
+  ]);
 });
