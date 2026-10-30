@@ -3808,6 +3808,16 @@ function startPositionMarkingIfDue(context: CycleContext): void {
   }).then(
     (outcome) => {
       context.positionMarkingInFlight = false;
+      // One line per pass. An unchanged tape is a real result (zero appended), and without a
+      // receipt the only visible states would be failure and silence — indistinguishable from
+      // never having run.
+      process.stderr.write(
+        `position marking ${outcome.status}: open=${outcome.openInstruments.length}` +
+          ` quotes=${outcome.quotes.found}` +
+          ` appended=${outcome.marked.filter((item) => item.appended).length}` +
+          ` skippedOlder=${outcome.skippedOlderMarks.length}` +
+          ` missing=${outcome.missingQuote.length}\n`,
+      );
       if (outcome.status === "unavailable") {
         process.stderr.write(`position marking degraded: ${outcome.diagnostic ?? "unavailable"}\n`);
       }
