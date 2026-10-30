@@ -81,7 +81,6 @@ import {
   FINANCE_RESEARCH_PORTFOLIO_PLAN_FILENAME,
   financePortfolioPlanSchema,
   validateFinancePortfolioPlan,
-  type FinancePortfolioPlanVenue,
 } from "../../src/agents/finance-portfolio-composition.js";
 import { readFinancePositionRecords } from "../../src/agents/finance-position-ledger.js";
 import { runFinancePositionMarkingPass } from "../../src/agents/finance-position-marking.js";
@@ -907,11 +906,7 @@ async function runNightResearchReview(params: {
       ],
       cwd: REPO_ROOT,
       env: financeResearchProcessEnv(),
-      // The research script's own budget is 30 min (--run-timeout-ms 1800000), but the
-      // cycle-level timeout (15 min in the plist) killed it first, so every night review
-      // ended in SIGTERM with no receipt. Give the review at least its own budget plus
-      // overhead so the timeout stops being the binding constraint.
-      timeoutMs: Math.max(params.context.options.timeoutMs, 2_100_000),
+      timeoutMs: params.context.options.timeoutMs,
       signal: params.context.signal,
     });
     // Close the agent-level loop too: grade how the run itself went and persist the
@@ -952,7 +947,7 @@ async function runNightResearchReview(params: {
 }
 
 type DayResearchPreflightResult = FinanceCycleProcessResult & {
-  portfolioScope?: { accountId: string; venue: FinancePortfolioPlanVenue };
+  portfolioScope?: { accountId: string; venue: "paper" | "alpaca" };
   controllerEvidenceStatus?: "invalid_scope" | "invalid_config" | "read_failed";
   feedback?: Record<string, unknown>;
   controllerHandoff?: FinanceResearchControllerHandoff;
@@ -2696,11 +2691,9 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
                 String(planWrite?.accountId),
               ]
             : []),
-          // Night mode must not place orders, but it still needs the venue equity:
-          // nightly settlement/tuning/reflection are priced against the real account,
-          // and stripping --equity-from-venue silently fell back to the $100k default.
-          // Keep the read-only equity flag in both modes; strip only --place at night.
-          ...context.options.extraArgs.filter((arg) => mode === "day" || arg !== "--place"),
+          ...context.options.extraArgs.filter(
+            (arg) => mode === "day" || (arg !== "--place" && arg !== "--equity-from-venue"),
+          ),
         ],
         cwd: REPO_ROOT,
         timeoutMs: context.options.timeoutMs,
@@ -2752,12 +2745,6 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
         })
       : undefined;
   const nightReviewAccepted = nightReview === undefined || nightReview.acceptance.ok;
-  // A night-review timeout is a diagnostic gap, not a trading halt (repo contract,
-  // failure isolation): the review process was killed before its own budget, so the
-  // cycle's settlement/universe/tuning work is still valid. Record the degradation on
-  // the receipt but do not fail the whole cycle for a slow auxiliary read.
-  const nightReviewTimedOut =
-    nightReview !== undefined && !nightReview.acceptance.ok && nightReview.status === "timed_out";
   // Classify the research stop so the state can tell a quota pause from a quality
   // refusal. The night review is recorded but not auto-resumed: replaying a night
   // cycle re-runs settlement, universe selection and tuning, which needs its own
@@ -2767,9 +2754,7 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     (nightReview ? readFinanceResearchFailure(nightReview.stdout) : undefined);
   const accepted =
     researchAbstention !== undefined ||
-    (cycleAccepted &&
-      (tuningLifecycle?.ok ?? true) &&
-      (nightReviewAccepted || nightReviewTimedOut));
+    (cycleAccepted && (tuningLifecycle?.ok ?? true) && nightReviewAccepted);
   const record = {
     ...attempt,
     ...result,
@@ -2817,7 +2802,6 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
       ? {
           nightReview: {
             ok: nightReviewAccepted,
-            degraded: nightReviewTimedOut,
             acceptance: nightReview.acceptance,
             status: nightReview.status,
             exitCode: nightReview.exitCode,
