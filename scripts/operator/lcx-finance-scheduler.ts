@@ -3810,13 +3810,17 @@ function startPositionMarkingIfDue(context: CycleContext): void {
       context.positionMarkingInFlight = false;
       // One line per pass. An unchanged tape is a real result (zero appended), and without a
       // receipt the only visible states would be failure and silence — indistinguishable from
-      // never having run.
+      // never having run. `unquoted` (no usable trade on the tape), `skippedOlder` (a trade
+      // older than the mark in effect) and `unmarked` (open, but no eligible price this pass)
+      // must stay distinct: collapsing them hides which side of the read degraded.
       process.stderr.write(
         `position marking ${outcome.status}: open=${outcome.openInstruments.length}` +
-          ` quotes=${outcome.quotes.found}` +
+          ` observed=${outcome.quotes.found}` +
+          ` unquoted=${outcome.quotes.missing.length}` +
+          ` unsupported=${outcome.quotes.unsupported.length}` +
           ` appended=${outcome.marked.filter((item) => item.appended).length}` +
           ` skippedOlder=${outcome.skippedOlderMarks.length}` +
-          ` missing=${outcome.missingQuote.length}\n`,
+          ` unmarked=${outcome.missingQuote.length}\n`,
       );
       if (outcome.status === "unavailable") {
         process.stderr.write(`position marking degraded: ${outcome.diagnostic ?? "unavailable"}\n`);
