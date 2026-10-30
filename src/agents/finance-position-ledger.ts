@@ -1845,3 +1845,96 @@ export async function readFinanceLatestBrokerReconciliations(
     }
   }
 }
+
+/**
+ * The instruments this account currently holds, as its own projection sees them.
+ *
+ * A mark writer needs this list before it can price anything, and deriving it anywhere else
+ * would be a second definition of "open position" that could drift from the one the P&L uses.
+ */
+export async function readFinanceAccountOpenInstruments(
+  directory: string,
+  scope: { accountId: string; venue: string },
+  options: { signal?: AbortSignal } = {},
+): Promise<readonly string[]> {
+  const read = await readFinanceAccountPositionLedger(directory, scope, options);
+  return Object.freeze(
+    read.ledger.positions
+      .filter((position) => Math.abs(position.quantity) > 1e-9)
+      .map((position) => position.instrument)
+      .toSorted(),
+  );
+}
+
+/**
+ * Write marks for this account's open positions from prices the caller already observed.
+ *
+ * The ledger never invents a price: an instrument with no quote stays in `missingQuote` and
+ * keeps its old mark, which the projection reports as an absence rather than as a flat value.
+ * Only open positions are marked — a price for something this account does not hold would let
+ * a caller grow the book with observations nobody needed.
+ */
+export async function markFinanceAccountPositions(
+  directory: string,
+  params: {
+    accountId: string;
+    venue: string;
+    quotes: readonly FinancePositionMark[];
+    signal?: AbortSignal;
+  },
+): Promise<{
+  openInstruments: readonly string[];
+  marked: readonly { instrument: string; price: number; at: string; appended: boolean }[];
+  missingQuote: readonly string[];
+  ignoredInstruments: readonly string[];
+  rejected: readonly { instrument: string; reason: string }[];
+}> {
+  params.signal?.throwIfAborted();
+  const openInstruments = await readFinanceAccountOpenInstruments(
+    directory,
+    params,
+    params.signal ? { signal: params.signal } : {},
+  );
+  const open = new Set(openInstruments);
+  const quotes = new Map<string, FinancePositionMark>();
+  const rejected: { instrument: string; reason: string }[] = [];
+  for (const quote of params.quotes) {
+    const instrument = normalizeInstrument(quote.instrument);
+    if (quotes.has(instrument)) {
+      // Two prices for one instrument in a single pass means the caller's source disagrees
+      // with itself; picking one would hide that.
+      rejected.push({ instrument, reason: "duplicate_quote" });
+      continue;
+    }
+    quotes.set(instrument, { instrument, price: quote.price, at: quote.at });
+  }
+  const marked: { instrument: string; price: number; at: string; appended: boolean }[] = [];
+  const missingQuote: string[] = [];
+  for (const instrument of openInstruments) {
+    params.signal?.throwIfAborted();
+    const quote = quotes.get(instrument);
+    if (quote === undefined) {
+      missingQuote.push(instrument);
+      continue;
+    }
+    if (!isPositiveFinite(quote.price)) {
+      rejected.push({ instrument, reason: "non_positive_price" });
+      continue;
+    }
+    if (quote.at.trim().length === 0 || !Number.isFinite(Date.parse(quote.at))) {
+      rejected.push({ instrument, reason: "invalid_timestamp" });
+      continue;
+    }
+    const result = await appendFinancePositionMark(directory, quote);
+    marked.push({ instrument, price: quote.price, at: quote.at, appended: result.appended });
+  }
+  return Object.freeze({
+    openInstruments,
+    marked: Object.freeze(marked),
+    missingQuote: Object.freeze(missingQuote),
+    ignoredInstruments: Object.freeze(
+      [...quotes.keys()].filter((item) => !open.has(item)).toSorted(),
+    ),
+    rejected: Object.freeze(rejected),
+  });
+}
