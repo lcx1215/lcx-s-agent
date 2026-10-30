@@ -81,8 +81,10 @@ import {
   FINANCE_RESEARCH_PORTFOLIO_PLAN_FILENAME,
   financePortfolioPlanSchema,
   validateFinancePortfolioPlan,
+  type FinancePortfolioPlanVenue,
 } from "../../src/agents/finance-portfolio-composition.js";
 import { readFinancePositionRecords } from "../../src/agents/finance-position-ledger.js";
+import { runFinancePositionMarkingPass } from "../../src/agents/finance-position-marking.js";
 import { createFinanceRealtimeSourceRegistry } from "../../src/agents/finance-realtime-source-registry.js";
 import { buildFinanceReflectionCycle } from "../../src/agents/finance-reflection-cycle.js";
 import { buildFinanceHistoricalResearchFeedback } from "../../src/agents/finance-research-evidence.js";
@@ -905,7 +907,11 @@ async function runNightResearchReview(params: {
       ],
       cwd: REPO_ROOT,
       env: financeResearchProcessEnv(),
-      timeoutMs: params.context.options.timeoutMs,
+      // The research script's own budget is 30 min (--run-timeout-ms 1800000), but the
+      // cycle-level timeout (15 min in the plist) killed it first, so every night review
+      // ended in SIGTERM with no receipt. Give the review at least its own budget plus
+      // overhead so the timeout stops being the binding constraint.
+      timeoutMs: Math.max(params.context.options.timeoutMs, 2_100_000),
       signal: params.context.signal,
     });
     // Close the agent-level loop too: grade how the run itself went and persist the
@@ -946,7 +952,7 @@ async function runNightResearchReview(params: {
 }
 
 type DayResearchPreflightResult = FinanceCycleProcessResult & {
-  portfolioScope?: { accountId: string; venue: "paper" | "alpaca" };
+  portfolioScope?: { accountId: string; venue: FinancePortfolioPlanVenue };
   controllerEvidenceStatus?: "invalid_scope" | "invalid_config" | "read_failed";
   feedback?: Record<string, unknown>;
   controllerHandoff?: FinanceResearchControllerHandoff;
@@ -1456,6 +1462,8 @@ type CycleContext = {
   reconciliationWake?: ReturnType<typeof createFinanceSchedulerReconciliationWake>;
   observeAccountReconciliation?: (observation: AccountReconciliationObservation) => void;
   sourceHeartbeatInFlight?: boolean;
+  positionMarkingInFlight?: boolean;
+  lastPositionMarkingAtMs?: number;
   lastIntradayTick?: FinanceSchedulerIntradayLastTick | null;
   pendingIntradayInstruments?: readonly string[];
   progressPhase?: "idle" | "cycle";
@@ -2688,9 +2696,11 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
                 String(planWrite?.accountId),
               ]
             : []),
-          ...context.options.extraArgs.filter(
-            (arg) => mode === "day" || (arg !== "--place" && arg !== "--equity-from-venue"),
-          ),
+          // Night mode must not place orders, but it still needs the venue equity:
+          // nightly settlement/tuning/reflection are priced against the real account,
+          // and stripping --equity-from-venue silently fell back to the $100k default.
+          // Keep the read-only equity flag in both modes; strip only --place at night.
+          ...context.options.extraArgs.filter((arg) => mode === "day" || arg !== "--place"),
         ],
         cwd: REPO_ROOT,
         timeoutMs: context.options.timeoutMs,
@@ -2742,6 +2752,12 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
         })
       : undefined;
   const nightReviewAccepted = nightReview === undefined || nightReview.acceptance.ok;
+  // A night-review timeout is a diagnostic gap, not a trading halt (repo contract,
+  // failure isolation): the review process was killed before its own budget, so the
+  // cycle's settlement/universe/tuning work is still valid. Record the degradation on
+  // the receipt but do not fail the whole cycle for a slow auxiliary read.
+  const nightReviewTimedOut =
+    nightReview !== undefined && !nightReview.acceptance.ok && nightReview.status === "timed_out";
   // Classify the research stop so the state can tell a quota pause from a quality
   // refusal. The night review is recorded but not auto-resumed: replaying a night
   // cycle re-runs settlement, universe selection and tuning, which needs its own
@@ -2751,7 +2767,9 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     (nightReview ? readFinanceResearchFailure(nightReview.stdout) : undefined);
   const accepted =
     researchAbstention !== undefined ||
-    (cycleAccepted && (tuningLifecycle?.ok ?? true) && nightReviewAccepted);
+    (cycleAccepted &&
+      (tuningLifecycle?.ok ?? true) &&
+      (nightReviewAccepted || nightReviewTimedOut));
   const record = {
     ...attempt,
     ...result,
@@ -2799,6 +2817,7 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
       ? {
           nightReview: {
             ok: nightReviewAccepted,
+            degraded: nightReviewTimedOut,
             acceptance: nightReview.acceptance,
             status: nightReview.status,
             exitCode: nightReview.exitCode,
@@ -3730,6 +3749,97 @@ async function maybeRunResumptionBrief(
   }
 }
 
+/**
+ * How often the resident loop refreshes ledger marks.
+ *
+ * Five minutes matches the intraday monitor's slowest cadence and keeps the append-only ledger
+ * to a few hundred rows a day per holding. The pass is idempotent on an unchanged tape, so a
+ * faster cadence would add api calls without adding observations.
+ */
+const FINANCE_POSITION_MARK_INTERVAL_MS = 300_000;
+
+/**
+ * Account and feed for the mark pass, taken from the same policy the cycle uses. A marking run
+ * must never value a book the scheduler is not authorized to trade.
+ */
+function resolveFinancePositionMarking(
+  options: SchedulerOptions,
+): { accountId: string; feed: "iex" | "sip" } | undefined {
+  const policyIndex = options.extraArgs.indexOf("--execution-policy");
+  const policyPath = policyIndex < 0 ? undefined : options.extraArgs[policyIndex + 1];
+  if (policyPath === undefined) {
+    return undefined;
+  }
+  let accountId: string;
+  try {
+    accountId = financeAlpacaCyclePolicySchema.parse(
+      JSON.parse(fs.readFileSync(policyPath, "utf8")),
+    ).accountId;
+  } catch (error) {
+    process.stderr.write(
+      `position marking skipped: policy unreadable (${error instanceof Error ? error.message : String(error)})\n`,
+    );
+    return undefined;
+  }
+  const quoteFeedIndex = options.extraArgs.indexOf("--execution-quote-feed");
+  const declaredFeed = quoteFeedIndex < 0 ? undefined : options.extraArgs[quoteFeedIndex + 1];
+  return {
+    accountId,
+    feed: options.intraday?.feed ?? (declaredFeed === "sip" ? "sip" : "iex"),
+  };
+}
+
+/**
+ * Refresh marks off the scheduler's own critical path.
+ *
+ * Marks were only written when an order filled, so an open position kept its entry price until
+ * the next fill and every valuation read looked stale. This pass runs in flight, like the source
+ * heartbeat: a failed price read is diagnostic degradation, never a reason to hold the trading
+ * loop.
+ */
+function startPositionMarkingIfDue(context: CycleContext): void {
+  if (context.positionMarkingInFlight) {
+    return;
+  }
+  const nowMs = Date.now();
+  if (
+    context.lastPositionMarkingAtMs !== undefined &&
+    nowMs - context.lastPositionMarkingAtMs < FINANCE_POSITION_MARK_INTERVAL_MS
+  ) {
+    return;
+  }
+  const config = resolveFinancePositionMarking(context.options);
+  if (config === undefined) {
+    return;
+  }
+  context.positionMarkingInFlight = true;
+  // Record the attempt, not the outcome: a degraded read still costs a request, and retrying
+  // on the next 60s tick would turn one outage into a request storm.
+  context.lastPositionMarkingAtMs = nowMs;
+  void runFinancePositionMarkingPass(context.root.directory, {
+    accountId: config.accountId,
+    venue: "alpaca:paper",
+    feed: config.feed,
+    signal: context.signal,
+  }).then(
+    (outcome) => {
+      context.positionMarkingInFlight = false;
+      if (outcome.status === "unavailable") {
+        process.stderr.write(`position marking degraded: ${outcome.diagnostic ?? "unavailable"}\n`);
+      }
+    },
+    (error: unknown) => {
+      context.positionMarkingInFlight = false;
+      if (context.signal.aborted) {
+        return;
+      }
+      process.stderr.write(
+        `position marking failed: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    },
+  );
+}
+
 async function tick(context: CycleContext): Promise<void> {
   await runTradingTick(context, () => scheduledCycleDue(context));
   for (const slot of DEFAULT_FINANCE_CYCLE_SLOTS) {
@@ -3750,6 +3860,10 @@ async function tick(context: CycleContext): Promise<void> {
   }
   // Recovery has its existing bounded child and must not delay an already-due phase.
   await recoverFinanceUniverseIfNeeded(context);
+  // Marks are the input to every valuation read, and the book only ever refreshed them on a
+  // fill. Refresh them here on an interval, in flight, so a slow price source cannot delay the
+  // next trading decision.
+  startPositionMarkingIfDue(context);
   // Diagnostic provider probes must not hold the resident scheduling loop open. A
   // degraded source may take several bounded timeout batches, but that work is independent
   // of the next scheduler tick and trading decision.
