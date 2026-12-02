@@ -1,3 +1,9 @@
+/**
+ * System memory sedimentation gate.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";

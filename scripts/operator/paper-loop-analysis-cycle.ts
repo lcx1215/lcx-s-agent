@@ -1,5 +1,11 @@
 #!/usr/bin/env -S node --import tsx
 /**
+ * Paper loop analysis cycle.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
+/**
  * Paper-loop analysis lane for the scheduler.
  *
  * The governance cycle (`agent-system-loop-smoke.ts`) is contractually a

@@ -275,6 +275,8 @@ export function planFinanceThinkingCycle(params: {
   at: Date;
   /** ET dates the cash session is closed; the scheduler passes the market calendar. */
   closedDates?: readonly string[];
+  /** Steps the resident profile deliberately does not run; reported `skipped`, not `missed`. */
+  disabledSteps?: readonly string[];
 }): FinanceThinkingPlan {
   const clock = financeEtClock(params.at);
   const atMs = params.at.getTime();
@@ -282,6 +284,7 @@ export function planFinanceThinkingCycle(params: {
   const closedDates = params.closedDates ?? [];
   const tradingDay = weekday && !closedDates.includes(clock.date);
   const phase = financeThinkingPhaseOf(clock.minutes);
+  const disabledSteps = new Set(params.disabledSteps ?? []);
   const stateOf = (key: FinanceThinkingArtifactKey) =>
     artifactState(params.directory, key, clock.date, atMs);
 
@@ -292,7 +295,11 @@ export function planFinanceThinkingCycle(params: {
     const phaseStarted = clock.minutes >= PHASE_START_MINUTES[step.phase];
     const phaseEnded = clock.minutes >= nextPhaseStart(step.phase);
     let status: FinanceThinkingStepState["status"];
-    if (step.weekdaysOnly && !tradingDay) {
+    if (disabledSteps.has(step.id)) {
+      // A lane the deployment turned off on purpose is not a broken hand-off. Marking it
+      // `missed` would inject a permanent false gap into every later research run.
+      status = "skipped";
+    } else if (step.weekdaysOnly && !tradingDay) {
       // The market is shut: there is no review or settlement to do, and saying "missed"
       // would be a false alarm every weekend.
       status = "skipped";
@@ -316,7 +323,13 @@ export function planFinanceThinkingCycle(params: {
     });
   }
 
-  const gaps = chainGaps({ directory: params.directory, etDate: clock.date, atMs, steps });
+  const gaps = chainGaps({
+    directory: params.directory,
+    etDate: clock.date,
+    atMs,
+    steps,
+    disabledSteps,
+  });
   const nextStep =
     steps.find((step) => step.status === "due")?.id ??
     steps.find((step) => step.status === "pending")?.id ??
@@ -330,15 +343,20 @@ export function planFinanceThinkingCycle(params: {
     steps,
     gaps,
     nextStep,
-    openQuestions: selectOpenQuestions(
-      readLatestWorldOpportunities(params.directory)?.opportunities ?? [],
-    ).map((opportunity) => ({
-      id: opportunity.id,
-      kind: opportunity.kind,
-      label: opportunity.label,
-      falsifier: opportunity.falsifier,
-      nextCheck: opportunity.nextCheck,
-    })),
+    openQuestions: disabledSteps.has("overnight_world_scan")
+      ? // World research is off: the last opportunities file is a frozen snapshot, not a
+        // fresh scan. Continuing to hand its questions to research would launder stale
+        // themes as current evidence.
+        []
+      : selectOpenQuestions(
+          readLatestWorldOpportunities(params.directory)?.opportunities ?? [],
+        ).map((opportunity) => ({
+          id: opportunity.id,
+          kind: opportunity.kind,
+          label: opportunity.label,
+          falsifier: opportunity.falsifier,
+          nextCheck: opportunity.nextCheck,
+        })),
   };
 }
 
@@ -366,6 +384,7 @@ function chainGaps(params: {
   etDate: string;
   atMs: number;
   steps: readonly FinanceThinkingStepState[];
+  disabledSteps: ReadonlySet<string>;
 }): string[] {
   const gaps: string[] = [];
   const scan = params.steps
@@ -374,7 +393,7 @@ function chainGaps(params: {
   const research = params.steps
     .find((step) => step.id === "premarket_research")
     ?.produces.find((entry) => entry.key === "premarket_research");
-  if (scan?.exists === true) {
+  if (scan?.exists === true && !params.disabledSteps.has("premarket_research")) {
     const scanFile = financeThinkingArtifactPath(
       params.directory,
       "world_opportunities",
@@ -396,7 +415,11 @@ function chainGaps(params: {
   const reflection = params.steps
     .find((step) => step.id === "night_review")
     ?.produces.find((entry) => entry.key === "agent_reflection");
-  if (reflection?.exists === true && !reflection.today) {
+  if (
+    !params.disabledSteps.has("night_review") &&
+    reflection?.exists === true &&
+    !reflection.today
+  ) {
     gaps.push(
       `the night review has not reflected today: the newest self-assessment is ${reflection.ageMinutes ?? "?"} minutes old`,
     );
@@ -455,9 +478,24 @@ const OPEN_QUESTIONS_TOKEN = "{{OPEN_QUESTIONS}}";
  * A candidate built from silence is only usable when the wire was wide enough to notice;
  * one built from a series does not depend on the wire at all.
  */
+// Default budget for the overnight open-question hand-off into the research ask.
+// The standing lens now leads with four US equity/sector topics (us_large_cap,
+// us_tech, us_earnings_revisions, us_sector_rotation), so a cap of 3 could surface
+// at most three questions and starve the US mandate whenever macro also signals.
+// 6 bounds the hand-off to the six highest-signal questions, leaving room for all
+// four US topics plus context, with headroom for future US topics. Selection stays
+// signal-driven (score-ranked opportunities), so this bounds, never forces, which
+// topics appear.
+const DEFAULT_MAX_OPEN_QUESTIONS = 6;
+// Injected lines are `- <label>. Falsifier: <falsifier>` (~130 bytes for the US
+// lens, up to ~250 for spread/stale views). Six generous lines exceed 700, and the
+// old cap silently dropped the tail lines — a coverage-loss defect. 1500 fits six
+// generous lines with margin, so the US mandate is never truncated by byte budget.
+const DEFAULT_MAX_BYTES = 1500;
+
 export function selectOpenQuestions(
   opportunities: readonly WorldOpportunity[],
-  maxItems = 3,
+  maxItems = DEFAULT_MAX_OPEN_QUESTIONS,
 ): readonly WorldOpportunity[] {
   return opportunities
     .filter((opportunity) => {
@@ -472,8 +510,6 @@ export function selectOpenQuestions(
     })
     .slice(0, maxItems);
 }
-const DEFAULT_MAX_OPEN_QUESTIONS = 3;
-const DEFAULT_MAX_BYTES = 700;
 
 /**
  * Fill the operator's research ask with the overnight questions, when the ask opts in.

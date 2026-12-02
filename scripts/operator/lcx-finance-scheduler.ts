@@ -1,17 +1,20 @@
 /**
- * Standalone weekday finance scheduler. Daily and actionable intraday Alpaca Paper candidates
- * receive bounded configured-provider veto review; model output never replaces execution gates.
+ * Standalone weekday finance scheduler. Daily candidates receive bounded configured-provider
+ * veto review; model output never replaces execution gates.
  * Scheduling uses America/New_York wall clock.
  *
  * --once day|night | --loop | --detach | --status
  * --dir PATH pins the book for all child processes.
- * --cycle-timeout-ms N bounds each cycle (default 15 minutes).
- * --place, --venue paper|alpaca, --equity-from-venue and the --max-* caps are
+ * --cycle-timeout-ms N bounds each cycle (default 25 minutes).
+ * --place, --venue paper|alpaca|moomoo, --equity-from-venue and the --max-* caps are
  * forwarded unchanged. Scheduling does not grant additional execution authority.
+ * moomoo placement requires --execution-policy and --execution-max-age-ms; the
+ * Alpaca-only quote feed and intraday flags are not accepted for that venue.
  *
- * lastFired is an attempt marker, not success. A failed/interrupted attempt is
- * never automatically replayed after execution starts. A proven preflight-only failure
- * gets one delayed retry inside the day window; unknown outcomes require reconciliation.
+ * lastFired is an attempt marker, not success. A failed or interrupted attempt is never
+ * replayed: an ET trading day dispatches exactly one day cycle. The old 10-minute delayed
+ * retry was removed on 2026-11-11 (see the note above `classifyResearchFailureText`), and an
+ * unknown outcome requires reconciliation before any new attempt.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -46,7 +49,9 @@ import {
   financeEtClock,
   isFinanceCycleSlotDue,
   latestCompletedWeekdaySessionDate,
+  universeSnapshotSessionIsCurrent,
 } from "../../src/agents/finance-cycle-schedule.js";
+import { refreshFinanceEodBarsAndMarks } from "../../src/agents/finance-daily-cycle.js";
 import { FINANCE_RISK_BUDGET_ANY_INSTRUMENT } from "../../src/agents/finance-execution-adapter.js";
 import { FinanceExecutionSafetyFactsError } from "../../src/agents/finance-execution-safety.js";
 import { runFinanceHistoricalPositionMaintenance } from "../../src/agents/finance-historical-position-maintenance.js";
@@ -71,6 +76,13 @@ import {
   readFinanceRetiredIntradayExitTargets,
 } from "../../src/agents/finance-intraday-position.js";
 import {
+  buildFinanceMarketRegimeBrief,
+  FINANCE_MARKET_REGIME_CORE_INSTRUMENTS,
+  writeFinanceMarketRegimeBrief,
+} from "../../src/agents/finance-market-regime-brief.js";
+import { MoomooBridgeClient } from "../../src/agents/finance-moomoo-bridge.js";
+import { syncMoomooHistory } from "../../src/agents/finance-moomoo-history-sync.js";
+import {
   buildFinanceBrokerAccountResearchEvidence,
   buildFinanceNightReviewEvidence,
   writeFinanceNightReviewEvidence,
@@ -81,6 +93,7 @@ import {
   FINANCE_RESEARCH_PORTFOLIO_PLAN_FILENAME,
   financePortfolioPlanSchema,
   validateFinancePortfolioPlan,
+  type FinancePortfolioPlanVenue,
 } from "../../src/agents/finance-portfolio-composition.js";
 import { readFinancePositionRecords } from "../../src/agents/finance-position-ledger.js";
 import { runFinancePositionMarkingPass } from "../../src/agents/finance-position-marking.js";
@@ -99,12 +112,13 @@ import {
   type FinanceResearchEquityUniverseSnapshot,
 } from "../../src/agents/finance-research-runner.js";
 import { recordFinanceIntradayResult } from "../../src/agents/finance-result-recording.js";
+import { runFinanceRuleOutcomeRetirement } from "../../src/agents/finance-rule-outcome-retirement.js";
 import {
-  buildFinanceResumptionBrief,
-  isResumptionBriefDue,
-  writeFinanceResumptionBrief,
-} from "../../src/agents/finance-resumption-brief.js";
-import { readFinanceSchedulerDatabaseRuns } from "../../src/agents/finance-scheduler-ledger.js";
+  claimDueFinanceSchedulerWakes,
+  completeFinanceSchedulerWake,
+  readFinanceSchedulerDatabaseRuns,
+  type FinanceSchedulerWakeState,
+} from "../../src/agents/finance-scheduler-ledger.js";
 import {
   acquireFinanceSchedulerLock,
   FINANCE_SCHEDULER_LOCK,
@@ -126,8 +140,8 @@ import {
   inspectFinanceSchedulerProgress,
   readFinanceSchedulerPolicyAuthorization,
   readFinanceSchedulerState,
+  reconcileStaleSchedulerRunningState,
   writeFinanceSchedulerState,
-  type SchedulerState,
   initializeFinanceSchedulerDatabase,
 } from "../../src/agents/finance-scheduler-state.js";
 import { runFinanceSourceHeartbeat } from "../../src/agents/finance-source-heartbeat.js";
@@ -138,6 +152,12 @@ import {
   type FinanceStateDir,
 } from "../../src/agents/finance-state-dir.js";
 import { readFinanceStrategyRuleLedger } from "../../src/agents/finance-strategy-rule-ledger.js";
+import {
+  buildFinanceStrategyRulePerformanceFromState,
+  writeFinanceStrategyRulePerformance,
+  type FinanceStrategyRulePerformance,
+} from "../../src/agents/finance-strategy-rule-performance.js";
+import { readFinanceThesisLedger } from "../../src/agents/finance-thesis-ledger.js";
 import {
   composeResearchAskWithOpenQuestions,
   planFinanceThinkingCycle,
@@ -151,6 +171,11 @@ import {
 } from "../../src/agents/finance-trade-review-evidence.js";
 import { runFinanceTuningLifecycle } from "../../src/agents/finance-tuning-lifecycle.js";
 import { FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME } from "../../src/agents/finance-universe-selection.js";
+import {
+  applyMoomooVenueSwitch,
+  readMoomooVenueSwitch,
+} from "../../src/agents/finance-venue-switch.js";
+import { financeCycleVenueScope, venueBroker } from "../../src/agents/finance-venue.js";
 import { readLatestWorldOpportunities } from "../../src/agents/finance-world-opportunity-context.js";
 import { createFinanceWriteTransport } from "../../src/agents/finance-write-transport.js";
 import { buildDetachedServeEnv } from "../../src/cli/serve-detach.js";
@@ -163,6 +188,25 @@ import { DEFAULT_WORKSPACE_DIR } from "./lcx-local-paths.js";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CYCLE_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-finance-daily-cycle.ts");
 const RESEARCH_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-finance-research-run.ts");
+/**
+ * Budgets for every research child (day preflight, night review, manual run).
+ *
+ * Declared once because all three spawn the same script with the same executor, and the
+ * three copies drifted: they were raised from 48/160 to 256/512 one site at a time, so a
+ * run could be limited by whichever copy its caller happened to use.
+ *
+ * These are runaway guards, not quotas. The 2026-10-30 run showed the binding constraint
+ * was never this ceiling (124 of 512 dispatched) but the per-job reservation; see
+ * `finance-run-checkpoints.ts` for that fix.
+ */
+const FINANCE_RESEARCH_CHILD_BUDGET_ARGS = [
+  "--max-api-calls",
+  "512",
+  "--max-model-calls",
+  "256",
+  "--run-timeout-ms",
+  "1800000",
+] as const;
 const UNIVERSE_SELECTION_SCRIPT = path.join(
   REPO_ROOT,
   "scripts",
@@ -220,8 +264,52 @@ type SchedulerOptions = {
   timeoutMs: number;
   extraArgs: string[];
   sourceHeartbeatEnabled: boolean;
+  /**
+   * Run the extra night research review model lane. Off in the resident deployment: the
+   * day lane already researches with the same ask, and a second nightly model call was
+   * the main consumer of the cycle timeout. Settlement, tuning and reflection still run.
+   */
+  nightResearchReviewEnabled: boolean;
+  /**
+   * Run the nightly tuning proposal lifecycle. Off in the resident deployment: the loop
+   * is idle (scored samples stay below the declared bucket minimum) and its proposals are
+   * not auto-consumed. Keep the code for explicit manual runs.
+   */
+  nightTuningEnabled: boolean;
+  /**
+   * Retry the premarket research child after a provider-class stop. Off in the resident
+   * deployment: a stopped provider does not heal within the same day, and each retry is a
+   * fresh failing model call. The next scheduled day still attempts research normally.
+   */
+  researchResumeEnabled: boolean;
+  /**
+   * Run the extra premarket research child. Off in the resident deployment: the day
+   * preflight runs a full research pass with the same ask and a fresher book, so the
+   * premarket child was a second complete model run per trading day.
+   */
+  premarketResearchEnabled: boolean;
+  /**
+   * Run the nightly universe selection child. Off in the resident deployment: the loop's
+   * staleness-driven refresh already keeps the snapshot fresh, so the night copy was a
+   * duplicate full selector run.
+   */
+  nightUniverseRefreshEnabled: boolean;
+  /**
+   * Run the idle-window world research child. Off in the resident deployment: it is a
+   * separate model-driven scan whose output the day research already re-derives per target.
+   */
+  worldResearchEnabled: boolean;
   intraday?: IntradayMonitorConfig;
   researchPlan?: ResearchPlanConfig;
+  /**
+   * Run the research review DAG instead of the direct-answer path.
+   *
+   * Off by default: the unattended lane trades from the deterministic active rule and
+   * records a direct answer as delivered. On, the day preflight can produce a reviewed
+   * capital plan for the day cycle to adopt, which is what the plan handoff probes and
+   * an operator who wants a reviewed plan exercise.
+   */
+  researchFullReview?: boolean;
   json: boolean;
 };
 
@@ -232,7 +320,17 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
   let directory: string | undefined;
   let timeoutMs = DEFAULT_FINANCE_CYCLE_TIMEOUT_MS;
   const extraArgs: string[] = [];
-  let sourceHeartbeatEnabled = true;
+  // Off by default: the heartbeat probes every data source on every tick, writes only to
+  // the log, and no gate, plan or order reads its result — pure recurring load on a machine
+  // that cannot afford it (9 probes per tick, measured 2026-11-12). `--no-source-heartbeat`
+  // is kept as an explicit, still-valid declaration.
+  let sourceHeartbeatEnabled = false;
+  let nightResearchReviewEnabled = true;
+  let nightTuningEnabled = true;
+  let researchResumeEnabled = true;
+  let premarketResearchEnabled = true;
+  let nightUniverseRefreshEnabled = true;
+  let worldResearchEnabled = true;
   const seen = new Set<string>();
   let intradayEnabled = false;
   let legacyIntradayPlace = false;
@@ -246,6 +344,7 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
   let researchContextPath: string | undefined;
   let researchAsk: string | undefined;
   let researchAskFile: string | undefined;
+  let researchFullReview = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (seen.has(arg)) {
@@ -264,10 +363,38 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
         }
         mode = value;
       }
+    } else if (arg === "--source-heartbeat") {
+      sourceHeartbeatEnabled = true;
     } else if (arg === "--no-source-heartbeat") {
       sourceHeartbeatEnabled = false;
+    } else if (arg === "--night-research-review") {
+      nightResearchReviewEnabled = true;
+    } else if (arg === "--no-night-research-review") {
+      nightResearchReviewEnabled = false;
+    } else if (arg === "--night-tuning") {
+      nightTuningEnabled = true;
+    } else if (arg === "--no-night-tuning") {
+      nightTuningEnabled = false;
+    } else if (arg === "--research-resume") {
+      researchResumeEnabled = true;
+    } else if (arg === "--no-research-resume") {
+      researchResumeEnabled = false;
+    } else if (arg === "--premarket-research") {
+      premarketResearchEnabled = true;
+    } else if (arg === "--no-premarket-research") {
+      premarketResearchEnabled = false;
+    } else if (arg === "--night-universe-refresh") {
+      nightUniverseRefreshEnabled = true;
+    } else if (arg === "--no-night-universe-refresh") {
+      nightUniverseRefreshEnabled = false;
+    } else if (arg === "--world-research") {
+      worldResearchEnabled = true;
+    } else if (arg === "--no-world-research") {
+      worldResearchEnabled = false;
     } else if (arg === "--json") {
       json = true;
+    } else if (arg === "--research-full-review") {
+      researchFullReview = true;
     } else if (arg === "--intraday-monitor") {
       intradayEnabled = true;
     } else if (arg === "--intraday-place") {
@@ -279,7 +406,8 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
     } else if (
       arg === "--place" ||
       arg === "--equity-from-venue" ||
-      arg === "--sync-alpaca-history"
+      arg === "--sync-alpaca-history" ||
+      arg === "--sync-moomoo-history"
     ) {
       extraArgs.push(arg);
     } else if (
@@ -354,8 +482,14 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
         // Detached children change cwd; bind the caller's plan before spawning.
         extraArgs.push(arg, path.resolve(value));
       } else if (arg === "--venue") {
-        if (value !== "paper" && value !== "alpaca") {
-          throw new Error("--venue must be paper or alpaca");
+        if (
+          value !== "paper" &&
+          value !== "alpaca" &&
+          value !== "moomoo" &&
+          value !== "moomoo:live" &&
+          value !== "moomoo:paper"
+        ) {
+          throw new Error("--venue must be paper, alpaca, moomoo, moomoo:live or moomoo:paper");
         }
         extraArgs.push(arg, value);
       } else if (arg === "--core-weight") {
@@ -469,6 +603,22 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
       throw new Error("Alpaca execution quote age must not exceed 120000 ms");
     }
   }
+  if (
+    command !== "status" &&
+    !(command === "once" && mode === "night") &&
+    extraArgs.includes("--place") &&
+    extraArgs[extraArgs.indexOf("--venue") + 1] === "moomoo"
+  ) {
+    const required = ["--execution-policy", "--execution-max-age-ms"];
+    const missing = required.filter((flag) => !extraArgs.includes(flag));
+    if (missing.length) {
+      throw new Error(`moomoo scheduler placement requires ${missing.join(", ")}`);
+    }
+    const maxAgeMs = Number(extraArgs[extraArgs.indexOf("--execution-max-age-ms") + 1]);
+    if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0 || maxAgeMs > 120000) {
+      throw new Error("moomoo execution quote age must be in (0,120000] ms");
+    }
+  }
   return {
     command,
     mode,
@@ -476,6 +626,12 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
     timeoutMs,
     extraArgs,
     sourceHeartbeatEnabled,
+    nightResearchReviewEnabled,
+    nightTuningEnabled,
+    researchResumeEnabled,
+    premarketResearchEnabled,
+    nightUniverseRefreshEnabled,
+    worldResearchEnabled,
     json,
     ...(intradayEnabled
       ? {
@@ -506,6 +662,7 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
           },
         }
       : {}),
+    ...(researchFullReview ? { researchFullReview: true } : {}),
   };
 }
 
@@ -556,8 +713,23 @@ export function inspectFinanceResearchReceiptPersistence(stdout: string): boolea
 export function cycleOutputSucceeded(stdout: string): boolean {
   try {
     const payload: unknown = JSON.parse(stdout);
+    if (typeof payload !== "object" || payload === null) {
+      return false;
+    }
+    const record = payload as {
+      ok?: unknown;
+      executionCompleted?: unknown;
+      blocked?: unknown;
+      error?: unknown;
+    };
+    if (record.ok === true) {
+      return true;
+    }
+    // A cycle that completed with degraded/refused orders is still a completed cycle.
+    // Money/position blocking is carried in `blocked`, and an actual process error is
+    // carried in `error`; neither is accepted as a successful run.
     return (
-      typeof payload === "object" && payload !== null && (payload as { ok?: unknown }).ok === true
+      record.executionCompleted === true && record.blocked !== true && record.error === undefined
     );
   } catch {
     return false;
@@ -731,9 +903,48 @@ type NightResearchAcceptance = {
   ok: boolean;
   expectedAsOf: string;
   failedReasons: string[];
+  /**
+   * `adopted` means every review gate passed and a capital plan was produced.
+   * `delivered_unreviewed` means the run returned the LLM research draft directly
+   * (direct-answer mode) — a real result, but no adoption and no execution authority.
+   */
+  delivery?: "adopted" | "delivered_unreviewed";
 };
 
-function inspectNightResearchAcceptance(
+const DELIVERED_ANSWER_BOUNDARY = "unreviewed_llm_research_only_no_execution_authority";
+
+/**
+ * Read a direct-answer payload from a research summary.
+ *
+ * Direct-answer runs skip the review DAG on purpose, so their `status` is
+ * `needs_review`/`blocked` and their gates are not passed. That is not a failure:
+ * the run still delivered the LLM research draft. Callers must keep treating
+ * `status`/gates as the capital-adoption authority; this only answers
+ * "did the run produce an answer?".
+ */
+export function readDeliveredDirectAnswer(
+  payload: unknown,
+): { answer: string; review: string; source: string } | undefined {
+  if (!isObjectRecord(payload)) {
+    return undefined;
+  }
+  const direct = isObjectRecord(payload.directAnswer) ? payload.directAnswer : undefined;
+  if (
+    !direct ||
+    direct.boundary !== DELIVERED_ANSWER_BOUNDARY ||
+    typeof direct.answer !== "string" ||
+    !direct.answer.trim()
+  ) {
+    return undefined;
+  }
+  return {
+    answer: direct.answer,
+    review: typeof direct.review === "string" ? direct.review : "skipped",
+    source: typeof direct.source === "string" ? direct.source : "committee_research_draft",
+  };
+}
+
+export function inspectNightResearchAcceptance(
   result: FinanceCycleProcessResult,
   expectedAsOf: string,
 ): NightResearchAcceptance {
@@ -747,6 +958,7 @@ function inspectNightResearchAcceptance(
   ) {
     failedReasons.push("night_review_process_not_completed");
   }
+  let delivery: NightResearchAcceptance["delivery"] = "adopted";
   try {
     const payload: unknown = JSON.parse(result.stdout);
     if (!isObjectRecord(payload)) {
@@ -758,31 +970,68 @@ function inspectNightResearchAcceptance(
       ) {
         failedReasons.push("night_review_summary_contract_conflict");
       }
-      if (payload.status !== "candidate" || payload.answerDecision !== "candidate_for_review") {
-        failedReasons.push("night_review_candidate_not_accepted");
-      }
       if (!isObjectRecord(payload.plan) || payload.plan.asOf !== expectedAsOf) {
         failedReasons.push("night_review_as_of_conflict");
       }
-      const gates: unknown[] = Array.isArray(payload.gates) ? payload.gates : [];
-      for (const id of ["source", "committee", "quality", "module_execution"]) {
-        const matching = gates.filter((gate) => isObjectRecord(gate) && gate.id === id);
-        if (matching.length === 0) {
-          failedReasons.push(`night_review_gate_missing:${id}`);
-        } else if (matching.length !== 1) {
-          failedReasons.push(`night_review_gate_ambiguous:${id}`);
-        } else if (!isObjectRecord(matching[0]) || matching[0].passed !== true) {
-          failedReasons.push(`night_review_gate_not_passed:${id}`);
+      if (readDeliveredDirectAnswer(payload)) {
+        // Direct-answer mode skipped the review DAG by design, so status/gates are
+        // expected to be un-adopted. The run still produced a research answer: record
+        // it as delivered rather than reporting a review failure. Adoption is NOT
+        // claimed — `delivery` carries that distinction to the caller.
+        delivery = "delivered_unreviewed";
+      } else {
+        if (payload.status !== "candidate" || payload.answerDecision !== "candidate_for_review") {
+          failedReasons.push("night_review_candidate_not_accepted");
         }
-      }
-      if (gates.some((gate) => !isObjectRecord(gate) || gate.passed !== true)) {
-        failedReasons.push("night_review_gate_invalid_or_not_passed");
+        const gates: unknown[] = Array.isArray(payload.gates) ? payload.gates : [];
+        for (const id of ["source", "committee", "quality", "module_execution"]) {
+          const matching = gates.filter((gate) => isObjectRecord(gate) && gate.id === id);
+          if (matching.length === 0) {
+            failedReasons.push(`night_review_gate_missing:${id}`);
+          } else if (matching.length !== 1) {
+            failedReasons.push(`night_review_gate_ambiguous:${id}`);
+          } else if (!isObjectRecord(matching[0]) || matching[0].passed !== true) {
+            failedReasons.push(`night_review_gate_not_passed:${id}`);
+          }
+        }
+        if (gates.some((gate) => !isObjectRecord(gate) || gate.passed !== true)) {
+          failedReasons.push("night_review_gate_invalid_or_not_passed");
+        }
       }
     }
   } catch {
     failedReasons.push("night_review_summary_invalid_json");
   }
-  return { ok: failedReasons.length === 0, expectedAsOf, failedReasons };
+  return { ok: failedReasons.length === 0, expectedAsOf, failedReasons, delivery };
+}
+
+function readNightResearchScope(context: CycleContext): {
+  accountId?: string;
+  venue?: string;
+} {
+  const contextPath = context.options.researchPlan?.contextPath;
+  if (!contextPath) {
+    return {};
+  }
+  try {
+    const parsed = financeResearchPortfolioContextSchema.parse(
+      JSON.parse(fs.readFileSync(contextPath, "utf8")),
+    );
+    const venueArgIndex = context.options.extraArgs.indexOf("--venue");
+    const venueArg = venueArgIndex < 0 ? undefined : context.options.extraArgs[venueArgIndex + 1];
+    const mode =
+      venueArg === "moomoo:paper"
+        ? ("paper" as const)
+        : venueArg === "moomoo:live"
+          ? ("live" as const)
+          : undefined;
+    return {
+      accountId: parsed.accountId,
+      venue: financeCycleVenueScope(parsed.venue, mode),
+    };
+  } catch {
+    return {};
+  }
 }
 
 async function runNightResearchReview(params: {
@@ -852,6 +1101,10 @@ async function runNightResearchReview(params: {
       params.context.root.directory,
       `night-review-evidence-${params.attempt.etDate}.json`,
     );
+    const researchScope = readNightResearchScope(params.context);
+    const preferredAccountId =
+      researchScope.accountId ?? params.context.intradayController?.accountId;
+    const preferredVenue = researchScope.venue ?? "alpaca:paper";
     const evidence = await buildFinanceNightReviewEvidence({
       directory: params.context.root.directory,
       asOf: reviewAsOf,
@@ -861,7 +1114,8 @@ async function runNightResearchReview(params: {
           ? params.settlement
           : Object.freeze({ ...params.settlement, reflection }),
       includeResearchScope: true,
-      preferredAccountId: params.context.intradayController?.accountId,
+      ...(preferredAccountId === undefined ? {} : { preferredAccountId }),
+      preferredVenue,
       researchWorkspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
     });
     await writeFinanceNightReviewEvidence(evidencePath, evidence);
@@ -873,15 +1127,7 @@ async function runNightResearchReview(params: {
         "--live",
         "--workflow-models",
         "--native-tools",
-        // Same guard-rails as the day research run: this uses the same script and the
-        // same module executor, so it must not keep the old 160/48 quotas that starved a
-        // 20-job batch. Budgets are runaway guards, not plans.
-        "--max-api-calls",
-        "512",
-        "--max-model-calls",
-        "256",
-        "--run-timeout-ms",
-        "1800000",
+        ...FINANCE_RESEARCH_CHILD_BUDGET_ARGS,
         "--max-concurrency",
         "8",
         "--max-sources-per-job",
@@ -891,6 +1137,11 @@ async function runNightResearchReview(params: {
         "--execute-modules",
         "--write",
         "--scheduler-summary",
+        // No `--full-review` unless the caller asked for the review DAG: the unattended
+        // lane runs the direct-answer path, and a plan-less answer is recorded as
+        // delivered rather than forcing a review whose cost was not available. A
+        // reviewed plan is still adopted whenever one is produced.
+        ...(params.context.options.researchFullReview ? ["--full-review"] : []),
         "--decision-mode",
         "research_only",
         "--as-of",
@@ -906,7 +1157,11 @@ async function runNightResearchReview(params: {
       ],
       cwd: REPO_ROOT,
       env: financeResearchProcessEnv(),
-      timeoutMs: params.context.options.timeoutMs,
+      // The research script's own budget is 30 min (--run-timeout-ms 1800000), but the
+      // cycle-level timeout (15 min in the plist) killed it first, so every night review
+      // ended in SIGTERM with no receipt. Give the review at least its own budget plus
+      // overhead so the timeout stops being the binding constraint.
+      timeoutMs: Math.max(params.context.options.timeoutMs, 2_100_000),
       signal: params.context.signal,
     });
     // Close the agent-level loop too: grade how the run itself went and persist the
@@ -914,11 +1169,39 @@ async function runNightResearchReview(params: {
     // artifact an operator-triggered reflect would write. A gap here must never stop
     // the review, so failures are reported and execution continues.
     try {
-      const reflected = reflectOnResearchRun({
-        receipt: readResearchReceipt(result.stdout),
-        persistDirectory: params.context.root.directory,
-        etDate: params.attempt.etDate,
-      });
+      const receipt = readResearchReceipt(result.stdout);
+      // Wiring 2026-11-07: a failed research child frequently emits an empty stdout, so
+      // `readResearchReceipt` returned undefined and the self-assessment claimed "no
+      // recorded events" for a run that demonstrably failed — a false quiet that hid the
+      // break from the next consumer. When no receipt exists, grade the failure itself.
+      // A present receipt keeps the richer gate-level trace.
+      const reflected = reflectOnResearchRun(
+        receipt
+          ? {
+              receipt,
+              persistDirectory: params.context.root.directory,
+              etDate: params.attempt.etDate,
+            }
+          : {
+              cycleRecord: {
+                runId: `night_review:${params.attempt.etDate}`,
+                completedAt: new Date().toISOString(),
+                mode: "night_review",
+                status: result.ok ? "completed" : "failed",
+                ...(result.ok
+                  ? {}
+                  : {
+                      researchFailure: {
+                        reason: `research child ${result.status} (exit=${String(result.exitCode)})${
+                          result.signal ? ` signal=${result.signal}` : ""
+                        }`,
+                      },
+                    }),
+              },
+              persistDirectory: params.context.root.directory,
+              etDate: params.attempt.etDate,
+            },
+      );
       process.stderr.write(
         `[${new Date().toISOString()}] agent self-reflection events=${reflected.assessment.totals.events} completed=${reflected.assessment.totals.completed} failed=${reflected.assessment.totals.failed} swallowed=${reflected.assessment.honesty.swallowedFailures}\n`,
       );
@@ -947,8 +1230,16 @@ async function runNightResearchReview(params: {
 }
 
 type DayResearchPreflightResult = FinanceCycleProcessResult & {
-  portfolioScope?: { accountId: string; venue: "paper" | "alpaca" };
+  portfolioScope?: { accountId: string; venue: FinancePortfolioPlanVenue };
   controllerEvidenceStatus?: "invalid_scope" | "invalid_config" | "read_failed";
+  /**
+   * The venue book could not be synced or reconciled this run. Research still explores on
+   * the last known ledger (with the gap recorded as evidence), but no placing cycle may be
+   * dispatched: the account facts a placement needs were not observable. 2026-11-10: a
+   * dead moomoo bridge used to abort the whole preflight, so the research department
+   * stopped exploring exactly when trading was unavailable.
+   */
+  venueUnavailable?: true;
   feedback?: Record<string, unknown>;
   controllerHandoff?: FinanceResearchControllerHandoff;
 };
@@ -979,6 +1270,38 @@ function withAllocationPolicy(value: unknown): unknown {
 }
 
 /** Consume only the indexed latest day diagnostic; malformed optional input never replays old runs. */
+/**
+ * Wiring 2026-11-07: real research receipts carry the full evidence packet and measured
+ * 9.8-14.7 MB, while this reader capped them at 8 MiB. Every prior-receipt read therefore
+ * returned `omitted("prior_receipt_oversize_or_not_file")` and the feedback loop never
+ * reached the next run. The cap is a safety bound against a corrupt file, not a gate that
+ * should exclude legitimate receipts.
+ *
+ * Both scheduler-owned output limits are now declared explicitly and overridable: a growing
+ * artifact must be an operator decision, never another silent literal going stale. An
+ * invalid or absent override falls back to the measured-safe default; 256 MiB is a hard
+ * ceiling so a typo cannot allocate unbounded memory on an 8 GB host.
+ */
+function declaredOutputMaxBytes(raw: string | undefined, fallback: number): number {
+  if (!raw?.trim()) {
+    return fallback;
+  }
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 256 * 1024 * 1024
+    ? parsed
+    : fallback;
+}
+
+export const FINANCE_PRIOR_RECEIPT_MAX_BYTES = declaredOutputMaxBytes(
+  process.env.LCX_FINANCE_PRIOR_RECEIPT_MAX_BYTES,
+  32 * 1024 * 1024,
+);
+
+export const FINANCE_SCHEDULER_STDOUT_MAX_BYTES = declaredOutputMaxBytes(
+  process.env.LCX_FINANCE_SCHEDULER_STDOUT_MAX_BYTES,
+  2 * 1024 * 1024,
+);
+
 export function readFinanceScheduledResearchFeedback(params: {
   directory: string;
   asOf: string;
@@ -1002,7 +1325,7 @@ export function readFinanceScheduledResearchFeedback(params: {
     const processResult = isObjectRecord(refresh.processResult) ? refresh.processResult : {};
     if (
       typeof processResult.stdout !== "string" ||
-      Buffer.byteLength(processResult.stdout, "utf8") > 2_097_152
+      Buffer.byteLength(processResult.stdout, "utf8") > FINANCE_SCHEDULER_STDOUT_MAX_BYTES
     ) {
       return omitted("prior_summary_missing_or_oversize");
     }
@@ -1039,10 +1362,12 @@ export function readFinanceScheduledResearchFeedback(params: {
     const descriptor = fs.openSync(filename, "r");
     try {
       const stat = fs.fstatSync(descriptor);
-      if (!stat.isFile() || stat.size > 8_388_608) {
+      if (!stat.isFile() || stat.size > FINANCE_PRIOR_RECEIPT_MAX_BYTES) {
         return omitted("prior_receipt_oversize_or_not_file");
       }
-      const buffer = Buffer.alloc(8_388_609);
+      // Allocate exactly the stat'd size instead of a fixed 32 MiB buffer: large receipts
+      // are common and this reader runs on an 8 GB host.
+      const buffer = Buffer.alloc(stat.size);
       let length = 0;
       while (length < buffer.length) {
         params.signal.throwIfAborted();
@@ -1056,7 +1381,7 @@ export function readFinanceScheduledResearchFeedback(params: {
     } finally {
       fs.closeSync(descriptor);
     }
-    if (bytes.length > 8_388_608 || hash(bytes) !== written.sha256) {
+    if (bytes.length > FINANCE_PRIOR_RECEIPT_MAX_BYTES || hash(bytes) !== written.sha256) {
       return omitted("prior_receipt_hash_mismatch");
     }
     const receipt: unknown = JSON.parse(bytes.toString("utf8"));
@@ -1095,6 +1420,153 @@ export function readFinanceScheduledResearchFeedback(params: {
   }
 }
 
+/**
+ * Deterministic daily iteration brief.
+ *
+ * The night research review used to be the only lane that asked "what did we do, what
+ * happened, what was wrong". It costs model calls and was disabled. This replaces the
+ * *guaranteed* part of that loop with a zero-model read over existing ledgers: the prior
+ * run's outcome, the latest scored calls, and the thesis states. It carries no authority;
+ * it exists so every day's research sees yesterday instead of re-deriving it.
+ */
+export async function readFinanceIterationBrief(directory: string, asOf: string) {
+  const bounded = (value: unknown, max = 160) =>
+    typeof value === "string"
+      ? value.length > max
+        ? `${value.slice(0, max)} [truncated]`
+        : value
+      : null;
+
+  let priorRun: Record<string, unknown> | undefined;
+  try {
+    const lastRun = readFinanceSchedulerState(directory).lastRun as unknown as
+      | Record<string, unknown>
+      | undefined;
+    if (lastRun && typeof lastRun === "object") {
+      const execution =
+        lastRun.execution && typeof lastRun.execution === "object"
+          ? (lastRun.execution as Record<string, unknown>)
+          : {};
+      priorRun = {
+        mode: bounded(lastRun.mode, 16),
+        status: bounded(lastRun.status, 32),
+        firedAt: bounded(lastRun.firedAt, 40),
+        outcome: bounded(execution.outcome, 64),
+        blockReason: bounded(execution.blockReason, 120),
+      };
+    }
+  } catch {
+    priorRun = undefined;
+  }
+
+  const scoredOutcomes: Array<Record<string, unknown>> = [];
+  try {
+    const raw = fs.readFileSync(path.join(directory, "research-scored.jsonl"), "utf8");
+    for (const line of raw
+      .split("\n")
+      .filter((item) => item.trim())
+      .slice(-8)) {
+      try {
+        const row = JSON.parse(line) as Record<string, unknown>;
+        scoredOutcomes.push({
+          instrument: bounded(row.instrument, 24),
+          direction: bounded(row.direction, 12),
+          outcome: row.outcome === 0 || row.outcome === 1 ? row.outcome : null,
+          conviction: typeof row.conviction === "number" ? row.conviction : null,
+          asOf: bounded(row.asOf, 40),
+        });
+      } catch {
+        // One malformed append must not hide the other outcomes.
+      }
+    }
+  } catch {
+    // No scored file yet.
+  }
+
+  const parsedAsOf = Date.parse(asOf);
+  const recentCutoffMs = (Number.isFinite(parsedAsOf) ? parsedAsOf : Date.now()) - 7 * 86_400_000;
+  const projectClosed = (thesis: {
+    instrument: string;
+    state: string;
+    claim: string;
+    closedAt: string | null;
+    invalidationConditions: readonly string[];
+    transitions: readonly { reason: string }[];
+  }) => ({
+    instrument: bounded(thesis.instrument, 24),
+    state: thesis.state,
+    claim: bounded(thesis.claim, 160),
+    closedAt: bounded(thesis.closedAt, 40),
+    reason: bounded(thesis.transitions.at(-1)?.reason, 160),
+    invalidationConditions: thesis.invalidationConditions
+      .slice(0, 3)
+      .map((condition) => bounded(condition, 120)),
+  });
+
+  let theses = {
+    active: 0,
+    invalidated: 0,
+    realised: 0,
+    recentWindowDays: 7,
+    recentlyInvalidated: [] as Array<Record<string, unknown>>,
+    recentlyRealised: [] as Array<Record<string, unknown>>,
+    activeWatch: [] as Array<Record<string, unknown>>,
+  };
+  try {
+    const ledger = await readFinanceThesisLedger(directory, {});
+    const recentClosed = ledger.theses
+      .filter(
+        (thesis) =>
+          thesis.state !== "active" &&
+          thesis.closedAt !== null &&
+          Date.parse(thesis.closedAt) >= recentCutoffMs,
+      )
+      .toSorted((left, right) => (right.closedAt ?? "").localeCompare(left.closedAt ?? ""));
+    theses = {
+      active: ledger.theses.filter((thesis) => thesis.state === "active").length,
+      invalidated: ledger.theses.filter((thesis) => thesis.state === "invalidated").length,
+      realised: ledger.theses.filter((thesis) => thesis.state === "realised").length,
+      recentWindowDays: 7,
+      recentlyInvalidated: recentClosed
+        .filter((thesis) => thesis.state === "invalidated")
+        .slice(0, 5)
+        .map(projectClosed),
+      recentlyRealised: recentClosed
+        .filter((thesis) => thesis.state === "realised")
+        .slice(0, 5)
+        .map(projectClosed),
+      activeWatch: ledger.theses
+        .filter((thesis) => thesis.state === "active" && thesis.invalidationConditions.length > 0)
+        .toSorted((left, right) => right.openedAt.localeCompare(left.openedAt))
+        .slice(0, 3)
+        .map((thesis) => ({
+          instrument: bounded(thesis.instrument, 24),
+          claim: bounded(thesis.claim, 160),
+          invalidationConditions: thesis.invalidationConditions
+            .slice(0, 3)
+            .map((condition) => bounded(condition, 120)),
+        })),
+    };
+  } catch {
+    // No thesis book yet.
+  }
+
+  const hasHistory =
+    priorRun !== undefined ||
+    scoredOutcomes.length > 0 ||
+    theses.active + theses.invalidated + theses.realised > 0;
+  return {
+    status: hasHistory ? "available" : "empty",
+    boundary: "iteration_evidence_read_only_no_authority",
+    asOf,
+    priorRun: priorRun ?? null,
+    scoredOutcomes,
+    theses,
+    guidance:
+      "recentlyInvalidated are views already proven wrong. For each, state whether you retire it or replace it with a corrected claim, and why. For activeWatch, test the listed invalidation conditions against today's evidence; if one is met, correct or retire that thesis instead of carrying it forward. Never restate a falsified view as current evidence.",
+  };
+}
+
 async function runDayResearchPreflight(params: {
   context: CycleContext;
   attempt: { firedAt: string; etDate: string; runId: string };
@@ -1123,14 +1595,58 @@ async function runDayResearchPreflight(params: {
     params.context.root.directory,
     `day-research-portfolio-context-${params.attempt.etDate}-${params.attempt.runId}.json`,
   );
+  // The canonical ledger venue, not the portfolio context's family name: broker history is
+  // recorded under `moomoo:paper` / `moomoo:live`, and the evidence reader applies no alias.
+  // A caller with no extra args (tests, an older context) means no venue override, not a crash.
+  const args: readonly string[] = params.context.options.extraArgs ?? [];
+  const venueIndex = args.indexOf("--venue");
+  const venueValue = venueIndex < 0 ? undefined : args[venueIndex + 1];
+  const modeIndex = args.indexOf("--moomoo-mode");
+  const modeValue = modeIndex < 0 ? undefined : args[modeIndex + 1];
+  const moomooMode =
+    venueValue === "moomoo:paper" || modeValue === "paper" ? ("paper" as const) : ("live" as const);
   let historicalFeedback: Record<string, unknown> | undefined;
   let controllerHandoff: FinanceResearchControllerHandoff;
+  // Book-sync degradation is recorded evidence, not a reason to stop researching.
+  let bookSyncDegraded: string | undefined;
   try {
+    // A research plan is only as current as the account book it reads. Reconcile the
+    // moomoo fills/positions before the preflight so an overnight stop or a missed
+    // fill cannot be invisible to the decision that follows.
+    if (
+      portfolioContext.venue === "moomoo" &&
+      params.context.options.extraArgs.includes("--sync-moomoo-history")
+    ) {
+      const bridge = new MoomooBridgeClient(moomooMode);
+      try {
+        const sync = await syncMoomooHistory({
+          directory: params.context.root.directory,
+          accountId: portfolioContext.accountId,
+          venue: `moomoo:${moomooMode}`,
+          bridge,
+          signal: params.context.signal,
+        });
+        if (!sync.positionsReconciled) {
+          // Previously this aborted research. A broker book that disagrees with us is a
+          // fact about placement, not about whether the world is worth exploring.
+          bookSyncDegraded = `moomoo history left positions unreconciled: ${JSON.stringify(sync.positionDifferences).slice(0, 300)}`;
+        }
+      } catch (error) {
+        params.context.signal.throwIfAborted();
+        bookSyncDegraded =
+          `moomoo history sync unavailable: ${error instanceof Error ? error.message : String(error)}`.slice(
+            0,
+            300,
+          );
+      } finally {
+        bridge.close();
+      }
+    }
     const accountEvidence = await buildFinanceBrokerAccountResearchEvidence({
       directory: params.context.root.directory,
       asOf: params.attempt.firedAt,
       accountId: portfolioContext.accountId,
-      venue: portfolioContext.venue === "alpaca" ? "alpaca:paper" : "paper",
+      venue: financeCycleVenueScope(portfolioContext.venue, moomooMode),
       researchWorkspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
     });
     historicalFeedback = readFinanceScheduledResearchFeedback({
@@ -1140,18 +1656,124 @@ async function runDayResearchPreflight(params: {
       portfolioContext,
       signal: params.context.signal,
     });
+    // Wiring 2026-11-07: an `omitted` feedback used to be dropped entirely, so the next run
+    // could not tell "no prior feedback" from "feedback was never read". Both outcomes stay
+    // visible now. The thinking cycle already diagnoses its own gaps (overnight scan not
+    // taken up by research, stale self-assessment, premarket missed), but only its
+    // `openQuestions` reached the child — the gaps were written to disk and read by nobody.
+    // Carry both diagnostics in ONE read-only evidence item: the next research run sees
+    // where the loop is broken without a new evidence shape or any execution authority.
+    const disabledThinkingSteps = [
+      ...(params.context.options.premarketResearchEnabled ? [] : ["premarket_research"]),
+      ...(params.context.options.worldResearchEnabled ? [] : ["overnight_world_scan"]),
+      ...(params.context.options.nightResearchReviewEnabled ? [] : ["night_review"]),
+    ];
+    const thinking = planFinanceThinkingCycle({
+      directory: params.context.root.directory,
+      at: new Date(params.attempt.firedAt),
+      ...(disabledThinkingSteps.length > 0 ? { disabledSteps: disabledThinkingSteps } : {}),
+    });
     const feedbackEvidence = {
       id: `finance-research-feedback:${params.attempt.runId}`,
       source: "finance-historical-research-feedback",
       timestamp: params.attempt.firedAt,
-      text: JSON.stringify(historicalFeedback),
+      text: JSON.stringify({
+        ...historicalFeedback,
+        // Book freshness is a fact about placement, not about the world. The research
+        // child gets the gap explicitly so an unreadable venue cannot masquerade as a
+        // reconciled book, and so its theses keep accumulating while trading is down.
+        bookSync:
+          bookSyncDegraded === undefined
+            ? { status: "reconciled" }
+            : {
+                status: "degraded",
+                boundary: "book_freshness_unknown_no_execution_authority",
+                reason: bookSyncDegraded,
+              },
+        thinkingCycle: {
+          boundary: "thinking_cycle_diagnostic_only_no_authority",
+          gaps: thinking.gaps,
+          nextStep: thinking.nextStep,
+          steps: thinking.steps.map((step) => ({ id: step.id, status: step.status })),
+        },
+        // The one read that makes iteration guaranteed rather than optional: yesterday's
+        // actions, scored outcomes and thesis state travel with every research run. It is
+        // assembled from existing ledgers, costs no model call, and carries no authority.
+        iteration: await readFinanceIterationBrief(
+          params.context.root.directory,
+          params.attempt.firedAt,
+        ),
+      }),
     };
-    await writeFinanceNightReviewEvidence(
-      evidencePath,
-      historicalFeedback.status === "present"
-        ? [accountEvidence, feedbackEvidence]
-        : [accountEvidence],
-    );
+    // The world scan is the durable record of what the research department already learned
+    // about the world (elections, company events, flows, sector rotation). It is written
+    // every day but the day lane never read it, so each run restarted blind. Carry a
+    // bounded digest as evidence: collection only, no verdict and no execution authority.
+    const worldEvidence = (() => {
+      const file = path.join(params.context.root.directory, "world-research-latest.json");
+      try {
+        const raw = JSON.parse(fs.readFileSync(file, "utf8")) as {
+          asOf?: unknown;
+          topics?: unknown;
+        };
+        const asOfText = typeof raw.asOf === "string" ? raw.asOf : "";
+        const asOfMs = Date.parse(asOfText);
+        if (
+          !Number.isFinite(asOfMs) ||
+          Date.parse(params.attempt.firedAt) - asOfMs > 36 * 60 * 60_000
+        ) {
+          return undefined;
+        }
+        const topics = Array.isArray(raw.topics) ? raw.topics : [];
+        const lines: string[] = [];
+        for (const topic of topics.slice(0, 12)) {
+          const record = topic as {
+            topic?: { label?: unknown };
+            citations?: unknown;
+            gaps?: unknown;
+          };
+          const label =
+            typeof record.topic?.label === "string" ? record.topic.label : "world topic";
+          const citations = Array.isArray(record.citations) ? record.citations.slice(0, 2) : [];
+          if (citations.length === 0) {
+            lines.push(`- ${label}: no citation in the scan`);
+            continue;
+          }
+          for (const citation of citations) {
+            const row = citation as {
+              summary?: unknown;
+              provider?: unknown;
+              sourceTimestamp?: unknown;
+              urlOrArtifact?: unknown;
+            };
+            const asText = (v: unknown, fallback = ""): string =>
+              typeof v === "string" || typeof v === "number" ? String(v) : fallback;
+            lines.push(
+              `- ${label}: ${asText(row.summary).slice(0, 200)} — ${asText(row.provider, "unknown")}, ${asText(row.sourceTimestamp)}, ${asText(row.urlOrArtifact)}`.slice(
+                0,
+                420,
+              ),
+            );
+          }
+        }
+        return {
+          id: `finance-world-research:${asOfText}`,
+          source: "finance-world-research-scan",
+          timestamp: asOfText,
+          text: `world research snapshot (collection only; no verdict, no position)\nasOf=${asOfText}\n${lines.join("\n")}`.slice(
+            0,
+            6_000,
+          ),
+        };
+      } catch {
+        return undefined;
+      }
+    })();
+    await writeFinanceNightReviewEvidence(evidencePath, [
+      accountEvidence,
+      feedbackEvidence,
+      ...(worldEvidence === undefined ? [] : [worldEvidence]),
+    ]);
     // Bind the child to the same parsed account scope used for its evidence.
     // The operator's source file may change while evidence is being assembled.
     fs.writeFileSync(frozenContextPath, `${JSON.stringify(portfolioContext)}\n`, {
@@ -1212,15 +1834,7 @@ async function runDayResearchPreflight(params: {
         "--live",
         "--workflow-models",
         "--native-tools",
-        // Same guard-rails as the day research run: this uses the same script and the
-        // same module executor, so it must not keep the old 160/48 quotas that starved a
-        // 20-job batch. Budgets are runaway guards, not plans.
-        "--max-api-calls",
-        "512",
-        "--max-model-calls",
-        "256",
-        "--run-timeout-ms",
-        "1800000",
+        ...FINANCE_RESEARCH_CHILD_BUDGET_ARGS,
         "--max-concurrency",
         "8",
         "--max-sources-per-job",
@@ -1230,6 +1844,10 @@ async function runDayResearchPreflight(params: {
         "--execute-modules",
         "--write",
         "--scheduler-summary",
+        // Same reason as the night review: the unattended lane delivers research and
+        // leaves execution to the deterministic active-rule cycle. A reviewed capital
+        // plan is adopted when one is produced, never required to trade.
+        ...(params.context.options.researchFullReview ? ["--full-review"] : []),
         "--decision-mode",
         "strategy_candidate",
         "--as-of",
@@ -1260,6 +1878,7 @@ async function runDayResearchPreflight(params: {
       feedback: historicalFeedback,
       controllerHandoff,
       portfolioScope: { accountId: portfolioContext.accountId, venue: portfolioContext.venue },
+      ...(bookSyncDegraded === undefined ? {} : { venueUnavailable: true as const }),
     };
   } catch (error) {
     if (error instanceof SchedulerProgressBeforeDispatchError) {
@@ -1300,7 +1919,20 @@ function runNightTuning(params: {
 }
 
 /** Process completion and trading outcomes are different evidence. */
-export function describeFinanceCycleExecution(stdout: string, args: readonly string[], mode: Mode) {
+export function describeFinanceCycleExecution(
+  stdout: string,
+  args: readonly string[],
+  mode: Mode,
+  /**
+   * Set when the child's output was cut at the capture cap. A truncated stream cannot be
+   * parsed, and reading that as `failed_or_unknown` conflates "the run did not work" with
+   * "the run may well have worked and we could not read it". Measured 2026-11-10 ET day
+   * slot: a cycle that exited 0 with 86 targets was recorded as a failure for this reason,
+   * so `lastSucceeded.day` never advanced.
+   */
+  evidence: { outputTruncated?: boolean } = {},
+) {
+  const outputTruncated = evidence.outputTruncated === true;
   const placementEnabled = mode === "day" && args.includes("--place");
   const venueIndex = args.indexOf("--venue");
   const venue = venueIndex >= 0 ? (args[venueIndex + 1] ?? "unknown") : "paper";
@@ -1390,31 +2022,40 @@ export function describeFinanceCycleExecution(stdout: string, args: readonly str
     );
   const readinessBlocked =
     payload.failureKind === "execution_readiness_gate" || legacyReadinessBlock;
-  const outcome = readinessBlocked
-    ? "blocked_by_readiness"
-    : mode === "night"
-      ? payload.ok === true
-        ? "settlement"
-        : "failed_or_unknown"
-      : !placementEnabled
-        ? payload.ok === true
-          ? "preview_only"
-          : "failed_or_unknown"
-        : reportedPlacements !== null && reportedPlacements > 0
-          ? refusals.length > 0
-            ? "blocked_or_partial"
-            : "placement_reported"
-          : allCandidatesVetoed
-            ? "model_vetoed"
-            : refusals.length > 0
-              ? "blocked_or_partial"
-              : reviewFailed
-                ? "model_review_failed"
-                : payload.ok !== true
-                  ? "failed_or_unknown"
-                  : intents === 0
-                    ? "no_trade"
-                    : "not_executed";
+  // An unusable broker book (unfunded, blocked, unreachable, unreconciled) disables placement
+  // but does not stop the cycle: targets, drift and the journal are still computed. That is a
+  // completed judgement about this run, not a crash — reading it as `failed_or_unknown` turns
+  // every correct "cannot place today" refusal into a red day on the scorecard.
+  const venueUnavailable = payload.failureKind === "venue_unusable";
+  const outcome = outputTruncated
+    ? "output_truncated"
+    : venueUnavailable
+      ? "venue_unavailable"
+      : readinessBlocked
+        ? "blocked_by_readiness"
+        : mode === "night"
+          ? cycleOutputSucceeded(stdout)
+            ? "settlement"
+            : "failed_or_unknown"
+          : !placementEnabled
+            ? cycleOutputSucceeded(stdout)
+              ? "preview_only"
+              : "failed_or_unknown"
+            : reportedPlacements !== null && reportedPlacements > 0
+              ? refusals.length > 0
+                ? "blocked_or_partial"
+                : "placement_reported"
+              : allCandidatesVetoed
+                ? "model_vetoed"
+                : refusals.length > 0
+                  ? "blocked_or_partial"
+                  : reviewFailed
+                    ? "model_review_failed"
+                    : !cycleOutputSucceeded(stdout)
+                      ? "failed_or_unknown"
+                      : intents === 0
+                        ? "no_trade"
+                        : "not_executed";
   return {
     placementEnabled,
     venue,
@@ -1422,7 +2063,13 @@ export function describeFinanceCycleExecution(stdout: string, args: readonly str
     reportedPlacements,
     tradeIntentCount: intents,
     refusalCount: refusals.length,
-    ...(readinessBlocked ? { blockReason: "paper_readiness_not_met" } : {}),
+    ...(readinessBlocked
+      ? { blockReason: "paper_readiness_not_met" }
+      : venueUnavailable
+        ? { blockReason: "venue_unavailable_execution_skipped" }
+        : outputTruncated
+          ? { blockReason: "cycle_output_truncated_unreadable" }
+          : {}),
     tradeDecisionReview,
   };
 }
@@ -2040,6 +2687,89 @@ function createIntradayTradeDecisionReviewer(
   }
 }
 
+/**
+ * Refresh the realised-outcome performance review for every declared strategy rule and persist
+ * it. The next daily cycle reads this file and multiplies each allocation's budget by the rule's
+ * `suggestedWeightMultiplier`, so a losing or unproven rule is downweighted and a retire-eligible
+ * rule is withheld — without widening any allocation or deleting a rule. It is the machine's own
+ * daily digestion: no external channel, no model call, just the receipt book joined to the rule
+ * ledger. A failure is the caller's responsibility to swallow; this never throws into the run log.
+ *
+ * It returns the review so the caller can hand it to the retirement owner: this function only
+ * reads and writes the review file, and deliberately does not append to the rule ledger itself.
+ */
+function readSchedulerPolicyAccountId(options: SchedulerOptions): string | undefined {
+  const index = options.extraArgs.indexOf("--execution-policy");
+  const policyPath = index < 0 ? undefined : options.extraArgs[index + 1];
+  if (policyPath === undefined) {
+    return undefined;
+  }
+  try {
+    const policy: unknown = JSON.parse(fs.readFileSync(policyPath, "utf8"));
+    if (policy && typeof policy === "object" && !Array.isArray(policy)) {
+      const accountId = (policy as Record<string, unknown>).accountId;
+      return typeof accountId === "string" && accountId.trim().length > 0
+        ? accountId.trim()
+        : undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+async function digestStrategyRulePerformance(
+  directory: string,
+  scope: Readonly<{ accountId?: string; venue?: string }> = {},
+): Promise<
+  Readonly<{ directory: string; performance: FinanceStrategyRulePerformance }> | undefined
+> {
+  const state = resolveFinanceStateDir({ directory });
+  const result = await buildFinanceStrategyRulePerformanceFromState({
+    directory: state.directory,
+    asOf: new Date().toISOString(),
+    ...(scope.accountId === undefined ? {} : { accountId: scope.accountId }),
+    ...(scope.venue === undefined ? {} : { venue: scope.venue }),
+  });
+  if (result.status === "unavailable") {
+    return undefined;
+  }
+  await writeFinanceStrategyRulePerformance(state.directory, result.performance);
+  return Object.freeze({ directory: state.directory, performance: result.performance });
+}
+
+/**
+ * Refresh the model-independent market read from the append-only bar ledger.
+ *
+ * Deterministic and read-only: no provider, no LLM, no order. It runs after every cycle so the
+ * book keeps an actual market observation even when research or model lanes are unavailable.
+ * Refuses to overwrite the previous brief with an empty ledger read.
+ */
+async function digestMarketRegimeBrief(
+  directory: string,
+): Promise<Readonly<{ directory: string; text: string }> | undefined> {
+  const state = resolveFinanceStateDir({ directory });
+  const asOf = new Date().toISOString();
+  // Market observation owns its own bounded refresh, independent of whether the cycle
+  // declared a rule or held a position. A failure here only leaves the previous bars.
+  await refreshFinanceEodBarsAndMarks({
+    directory: state.directory,
+    asOf,
+    instruments: [...FINANCE_MARKET_REGIME_CORE_INSTRUMENTS],
+  }).catch(() => undefined);
+  const brief = await buildFinanceMarketRegimeBrief({
+    directory: state.directory,
+    asOf,
+  });
+  if (brief.dataQuality.barCount === 0 || brief.breadth.instruments === 0) {
+    // No fresher session has been filed yet (the EOD pass may run before the new bars land).
+    // Keep the previous usable brief rather than overwriting it with an all-stale cross-section.
+    return undefined;
+  }
+  await writeFinanceMarketRegimeBrief(state.directory, brief);
+  return Object.freeze({ directory: state.directory, text: brief.text });
+}
+
 function writeSchedulerProgress(
   context: CycleContext,
   phase: "idle" | "cycle",
@@ -2057,8 +2787,9 @@ function writeSchedulerProgress(
   const venueIndex = args.indexOf("--venue");
   const venue = venueIndex < 0 ? "paper" : args[venueIndex + 1];
   const policyIndex = args.indexOf("--execution-policy");
+  const broker = venueBroker(venue);
   const executionPolicyAuthorization =
-    venue === "alpaca"
+    broker === "alpaca" || broker === "moomoo"
       ? readFinanceSchedulerPolicyAuthorization(policyIndex < 0 ? undefined : args[policyIndex + 1])
       : { authorizationMode: "unknown" as const, expiresAt: null };
   const intradayLastTick = context.options.intraday
@@ -2211,37 +2942,11 @@ async function heartbeat(context: CycleContext): Promise<void> {
   }
 }
 
-/** Retry only a terminal, controller-recorded preflight failure with no execution dispatch. */
-export function financeResearchPreflightRetryDue(state: SchedulerState, at: Date): boolean {
-  const clock = financeEtClock(at);
-  const run = state.lastRun;
-  if (
-    !FINANCE_TRADING_WEEKDAYS.includes(clock.weekday) ||
-    clock.minutes < 9 * 60 + 30 ||
-    clock.minutes >= 16 * 60 ||
-    state.lastFired.day !== clock.date ||
-    state.lastSucceeded.day === clock.date ||
-    state.lastStatus.day !== "failed" ||
-    !run ||
-    run.mode !== "day" ||
-    run.etDate !== clock.date ||
-    run.status !== "failed" ||
-    run.researchAttempt !== 1 ||
-    run.ok !== false ||
-    !isObjectRecord(run.execution) ||
-    run.execution.outcome !== "not_run" ||
-    !["research_plan_not_accepted", "controller_evidence_read_failed"].includes(
-      String(run.execution.blockReason),
-    ) ||
-    !isObjectRecord(run.researchPlanRefresh) ||
-    run.researchPlanRefresh.ok !== false ||
-    typeof run.completedAt !== "string"
-  ) {
-    return false;
-  }
-  const completedAt = Date.parse(run.completedAt);
-  return Number.isFinite(completedAt) && at.getTime() - completedAt >= 10 * 60_000;
-}
+// The 10-minute "research failed, run the whole day cycle again" retry was removed on
+// 2026-11-11. All 21 real attempts 2 ended with the identical `research_plan_not_accepted`
+// failure; replaying a placing cycle also risks duplicating a venue action. Recovery of
+// read-only research now belongs solely to `premarketResearchResumeDue` (bounded backoff,
+// no orders). An ET trading day dispatches one day cycle, full stop.
 
 /**
  * Read the classified failure out of a research child's JSON stdout. The child already
@@ -2249,7 +2954,49 @@ export function financeResearchPreflightRetryDue(state: SchedulerState, at: Date
  * the scheduler used to discard it, so a quota stop looked like any other failed cycle.
  * Bounded and total: a malformed or oversize body yields undefined, never a throw.
  */
-export function readFinanceResearchFailure(stdout: unknown):
+/**
+ * Map a provider/process stop phrase to the scheduler's failure vocabulary. One table,
+ * used for a committee role error and for the child's stderr alike: the compact summary
+ * drops `committee`, so on 2026-11-10 a real `provider_payment_required` reached only
+ * stderr and the day was reported as an unclassified research verdict with no answer.
+ */
+function classifyResearchFailureText(
+  value: unknown,
+): { failureClass: string; enteredStage?: string } | undefined {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    return undefined;
+  }
+  const text = value.slice(-4_000).toLowerCase();
+  const failureClass = text.includes("provider_payment_required")
+    ? "provider_billing"
+    : text.includes("provider_quota") || text.includes("rate limit") || text.includes("http 429")
+      ? "provider_quota"
+      : text.includes("provider_auth")
+        ? "provider_auth"
+        : text.includes("runtime_timeout") ||
+            text.includes("timed out") ||
+            text.includes("deadline")
+          ? "provider_unavailable"
+          : undefined;
+  return failureClass === undefined ? undefined : { failureClass, enteredStage: "committee" };
+}
+
+/** Reads the receipt first, then falls back to the child's stderr. Both are evidence the
+ * scheduler already holds; only the receipt was consulted before. */
+export function readFinanceResearchFailure(
+  stdout: unknown,
+  stderr?: unknown,
+):
+  | {
+      failureClass: string;
+      enteredStage?: string;
+      runId?: string;
+    }
+  | undefined {
+  return readFinanceResearchFailureFromReceipt(stdout) ?? classifyResearchFailureText(stderr);
+}
+
+function readFinanceResearchFailureFromReceipt(stdout: unknown):
   | {
       failureClass: string;
       enteredStage?: string;
@@ -2259,7 +3006,7 @@ export function readFinanceResearchFailure(stdout: unknown):
   if (typeof stdout !== "string" || stdout.trim().length === 0) {
     return undefined;
   }
-  if (Buffer.byteLength(stdout, "utf8") > 2_097_152) {
+  if (Buffer.byteLength(stdout, "utf8") > FINANCE_SCHEDULER_STDOUT_MAX_BYTES) {
     return undefined;
   }
   let parsed: unknown;
@@ -2268,7 +3015,28 @@ export function readFinanceResearchFailure(stdout: unknown):
   } catch {
     return undefined;
   }
-  if (!isObjectRecord(parsed) || !isObjectRecord(parsed.failure)) {
+  if (!isObjectRecord(parsed)) {
+    return undefined;
+  }
+  if (!isObjectRecord(parsed.failure)) {
+    // A receipt can fail without a top-level `failure` block: the committee records
+    // each role's error instead. On 2026-11-06 the research draft returned
+    // `model routing failed: provider_payment_required`, the receipt had no `failure`
+    // key, and the scheduler therefore reported an unclassified day failure that
+    // neither paused nor classified the provider stop. Read the role error as the
+    // same evidence the top-level block would have carried.
+    const committee = isObjectRecord(parsed.committee) ? parsed.committee : undefined;
+    const model = isObjectRecord(committee?.model) ? committee.model : undefined;
+    const roleStatuses = Array.isArray(model?.roleStatuses) ? model.roleStatuses : [];
+    for (const role of roleStatuses) {
+      if (!isObjectRecord(role)) {
+        continue;
+      }
+      const classified = classifyResearchFailureText(role.error);
+      if (classified !== undefined) {
+        return classified;
+      }
+    }
     return undefined;
   }
   const failure = parsed.failure;
@@ -2280,6 +3048,51 @@ export function readFinanceResearchFailure(stdout: unknown):
     ...(typeof failure.enteredStage === "string" ? { enteredStage: failure.enteredStage } : {}),
     ...(typeof failure.runId === "string" ? { runId: failure.runId } : {}),
   };
+}
+
+/**
+ * Failure classes where research judged nothing because the provider or the process
+ * stopped it. The deterministic rule lane remains available: it needs no model and no
+ * research source, and its own readiness/funds/quote/risk gates decide the order.
+ *
+ * Deliberately absent: `evidence_contract`, `persistence` and `unknown`. Those mean the
+ * controller evidence or the book may be unreadable, and a placing cycle would read the
+ * same broken evidence — the day still gets its plan-free maintenance pass instead.
+ */
+const FINANCE_RESEARCH_INFRASTRUCTURE_FAILURE_CLASSES = Object.freeze([
+  "provider_quota",
+  "provider_billing",
+  // `readFinanceResearchFailure` classifies committee role errors with this vocabulary;
+  // keep the emitted names here so an auth stop or role timeout also reaches the rule lane
+  // instead of being read as a research verdict with no answer.
+  "provider_auth",
+  "provider_access",
+  "provider_unavailable",
+  "network",
+  "timeout",
+  "deadline",
+  "cancelled",
+  "model_response",
+]);
+
+/**
+ * True when the research child reported a classified provider/process stop, so no
+ * research verdict exists and the deterministic rule lane may act.
+ *
+ * Two cases deliberately answer false:
+ * - A parseable receipt with no classified failure is a verdict (source/committee/
+ *   quality refused this research); replacing it with another lane's decision would
+ *   substitute a judgement for the one the run actually made.
+ * - An empty or unparseable stdout is ambiguous — a deleted evidence file, an
+ *   unreadable book and a crash all look identical here, and a placing cycle would
+ *   read the same broken evidence. The day still gets its plan-free maintenance pass.
+ */
+export function researchChildFailedOnInfrastructure(stdout: unknown, stderr?: unknown): boolean {
+  const failure = readFinanceResearchFailure(stdout, stderr);
+  return (
+    failure !== undefined &&
+    FINANCE_RESEARCH_INFRASTRUCTURE_FAILURE_CLASSES.includes(failure.failureClass)
+  );
 }
 
 /**
@@ -2301,61 +3114,11 @@ const FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS = Object.freeze([
 ]);
 const FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS = FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS.length + 1;
 
-/**
- * A day cycle that stopped on provider billing/quota resumes itself when the provider
- * admits us again: same ET date, same plan, bounded attempts, exponential backoff.
- * The model-level checkpoint is deliberately fresh per invocation, so the durable
- * "train of thought" is the persisted plan plus the thesis ledger, never replayed
- * stages. The previous attempt must have dispatched nothing (`not_run`), so a resume
- * can never repeat a possible venue action.
- */
-export function financeResearchQuotaResumeDue(state: SchedulerState, at: Date): boolean {
-  const clock = financeEtClock(at);
-  if (!FINANCE_TRADING_WEEKDAYS.includes(clock.weekday)) {
-    return false;
-  }
-  if (clock.minutes < 9 * 60 + 30 || clock.minutes >= 16 * 60) {
-    return false;
-  }
-  if (state.lastFired.day !== clock.date || state.lastSucceeded.day === clock.date) {
-    return false;
-  }
-  if (state.lastStatus.day !== "failed") {
-    return false;
-  }
-  const run = state.lastRun;
-  if (!isObjectRecord(run)) {
-    return false;
-  }
-  if (run.mode !== "day" || run.etDate !== clock.date) {
-    return false;
-  }
-  if (run.status !== "failed" || run.ok !== false) {
-    return false;
-  }
-  const execution = isObjectRecord(run.execution) ? run.execution : undefined;
-  if (execution?.outcome !== "not_run") {
-    return false;
-  }
-  const failure = isObjectRecord(run.researchFailure) ? run.researchFailure : undefined;
-  if (!failure || !FINANCE_RESEARCH_QUOTA_FAILURE_CLASSES.includes(String(failure.failureClass))) {
-    return false;
-  }
-  const attempt = typeof run.researchAttempt === "number" ? run.researchAttempt : 1;
-  if (attempt >= FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS) {
-    return false;
-  }
-  const completedAt =
-    typeof run.completedAt === "string" ? Date.parse(run.completedAt) : Number.NaN;
-  if (!Number.isFinite(completedAt)) {
-    return false;
-  }
-  const delay =
-    FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS[
-      Math.min(attempt, FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS.length) - 1
-    ];
-  return at.getTime() - completedAt >= delay;
-}
+// Day-cycle quota resume was removed on 2026-11-11. It required `outcome === "not_run"`,
+// which the rule lane made unreachable: research failures now still dispatch a placing
+// cycle, and replaying one could repeat a venue action. Read-only premarket research owns
+// the recharge recovery (`premarketResearchResumeDue`), which cannot duplicate an order.
+// `FINANCE_RESEARCH_QUOTA_*` constants stay because that path still uses them.
 
 /** Night settlement owns this bounded data-only catch-up; trading stays session-gated. */
 export async function captureFinanceIntradayCloseBars(options: {
@@ -2505,34 +3268,34 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     return false;
   }
   const directory = context.root.directory;
+  // Resolve a standing moomoo:paper/moomoo:live switch once per attempt, before anything reads
+  // context.options.extraArgs below. This is the only place that array is reassigned for this
+  // reason; every existing reader (idle reconciliation, day/night argv, research preflight venue
+  // detection) already reads it fresh each call, so this is the single point of control (G4).
+  // It changes which venue the next cycle targets, never whether Live is authorized -- see
+  // finance-venue-switch.ts for why that boundary cannot be moved here.
+  const venueSwitch = readMoomooVenueSwitch(directory);
+  const switchedExtraArgs = applyMoomooVenueSwitch(context.options.extraArgs, venueSwitch);
+  if (switchedExtraArgs !== context.options.extraArgs) {
+    process.stderr.write(
+      `moomoo venue switch applied: now ${venueSwitch!.venue} (set ${venueSwitch!.setAt} by ${venueSwitch!.setBy}: ${venueSwitch!.reason})\n`,
+    );
+    context.options.extraArgs = [...switchedExtraArgs];
+  }
   const startedAt = Date.now();
   const state = readFinanceSchedulerState(directory);
   const firedEtDate = financeEtClock(new Date(startedAt)).date;
-  const quotaResumeDue =
-    mode === "day" &&
-    Boolean(context.options.researchPlan) &&
-    financeResearchQuotaResumeDue(state, new Date(startedAt));
-  const retryDue =
-    mode === "day" &&
-    Boolean(context.options.researchPlan) &&
-    (financeResearchPreflightRetryDue(state, new Date(startedAt)) || quotaResumeDue);
-  // A resume continues the same day's attempt count; the preflight retry only ever
-  // follows attempt 1, so both paths land on the same numbering.
-  const priorResearchAttempt =
-    isObjectRecord(state.lastRun) &&
-    state.lastRun.mode === mode &&
-    state.lastRun.etDate === firedEtDate &&
-    typeof state.lastRun.researchAttempt === "number"
-      ? state.lastRun.researchAttempt
-      : 0;
+  const recovered = reconcileStaleSchedulerRunningState(state, firedEtDate);
+  if (recovered.length > 0) {
+    process.stderr.write(
+      `cycle recovered: stale running ${recovered
+        .map((row) => `${row.mode}@${row.attemptedDate ?? "unknown"}`)
+        .join(", ")}; marked interrupted before ET ${firedEtDate}\n`,
+    );
+    writeFinanceSchedulerState(directory, state);
+  }
   const attempt = {
-    ...(mode === "day" && context.options.researchPlan
-      ? {
-          researchAttempt: retryDue
-            ? Math.min(priorResearchAttempt + 1, FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS)
-            : 1,
-        }
-      : {}),
+    ...(mode === "day" && context.options.researchPlan ? { researchAttempt: 1 } : {}),
     runId: randomUUID(),
     firedAt: new Date(startedAt).toISOString(),
     etDate: firedEtDate,
@@ -2542,12 +3305,26 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     timeoutMs: context.options.timeoutMs,
   };
   const legacyClaim = path.join(directory, `daily-cycle-${attempt.etDate}-${mode}.json`);
-  if (
-    fs.existsSync(legacyClaim) ||
-    (state.lastFired[mode] === attempt.etDate && !retryDue) ||
-    state.lastStatus[mode] === "running"
-  ) {
-    process.stderr.write("cycle blocked: existing attempt requires reconciliation before replay\n");
+  // Three unrelated causes used to share one line ("check lastFired, running state or
+  // reconciliation"), and on 2026-11-10 that sentence made an operator conclude the ET day
+  // was already spent when the real cause was simply that the 09:30 slot had not arrived.
+  // Name the exact cause; the refusal itself is unchanged.
+  if (fs.existsSync(legacyClaim)) {
+    process.stderr.write(
+      `cycle blocked: legacy claim ${path.basename(legacyClaim)} exists for ET ${attempt.etDate} ${mode}; reconcile that attempt before replaying\n`,
+    );
+    return false;
+  }
+  if (state.lastFired[mode] === attempt.etDate) {
+    process.stderr.write(
+      `cycle blocked: ${mode} already fired for ET ${attempt.etDate}; the next attempt is the next ET trading day\n`,
+    );
+    return false;
+  }
+  if (state.lastStatus[mode] === "running") {
+    process.stderr.write(
+      `cycle blocked: ${mode} is still marked running for ET ${state.lastFired[mode] ?? "unknown"}; the previous attempt must be reconciled before replay\n`,
+    );
     return false;
   }
   // Persist before spawning, for both scheduled and manual attempts. A crash is
@@ -2576,6 +3353,19 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
             portfolioPlanPath,
           })
       : undefined;
+  // Direct-answer delivery is tracked separately from capital adoption: it means the run
+  // produced a research answer, never that a portfolio plan exists. Keeping it out of
+  // `researchAccepted` is what stops a plan-less run from entering the execution branch.
+  const researchDelivered = (() => {
+    if (!research?.ok) {
+      return undefined;
+    }
+    try {
+      return readDeliveredDirectAnswer(JSON.parse(research.stdout));
+    } catch {
+      return undefined;
+    }
+  })();
   const researchPayload = (() => {
     if (!research?.ok) {
       return undefined;
@@ -2666,48 +3456,194 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
       researchPayload.portfolioPlan === undefined &&
       researchPayload.portfolioPlanWritten === portfolioPlanPath &&
       producerPlanBound);
-  const result = researchAccepted
-    ? await runScheduledCycleProcess(context, "execution", {
+  let result: Awaited<ReturnType<typeof runScheduledCycleProcess>>;
+  let maintenanceAccepted = false;
+  let ruleExecutionAccepted = false;
+  const maintenanceArgs = context.options.extraArgs.filter((arg) => arg !== "--place");
+  // Research can end without an adoptable capital plan in two ways that still leave the
+  // day with a usable judgement: it reported a classified provider/process stop, or it
+  // delivered a direct answer instead of a reviewed plan. Neither is a trading halt —
+  // the active declared rule still computes a deterministic target, and the day cycle's
+  // own readiness, funds, quote, risk, deduplication and reconciliation gates decide
+  // whether it becomes an order. Excluded on purpose: an explicit reviewed abstention, a
+  // plan whose provenance did not bind, a research verdict with no answer (the gates
+  // refused this research), and a preflight that never read the account (that is an
+  // evidence failure, not a rule opportunity).
+  // Research can end without an adoptable capital plan in two ways that still leave the
+  // day with a usable judgement: it reported a classified provider/process stop, or it
+  // delivered a direct answer instead of a reviewed plan. Neither is a trading halt —
+  // the active declared rule still computes a deterministic target, and the day cycle's
+  // own readiness, funds, quote, risk, deduplication and reconciliation gates decide
+  // whether it becomes an order. Excluded on purpose: an explicit reviewed abstention, a
+  // plan whose provenance did not bind, a research verdict with no answer (the gates
+  // refused this research), and a preflight that never read the account (that is an
+  // evidence failure, not a rule opportunity).
+  // 2026-11-09: widening this guard to every `needs_review` verdict was tried again and
+  // reverted — it turns exactly 25 safety assertions red (the same experiment as before).
+  // The One Decision Loop needs its OWN trigger on a pending journal decision, not a
+  // relaxed research gate. Do not "fix" the 25 tests to make this pass.
+  // A venue whose book could not be synced or reconciled is not usable for placement this
+  // run: the account facts a placement needs were never observed. Research already ran on
+  // the last known ledger, so the day degrades to maintenance instead of dispatching a
+  // placing child that can only fail.
+  // This is NOT "the account has no money". An underfunded but readable account passes this
+  // gate and is refused later by the execution gate's buying-power check — which is exactly
+  // what makes a first run with no cash a safe rehearsal instead of a silent no-op.
+  const venueUsable = research?.venueUnavailable !== true;
+  const ruleExecutionEligible =
+    mode === "day" &&
+    venueUsable &&
+    !context.signal.aborted &&
+    research !== undefined &&
+    !researchAccepted &&
+    researchAbstention === undefined &&
+    researchPayload === undefined &&
+    research.controllerEvidenceStatus === undefined &&
+    (researchDelivered !== undefined ||
+      researchChildFailedOnInfrastructure(research.stdout, research.stderr));
+  if (researchAccepted && venueUsable) {
+    result = await runScheduledCycleProcess(context, "execution", {
+      argv: [
+        "--import",
+        "tsx",
+        CYCLE_SCRIPT,
+        "--json",
+        "--mode",
+        mode,
+        "--dir",
+        directory,
+        ...(research
+          ? [
+              "--portfolio-plan",
+              portfolioPlanPath,
+              "--portfolio-plan-sha256",
+              String(planWrite?.sha256),
+              "--portfolio-plan-parent-run",
+              attempt.runId,
+              "--portfolio-plan-as-of",
+              attempt.firedAt,
+              "--portfolio-plan-account",
+              String(planWrite?.accountId),
+            ]
+          : []),
+        // Night mode must not place orders, but it still needs the venue equity:
+        // nightly settlement/tuning/reflection are priced against the real account,
+        // and stripping --equity-from-venue silently fell back to the $100k default.
+        // Keep the read-only equity flag in both modes; strip only --place at night.
+        ...context.options.extraArgs.filter((arg) => mode === "day" || arg !== "--place"),
+      ],
+      cwd: REPO_ROOT,
+      timeoutMs: context.options.timeoutMs,
+      signal: context.signal,
+    });
+  } else if (ruleExecutionEligible) {
+    result = await runScheduledCycleProcess(context, "execution", {
+      argv: [
+        "--import",
+        "tsx",
+        CYCLE_SCRIPT,
+        "--json",
+        "--mode",
+        "day",
+        "--dir",
+        directory,
+        ...context.options.extraArgs,
+      ],
+      cwd: REPO_ROOT,
+      timeoutMs: context.options.timeoutMs,
+      signal: context.signal,
+    });
+    // A readiness gate refusal is a completed judgement about new exposure, not a
+    // crashed cycle: the receipt states the reason and no order was sent. Counting it as
+    // a failure is the "always red" symptom for a system that correctly declined.
+    // The same holds when the broker book is unusable: the cycle computed targets and
+    // disabled placement. Running the maintenance fallback on top would repeat a pass
+    // whose only possible outcome is the same refusal.
+    const ruleOutcome = describeFinanceCycleExecution(
+      result.stdout,
+      context.options.extraArgs,
+      "day",
+    ).outcome;
+    ruleExecutionAccepted =
+      (result.ok && cycleOutputSucceeded(result.stdout)) ||
+      ruleOutcome === "blocked_by_readiness" ||
+      ruleOutcome === "venue_unavailable";
+    if (!ruleExecutionAccepted) {
+      // A readiness refusal is a decision about new exposure, not a reason to stop
+      // observing the book. Reuse the existing no-new-exposure maintenance pass.
+      const maintenance = await runScheduledCycleProcess(context, "execution", {
         argv: [
           "--import",
           "tsx",
           CYCLE_SCRIPT,
           "--json",
           "--mode",
-          mode,
+          "day",
           "--dir",
           directory,
-          ...(research
-            ? [
-                "--portfolio-plan",
-                portfolioPlanPath,
-                "--portfolio-plan-sha256",
-                String(planWrite?.sha256),
-                "--portfolio-plan-parent-run",
-                attempt.runId,
-                "--portfolio-plan-as-of",
-                attempt.firedAt,
-                "--portfolio-plan-account",
-                String(planWrite?.accountId),
-              ]
-            : []),
-          ...context.options.extraArgs.filter(
-            (arg) => mode === "day" || (arg !== "--place" && arg !== "--equity-from-venue"),
-          ),
+          "--maintenance-only",
+          ...maintenanceArgs,
         ],
         cwd: REPO_ROOT,
         timeoutMs: context.options.timeoutMs,
         signal: context.signal,
-      })
-    : research;
-  let cycleAccepted = researchAccepted && result.ok && cycleOutputSucceeded(result.stdout);
+      });
+      maintenanceAccepted = maintenance.ok && cycleOutputSucceeded(maintenance.stdout);
+    }
+  } else if (mode === "day" && research?.controllerEvidenceStatus === undefined) {
+    // Research failed or abstained. The day still needs its book observed: history sync,
+    // marks and protective-stop recovery run in a no-new-exposure pass. Skipping the
+    // whole cycle here would let a research refusal also stop position maintenance.
+    //
+    // A preflight that never reached research (controller evidence invalid, unreadable or
+    // misconfigured) is not a research verdict. A maintenance pass would read the same
+    // account evidence that just failed, so it can only add a second failure — and it
+    // would mark the day as attempted-with-a-cycle for a book we already know we cannot
+    // read. Those failures are reported by the preflight itself.
+    result = await runScheduledCycleProcess(context, "execution", {
+      argv: [
+        "--import",
+        "tsx",
+        CYCLE_SCRIPT,
+        "--json",
+        "--mode",
+        "day",
+        "--dir",
+        directory,
+        "--maintenance-only",
+        ...maintenanceArgs,
+      ],
+      cwd: REPO_ROOT,
+      timeoutMs: context.options.timeoutMs,
+      signal: context.signal,
+    });
+    maintenanceAccepted = result.ok && cycleOutputSucceeded(result.stdout);
+  } else {
+    result = research as Awaited<ReturnType<typeof runScheduledCycleProcess>>;
+  }
+  // A child that could not use the broker book (unfunded, unreachable, unreconciled)
+  // completed its judgement with placement disabled. Both dispatch branches need this:
+  // the rule lane above accepts the same outcome, and an accepted research plan whose
+  // placing child hit the venue must not turn the day red for a correct refusal.
+  const executionVenueUnavailable =
+    describeFinanceCycleExecution(result.stdout, context.options.extraArgs, mode, {
+      outputTruncated: result.outputTruncated,
+    }).outcome === "venue_unavailable";
+  let cycleAccepted = researchAccepted
+    ? (result.ok && cycleOutputSucceeded(result.stdout)) || executionVenueUnavailable
+    : ruleExecutionEligible
+      ? ruleExecutionAccepted || maintenanceAccepted
+      : maintenanceAccepted;
   let settlement: PinnedNightSettlement | undefined;
   let nightSettlementFailure: { status: "invalid"; reason: string } | undefined;
   if (mode === "night" && cycleAccepted) {
     try {
       settlement = parseNightSettlement(result.stdout, directory);
     } catch (error) {
-      cycleAccepted = false;
+      // The night child already settled what it could and exited. A summary that cannot be
+      // parsed is a degraded receipt, not a failed night: failing the whole cycle here made
+      // a formatting mismatch look like a lost session. Record it, skip the follow-ups that
+      // depend on the summary, and let the run stay `completed`.
       nightSettlementFailure = {
         status: "invalid",
         reason: (error instanceof Error ? error.message : String(error)).slice(0, 500),
@@ -2724,12 +3660,13 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
       })
     : undefined;
   const universeSelection =
-    mode === "night" && !context.signal.aborted
+    mode === "night" && context.options.nightUniverseRefreshEnabled && !context.signal.aborted
       ? await refreshFinanceUniverseSelection({ context, attempt })
       : undefined;
-  const tuningLifecycle = settlement
-    ? runNightTuning({ directory, firedAt: attempt.firedAt, settlement })
-    : undefined;
+  const tuningLifecycle =
+    settlement && context.options.nightTuningEnabled
+      ? runNightTuning({ directory, firedAt: attempt.firedAt, settlement })
+      : undefined;
   const reviewSettlement = nightSettlementFailure
     ? undefined
     : (settlement ??
@@ -2737,57 +3674,136 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
         ? unavailableNightSampleSettlement(result, directory, attempt.firedAt)
         : undefined));
   const nightReview =
-    reviewSettlement && context.options.researchPlan
+    reviewSettlement && context.options.researchPlan && context.options.nightResearchReviewEnabled
       ? await runNightResearchReview({
           context,
           attempt,
           settlement: reviewSettlement,
         })
       : undefined;
-  const nightReviewAccepted = nightReview === undefined || nightReview.acceptance.ok;
   // Classify the research stop so the state can tell a quota pause from a quality
   // refusal. The night review is recorded but not auto-resumed: replaying a night
   // cycle re-runs settlement, universe selection and tuning, which needs its own
   // per-mode replay-safety analysis before it may repeat.
   const researchFailure =
-    (research ? readFinanceResearchFailure(research.stdout) : undefined) ??
-    (nightReview ? readFinanceResearchFailure(nightReview.stdout) : undefined);
+    (research ? readFinanceResearchFailure(research.stdout, research.stderr) : undefined) ??
+    (nightReview ? readFinanceResearchFailure(nightReview.stdout, nightReview.stderr) : undefined);
+  const nightReviewAccepted = nightReview === undefined || nightReview.acceptance.ok;
+  // The night review is an auxiliary research lane. Its failure is recorded as a
+  // degradation on the receipt, but the settlement/universe/tuning work it follows is
+  // still a completed night: failing the whole cycle here was the "always red" symptom
+  // for a missing model or a rejected review candidate, neither of which invalidates the
+  // settled book.
   const accepted =
-    researchAbstention !== undefined ||
-    (cycleAccepted && (tuningLifecycle?.ok ?? true) && nightReviewAccepted);
+    researchAbstention !== undefined
+      ? true
+      : researchAccepted
+        ? // Tuning is feedback over already-finished outcomes. A tuning proposal that cannot
+          // be built or reviewed is recorded on the receipt; it never turns the day red.
+          cycleAccepted
+        : ruleExecutionEligible
+          ? // A rule cycle that placed, or refused for a stated reason, is a completed
+            // judgement; the refusal is recorded in `execution`, not hidden as a crash.
+            ruleExecutionAccepted
+          : // A delivered direct answer is the day's research outcome. If the maintenance
+            // pass then has an auxiliary gap, record it in the receipt; it does not turn a
+            // delivered answer into a failed day.
+            researchDelivered !== undefined;
+  /**
+   * Delivered but not adopted: a direct research answer exists, yet there is no accepted
+   * capital plan. Record it as `completed` rather than `succeeded` so delivery is never
+   * mistaken for an adopted strategy. A night with an unparseable settlement summary is
+   * the same shape: the session ran, the follow-ups were skipped.
+   */
+  const deliveredWithoutPlan =
+    accepted &&
+    (nightSettlementFailure !== undefined ||
+      (researchDelivered !== undefined &&
+        (!researchAccepted || !venueUsable) &&
+        !ruleExecutionAccepted));
+  // Research delivered while the venue was unusable is a completed exploration, not a
+  // failed trade: the gap is stated in `researchBlockReason` and the execution receipt.
+  const researchBlockReason = researchAbstention
+    ? "research_no_allocation"
+    : nightSettlementFailure !== undefined
+      ? "night_settlement_summary_invalid"
+      : research?.controllerEvidenceStatus === "invalid_scope"
+        ? "controller_evidence_invalid_scope"
+        : research?.controllerEvidenceStatus === "invalid_config"
+          ? "controller_evidence_invalid_config"
+          : research?.controllerEvidenceStatus === "read_failed"
+            ? "controller_evidence_read_failed"
+            : !venueUsable || executionVenueUnavailable
+              ? "venue_unavailable_execution_skipped"
+              : researchDelivered !== undefined
+                ? "research_delivered_unreviewed_no_capital_plan"
+                : "research_plan_not_accepted";
   const record = {
     ...attempt,
     ...result,
     ok: accepted,
     cycleExitCode: result.exitCode,
-    exitCode: !accepted && result.exitCode === 0 ? 2 : result.exitCode,
-    status: result.ok && !accepted ? ("failed" as const) : result.status,
+    exitCode: accepted ? 0 : !accepted && result.exitCode === 0 ? 2 : result.exitCode,
+    status:
+      researchAbstention !== undefined
+        ? ("succeeded" as const)
+        : accepted
+          ? deliveredWithoutPlan || !venueUsable || executionVenueUnavailable
+            ? ("completed" as const)
+            : ("succeeded" as const)
+          : maintenanceAccepted
+            ? ("failed" as const)
+            : result.ok && !accepted
+              ? ("failed" as const)
+              : result.status,
     durationMs: Date.now() - startedAt,
     completedAt: new Date().toISOString(),
-    execution: researchAccepted
-      ? describeFinanceCycleExecution(result.stdout, context.options.extraArgs, mode)
-      : {
-          ...describeFinanceCycleExecution("", context.options.extraArgs, mode),
-          outcome: "not_run",
-          blockReason: researchAbstention
-            ? "research_no_allocation"
-            : research?.controllerEvidenceStatus === "invalid_scope"
-              ? "controller_evidence_invalid_scope"
-              : research?.controllerEvidenceStatus === "invalid_config"
-                ? "controller_evidence_invalid_config"
-                : research?.controllerEvidenceStatus === "read_failed"
-                  ? "controller_evidence_read_failed"
-                  : "research_plan_not_accepted",
-        },
+    execution:
+      researchAccepted && venueUsable
+        ? describeFinanceCycleExecution(result.stdout, context.options.extraArgs, mode, {
+            outputTruncated: result.outputTruncated,
+          })
+        : ruleExecutionEligible
+          ? describeFinanceCycleExecution(result.stdout, context.options.extraArgs, mode, {
+              outputTruncated: result.outputTruncated,
+            })
+          : maintenanceAccepted
+            ? {
+                ...describeFinanceCycleExecution("", maintenanceArgs, mode),
+                outcome: "maintenance",
+                blockReason: researchBlockReason,
+              }
+            : {
+                ...describeFinanceCycleExecution("", context.options.extraArgs, mode),
+                outcome: "not_run",
+                blockReason: researchBlockReason,
+              },
     ...(research
       ? {
           researchPlanRefresh: {
-            ok: researchAccepted || researchAbstention !== undefined,
+            // `ok` here answers "did research deliver something usable today?", not
+            // "was a capital plan adopted". A delivered direct answer counts as ok.
+            ok:
+              researchAccepted ||
+              researchAbstention !== undefined ||
+              researchDelivered !== undefined,
             status: research.status,
             exitCode: research.exitCode,
             planPath: researchAccepted || researchAbstention ? portfolioPlanPath : null,
             ...((researchAccepted || researchAbstention) && planWrite
               ? { portfolioPlanWrite: planWrite }
+              : {}),
+            ...(researchDelivered
+              ? {
+                  delivery: {
+                    boundary: DELIVERED_ANSWER_BOUNDARY,
+                    review: researchDelivered.review,
+                    source: researchDelivered.source,
+                    answer: researchDelivered.answer,
+                    // Explicit: a delivered answer is not an adopted capital plan.
+                    adopted: false,
+                  },
+                }
               : {}),
             ...(research.controllerEvidenceStatus
               ? { controllerEvidenceStatus: research.controllerEvidenceStatus }
@@ -2802,6 +3818,9 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
       ? {
           nightReview: {
             ok: nightReviewAccepted,
+            // The reviewed cycle already settled; a slow/failed review is a diagnostic
+            // gap, not a reason to mark the night's settlement as failed.
+            degraded: !nightReviewAccepted,
             acceptance: nightReview.acceptance,
             status: nightReview.status,
             exitCode: nightReview.exitCode,
@@ -2826,6 +3845,67 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   state.lastRun = record;
   writeFinanceSchedulerState(directory, state);
   fs.appendFileSync(path.join(directory, RUNS_LOG), `${JSON.stringify(record)}\n`);
+  // Self-digestion: every completed run refreshes the realised-outcome performance review so the
+  // next cycle reads fresh per-rule weight/retire proposals. It is a diagnostic digest — a failure
+  // here never marks the run failed.
+  const digestVenue = financeCycleVenueScope(
+    context.options.extraArgs[context.options.extraArgs.indexOf("--venue") + 1] ?? "paper",
+  );
+  const digestAccountId = readSchedulerPolicyAccountId(context.options);
+  const digest = await digestStrategyRulePerformance(directory, {
+    ...(digestAccountId === undefined ? {} : { accountId: digestAccountId }),
+    ...(digestVenue === "paper" ? {} : { venue: digestVenue }),
+  }).catch((error) => {
+    process.stderr.write(
+      `strategy rule performance digest failed (non-fatal): ${
+        error instanceof Error ? error.message : String(error)
+      }\n`,
+    );
+    return undefined;
+  });
+  // The action half of the same review: a rule that stayed negative across a repeated sample is
+  // retired in the append-only ledger, which is the only thing that can honestly zero its budget
+  // forever. Separate from the digest so a retirement failure cannot discard the review file, and
+  // non-fatal for the same reason.
+  if (digest) {
+    await runFinanceRuleOutcomeRetirement(digest)
+      .then((retirement) => {
+        if (retirement.retired.length > 0) {
+          process.stderr.write(
+            `strategy rule outcome retirement: retired ${retirement.retired.join(", ")}\n`,
+          );
+        }
+        for (const failure of retirement.failed) {
+          process.stderr.write(
+            `strategy rule outcome retirement failed for ${failure.ruleId} (non-fatal): ${failure.error}\n`,
+          );
+        }
+      })
+      .catch((error) => {
+        process.stderr.write(
+          `strategy rule outcome retirement failed (non-fatal): ${
+            error instanceof Error ? error.message : String(error)
+          }\n`,
+        );
+      });
+  }
+  // The market read is independent of trade outcomes: it is refreshed from observed bars even
+  // when the cycle traded nothing or a research/model lane was unavailable.
+  await digestMarketRegimeBrief(directory)
+    .then((regime) => {
+      if (regime) {
+        process.stdout.write(
+          `market regime brief refreshed: ${regime.text.split("\n")[1] ?? "no breadth read"}\n`,
+        );
+      }
+    })
+    .catch((error) => {
+      process.stderr.write(
+        `market regime brief refresh failed (non-fatal): ${
+          error instanceof Error ? error.message : String(error)
+        }\n`,
+      );
+    });
   process.stdout.write(
     `[${record.firedAt}] ${mode} status=${record.status} execution=${record.execution.outcome} venue=${record.execution.venue} exit=${record.exitCode} ${record.durationMs}ms\n`,
   );
@@ -3121,6 +4201,19 @@ function createIntradayControllerForOptions(directory: string, options: Schedule
     return undefined;
   }
   const args = options.extraArgs;
+  const venue = args[args.indexOf("--venue") + 1] ?? "paper";
+  // The intraday controller currently owns an Alpaca paper account, quote and
+  // reconciliation seam. A moomoo cycle must never inherit it: doing so would
+  // place an Alpaca order from a moomoo scheduler. Bare `paper` remains the
+  // legacy Alpaca alias. Moomoo intraday needs its own controller before it can
+  // be enabled; until then, refuse the controller instead of silently rerouting.
+  const broker = venue === "paper" ? "alpaca" : venueBroker(venue);
+  if (broker !== "alpaca") {
+    process.stderr.write(
+      `[scheduler] intraday controller unavailable for venue ${venue}: the current intraday controller is Alpaca-only; no Alpaca order will be placed from a non-Alpaca cycle\n`,
+    );
+    return undefined;
+  }
   return createFinanceAlpacaCycleController({
     directory,
     protectedReductionRecoveryTransport: createFinanceWriteTransport({ directory }),
@@ -3234,8 +4327,11 @@ export async function reconcileResidentAlpacaAccount(
         signal: context.signal,
       });
       readiness = refreshed.accountReconciliation.status;
-      issues = refreshed.accountReconciliation.issues;
-      differences = refreshed.accountReconciliation.differences;
+      // Diagnostics are optional evidence about why a readback reached its status. An
+      // adapter that returns none has still reconciled the account; treating a missing
+      // array as a failed readback would turn a healthy book into a blocked one.
+      issues = refreshed.accountReconciliation.issues ?? [];
+      differences = refreshed.accountReconciliation.differences ?? [];
       accountId = refreshed.accountId;
     }
     context.signal.throwIfAborted();
@@ -3272,6 +4368,87 @@ export async function reconcileResidentAlpacaAccount(
     });
     throw error;
   }
+}
+
+/**
+ * Resident reconciliation for a Moomoo paper/live account. The Alpaca path above reads its
+ * controller / syncs Alpaca history; Moomoo has no stream push, so the same idle heartbeat
+ * pulls broker deals into the shared ledger via syncMoomooHistory. Without this, a venue fill
+ * whose terminal order identity was lost (e.g. an `unknown` safety claim) stays invisible to
+ * the book until a day-cycle preflight — the operator had to reconcile it by hand.
+ *
+ * Emits the same AccountReconciliationObservation shape as the Alpaca path so a failure is
+ * never silent, and never widens authority: it only records fills the broker already reports.
+ */
+export async function reconcileResidentMoomooAccount(
+  context: CycleContext,
+  source: "idle",
+): Promise<void> {
+  context.lastIdleReconciliationAtMs = Date.now();
+  context.observeAccountReconciliation?.({
+    source,
+    phase: "started",
+    observedAt: new Date().toISOString(),
+  });
+  try {
+    const args = context.options.extraArgs;
+    const modeIndex = args.indexOf("--moomoo-mode");
+    const venueIndex = args.indexOf("--venue");
+    const venueValue = venueIndex < 0 ? undefined : args[venueIndex + 1];
+    const mode =
+      venueValue === "moomoo:live" || (modeIndex >= 0 && args[modeIndex + 1] === "live")
+        ? "live"
+        : "paper";
+    const accountId = readSchedulerPolicyAccountId(context.options);
+    if (!accountId) {
+      throw new Error("moomoo idle reconciliation requires a policy accountId");
+    }
+    const bridge = new MoomooBridgeClient(mode);
+    let sync: Awaited<ReturnType<typeof syncMoomooHistory>>;
+    try {
+      sync = await syncMoomooHistory({
+        directory: context.root.directory,
+        accountId,
+        venue: `moomoo:${mode}`,
+        bridge,
+        signal: context.signal,
+      });
+    } finally {
+      bridge.close();
+    }
+    context.signal.throwIfAborted();
+    const readiness = sync.positionsReconciled ? "reconciled" : "unavailable";
+    context.observeAccountReconciliation?.({
+      source,
+      phase: "readback",
+      observedAt: new Date().toISOString(),
+      readiness,
+      reasons: [statusReason(sync)],
+      issues: sync.positionDifferences.map(
+        (diff) => `${diff.instrument}:ledger=${diff.ledgerQuantity}:broker=${diff.brokerQuantity}`,
+      ),
+    });
+    await maintainAfterSuccessfulReconciliation(context, readiness);
+  } catch (error) {
+    context.observeAccountReconciliation?.({
+      source,
+      phase: "failed",
+      observedAt: new Date().toISOString(),
+      error,
+    });
+    if (!context.signal.aborted) {
+      process.stderr.write(
+        `[${new Date().toISOString()}] moomoo idle reconciliation failed: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
+  }
+}
+
+/** Bounded, non-sensitive reason for a moomoo history sync observation. */
+function statusReason(sync: Awaited<ReturnType<typeof syncMoomooHistory>>): string {
+  // MoomooHistoryReceipt.status is currently only ever "raw_history_synced" (it throws, rather
+  // than returning another status literal, on failure) — see MoomooHistoryReceipt.
+  return `fillsRecorded=${sync.fillsRecorded}`;
 }
 
 async function maintainAfterSuccessfulReconciliation(context: CycleContext, readiness: string) {
@@ -3375,15 +4552,36 @@ async function runTradingTick(context: CycleContext, shouldYield?: () => boolean
   return context.reconciliationWake ? context.reconciliationWake.run(work) : work();
 }
 
-async function reconcileIdleAccountIfDue(context: CycleContext): Promise<void> {
-  const args = context.options.extraArgs;
+/**
+ * Which resident idle reconciliation lane the controller args declare. Pure so the venue split
+ * is testable without a live bridge: Alpaca uses its controller/stream; Moomoo uses an idle
+ * history pull (it has no stream push). Both require their explicit sync opt-in.
+ */
+export function resolveIdleReconciliationLane(
+  args: readonly string[],
+): "alpaca" | "moomoo" | undefined {
   const venueIndex = args.indexOf("--venue");
-  const idleReconciliationEnabled =
-    args.includes("--sync-alpaca-history") && venueIndex >= 0 && args[venueIndex + 1] === "alpaca";
+  const venue = venueIndex < 0 ? undefined : args[venueIndex + 1];
+  if (
+    args.includes("--sync-moomoo-history") &&
+    (venue === "moomoo:paper" || venue === "moomoo" || venue === "moomoo:live")
+  ) {
+    return "moomoo";
+  }
+  if (args.includes("--sync-alpaca-history") && venue === "alpaca") {
+    return "alpaca";
+  }
+  return undefined;
+}
+
+async function reconcileIdleAccountIfDue(context: CycleContext): Promise<void> {
+  const lane = resolveIdleReconciliationLane(context.options.extraArgs);
+  const alpacaIdle = lane === "alpaca";
+  const moomooIdle = lane === "moomoo";
   const now = Date.now();
   if (
     !context.signal.aborted &&
-    idleReconciliationEnabled &&
+    (alpacaIdle || moomooIdle) &&
     (context.lastIdleReconciliationAtMs === undefined ||
       now - context.lastIdleReconciliationAtMs >= FINANCE_IDLE_RECONCILIATION_INTERVAL_MS)
   ) {
@@ -3391,6 +4589,11 @@ async function reconcileIdleAccountIfDue(context: CycleContext): Promise<void> {
     // one-minute scheduler heartbeat into an unbounded retry loop. The next
     // bounded attempt happens after the same interval; placement still performs
     // its own fresh reconciliation immediately before any order.
+    if (moomooIdle) {
+      // Moomoo has no stream push; its idle pull is the only resident reconciliation.
+      await reconcileResidentMoomooAccount(context, "idle");
+      return;
+    }
     try {
       await reconcileResidentAlpacaAccount(context, "idle");
     } catch (error) {
@@ -3684,53 +4887,9 @@ async function runTradingTickOnAccountLane(
 function scheduledCycleDue(context: CycleContext): boolean {
   const clock = financeEtClock(new Date());
   const state = readFinanceSchedulerState(context.root.directory);
-  return DEFAULT_FINANCE_CYCLE_SLOTS.some(
-    (slot) =>
-      isFinanceCycleSlotDue(slot, clock, state.lastFired) ||
-      (slot.mode === "day" &&
-        Boolean(context.options.researchPlan) &&
-        financeResearchPreflightRetryDue(state, new Date())),
+  return DEFAULT_FINANCE_CYCLE_SLOTS.some((slot) =>
+    isFinanceCycleSlotDue(slot, clock, state.lastFired),
   );
-}
-
-/**
- * Produce a resumption / catch-up brief on startup and on a detected gap, without
- * ever changing trading or gate state. The brief is read-only evidence: it records
- * holdings, last-known market state, and what happened during the absence window so
- * the operator (human or automated) can re-ground the system before thinking again.
- * It is deliberately not injected into any research or decision cycle.
- */
-async function maybeRunResumptionBrief(
-  context: CycleContext,
-  trigger: "startup" | "gap",
-): Promise<void> {
-  if (context.signal.aborted) {
-    return;
-  }
-  try {
-    const now = new Date().toISOString();
-    const sessionDate = latestCompletedWeekdaySessionDate(now);
-    const due =
-      trigger === "startup" ||
-      isResumptionBriefDue({ directory: context.root.directory, now, sessionDate });
-    if (!due) {
-      return;
-    }
-    const brief = await buildFinanceResumptionBrief({
-      directory: context.root.directory,
-      signal: context.signal,
-      trigger,
-    });
-    const { markdownPath } = writeFinanceResumptionBrief(context.root.directory, brief);
-    process.stderr.write(
-      `resumption brief (${trigger}): ${brief.holdings.positionCount} holdings, ` +
-        `${brief.openQuestions.length} open questions, absence ${brief.absence.durationMs}ms -> ${markdownPath}\n`,
-    );
-  } catch (error) {
-    process.stderr.write(
-      `resumption brief skipped: ${error instanceof Error ? error.message : String(error)}\n`,
-    );
-  }
 }
 
 /**
@@ -3749,6 +4908,14 @@ const FINANCE_POSITION_MARK_INTERVAL_MS = 300_000;
 function resolveFinancePositionMarking(
   options: SchedulerOptions,
 ): { accountId: string; feed: "iex" | "sip" } | undefined {
+  const venueIndex = options.extraArgs.indexOf("--venue");
+  const venue = venueIndex < 0 ? "paper" : (options.extraArgs[venueIndex + 1] ?? "paper");
+  // This pass prices the Alpaca paper book from Alpaca bars. A moomoo book is priced
+  // by the moomoo cycle/maintenance owner; mixing the two would value one venue with
+  // the other venue's data.
+  if (venueBroker(venue) !== "alpaca") {
+    return undefined;
+  }
   const policyIndex = options.extraArgs.indexOf("--execution-policy");
   const policyPath = policyIndex < 0 ? undefined : options.extraArgs[policyIndex + 1];
   if (policyPath === undefined) {
@@ -3838,8 +5005,88 @@ function startPositionMarkingIfDue(context: CycleContext): void {
   );
 }
 
+/**
+ * Consume durable agent wake requests. `maintenance` is the no-new-exposure book pass;
+ * `day`/`night` reuse the exact scheduled-cycle path and its replay guards, so a wake
+ * cannot bypass authorization, market hours, reconciliation or position risk.
+ */
+async function runDueFinanceWakes(context: CycleContext): Promise<void> {
+  if (context.signal.aborted) {
+    return;
+  }
+  let claimed: readonly FinanceSchedulerWakeState[];
+  try {
+    claimed = claimDueFinanceSchedulerWakes(context.root.directory, { limit: 2 });
+  } catch (error) {
+    // The wake queue is auxiliary scheduling state. A read failure must not stop
+    // the fixed slots or the protection ticks.
+    process.stderr.write(
+      `finance wake claim failed: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    return;
+  }
+  for (const wake of claimed) {
+    if (context.signal.aborted) {
+      break;
+    }
+    let ok = false;
+    let detail: string | undefined;
+    try {
+      if (wake.mode === "maintenance") {
+        const result = await runScheduledCycleProcess(context, "execution", {
+          argv: [
+            "--import",
+            "tsx",
+            CYCLE_SCRIPT,
+            "--json",
+            "--mode",
+            "day",
+            "--dir",
+            context.root.directory,
+            "--maintenance-only",
+            ...context.options.extraArgs.filter((arg) => arg !== "--place"),
+          ],
+          cwd: REPO_ROOT,
+          timeoutMs: context.options.timeoutMs,
+          signal: context.signal,
+        });
+        ok = result.ok && cycleOutputSucceeded(result.stdout);
+        if (!ok) {
+          detail = `maintenance cycle did not complete (exit=${result.exitCode ?? "unknown"})`;
+        }
+      } else {
+        ok = await fire(context, wake.mode);
+        if (!ok) {
+          detail =
+            "scheduler refused the attempt; check lastFired, running state or reconciliation";
+        }
+      }
+    } catch (error) {
+      detail = error instanceof Error ? error.message : String(error);
+    }
+    try {
+      completeFinanceSchedulerWake(context.root.directory, {
+        wakeId: wake.wakeId,
+        ok,
+        ...(detail === undefined ? {} : { detail }),
+      });
+    } catch (error) {
+      process.stderr.write(
+        `finance wake completion failed for ${wake.wakeId}: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
+    process.stdout.write(
+      `finance wake ${wake.wakeId} mode=${wake.mode} ok=${ok}${detail ? ` detail=${detail}` : ""}\n`,
+    );
+  }
+}
+
 async function tick(context: CycleContext): Promise<void> {
   await runTradingTick(context, () => scheduledCycleDue(context));
+  // Agent-requested follow-ups are durable schedule intents, not orders. Consume them
+  // before the fixed slots so a day wake becomes today's attempt and the slot dedupes
+  // through the existing lastFired guard instead of firing twice.
+  await runDueFinanceWakes(context);
   for (const slot of DEFAULT_FINANCE_CYCLE_SLOTS) {
     if (context.signal.aborted) {
       break;
@@ -3847,12 +5094,7 @@ async function tick(context: CycleContext): Promise<void> {
     // Re-read time and state after each cycle; a long day cycle can cross midnight.
     const clock = financeEtClock(new Date());
     const state = readFinanceSchedulerState(context.root.directory);
-    if (
-      isFinanceCycleSlotDue(slot, clock, state.lastFired) ||
-      (slot.mode === "day" &&
-        context.options.researchPlan &&
-        financeResearchPreflightRetryDue(state, new Date()))
-    ) {
+    if (isFinanceCycleSlotDue(slot, clock, state.lastFired)) {
       await fire(context, slot.mode);
     }
   }
@@ -4213,13 +5455,20 @@ function startUniverseRefreshIfStale(root: FinanceStateDir): void {
     clearUniverseRefreshGuard(directory, guard.pid);
   }
   const latest = path.join(directory, FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME);
+  // Freshness is judged by the snapshot's completed-session date, not its file mtime.
+  // An mtime-only guard drifts: a refresh triggered intraday carries the prior session's date,
+  // and stays "young" for 20h while the day cycle already demands a newer completed session.
+  // Compare the declared sessionDate against the latest completed session at this moment.
   try {
-    const ageMs = Date.now() - fs.statSync(latest).mtimeMs;
-    if (ageMs < 20 * 60 * 60 * 1000) {
+    const snapshot = JSON.parse(fs.readFileSync(latest, "utf8")) as {
+      liquidityPreScreen?: { sessionDate?: unknown };
+    };
+    const sessionDate = snapshot.liquidityPreScreen?.sessionDate;
+    if (universeSnapshotSessionIsCurrent(sessionDate, new Date().toISOString())) {
       return;
     }
   } catch {
-    // Absent: refresh below.
+    // Absent or malformed snapshot: refresh below.
   }
   const log = fs.openSync(path.join(directory, "universe-select.log"), "a", 0o600);
   try {
@@ -4299,6 +5548,9 @@ let worldResearchStartedDate: string | null = null;
  * and does not affect scheduling; the next tick retries.
  */
 function startWorldResearch(root: FinanceStateDir, options: SchedulerOptions): void {
+  if (!options.worldResearchEnabled) {
+    return;
+  }
   // Same honest gate as premarket research: with no research plan configured the
   // system is not doing research at all, so idle-time world gathering is moot.
   if (!options.researchPlan?.ask) {
@@ -4392,11 +5644,17 @@ function readPremarketAttemptOutcome(
   attempt: number,
 ): Pick<PremarketResearchAttempt, "outcome" | "failureClass" | "completedAt"> | null {
   const file = premarketAttemptStdoutPath(directory, etDate, attempt);
-  let parsed: unknown;
+  let raw: string;
   try {
-    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    raw = fs.readFileSync(file, "utf8");
   } catch {
     // Still running, or the file was never written: no outcome yet, not a failure.
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
     return null;
   }
   if (!isObjectRecord(parsed)) {
@@ -4411,10 +5669,44 @@ function readPremarketAttemptOutcome(
       completedAt,
     };
   }
+  // Wiring 2026-11-11: a provider stop can leave a full `needs_review` receipt with no
+  // top-level `failure` block — the committee records each role's error instead. Reading
+  // only `parsed.failure` classified three consecutive quota-stopped premarket days as
+  // `outcome: "receipt"`, so `premarketResearchResumeDue` never fired after a recharge.
+  // Reuse the scheduler's existing role-error classifier (one failure vocabulary) rather
+  // than inventing a second one. `outcome: "failed"` still means "nothing was persisted":
+  // replay is allowed only when BOTH learning sections explicitly report not_eligible
+  // with no results. A receipt that may have written theses stays a receipt, unchanged.
+  if (premarketReceiptPersistedNothing(parsed)) {
+    const classified = readFinanceResearchFailureFromReceipt(raw);
+    if (
+      classified !== undefined &&
+      FINANCE_RESEARCH_QUOTA_FAILURE_CLASSES.includes(classified.failureClass)
+    ) {
+      return { outcome: "failed", failureClass: classified.failureClass, completedAt };
+    }
+  }
   if (typeof parsed.runId === "string" || typeof parsed.status === "string") {
     return { outcome: "receipt", completedAt };
   }
   return null;
+}
+
+/** Fail-closed proof that a receipt wrote no theses or strategy drafts, so a replay cannot
+ * duplicate persisted work. Missing or unfamiliar sections are treated as "may have
+ * persisted" — the conservative direction, since the caller replays only `failed`. */
+function premarketReceiptPersistedNothing(parsed: Record<string, unknown>): boolean {
+  for (const key of ["thesisLearning", "strategyLearning"] as const) {
+    const section = parsed[key];
+    if (!isObjectRecord(section) || section.status !== "not_eligible") {
+      return false;
+    }
+    const results = section.results;
+    if (Array.isArray(results) && results.length > 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** The persisted attempt record for one ET date, with its outcome refreshed from stdout. */
@@ -4490,6 +5782,9 @@ function writePremarketResearchAttempt(directory: string, record: PremarketResea
  * quota is replayed under the same bounded backoff the day cycle uses.
  */
 export function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions): void {
+  if (!options.premarketResearchEnabled) {
+    return;
+  }
   const plan = options.researchPlan;
   if (!plan?.ask) {
     return;
@@ -4506,10 +5801,12 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
   // that says which thinking is due and which hand-off is still open. Writing it only
   // when a research run starts would leave it missing exactly when it is needed — on a
   // day whose research already ran.
+  // Compute the plan once: the on-disk hand-off and the child's evidence must agree.
+  const thinkingPlan = planFinanceThinkingCycle({ directory: root.directory, at: new Date() });
   try {
     fs.writeFileSync(
       path.join(root.directory, `thinking-cycle-${etDate}.json`),
-      `${JSON.stringify(planFinanceThinkingCycle({ directory: root.directory, at: new Date() }), null, 2)}\n`,
+      `${JSON.stringify(thinkingPlan, null, 2)}\n`,
       { mode: 0o600 },
     );
   } catch (error) {
@@ -4521,12 +5818,41 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
   // directly rather than from a second file that could disagree with the first.
   const thinkingCyclePath = path.join(root.directory, `thinking-cycle-${etDate}.json`);
   const thinkingCycleReadable = fs.existsSync(thinkingCyclePath);
+  // Wiring 2026-11-07: premarket research used to receive only the plan's `openQuestions`
+  // (empty when the overnight scan found no candidates), so the plan's self-diagnosed gaps
+  // never reached the run that is meant to close them. Hand them over through the existing
+  // `--controller-evidence` channel. Deliberately NOT folding them into the ask: that would
+  // change the ask hash and break the historical-feedback match repaired in this same file.
+  const premarketAsOf = new Date().toISOString();
+  const premarketEvidencePath = path.join(
+    root.directory,
+    `premarket-thinking-evidence-${etDate}.json`,
+  );
+  const thinkingEvidence = [
+    {
+      id: `finance-thinking-cycle:${etDate}`,
+      source: "finance-thinking-cycle-diagnostic",
+      timestamp: premarketAsOf,
+      text: JSON.stringify({
+        boundary: "thinking_cycle_diagnostic_only_no_authority",
+        gaps: thinkingPlan.gaps,
+        nextStep: thinkingPlan.nextStep,
+        steps: thinkingPlan.steps.map((step) => ({ id: step.id, status: step.status })),
+      }),
+    },
+  ];
+  fs.writeFileSync(premarketEvidencePath, `${JSON.stringify(thinkingEvidence, null, 2)}\n`, {
+    mode: 0o600,
+  });
   const record = readPremarketResearchAttempt(root.directory, etDate);
   if (record === null && premarketResearchStartedDate === etDate) {
     // In-process guard for a failed marker write: nothing durable says we started.
     return;
   }
-  if (record !== null && !premarketResearchResumeDue(record, new Date())) {
+  if (
+    record !== null &&
+    (!options.researchResumeEnabled || !premarketResearchResumeDue(record, new Date()))
+  ) {
     return;
   }
   const attempt = (record?.attempts ?? 0) + 1;
@@ -4540,7 +5866,9 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
     "--ask",
     composed.ask,
     "--as-of",
-    new Date().toISOString(),
+    premarketAsOf,
+    "--controller-evidence",
+    premarketEvidencePath,
     // Only when the plan is on disk: a missing file would abort the child, and a run that
     // never starts is worse than a run that starts without the questions.
     ...(thinkingCycleReadable ? ["--open-questions", thinkingCyclePath] : []),
@@ -4556,15 +5884,7 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
     // Source attempts, not model calls: 20 jobs needed 49 dispatches against a 48
     // budget, so 12 dispatches were rejected and 7 jobs failed, which turned the whole
     // batch into "partial" and failed the committee gate.
-    // Bounds, not quotas. A fixed 48-call / 160-dispatch budget starved a 20-job batch
-    // that needed 49 dispatches, and the model — not our guess — should decide when the
-    // evidence is sufficient. These ceilings only stop a runaway run.
-    "--max-api-calls",
-    "512",
-    "--max-model-calls",
-    "256",
-    "--run-timeout-ms",
-    "1800000",
+    ...FINANCE_RESEARCH_CHILD_BUDGET_ARGS,
     "--max-concurrency",
     "8",
     // Sources per job and retries are also guards: 2 sources left cross-checks thin and
@@ -4742,8 +6062,6 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
               : isFinanceCycleSlotDue(slot, clock, state.lastFired)
                 ? "due_unattempted"
                 : "not_due",
-      researchRetryDue: slot.mode === "day" && financeResearchPreflightRetryDue(state, at),
-      quotaResumeDue: slot.mode === "day" && financeResearchQuotaResumeDue(state, at),
       researchFailureClass:
         slot.mode === "day" && isObjectRecord(state.lastRun?.researchFailure)
           ? String(state.lastRun.researchFailure.failureClass)
@@ -4811,8 +6129,6 @@ function status(root: FinanceStateDir, configError: string | null, json: boolean
           ...report.slots.map(
             (slot) =>
               `${slot.mode} ${slot.scheduledTime}: ${slot.status}; attempted=${slot.attemptedDate}; succeeded=${slot.succeededDate}` +
-              (slot.researchRetryDue ? "; preflight-retry=due" : "") +
-              (slot.quotaResumeDue ? "; quota-resume=due" : "") +
               (slot.researchFailureClass ? `; research-failure=${slot.researchFailureClass}` : ""),
           ),
           `lastRun: ${JSON.stringify(report.lastRun)}`,
@@ -4912,9 +6228,6 @@ export async function runFinanceScheduler(
         `startup progress write failed: ${error instanceof Error ? error.message : String(error)}\n`,
       );
     }
-    // Re-ground the operator on startup: record holdings, last-known market state,
-    // and what happened while the process was away. Read-only; never trades.
-    await maybeRunResumptionBrief(context, "startup");
     const venueIndex = runtimeOptions.extraArgs.indexOf("--venue");
     if (
       runtimeOptions.command === "loop" &&
@@ -5089,8 +6402,11 @@ export async function runFinanceScheduler(
           `idle progress write failed: ${error instanceof Error ? error.message : String(error)}\n`,
         );
       }
-      // Detect a gap (long silence or a new session) and refresh the catch-up brief.
-      await maybeRunResumptionBrief(context, "gap");
+      // Deliberately no resumption / catch-up brief here. It was read-only operator
+      // evidence that no research or decision cycle consumed (222 runs through
+      // 2026-11-14 all reported 0 holdings / 0 open questions), yet it cost a full
+      // DB/ledger read on every startup and a due check every tick. Do not wire it
+      // back into the loop: `lcx-finance-resumption-brief.ts` is the explicit CLI.
       try {
         await delay(FINANCE_SCHEDULER_TICK_MS, undefined, { signal: controller.signal });
       } catch (error) {

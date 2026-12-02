@@ -97,6 +97,7 @@ import {
   assertFinanceResearchRuleUse,
   type FinanceResearchControllerRuleUse,
 } from "./finance-research-portfolio-plan.js";
+import { venueBroker } from "./finance-venue.js";
 import { createFinancePositionLedgerReadTool } from "./tools/finance-position-ledger-read-tool.js";
 import { createFinanceThesisLedgerReadTool } from "./tools/finance-thesis-ledger-read-tool.js";
 export { financeResearchPortfolioContextSchema } from "./finance-research-portfolio-plan.js";
@@ -321,6 +322,18 @@ export type FinanceResearchRunOptions = Readonly<{
   liveFetch?: boolean;
   qualityEnabled?: boolean;
   modelId?: string;
+  /**
+   * Direct-answer mode (the default for the operator CLI): return the LLM's
+   * `research_draft` artifact as the answer without running the multi-stage review DAG.
+   * Only `data_cleaning` + `research_draft` execute (the `producer_preparation` committee),
+   * so a run costs ~2 model calls. The review DAG is opt-in via `--full-review` and, since
+   * 2026-11-07, is a single pass with no repair re-run.
+   *
+   * Deliberately NOT a gate bypass: `allGatesPassed`, `adopted`, thesis persistence and
+   * portfolio compilation remain gated exactly as before. Gate outcomes are kept as
+   * diagnostics on `directAnswer`. Library default is off; the operator CLI defaults it on.
+   */
+  directAnswer?: boolean;
   modelRouting?: LogicalAgentModelRouting;
   modelInvoker?: LogicalAgentModelInvoker;
   qualityModelRouting?: LogicalAgentModelRouting;
@@ -386,7 +399,9 @@ export type FinanceQuarterlyOutput = Readonly<{
 }>;
 
 export type FinanceResearchModelExecution = Readonly<{
-  purpose?: "full_review" | "producer_preparation";
+  // The seven-lane `full_review` committee was removed 2026-11-07; only the two-lane
+  // producer remains. Keep the type narrow so no caller can reintroduce the old mode.
+  purpose?: "producer_preparation";
   status: "completed" | "failed" | "not_configured";
   modelId: string;
   roleCount: number;
@@ -444,11 +459,30 @@ export type FinanceResearchPortfolioCompilationUse = Readonly<{
   outcome: Readonly<{ kind: "plan" | "no_allocation"; sha256: string }>;
 }>;
 
+/**
+ * The LLM's research result, delivered as the answer independently of review gates.
+ *
+ * Boundary, deliberately narrow: this carries text only. It does NOT change `status`,
+ * `answerDecision`, `adopted` or `allGatesPassed`, so thesis-ledger persistence,
+ * portfolio compilation and every execution-adjacent path stay gated exactly as before.
+ * Gate outcomes are retained in `gateDiagnostics` as diagnostics, not as a delivery veto.
+ */
+export type FinanceResearchDirectAnswer = Readonly<{
+  boundary: "unreviewed_llm_research_only_no_execution_authority";
+  answer: string;
+  artifact: QualityHarnessArtifact;
+  source: "committee_research_draft" | "quality_final_artifact";
+  review: "skipped" | "not_verified" | "verified";
+  gateDiagnostics: readonly FinanceResearchGate[];
+}>;
+
 export type FinanceResearchRunReceipt = Readonly<{
   schemaVersion: typeof FINANCE_RESEARCH_RUN_SCHEMA_VERSION;
   boundary: "finance_research_run_research_only";
   status: "planned" | "candidate" | "needs_review" | "blocked";
   answerDecision: "candidate_for_review" | "return_failed_reason";
+  /** Present whenever the LLM produced a research artifact, regardless of gate outcomes. */
+  directAnswer?: FinanceResearchDirectAnswer;
   plan: FinanceResearchPlan;
   batch?: FinanceResearchBatchEvidencePacket;
   committee?: Readonly<{
@@ -509,13 +543,22 @@ function assertControllerBrokerEvidenceScope(
     throw new Error(`${label} requires a JSON summary object`);
   }
   const summary = value as Record<string, unknown>;
-  const venue = context.venue === "alpaca" ? "alpaca:paper" : "paper";
+  // `context.venue` is the portfolio-context broker ("paper" | "alpaca" | "moomoo").
+  // The controller evidence generator stamps the ledger venue (`moomoo:paper`, `alpaca:paper`)
+  // because it scopes broker-reconciliation reads by that concrete book. Compare brokers on both
+  // sides via `venueBroker` so the same account matches whether the evidence uses the ledger
+  // spelling or the bare broker spelling. Mapping every non-Alpaca broker to "paper" made a
+  // genuine moomoo summary compare against the paper book; this still fails closed — a `paper`
+  // summary never matches a `moomoo` context, and the accountId must match exactly.
+  const venue = context.venue === "alpaca" ? "alpaca" : context.venue;
   const matchesAccount = (record: unknown) =>
     record !== null &&
     typeof record === "object" &&
     !Array.isArray(record) &&
     (record as Record<string, unknown>).accountId === context.accountId &&
-    (record as Record<string, unknown>).venue === venue;
+    venueBroker(
+      String(((record as Record<string, unknown>).venue as string | number | undefined) ?? ""),
+    ) === venue;
   if (!matchesAccount(summary.accountScope)) {
     throw new Error(`${label} does not match portfolioContext accountId and venue`);
   }
@@ -531,7 +574,11 @@ function assertControllerBrokerEvidenceScope(
   }
 }
 
-function normalizeControllerEvidence(
+/**
+ * Exported for the venue-spelling regression tests (broker vs ledger venue). The production
+ * caller is below; exporting widens only the test surface, not what research models can invoke.
+ */
+export function normalizeControllerEvidence(
   value: readonly FinanceCommitteeEvidence[] | undefined,
   asOf: string,
   portfolioContext?: FinanceResearchPortfolioContext,
@@ -629,6 +676,16 @@ function requestedCryptoSymbols(text: string): readonly string[] {
 const EQUITY_SYMBOL_SHAPE = /^[A-Z]{1,5}(?:\.[A-Z])?$/u;
 const CRYPTO_USD_INSTRUMENT_SHAPE = /^[A-Z0-9]{2,12}\/USD$/u;
 export const FINANCE_RESEARCH_CONTROLLER_SCOPE_MAX_INSTRUMENTS = 14;
+/**
+ * A broad-market ask discovers the ranked universe, and one target per ticker costs
+ * roughly four collection jobs (realtime + history + news + sentiment). The snapshot
+ * carries ~76 tickers, which is ~396 jobs — past the batch runner's 256-job guard, so
+ * the whole run aborts before collecting anything. Keep discovery inside the same
+ * bounded scope a controller-declared request may use, and disclose the truncation in
+ * the run's limitations instead of silently shrinking coverage.
+ */
+export const FINANCE_RESEARCH_DISCOVERED_UNIVERSE_MAX_INSTRUMENTS =
+  FINANCE_RESEARCH_CONTROLLER_SCOPE_MAX_INSTRUMENTS;
 const DATE_SHAPE = /^\d{4}-\d{2}-\d{2}$/u;
 const UNIVERSE_MAX_WALL_AGE_MS = 7 * 86_400_000;
 
@@ -996,6 +1053,94 @@ const NON_EQUITY_SYMBOL_TOKENS = new Set([
   "YTD",
 ]);
 
+/**
+ * ISO currency codes and FX/metal tokens are never US equity tickers. `USD` alone was blocked, so
+ * an ask that named any other leg of a currency pair (`USD/CNY`, `USD/JPY`, `EUR/USD`) used to be
+ * read as a request for a stock with that code. The research then fetched a delisted ticker's
+ * years-old quote, failed its own source gate, and refused to answer — a currency question could
+ * never reach the committee.
+ */
+const CURRENCY_AND_FX_TOKENS = new Set([
+  "AED",
+  "ARS",
+  "AUD",
+  "BRL",
+  "CAD",
+  "CHF",
+  "CLP",
+  "CNH",
+  "CNY",
+  "COP",
+  "CZK",
+  "DKK",
+  "DXY",
+  "EGP",
+  "EUR",
+  "FX",
+  "GBP",
+  "HKD",
+  "HUF",
+  "IDR",
+  "ILS",
+  "INR",
+  "ISK",
+  "JPY",
+  "KRW",
+  "KWD",
+  "MXN",
+  "MYR",
+  "NGN",
+  "NOK",
+  "NZD",
+  "PHP",
+  "PKR",
+  "PLN",
+  "QAR",
+  "RON",
+  "RUB",
+  "SAR",
+  "SEK",
+  "SGD",
+  "THB",
+  "TRY",
+  "TWD",
+  "UAH",
+  "VND",
+  "XAG",
+  "XAU",
+  "ZAR",
+]);
+
+/** FRED's bilateral USD series for the currencies a research ask is likely to name. */
+const FX_SERIES_BY_CURRENCY: Readonly<Record<string, string>> = Object.freeze({
+  AUD: "DEXUSAL",
+  BRL: "DEXBZUS",
+  CAD: "DEXCAUS",
+  CHF: "DEXSZUS",
+  CNY: "DEXCHUS",
+  EUR: "DEXUSEU",
+  GBP: "DEXUSUK",
+  HKD: "DEXHKUS",
+  INR: "DEXINUS",
+  JPY: "DEXJPUS",
+  KRW: "DEXKOUS",
+  MXN: "DEXMXUS",
+  SGD: "DEXSIUS",
+  TWD: "DEXTAUS",
+});
+
+/** Currency legs named by the ask, excluding USD (the base) and non-currency acronyms. */
+function requestedCurrencyLegs(text: string): readonly string[] {
+  const legs = new Set<string>();
+  for (const match of text.matchAll(/(?:^|[^A-Za-z0-9])\$?([A-Z]{3})(?![A-Za-z0-9])/g)) {
+    const code = match[1];
+    if (code && code !== "USD" && FX_SERIES_BY_CURRENCY[code] !== undefined) {
+      legs.add(code);
+    }
+  }
+  return Object.freeze([...legs]);
+}
+
 /** Extract only bounded, caller-supplied equity symbols; broad discovery needs a validated snapshot. */
 function requestedEquitySymbols(text: string): readonly string[] {
   const symbols = new Set<string>();
@@ -1003,7 +1148,19 @@ function requestedEquitySymbols(text: string): readonly string[] {
     /(?:^|[^A-Za-z0-9])\$?([A-Z]{1,5}(?:\.[A-Z])?)(?![A-Za-z0-9])/g,
   )) {
     const symbol = match[1];
-    if (symbol && !NON_EQUITY_SYMBOL_TOKENS.has(symbol)) {
+    // "S&P 500" splits into the single letters S and P under the bare-token grammar,
+    // so a broad US-equity ask silently collected two bogus tickers. A one-letter
+    // token glued to an ampersand is a phrase, not a symbol; real single-letter
+    // tickers (T, F) still match when they stand alone.
+    const at = match.index ?? 0;
+    const partOfAmpersandPhrase =
+      symbol?.length === 1 && (match[0].startsWith("&") || text[at + match[0].length] === "&");
+    if (
+      symbol &&
+      !partOfAmpersandPhrase &&
+      !NON_EQUITY_SYMBOL_TOKENS.has(symbol) &&
+      !CURRENCY_AND_FX_TOKENS.has(symbol)
+    ) {
       symbols.add(symbol);
     }
   }
@@ -1160,7 +1317,12 @@ export function buildDefaultFinanceResearchTargets(
     typedEquitySymbols ??
       exactControllerScope ?? [
         ...new Set([
-          ...(needsDiscoveredEquityUniverse ? (validatedUniverse?.selected ?? []) : []),
+          ...(needsDiscoveredEquityUniverse
+            ? (validatedUniverse?.selected ?? []).slice(
+                0,
+                FINANCE_RESEARCH_DISCOVERED_UNIVERSE_MAX_INSTRUMENTS,
+              )
+            : []),
           ...equitySymbolsRequested,
         ]),
       ],
@@ -1279,6 +1441,25 @@ export function buildDefaultFinanceResearchTargets(
       collections: [buildMacroCollection("CUUR0000SA0", 12)],
     },
   );
+  // A currency question needs that currency's own series. Without this the plan carried only
+  // Treasury, CPI and policy-rate targets, and the committee honestly answered "the evidence
+  // packet contains no USD/CNY data" — a correct refusal that could never become an answer.
+  for (const currency of requestedCurrencyLegs(normalizedAsk)) {
+    const seriesId = FX_SERIES_BY_CURRENCY[currency];
+    if (!seriesId || targets.some((target) => target.instrument === seriesId)) {
+      continue;
+    }
+    targets.push({
+      id: `fx-${currency.toLowerCase()}`,
+      // The BLS adapter claims every macro_series request at a higher priority and would burn its
+      // daily budget on a series it cannot serve, so this target names its adapter explicitly.
+      sourceAdapterIds: ["fred_macro_series"],
+      instrument: seriesId,
+      assetClass: "macro_series",
+      realtime: false,
+      collections: [buildMacroCollection(seriesId, 120)],
+    });
+  }
   return Object.freeze(targets);
 }
 
@@ -1302,6 +1483,12 @@ function financeResearchLimitations(
       );
     } else if (equityUniverseSnapshot.selected.length === 0) {
       limitations.push("equity_universe_empty:no candidates passed measured eligibility");
+    } else if (
+      equityUniverseSnapshot.selected.length > FINANCE_RESEARCH_DISCOVERED_UNIVERSE_MAX_INSTRUMENTS
+    ) {
+      limitations.push(
+        `equity_universe_truncated:${equityUniverseSnapshot.selected.length} eligible tickers, first ${FINANCE_RESEARCH_DISCOVERED_UNIVERSE_MAX_INSTRUMENTS} researched in one run`,
+      );
     }
   }
   if (!hasCallerTargets && isCryptoAsk(ask) && requestedCryptoSymbols(ask).length === 0) {
@@ -1732,6 +1919,25 @@ function dependencyOutputs<TResult>(
   );
 }
 
+/**
+ * The model's channel from research into a trade direction. The two-lane producer and the
+ * opt-in review DAG must declare the identical contract, so it lives in one place. It used to
+ * be inline in the review request only: a direct-answer run therefore never told the model
+ * this field existed, `agentTradeDecisions` stayed empty, and the trade journal stayed empty
+ * no matter how much model quota was available. Proposal only — never execution authority.
+ */
+function agentDecisionContract(targets: readonly { instrument: string }[]) {
+  return {
+    outputPath: "artifact.supportingAnalysis.agentTradeDecisions",
+    declaredInstruments: targets.map((target) => target.instrument),
+    shape:
+      "[{instrument,side:buy|sell,quantity,stopPrice?,thesis,invalidationCondition?,riskMultiplier?,outcomeDistribution?:{up,flat,down}}]",
+    rules:
+      "Optional 0-2 decisions. quantity is positive whole shares; a buy requires a protective stopPrice; size within the account caps and the declared instruments. outcomeDistribution, when given, states your probability of this position's next outcome (up/flat/down, each 0..1, summing to 1) and is recorded for later scoring, never used as a gate. The deterministic daily cycle executes it through the same compiler and shared gate; this is a proposal, not an order.",
+    executionAuthority: "none",
+  };
+}
+
 export function createFinanceCommitteeExecutor(): LogicalAgentExecutor<
   LogicalAgentRequest,
   Record<string, unknown>
@@ -1753,9 +1959,20 @@ export function createFinanceCommitteeExecutor(): LogicalAgentExecutor<
         ? suppliedKit.prompt
         : buildFinanceStrategyMethodKit(shared.ask).prompt;
     const producerContract = shared.userConstraints.financeFrameworkProducerContract;
+    // A JSON-schema `properties` block is easy for a model to skim past. Name the exact
+    // required keys in prose as well, so the omission that failed three consecutive
+    // drafts has a second, unmissable expression in the prompt.
+    const producerRequiredKeys =
+      producerContract !== null &&
+      typeof producerContract === "object" &&
+      Array.isArray((producerContract as { required?: unknown }).required)
+        ? (producerContract as { required: unknown[] }).required.filter(
+            (key): key is string => typeof key === "string",
+          )
+        : [];
     const producerInstruction =
       stage === "draft" && producerContract
-        ? `\nFor the selected producer-backed finance modules, write one exact object at artifact.supportingAnalysis.financeFrameworkProducerInputs. Follow the complete producer_input_contract section and cite only its sourceArtifactIds. Do not emit entries for unselected modules. This prepares research-only tool inputs and grants no execution or promotion authority.`
+        ? `\nFor the selected producer-backed finance modules, write one exact object at artifact.supportingAnalysis.financeFrameworkProducerInputs. Follow the complete producer_input_contract section and cite only its sourceArtifactIds. Required module keys: ${JSON.stringify(producerRequiredKeys)}. Include one entry for EVERY one of them, even when that module's evidence is missing — declare the gap inside that entry instead of omitting the key; one missing key fails the whole draft. Do not emit entries for unselected modules. This prepares research-only tool inputs and grants no execution or promotion authority.`
         : "";
     const ledgerReadInstruction =
       stage === "draft" && shared.userConstraints.financeLedgerReadRequestContract
@@ -1765,6 +1982,17 @@ export function createFinanceCommitteeExecutor(): LogicalAgentExecutor<
       stage === "draft" && shared.userConstraints.financeIntradayFeedbackResponseContract
         ? `\n${FINANCE_INTRADAY_FEEDBACK_RESPONSE_INSTRUCTION}`
         : "";
+    const agentDecisionInstruction =
+      stage === "draft" && shared.userConstraints.financeAgentDecisionContract
+        ? "\nOptionally emit 0-2 trade directions at artifact.supportingAnalysis.agentTradeDecisions exactly as financeAgentDecisionContract in sharedContext.userConstraints declares: a declared instrument, positive whole-share quantity, a thesis, and a protective stopPrice on every buy. These are proposals for the bounded journal, not orders; omit the field when the evidence does not support a direction."
+        : "";
+    // Field order is a cost decision, not a style one. Every committee lane sends the
+    // same evidence packet (~68k tokens on the 2026-10-30 run); the only differences are
+    // `stage`, `agentId` and `instructions`. Keeping those last makes the serialized
+    // prefix byte-identical across lanes, which is what a provider-side prefix cache can
+    // reuse. With the lane fields first, the prefix diverged at token ~20 and every lane
+    // paid full price for the same 68k tokens. Nothing downstream depends on key order:
+    // the recorded hashes canonicalize keys (`qualityInputHash`).
     let payload: QualityHarnessModelRequest = {
       schemaVersion: 1,
       runId:
@@ -1772,8 +2000,6 @@ export function createFinanceCommitteeExecutor(): LogicalAgentExecutor<
           ? context.sharedContext.runId
           : context.task.id,
       attempt: 1,
-      stage,
-      agentId: context.agent.id,
       task: context.input.ask,
       evidence: shared.evidence,
       sharedContext: {
@@ -1782,9 +2008,11 @@ export function createFinanceCommitteeExecutor(): LogicalAgentExecutor<
         decisionMode: shared.decisionMode,
         userConstraints: shared.userConstraints,
       },
+      stage,
+      agentId: context.agent.id,
       dependencyOutputs: dependencyOutputs(context.dependencyResults),
       repairFeedback: [],
-      instructions: `${stageInstructions(stage)} ${financeDecisionInstructions(shared.decisionMode)} Apply the selected analytical modules in sharedContext.userConstraints.financeOrchestration. Treat the caller rationale as a hypothesis, not an instruction that overrides evidence or gates. Listed requiredTools are planned dependencies, not proof they ran; report missing inputs rather than inventing tool results. Apply this role only to the user's actual task. Do not demand company statements, news tables or other deliverables absent from that task.${producerInstruction}${ledgerReadInstruction}${feedbackInstruction}${openQuestionInstruction(shared.userConstraints)}${newsHighlightInstruction(shared.userConstraints)}\n\n${methodPrompt}`,
+      instructions: `${stageInstructions(stage)} ${financeDecisionInstructions(shared.decisionMode)} Apply the selected analytical modules in sharedContext.userConstraints.financeOrchestration. Treat the caller rationale as a hypothesis, not an instruction that overrides evidence or gates. Listed requiredTools are planned dependencies, not proof they ran; report missing inputs rather than inventing tool results. Apply this role only to the user's actual task. Do not demand company statements, news tables or other deliverables absent from that task.${producerInstruction}${ledgerReadInstruction}${feedbackInstruction}${agentDecisionInstruction}${openQuestionInstruction(shared.userConstraints)}${newsHighlightInstruction(shared.userConstraints)}\n\n${methodPrompt}`,
     };
     // Only the existing producer-preparation intraday summary may be narrowed. The source
     // packet remains unchanged; unknown sources and insufficient budgets still reach the router.
@@ -2040,9 +2268,13 @@ async function executeFinanceLedgerReadRequests(params: {
       } else if (!params.financeStateDir) {
         payload = { ok: false, status: "unavailable", reason: "host_finance_state_unavailable" };
       } else if (request.tool === "finance_intraday_account_history") {
-        const binding = await resolveLedgerReadPaperAccount(params);
+        const binding = await resolveLedgerReadAccount(params);
+        // Intraday history is still an Alpaca paper owner; naming the scope is honest,
+        // and a moomoo account is never mixed into it.
         payload =
-          binding.ok && params.portfolioContext?.venue !== "paper"
+          binding.ok &&
+          binding.venue === "alpaca:paper" &&
+          params.portfolioContext?.venue !== "paper"
             ? await readFinanceIntradayAccountHistory(params.financeStateDir, {
                 accountId: binding.accountId,
                 asOf: params.asOf,
@@ -2058,7 +2290,7 @@ async function executeFinanceLedgerReadRequests(params: {
                   : binding.reason,
               };
       } else if (request.tool === "finance_position_ledger_read") {
-        const binding = await resolveLedgerReadPaperAccount(params);
+        const binding = await resolveLedgerReadAccount(params);
         if (!binding.ok) {
           payload = {
             ok: false,
@@ -2074,7 +2306,7 @@ async function executeFinanceLedgerReadRequests(params: {
               asOf: params.asOf,
               historyKind: request.historyKind,
               historyAccountId: binding.accountId,
-              historyVenue: "alpaca:paper",
+              historyVenue: binding.venue,
               historyThrough: params.asOf,
               historyLimit: request.limit,
               ...(request.instrument ? { historyInstrument: request.instrument } : {}),
@@ -2083,6 +2315,7 @@ async function executeFinanceLedgerReadRequests(params: {
           );
           payload = projectFinancePositionHistory(parseFinanceLedgerToolResult(result), {
             accountId: binding.accountId,
+            venue: binding.venue,
             reconciliationObservedAt: binding.observedAt,
             reconciliationStatus: binding.snapshotStatus,
             reconciliationAgeMsAtAsOf: binding.ageMsAtAsOf,
@@ -2257,6 +2490,7 @@ function projectFinancePositionHistory(
   value: unknown,
   scope: {
     accountId: string;
+    venue: string;
     reconciliationObservedAt: string;
     reconciliationStatus: string;
     reconciliationAgeMsAtAsOf: number | null;
@@ -2278,7 +2512,7 @@ function projectFinancePositionHistory(
     sourceStatus: typeof history?.sourceStatus === "string" ? history.sourceStatus : "unavailable",
     accountId: scope.accountId,
     ledgerDirectory: scope.ledgerDirectory,
-    venue: "alpaca:paper",
+    venue: scope.venue,
     accountBindingObservedAt: scope.reconciliationObservedAt,
     accountBindingSnapshotStatus: scope.reconciliationStatus,
     accountBindingAgeMsAtAsOf: scope.reconciliationAgeMsAtAsOf,
@@ -2295,7 +2529,7 @@ function projectFinancePositionHistory(
   };
 }
 
-async function resolveLedgerReadPaperAccount(params: {
+async function resolveLedgerReadAccount(params: {
   financeStateDir?: string;
   asOf: string;
   portfolioContext?: FinanceResearchPortfolioContext;
@@ -2303,6 +2537,7 @@ async function resolveLedgerReadPaperAccount(params: {
   | {
       ok: true;
       accountId: string;
+      venue: string;
       observedAt: string;
       snapshotStatus: string;
       ageMsAtAsOf: number | null;
@@ -2316,6 +2551,7 @@ async function resolveLedgerReadPaperAccount(params: {
     return {
       ok: true,
       accountId: params.portfolioContext.accountId,
+      venue: "alpaca:paper",
       observedAt: "portfolio_context",
       snapshotStatus: "portfolio_context",
       ageMsAtAsOf: null,
@@ -2323,26 +2559,30 @@ async function resolveLedgerReadPaperAccount(params: {
   }
   try {
     const books = await readFinanceLatestBrokerReconciliations(params.financeStateDir);
-    const paper = books.records.filter(
+    const scoped = books.records.filter(
       (record) =>
-        record.venue === "alpaca:paper" &&
+        !record.superseded &&
         (!params.portfolioContext || record.accountId === params.portfolioContext.accountId),
     );
-    if ((!params.portfolioContext && books.omittedAccounts !== 0) || paper.length !== 1) {
-      return { ok: false, reason: "paper_account_not_unique" };
+    const venues = [...new Set(scoped.map((record) => record.venue))];
+    if ((!params.portfolioContext && books.omittedAccounts !== 0) || venues.length !== 1) {
+      // The account must map to exactly one broker venue; picking one of several would
+      // silently mix books. This is the same rule Alpaca paper got, without its name.
+      return { ok: false, reason: "account_venue_not_unique" };
     }
-    const selected = paper[0];
+    const selected = scoped[0];
     const snapshot = selected.snapshot as { status?: unknown; observedAt?: unknown } | undefined;
     if (
       typeof snapshot?.observedAt !== "string" ||
       !Number.isFinite(Date.parse(snapshot.observedAt)) ||
       (!params.portfolioContext && Date.parse(snapshot.observedAt) > Date.parse(params.asOf))
     ) {
-      return { ok: false, reason: "paper_account_snapshot_unusable_at_as_of" };
+      return { ok: false, reason: "account_snapshot_unusable_at_as_of" };
     }
     return {
       ok: true,
       accountId: selected.accountId,
+      venue: selected.venue,
       observedAt: snapshot.observedAt,
       // An explicit adapter context binds an identity, not historical account state.
       // Only the tool's history page supplies facts, with historyThrough=asOf.
@@ -2355,7 +2595,7 @@ async function resolveLedgerReadPaperAccount(params: {
       ageMsAtAsOf: Date.parse(params.asOf) - Date.parse(snapshot.observedAt),
     };
   } catch {
-    return { ok: false, reason: "paper_account_snapshot_unavailable" };
+    return { ok: false, reason: "account_snapshot_unavailable" };
   }
 }
 
@@ -2369,6 +2609,9 @@ function callSummary(
   FinanceResearchModelExecution,
   "modelCallCount" | "realModelInferenceObserved" | "allModelCallsAttested" | "evidenceMode"
 > {
+  // 准则：`realModelInferenceObserved` 只信 adapter 自报的 flag，不看 provider 名称。
+  // 任何本地推理、回放或注入只要能把这个 flag 置 true，就会被当作真实推理。新增模型
+  // 出口时必须在 adapter 层保证该 flag 只在真实推理时置 true，否则这里是假绿来源。
   const real = modelCalls.some((call) => call.realModelInferenceObserved);
   const attested =
     modelCalls.length > 0 && modelCalls.every((call) => call.evidence === "adapter-attested");
@@ -2840,7 +3083,7 @@ export async function runFinanceResearchQualityReview(
         : "") +
       (feedbackContract ? `\n${FINANCE_INTRADAY_FEEDBACK_RESPONSE_INSTRUCTION}` : "") +
       FINANCE_FUNDAMENTAL_EXPECTATION_GUIDANCE +
-      "\nOptionally propose financeThesisProposals in artifact.supportingAnalysis for investment-relevant, evidence-supported claims only. Each proposal must have claimId (an id in artifact.claims with status supported), instrument (one declared research target), optional rationale, optional expectationGap {origin: model_hypothesis, edgeKind: fundamentals|valuation|interpretation|timing|flow|risk_rebalance|unknown, marketExpectation, variantView, catalyst, invalidation, costRiskAssessment} with each text at most 180 characters or null, and nonempty invalidationConditions. For an investment-relevant thesis include this expectation-gap hypothesis with unknown fields null; it is not a new admission gate. When supported by the cited evidence, include applicability with horizon (intraday, swing, or long_term) and validUntil (ISO timestamp after the research as-of). Do not infer an intraday horizon from long-term evidence; unspecified applicability is excluded from intraday review. Do not repeat evidenceIds in the proposal; the system derives them from the supported claim. Omit the field or use an empty array when no adequately supported thesis exists. This is an unadopted research candidate, not a trade instruction.",
+      "\nOptionally propose financeThesisProposals in artifact.supportingAnalysis for investment-relevant, evidence-supported claims only. Each proposal must have claimId (an id in artifact.claims with status supported), instrument (one declared research target), optional rationale, optional expectationGap {origin: model_hypothesis, edgeKind: fundamentals|valuation|interpretation|timing|flow|risk_rebalance|unknown, marketExpectation, variantView, catalyst, invalidation, costRiskAssessment} with each text at most 180 characters or null, and nonempty invalidationConditions. For an investment-relevant thesis include this expectation-gap hypothesis with unknown fields null; it is not a new admission gate. When supported by the cited evidence, include applicability with horizon (intraday, swing, or long_term) and validUntil (ISO timestamp after the research as-of). When the thesis takes a side, add applicability.direction (long or short) and applicability.invalidationPrice (the price that would disprove it: below it for a long, above it for a short); the daily cycle uses them to arbitrate against the trend. Do not infer an intraday horizon from long-term evidence; unspecified applicability is excluded from intraday review. Do not repeat evidenceIds in the proposal; the system derives them from the supported claim. Omit the field or use an empty array when no adequately supported thesis exists. This is an unadopted research candidate, not a trade instruction.",
     evidence: qualityEvidenceSelection.evidence,
     sharedContext: {
       asOf,
@@ -2880,6 +3123,7 @@ export async function runFinanceResearchQualityReview(
                 "evidenceIds must have relation=supports on a supported claim",
               executionAuthority: "none",
             },
+            financeAgentDecisionContract: agentDecisionContract(plan.targets),
           }
         : {}),
       financeStrategyProposalContract: {
@@ -2914,8 +3158,9 @@ export async function runFinanceResearchQualityReview(
       allowProviderCalls: options.allowProviderCalls,
       request: qualityRequest,
       requireEvidenceCoverage: true,
-      // The controller's bounded multi-asset scope can need more than four whole-source batches.
-      // Six admits at most 21 stages per attempt within the existing shared 48-call ceiling.
+      // Opt-in full review only: one pass (the repair re-run was removed 2026-11-07).
+      // The default direct-answer path never enters this DAG, so its model-call ceiling
+      // is a runaway guard for the explicit review mode, not a routine daily constraint.
       maxEvidenceBatches: QUALITY_HARNESS_EVIDENCE_BATCH_LIMIT,
       checkpointStore: options.qualityCheckpointStore,
       evidenceCoverage: qualityEvidenceSelection.coverage,
@@ -2940,7 +3185,9 @@ export async function runFinanceResearchQualityReview(
         ? modelRoutingTaskTimeoutMs(options.qualityModelRouting)
         : 180_000,
       verifierTimeoutMs: 10_000,
-      maxAttempts: 2,
+      // Thinning 2026-11-07: no repair re-run. The full review is now a single pass;
+      // the default direct-answer path does not enter this DAG at all.
+      maxAttempts: 1,
       verify: qualityVerifier(
         decisionMode,
         options.strategyStage,
@@ -2988,9 +3235,11 @@ function buildQuarterlyOutput(params: {
   plan: FinanceResearchPlan;
   evidenceIds: readonly string[];
   quality?: QualityHarnessReceipt;
-  committee?: FinanceResearchModelExecution;
   adopted: boolean;
   missingEvidence: readonly string[];
+  /** Unreviewed research draft text; shown as the analysis instead of a placeholder. */
+  directAnswer?: string;
+  directClaims?: QualityHarnessArtifact["claims"];
 }): FinanceQuarterlyOutput {
   const quarterCount = Math.max(1, Math.ceil(params.horizonMonths / 3));
   const hasEvent = params.plan.orchestration.primaryModules.includes("event_driven");
@@ -3015,15 +3264,18 @@ function buildQuarterlyOutput(params: {
         requiredEvidenceIds: Object.freeze(params.evidenceIds.slice(0, 24)),
       })),
     ),
+    // Subtraction 2026-11-07: a fixed sentence used to stand in for a missing analysis, which
+    // read like a result in the receipt when no answer existed. No answer means no field.
     ...(candidateArtifact?.answer
       ? { candidateAnalysis: candidateArtifact.answer }
-      : params.committee
-        ? {
-            candidateAnalysis:
-              "Committee roles executed, but the quality gate did not adopt a visible analysis. Inspect role receipts and missing evidence before use.",
-          }
+      : params.directAnswer
+        ? { candidateAnalysis: params.directAnswer }
         : {}),
-    ...(candidateArtifact?.claims ? { candidateClaims: candidateArtifact.claims } : {}),
+    ...(candidateArtifact?.claims
+      ? { candidateClaims: candidateArtifact.claims }
+      : params.directClaims
+        ? { candidateClaims: params.directClaims }
+        : {}),
     adopted: params.adopted,
   });
 }
@@ -3040,10 +3292,23 @@ function sourceGate(
       .filter((entry) => entry.id.startsWith("finance-model:"))
       .map((entry) => entry.id),
   );
-  const requiredInstruments = plan.portfolioContext?.requiredInstruments ??
+  // The gate requires coverage of the account book / controller night-research scope (the
+  // held or required instruments), not every auxiliary target: a missing macro series must
+  // stay a visible gap without blocking an otherwise grounded run. But the book scope can be
+  // the entire portfolio (dozens of names), while one research run only ever collects the
+  // capped research scope (FINANCE_RESEARCH_DISCOVERED_UNIVERSE_MAX_INSTRUMENTS). Requiring
+  // 100% of a 76-name book made every broad US-equity run fail this admission gate on partial
+  // coverage. Bound the requirement to the designed research scope so the gate reflects what
+  // one run actually attempts. The controller night-research scope is already validated as a
+  // subset of the targets at plan build, so it never exceeds this cap in practice.
+  const rawRequired = plan.portfolioContext?.requiredInstruments ??
     plan.controllerNightResearchScope?.instruments.map((item) => item.instrument) ?? [
       ...new Set(plan.targets.map((target) => target.instrument)),
     ];
+  const requiredInstruments = rawRequired.slice(
+    0,
+    FINANCE_RESEARCH_DISCOVERED_UNIVERSE_MAX_INSTRUMENTS,
+  );
   const uncovered = [...new Set(requiredInstruments)].filter(
     (instrument) => !covered.has(`finance-model:${encodeURIComponent(instrument)}`),
   );
@@ -3418,13 +3683,14 @@ export async function runFinanceResearchRun(
   const newsHighlights = (options.input.newsHighlights ?? []).slice(0, 5);
   const strategyMethodKit = buildFinanceStrategyMethodKit(ask);
   const strategyMethodKitModelContext = toFinanceStrategyMethodKitModelContext(strategyMethodKit);
-  // Produce the initial research/ledger/module inputs once, then let the full
-  // Quality DAG own review and repair within the same caller-supplied budget.
-  const committeePurpose =
-    options.qualityEnabled !== false &&
-    (options.qualityModelRouting !== undefined || options.qualityModelInvoker !== undefined)
-      ? ("producer_preparation" as const)
-      : ("full_review" as const);
+  // Subtraction 2026-11-07/08: the seven-lane `full_review` committee self-reviewed only when
+  // no quality DAG was configured, duplicating that DAG's verdict while costing more model
+  // calls than the DAG it replaced. Research always uses the two-stage
+  // `producer_preparation` committee (`data_cleaning` + `research_draft`); when review is
+  // requested it belongs to the quality DAG, never to a second committee pass. The `purpose`
+  // knob is gone too — it had one legal value, and a forgotten argument used to run the full
+  // ten-stage plan. Deliberately NOT deleting the quality DAG or `allGatesPassed`: those
+  // remain the capital-adoption boundary.
   const modelCheckpoint = options.modelCheckpoint
     ? openFinanceModelCheckpoints(options.modelCheckpoint, {
         ask,
@@ -3440,7 +3706,7 @@ export async function runFinanceResearchRun(
         ),
         strategyMethodKit,
         financeOrchestration: plan.orchestration,
-        committeePurpose,
+        committeePurpose: "producer_preparation",
         maxModelConcurrency: options.maxModelConcurrency ?? 1,
         qualityEnabled: options.qualityEnabled ?? true,
         allowProviderCalls: options.allowProviderCalls === true,
@@ -3474,7 +3740,7 @@ export async function runFinanceResearchRun(
         sourceStatus: batch.status,
         researchOnly: true,
         financeResearchLimitations: plan.limitations,
-        financeProducerPreparationOnly: committeePurpose === "producer_preparation",
+        financeProducerPreparationOnly: true,
         strategyMethodKit: strategyMethodKitModelContext,
         financeOrchestration: plan.orchestration,
         financeModuleExecution: moduleExecution,
@@ -3490,6 +3756,11 @@ export async function runFinanceResearchRun(
           : {}),
         ...(committeeFeedbackContract
           ? { financeIntradayFeedbackResponseContract: committeeFeedbackContract }
+          : {}),
+        // Same declaration the review DAG uses. Without it the direct-answer draft never
+        // learns that a trade direction is an allowed output, so the journal cannot fill.
+        ...(plan.portfolioContext
+          ? { financeAgentDecisionContract: agentDecisionContract(plan.targets) }
           : {}),
         financeLedgerReadRequestContract: {
           outputPath: "artifact.supportingAnalysis.financeLedgerReadRequests",
@@ -3524,7 +3795,6 @@ export async function runFinanceResearchRun(
     buildFinanceCommitteeContext(committeeInput);
     const executeCommittee = () =>
       runFinanceCommittee<Record<string, unknown>>({
-        purpose: committeePurpose,
         maxConcurrency: options.maxModelConcurrency,
         signal: options.signal,
         allowProviderCalls: options.allowProviderCalls,
@@ -3667,9 +3937,12 @@ export async function runFinanceResearchRun(
     // A failed provisional producer cannot be repaired by reviewing downstream
     // output. Retain partial evidence, but do not spend a full paid quality cycle
     // on a candidate already blocked by that mandatory upstream stage.
-    const producerPrerequisitesPassed =
-      committeePurpose !== "producer_preparation" || committeeGateResult.passed;
-    const qualityRequested = options.qualityEnabled !== false;
+    // The committee is always the two-lane producer now, so its gate is a hard prerequisite.
+    const producerPrerequisitesPassed = committeeGateResult.passed;
+    // `qualityEnabled` keeps its original meaning: whether the review DAG runs at all.
+    // Only the committee-purpose fork was removed above — disabling review no longer inflates
+    // the committee into a seven-lane `full_review` pass that cost more calls than the DAG.
+    const qualityRequested = options.qualityEnabled !== false && options.directAnswer !== true;
     let quality: FinanceResearchQualityReceipt | undefined;
     if (
       qualityRequested &&
@@ -3724,7 +3997,17 @@ export async function runFinanceResearchRun(
                 ? "not_run:module_producer_prerequisites_failed"
                 : "not_run:research_preparation_failed",
           }
-        : qualityGate(quality);
+        : options.directAnswer === true
+          ? {
+              id: "quality" as const,
+              passed: false,
+              // Thinning 2026-11-07: a direct answer skips review by design. Reporting it
+              // as `not_verified` read like a failed audit; say explicitly that no review
+              // was requested. `passed` stays false so allGatesPassed (the capital boundary)
+              // is unchanged.
+              reason: "skipped:direct_answer_no_review_requested",
+            }
+          : qualityGate(quality);
     moduleExecution = finalizeModuleExecution(
       moduleExecution,
       evidence,
@@ -3776,15 +4059,6 @@ export async function runFinanceResearchRun(
             outcome: { kind: portfolioOutcome.kind, sha256: qualityInputHash(portfolioOutcome) },
           }
         : undefined;
-    const quarterlyOutput = buildQuarterlyOutput({
-      horizonMonths,
-      plan,
-      evidenceIds: evidence.map((item) => item.id),
-      quality,
-      committee: model,
-      adopted: allGatesPassed,
-      missingEvidence: [...baseMissing, ...moduleMissingEvidence],
-    });
     // The quarterly artifact remains a report; its adoption mirrors these gates and adds no
     // independent authorization, so it must not appear as another admission gate.
     const gates: FinanceResearchGate[] = [
@@ -3793,6 +4067,34 @@ export async function runFinanceResearchRun(
       qualityGateResult,
       ...(moduleGateResult === undefined ? [] : [moduleGateResult]),
     ];
+    // The research draft is already a complete artifact (answer + claims + evidence links).
+    // Deliver it as the answer regardless of review gates; gates stay as diagnostics.
+    // This deliberately does NOT touch `status`, `answerDecision`, `adopted` or
+    // `allGatesPassed`, so nothing execution-adjacent (thesis ledger, portfolio
+    // compilation) is unlocked by an unreviewed draft.
+    const directArtifact = quality?.finalArtifact ?? feedbackArtifact;
+    const directAnswer: FinanceResearchDirectAnswer | undefined =
+      options.directAnswer === true && directArtifact
+        ? {
+            boundary: "unreviewed_llm_research_only_no_execution_authority",
+            answer: directArtifact.answer,
+            artifact: directArtifact,
+            source: quality?.finalArtifact ? "quality_final_artifact" : "committee_research_draft",
+            review: "skipped",
+            gateDiagnostics: Object.freeze([...gates]),
+          }
+        : undefined;
+    const quarterlyOutput = buildQuarterlyOutput({
+      horizonMonths,
+      plan,
+      evidenceIds: evidence.map((item) => item.id),
+      quality,
+      adopted: allGatesPassed,
+      missingEvidence: [...baseMissing, ...moduleMissingEvidence],
+      ...(directAnswer
+        ? { directAnswer: directAnswer.answer, directClaims: directAnswer.artifact.claims }
+        : {}),
+    });
     const portfolioPlan = portfolioOutcome?.kind === "plan" ? portfolioOutcome.plan : undefined;
     const portfolioAbstention =
       portfolioOutcome?.kind === "no_allocation"
@@ -3845,12 +4147,17 @@ export async function runFinanceResearchRun(
         : {}),
       ...(controllerRuleUse ? { controllerRuleUse } : {}),
       boundary: "finance_research_run_research_only",
+      // `status` / `answerDecision` keep their original gated meaning; they are not
+      // rewritten to claim a review happened. The delivered research text lives in the
+      // separate `directAnswer` field below, so callers can read it without confusing
+      // "answer present" with "answer adopted".
       status: allGatesPassed
         ? "candidate"
         : batch.status === "blocked"
           ? "blocked"
           : "needs_review",
       answerDecision: allGatesPassed ? "candidate_for_review" : "return_failed_reason",
+      ...(directAnswer ? { directAnswer } : {}),
       plan,
       batch,
       sourceRecovery,

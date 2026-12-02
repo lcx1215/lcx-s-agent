@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+/**
+ * Research web autopilot live smoke.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 
 import { createResearchWebAutopilotTool } from "../../src/agents/tools/research-web-autopilot-tool.ts";
 

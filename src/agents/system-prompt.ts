@@ -349,7 +349,7 @@ function buildStrategyDoctrineSection() {
     "Higher-frequency, execution-speed, and factor-mining work is allowed only as an explicitly selected mode with a declared adapter and a stated risk budget. It is never entered by default and never as a silent escalation from research.",
     "Treat shorting as secondary / defensive / future hedge capability, not a co-equal mainline.",
     "Prefer macroeconomic and fundamental deduction plus causal reasoning over naive historical pattern fitting.",
-    "Be skeptical of attractive backtests: explicitly consider overfitting, survivor bias, sample-out logic, and cross-validation mindset.",
+    "Be skeptical of attractive backtests: explicitly consider overfitting, survivor bias, sample-out logic, and cross-validation mindset. When a strategy was chosen from several candidates, do not stop at naming the bias: run quant_lab expected_max_sharpe with the number of trials you tried, deflated_sharpe on the selected returns, and backtest_overfit_probability on all candidate series, then report whether the edge survives. A Sharpe below its expected-max chance level or a PBO >= 0.5 is not a finding.",
     "",
   ];
 }

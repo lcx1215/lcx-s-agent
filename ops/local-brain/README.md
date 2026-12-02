@@ -2,6 +2,11 @@
 
 Use this when the chat context is gone and you need to quickly resume LCX local-brain work.
 
+> 2026-11-01: The MiniMax teacher lane is retired. Commands in this file that
+> mention `minimax-brain-*` or `minimax-quota-*` are historical and must not be
+> scheduled. Current local work uses the Qwen local specialist
+> (`scripts/local-model/lcx_text_worker.py`).
+
 For the system-level map and plane ownership, start with
 [`ops/architecture/LCX-SYSTEM-ARCHITECTURE.md`](../architecture/LCX-SYSTEM-ARCHITECTURE.md).
 This runbook is the local-brain implementation lane beneath that map; it is

@@ -80,6 +80,36 @@ export type WorldResearchTopic = Readonly<{
  * per run with `--topic`, or wholesale with `--watchlist <file>`.
  */
 export const WORLD_RESEARCH_TOPICS: readonly WorldResearchTopic[] = Object.freeze([
+  // US equities are the research mandate, so the core equity lens leads the list:
+  // `selectOpenQuestions` takes the first surviving candidates, and a macro-only
+  // default lens would spend every committee on rates and FX instead of the market
+  // the book actually trades.
+  {
+    id: "us_large_cap",
+    label: "S&P 500 trend",
+    kind: "sector",
+    seriesIds: ["SP500"],
+    newsQueries: ["S&P 500 outlook"],
+  },
+  {
+    id: "us_tech",
+    label: "Nasdaq composite trend",
+    kind: "sector",
+    seriesIds: ["NASDAQCOM"],
+    newsQueries: ["nasdaq 100 outlook"],
+  },
+  {
+    id: "us_earnings_revisions",
+    label: "US earnings revisions",
+    kind: "theme",
+    newsQueries: ["earnings revisions"],
+  },
+  {
+    id: "us_sector_rotation",
+    label: "US sector rotation",
+    kind: "sector",
+    newsQueries: ["sector rotation"],
+  },
   {
     id: "us_rates_10y",
     label: "US 10-year Treasury yield",

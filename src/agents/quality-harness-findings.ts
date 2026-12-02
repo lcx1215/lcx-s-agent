@@ -46,6 +46,14 @@ export type QualityFindingReceipt = QualityFinding &
     evidenceSha256: string;
     reviewer?: string;
     closureFailure?: string;
+    /**
+     * Why an unresolved finding is unresolved. `security` = forged or unattested closure
+     * (unknown claim anchor, mismatched quote, self-review, version mismatch, invalid or
+     * uncited evidence) and must keep blocking. `procedural` = the closure block was missing
+     * or incomplete; it stays visible but must not fail an otherwise grounded run
+     * (2026-11-08). Only `closure_missing_or_invalid` maps to `procedural`.
+     */
+    failureKind?: "procedural" | "security";
     resolution?: QualityFindingResolution;
   }>;
 
@@ -134,7 +142,12 @@ export function reconcileQualityFindings(
   const formatter = actualModel("formatting");
   const resolutions = closure?.resolutions ?? [];
   const ids = new Set(findings.map((finding) => finding.id));
-  const valid =
+  // Two independent questions, deliberately kept apart (2026-11-08):
+  // - attestation: was the closure produced by an independent, attested reviewer against
+  //   THIS artifact and evidence version? A failure here is forgery or self-review.
+  // - completeness: did the closure actually cover every finding? A failure here is
+  //   procedural and must stay visible without failing the run.
+  const attestationValid =
     !!reviewer &&
     !!draft &&
     !!formatter &&
@@ -142,12 +155,19 @@ export function reconcileQualityFindings(
     reviewer !== formatter &&
     review?.verdict === "pass" &&
     review.criticalFindings.length === 0 &&
-    review.evidenceGaps.length === 0 &&
-    closure?.artifactSha256 === packet.artifactSha256 &&
-    closure.evidenceSha256 === packet.evidenceSha256 &&
+    review.evidenceGaps.length === 0;
+  // A missing closure is NOT a version mismatch. Keep them apart so only a closure that
+  // exists but pins a different artifact/evidence version counts as forgery.
+  const closureVersionValid =
+    closure !== undefined &&
+    closure.artifactSha256 === packet.artifactSha256 &&
+    closure.evidenceSha256 === packet.evidenceSha256;
+  const closureComplete =
+    closure !== undefined &&
     resolutions.length === findings.length &&
     new Set(resolutions.map((entry) => entry.findingId)).size === findings.length &&
     resolutions.every((entry) => ids.has(entry.findingId));
+  const valid = attestationValid && closureVersionValid && closureComplete;
   const evidenceIds = new Set(evidence.map((entry) => entry.id));
   const text = [artifact.answer, ...artifact.claims.map((claim) => claim.text)].join("\n");
   return findings.map((finding) => {
@@ -179,31 +199,36 @@ export function reconcileQualityFindings(
       resolution.evidenceIds.length > 0 &&
       resolution.evidenceIds.every((id) => evidenceIds.has(id)) &&
       resolutionEvidenceCitedByClaim;
+    const failure: { closureFailure: string; failureKind: "procedural" | "security" } =
+      !attestationValid
+        ? { closureFailure: "review_attestation_invalid", failureKind: "security" }
+        : closure !== undefined && !closureVersionValid
+          ? { closureFailure: "closure_version_mismatch", failureKind: "security" }
+          : !closureComplete
+            ? { closureFailure: "closure_missing_or_invalid", failureKind: "procedural" }
+            : !anchorValid
+              ? { closureFailure: "artifact_claim_anchor_invalid", failureKind: "security" }
+              : source?.verdict === "reject"
+                ? { closureFailure: "source_review_rejected", failureKind: "security" }
+                : finding.category === "verdict"
+                  ? { closureFailure: "finding_without_details", failureKind: "security" }
+                  : resolution?.status !== "resolved"
+                    ? { closureFailure: "reviewer_left_unresolved", failureKind: "security" }
+                    : !resolution.evidenceIds.length ||
+                        resolution.evidenceIds.some((id) => !evidenceIds.has(id))
+                      ? { closureFailure: "resolution_evidence_invalid", failureKind: "security" }
+                      : !resolutionEvidenceCitedByClaim
+                        ? {
+                            closureFailure: "resolution_evidence_not_cited_by_claim",
+                            failureKind: "security",
+                          }
+                        : { closureFailure: "artifact_quote_not_found", failureKind: "security" };
     return {
       ...finding,
       artifactSha256: packet.artifactSha256,
       evidenceSha256: packet.evidenceSha256,
       status: resolved ? "resolved" : "unresolved",
-      ...(!resolved
-        ? {
-            closureFailure: !valid
-              ? "closure_missing_or_invalid"
-              : !anchorValid
-                ? "artifact_claim_anchor_invalid"
-                : source?.verdict === "reject"
-                  ? "source_review_rejected"
-                  : finding.category === "verdict"
-                    ? "finding_without_details"
-                    : resolution?.status !== "resolved"
-                      ? "reviewer_left_unresolved"
-                      : !resolution.evidenceIds.length ||
-                          resolution.evidenceIds.some((id) => !evidenceIds.has(id))
-                        ? "resolution_evidence_invalid"
-                        : !resolutionEvidenceCitedByClaim
-                          ? "resolution_evidence_not_cited_by_claim"
-                          : "artifact_quote_not_found",
-          }
-        : {}),
+      ...(!resolved ? failure : {}),
       ...(reviewer ? { reviewer } : {}),
       ...(resolution ? { resolution } : {}),
     };

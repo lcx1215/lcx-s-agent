@@ -308,6 +308,43 @@ it("describes schema fields without echoing model-authored values or unknown key
   expect(detail).not.toContain("private text");
 });
 
+it("names a missing producer-input object and unselected keys as actionable reasons", () => {
+  // The observed failure was the model omitting supportingAnalysis entirely; the old
+  // fallback said "must contain ALL selectedModuleIds", which never told it the object
+  // itself was missing.
+  const missing = describeFinanceProducerInputError(
+    new Error("financeFrameworkProducerInputs must be an object"),
+  );
+  expect(missing).toContain(
+    "artifact.supportingAnalysis.financeFrameworkProducerInputs is required",
+  );
+  const unselected = describeFinanceProducerInputError(
+    new Error("financeFrameworkProducerInputs contains unselected modules: model_key"),
+  );
+  expect(unselected).toContain("emit only the selected module keys");
+  expect(unselected).not.toContain("model_key");
+});
+
+it("names exactly which selected module keys are missing instead of a generic message", () => {
+  // Regression: a draft that dropped one of several selected module entries failed three
+  // times in a row because the feedback never named the omitted key. The parser now throws
+  // a precise message and the describer surfaces it.
+  let failure: unknown;
+  try {
+    parseFinanceDomainProducerInputs({
+      value: {},
+      plan: plan(),
+      evidenceIds: new Set(["evidence-1"]),
+    });
+  } catch (error) {
+    failure = error;
+  }
+  const detail = describeFinanceProducerInputError(failure);
+  expect(detail).toContain("event_driven");
+  expect(detail).toContain("selected module keys");
+  expect(detail).not.toContain("private text");
+});
+
 describe("optional original learning-task producer handoff", () => {
   const learning = {
     sourceArtifacts: ["evidence-1"],

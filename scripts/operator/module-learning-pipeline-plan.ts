@@ -1,3 +1,9 @@
+/**
+ * Module learning pipeline plan.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import path from "node:path";
 import { createModuleLearningPipelinePlanTool } from "../../src/agents/tools/module-learning-pipeline-plan-tool.ts";
 import { DEFAULT_WORKSPACE_DIR } from "./lcx-local-paths.ts";

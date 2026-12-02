@@ -564,6 +564,13 @@ function measureWindow(params: {
     (group) => group.length >= 2 && group.every((bar) => bar.sampleCount === null),
   );
 
+  // Statistical boundary (2026-11-12 independent review): this is bar ROWS SUMMED ACROSS
+  // EVERY INSTRUMENT, not an independent sample size. Measured on the live ledger: 159,932
+  // rows over 9,197 distinct sessions (17.4x inflation). It gates only `minObservations`
+  // and is a coverage figure in the report; never use it for significance, t-statistics or
+  // confidence. `autocorrelationFunction` / `neweyWestMean` already exist in
+  // quant-math-advanced.ts and are deliberately NOT wired into readiness until the system
+  // has real net-of-cost P&L samples to validate. Adding them now would fit noise.
   return {
     observationCount: barsPresent ? bars.length : marks.length,
     barsPresent,

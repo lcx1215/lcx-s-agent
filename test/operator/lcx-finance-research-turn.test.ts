@@ -12,7 +12,10 @@ vi.mock("../../src/agents/finance-credential-env.js", () => ({
     ALPACA_API_SECRET_KEY: "SYNTHETIC_ONLY",
   }),
 }));
-import { runFinanceResearchTurn as runResearchTurn } from "../../scripts/operator/lcx-finance-research-turn.js";
+import {
+  isExecutingControl,
+  runFinanceResearchTurn as runResearchTurn,
+} from "../../scripts/operator/lcx-finance-research-turn.js";
 import { createFinanceExecutionSafetyContext } from "../../src/agents/finance-execution-safety.js";
 import {
   buildFinanceResearchMathEvidence,
@@ -206,6 +209,19 @@ function fixture(assetClass: "us_equity" | "crypto" = "us_equity") {
 }
 
 describe("research operator calls the existing execution bridge", () => {
+  it("gates Moomoo paper on recovery exactly like Alpaca, but not shadow", () => {
+    const executor = async () => ({ ok: false as const, stage: "place" as const, refusals: [] });
+    // Moomoo paper with an injected executor is an executing mode -> must recover first.
+    expect(isExecutingControl({ mode: "paper", placementExecutor: executor })).toBe(true);
+    // Legacy alpaca paper unchanged.
+    expect(isExecutingControl({ mode: "alpaca_paper" })).toBe(true);
+    // paper WITHOUT an executor is not placement-capable -> no gate.
+    expect(isExecutingControl({ mode: "paper" })).toBe(false);
+    // shadow / undefined never gate.
+    expect(isExecutingControl({ mode: "shadow" })).toBe(false);
+    expect(isExecutingControl(undefined)).toBe(false);
+  });
+
   it("runs supplied evidence and model output through the stock paper controller", async () => {
     const f = fixture();
     const result = await runFinanceResearchTurn(["--instrument", f.instrument], f.deps);

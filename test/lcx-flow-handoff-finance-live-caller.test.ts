@@ -121,12 +121,29 @@ describe("same-attempt original live research CLI -> scheduler -> original day c
     "source_timeout",
     "quality_failure",
     "run_timeout",
-  ] as const)("retains original %s failure without day dispatch", async (fault) => {
+  ] as const)("retains original %s failure without adopting a plan", async (fault) => {
     const result = await probe(fault, { fault });
     expect(result.result.nativeScheduler.accepted).toBe(false);
-    expect(result.result.nativeScheduler.children.map((child) => child.kind)).toEqual(["research"]);
+    // A classified provider/process stop is not a research verdict, so the
+    // deterministic active-rule lane may still run — without a plan and with its own
+    // readiness/funds/quote/risk gates — and a refusing rule cycle is followed by the
+    // plan-free maintenance pass. Every other research failure keeps the book
+    // observation pass only.
+    const ruleLaneExpected = fault === "source_timeout" || fault === "run_timeout";
+    const children = result.result.nativeScheduler.children;
+    expect(children.map((child) => child.kind)).toEqual(
+      ruleLaneExpected ? ["research", "day", "day"] : ["research", "day"],
+    );
+    for (const child of children.slice(1)) {
+      // No research plan is ever handed to a day child after a failed research run.
+      expect(child.argv).not.toContain("--portfolio-plan");
+    }
+    const lastDay = children.at(-1)!.argv;
+    expect(lastDay).toContain("--maintenance-only");
     expect(result.cliOutput?.portfolioPlanWritten).toBeUndefined();
-    expect(result.result.dayReport).toBeUndefined();
+    if (!ruleLaneExpected) {
+      expect(result.result.dayReport).toBeUndefined();
+    }
     expect(result.result.nativeScheduler.children[0].closeCode).not.toBe(0);
     if (fault === "run_timeout") {
       expect(result.lateResult).toEqual({

@@ -39,6 +39,9 @@ import {
 import {
   adfTest,
   adjustPValues,
+  backtestOverfitProbability,
+  deflatedSharpe,
+  expectedMaxSharpe,
   correlationMatrix,
   covarianceMatrix,
   grangerCausality,
@@ -68,7 +71,7 @@ import { ToolInputError, jsonResult, readStringParam } from "./common.js";
 const NumberArray = Type.Array(Type.Number());
 const NumberMatrix = Type.Array(NumberArray);
 
-const QuantLabSchema = Type.Object({
+export const QuantLabSchema = Type.Object({
   action: Type.String(),
   series: Type.Optional(NumberArray),
   states: Type.Optional(Type.Number()),
@@ -156,6 +159,18 @@ const QuantLabSchema = Type.Object({
   unstableRangeThreshold: Type.Optional(Type.Number()),
   alpha: Type.Optional(Type.Number()),
   pValues: Type.Optional(NumberArray),
+  // Backtest-overfitting actions (expected_max_sharpe / deflated_sharpe /
+  // backtest_overfit_probability). The tool host uses Value.Check (not Clean) and forwards
+  // arguments verbatim, so these fields reach execute even without being declared; declaring
+  // them keeps the tool schema complete and self-documenting for the model.
+  returns: Type.Optional(NumberArray),
+  trialSeries: Type.Optional(Type.Array(NumberArray)),
+  trials: Type.Optional(Type.Number()),
+  years: Type.Optional(Type.Number()),
+
+  effectiveTrials: Type.Optional(Type.Number()),
+  groups: Type.Optional(Type.Number()),
+  embargo: Type.Optional(Type.Number()),
   method: Type.Optional(Type.String()),
   regression: Type.Optional(Type.String()),
 });
@@ -296,6 +311,9 @@ export const QUANT_LAB_ACTIONS = [
   "correlation_matrix",
   "adf_test",
   "adjust_p_values",
+  "expected_max_sharpe",
+  "deflated_sharpe",
+  "backtest_overfit_probability",
   "granger_causality",
   "rolling_correlation",
   "shrink_covariance",
@@ -313,7 +331,7 @@ export function createQuantLabTool(options: { ledger?: CalculationLedger } = {})
     label: "Quant Lab",
     name: "quant_lab",
     description:
-      "Full quantitative toolkit: portfolio construction (min variance, max Sharpe, risk parity, max diversification, Black-Litterman), risk decomposition (component VaR, Cornish-Fisher VaR, EWMA covariance, stress tests), attribution (Brinson), association testing (correlation with p-values, regression diagnostics, spurious-regression guard, lead-lag, event study), foundational statistics, research-only pair_spread_diagnostics, and pair_spread_reversion_replay. Pair diagnostics report a caller-defined formula, latest z-score, descriptive AR(1), and ADF with limitations; they do not select pairs or prove cointegration, convergence, or profit. The bounded replay accepts only fixed spreads and requires synchronized observations, caller-chosen thresholds, contract legs matched to the named instruments, and per-leg integer lots, multipliers, currency, commission per contract per side, full quoted bid-ask width, slippage per side, and initial margin. Its event policy is first threshold touch while armed, no overlap, and rearm after z-score returns inside the entry threshold. It uses next-observation close prices as a proxy, includes P&L and round-trip costs only for resolved events, reports open censored entry costs and mark-to-market separately, does not model actual order-book fills, rolls, or legging, and has no execution authority. Use these instead of computing portfolio maths or claiming a relationship in prose: each result includes a checkable calculation or stated statistical test, with statistical significance reported only where calculated. Run adf_test before regression on price levels, and adjust_p_values whenever more than one hypothesis was screened. When a portfolio action rejects the covariance as not positive definite, run shrink_covariance on the same returns matrix first: that is the usual consequence of having as many assets as observations. A solution that comes back with illConditioned true needs the same treatment even though nothing was rejected — it means two holdings are nearly the same asset, the weights are an artefact of that dependency, and grossExposure will be far above 1 as a result. Always read grossExposure before quoting weights: it is 1 for a fully invested long-only book and larger as soon as the solution is levered or short.",
+      "Full quantitative toolkit: portfolio construction (min variance, max Sharpe, risk parity, max diversification, Black-Litterman), risk decomposition (component VaR, Cornish-Fisher VaR, EWMA covariance, stress tests), attribution (Brinson), association testing (correlation with p-values, regression diagnostics, spurious-regression guard, lead-lag, event study), foundational statistics, research-only pair_spread_diagnostics, and pair_spread_reversion_replay. Pair diagnostics report a caller-defined formula, latest z-score, descriptive AR(1), and ADF with limitations; they do not select pairs or prove cointegration, convergence, or profit. The bounded replay accepts only fixed spreads and requires synchronized observations, caller-chosen thresholds, contract legs matched to the named instruments, and per-leg integer lots, multipliers, currency, commission per contract per side, full quoted bid-ask width, slippage per side, and initial margin. Its event policy is first threshold touch while armed, no overlap, and rearm after z-score returns inside the entry threshold. It uses next-observation close prices as a proxy, includes P&L and round-trip costs only for resolved events, reports open censored entry costs and mark-to-market separately, does not model actual order-book fills, rolls, or legging, and has no execution authority. Use these instead of computing portfolio maths or claiming a relationship in prose: each result includes a checkable calculation or stated statistical test, with statistical significance reported only where calculated. Run adf_test before regression on price levels, and adjust_p_values whenever more than one hypothesis was screened. When judging a backtest or a strategy selected from several candidates, run expected_max_sharpe to get the chance level for N trials, deflated_sharpe on the selected strategy's returns with the same N (or effectiveTrials for a correlated parameter grid), and backtest_overfit_probability on all candidate return series: a raw Sharpe below the expected max, a DSR below 0.95, or a PBO at or above 0.5 means the apparent edge is not established — say so rather than presenting it as a finding. When a portfolio action rejects the covariance as not positive definite, run shrink_covariance on the same returns matrix first: that is the usual consequence of having as many assets as observations. A solution that comes back with illConditioned true needs the same treatment even though nothing was rejected — it means two holdings are nearly the same asset, the weights are an artefact of that dependency, and grossExposure will be far above 1 as a result. Always read grossExposure before quoting weights: it is 1 for a fully invested long-only book and larger as soon as the solution is levered or short.",
     parameters: QuantLabSchema,
     execute: async (_toolCallId, params) => {
       const action = readStringParam(params, "action", { required: true });
@@ -631,6 +649,46 @@ export function createQuantLabTool(options: { ledger?: CalculationLedger } = {})
               alpha: typed.alpha as number | undefined,
             };
             return { inputs, output: adjustPValues(inputs) as never };
+          }
+          case "expected_max_sharpe": {
+            const inputs = {
+              trials: typed.trials as number,
+              years: typed.years as number | undefined,
+            };
+            return {
+              inputs,
+              output: expectedMaxSharpe(inputs as { trials: number; years: number }) as never,
+            };
+          }
+          case "deflated_sharpe": {
+            const inputs = {
+              returns: numbers(typed, "returns"),
+              trials: typed.trials as number,
+              years: typed.years as number | undefined,
+              effectiveTrials: typed.effectiveTrials as number | undefined,
+            };
+            return { inputs, output: deflatedSharpe(inputs) as never };
+          }
+          case "backtest_overfit_probability": {
+            // Prefer the explicitly typed trialSeries (array of return arrays); fall back to
+            // `series` for callers that already pass a nested array.
+            const series = typed.trialSeries ?? typed.series;
+            if (!Array.isArray(series) || series.length === 0) {
+              throw new ToolInputError(
+                "trialSeries must be a non-empty array of equal-length return arrays",
+              );
+            }
+            if (!Array.isArray(series[0])) {
+              throw new ToolInputError(
+                "trialSeries must be an array of return arrays, not a single return array",
+              );
+            }
+            const inputs = {
+              series: series as number[][],
+              groups: typed.groups as number | undefined,
+              embargo: typed.embargo as number | undefined,
+            };
+            return { inputs, output: backtestOverfitProbability(inputs) as never };
           }
           case "granger_causality": {
             const inputs = {

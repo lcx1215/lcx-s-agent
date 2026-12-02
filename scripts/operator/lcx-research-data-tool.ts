@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+/**
+ * Research data tool.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { resolveAgentWorkspaceDir, resolveDefaultAgentId } from "../../src/agents/agent-scope.js";
 import { createResearchDataToolHost } from "../../src/agents/research-data-tool-host.js";
 import { resolveWorkspaceRoot } from "../../src/agents/workspace-dir.js";

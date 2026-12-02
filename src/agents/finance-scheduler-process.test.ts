@@ -3,7 +3,23 @@ import { isPidAlive } from "../shared/pid-alive.js";
 import { runFinanceCycleProcess } from "./finance-scheduler-process.js";
 
 const cwd = process.cwd();
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.resetModules();
+  delete process.env.LCX_FINANCE_SCHEDULER_STDOUT_MAX_BYTES;
+});
+
+/**
+ * The cap is resolved once at module load from `LCX_FINANCE_SCHEDULER_STDOUT_MAX_BYTES`, so a
+ * test that wants a specific capacity must declare it and re-import. Asserting against the
+ * built-in default would only pin today's number, not the capping behaviour.
+ */
+async function loadWithOutputLimit(bytes: number) {
+  vi.resetModules();
+  process.env.LCX_FINANCE_SCHEDULER_STDOUT_MAX_BYTES = String(bytes);
+  const module = await import("./finance-scheduler-process.js");
+  return module.runFinanceCycleProcess;
+}
 
 it("observes real zero and nonzero exits without executing finance code", async () => {
   const success = await runFinanceCycleProcess({
@@ -23,6 +39,7 @@ it("observes real zero and nonzero exits without executing finance code", async 
 });
 
 it("caps noisy output without preventing the child from exiting", async () => {
+  const runFinanceCycleProcess = await loadWithOutputLimit(1024 * 1024);
   const result = await runFinanceCycleProcess({
     argv: [
       "-e",
@@ -35,6 +52,23 @@ it("caps noisy output without preventing the child from exiting", async () => {
   expect(result.outputTruncated).toBe(true);
   expect(result.stdout).toHaveLength(1024 * 1024);
   expect(result.stderr).toHaveLength(1024 * 1024);
+});
+
+it("keeps a completed 1.5 MiB cycle readable under the declared default cap", async () => {
+  // Measured on the live book: a completed 2026-11-10 ET day cycle emitted 1,048,576
+  // characters and was cut mid-JSON under the old bare 1 MiB constant, so a successful run
+  // read back as `failed_or_unknown`. The default must hold a cycle of this size.
+  vi.resetModules();
+  delete process.env.LCX_FINANCE_SCHEDULER_STDOUT_MAX_BYTES;
+  const module = await import("./finance-scheduler-process.js");
+  const result = await module.runFinanceCycleProcess({
+    argv: ["-e", "process.stdout.write(JSON.stringify({pad:'x'.repeat(1572864)}));"],
+    cwd,
+    timeoutMs: 3000,
+  });
+  expect(result.ok).toBe(true);
+  expect(result.outputTruncated).toBe(false);
+  expect(() => JSON.parse(result.stdout) as unknown).not.toThrow();
 });
 
 it("preserves JSON evidence when UTF-8 characters span real stdout and stderr chunks", async () => {
@@ -58,6 +92,7 @@ it("preserves JSON evidence when UTF-8 characters span real stdout and stderr ch
 it.each([1, 2])(
   "retains a contiguous Unicode prefix at output capacity with %s units left",
   async (left) => {
+    const runFinanceCycleProcess = await loadWithOutputLimit(1024 * 1024);
     const prefix = "x".repeat(1024 * 1024 - left);
     const script = `
     process.stdout.write('x'.repeat(${prefix.length})+'🧠');
@@ -114,6 +149,47 @@ it.skipIf(process.platform === "win32")(
     );
     expect(pids).toHaveLength(2);
     await vi.waitFor(() => expect(pids.map(isPidAlive)).toEqual([false, false]), { timeout: 2000 });
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "returns at the timeout even when a detached descendant keeps the stdio pipe open",
+  async () => {
+    // Night 2026-11-11: the execution child exited from SIGTERM at 15 min, but a
+    // detached helper kept its inherited stdout/stderr open, so `close` did not fire
+    // until 28.4 min. The scheduler must not wait for that pipe indefinitely.
+    const fixture = `
+    const {spawn}=require('node:child_process');
+    process.on('SIGTERM',()=>{});
+    const gc=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{stdio:'inherit',detached:true});
+    gc.unref();
+    console.log('grandchild='+gc.pid);
+    setInterval(()=>{},1000);
+  `;
+    const started = Date.now();
+    let grandchildPid: number | undefined;
+    try {
+      const result = await runFinanceCycleProcess({
+        argv: ["-e", fixture],
+        cwd,
+        timeoutMs: 300,
+        killGraceMs: 50,
+        closeTimeoutMs: 200,
+      });
+      grandchildPid = Number(result.stdout.match(/grandchild=(\d+)/)?.[1]);
+      expect(result).toMatchObject({ ok: false, status: "timed_out" });
+      expect(result.stderr).toContain("descendant kept stdio open");
+      expect(Date.now() - started).toBeLessThan(3000);
+    } finally {
+      const pid = grandchildPid;
+      if (pid !== undefined && Number.isSafeInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already gone.
+        }
+      }
+    }
   },
 );
 

@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+/**
+ * Us market collection live smoke.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 
 import {
   createFinanceMarketCollectionRegistry,

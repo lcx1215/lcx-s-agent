@@ -30,6 +30,12 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   vi.useRealTimers();
 });
+/**
+ * The fixture quote sits on the last fixture close (2026-09-22: 205 - 199 * 0.15). A quote far from
+ * the last close is an overnight gap, and the cycle halves a >3-sigma gap entry by design; these
+ * tests are about convergence and headroom, not gaps.
+ */
+const ACME_QUOTE = 175.15;
 function bars() {
   const start = Date.parse("2025-01-11T00:00:00Z");
   return Array.from({ length: 620 }, (_, i) => {
@@ -130,7 +136,7 @@ async function runCycle(
             [
               "ACME",
               {
-                referencePrice: 200,
+                referencePrice: ACME_QUOTE,
                 referencePriceAt: "2026-09-22T20:00:00.000Z",
                 sourceUrlOrArtifact: "fixture://alpaca-quote",
                 maxAgeMs: 60_000,
@@ -244,6 +250,21 @@ describe("portfolio targets reach the existing cycle drift consumer", () => {
     expect(result.drift[0]).toMatchObject({ action: "none", notional: 0 });
     expect(result.placed).toEqual([]);
   });
+  it("assembles a fresh position whose target is inside the rebalance band", async () => {
+    // A 5% band against a diversified target means every weight can sit below it. With no
+    // position, the target is an entry, not noise: refusing it left the book in cash
+    // forever (measured 2026-11-06: largest weight 4.4% against a 5% band, zero orders).
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "portfolio-fresh-entry-"));
+    dirs.push(directory);
+    const result = await runCycle(directory, "block", { slowBudget: 0.03, withholdFast: true });
+    expect(result.drift[0]).toMatchObject({
+      instrument: "ACME",
+      target: 0.03,
+      current: 0,
+      action: "buy",
+      notional: 3_000,
+    });
+  });
   it("uses declared budget weighting only when explicitly chosen and retains cash", async () => {
     const result = await run("budget_weighted");
     expect(result.targets[0].weight).toBeCloseTo(0.4);
@@ -262,7 +283,7 @@ describe("portfolio targets reach the existing cycle drift consumer", () => {
 
     await expect(
       runCycle(directory, "budget_weighted", { place: true, planAccountId: "other-account" }),
-    ).rejects.toThrow("portfolio plan account does not match Alpaca execution account");
+    ).rejects.toThrow("portfolio plan account does not match the execution account");
     expect(mocks.collect).not.toHaveBeenCalled();
     expect(mocks.placeAlpaca).not.toHaveBeenCalled();
   });
@@ -441,7 +462,9 @@ it.each([1, 0.5])(
         (total, receipt) => total + (receipt.side === "buy" ? 1 : -1) * receipt.fill.filledQuantity,
         0,
       );
-      return quantity > 0 ? [{ instrument: "ACME", quantity, marketValue: quantity * 200 }] : [];
+      return quantity > 0
+        ? [{ instrument: "ACME", quantity, marketValue: quantity * ACME_QUOTE }]
+        : [];
     };
     const reports = [];
     for (let cycle = 0; cycle < 5; cycle += 1) {
@@ -560,7 +583,10 @@ it("uses remaining instrument exposure for a positive allocation before review a
   if (!compiled.ok) {
     throw new Error(compiled.refusals.join("; "));
   }
-  expect(compiled.intent.quantity * compiled.intent.referencePrice).toBe(2000);
+  // Whole shares at the quote: the order fills the 2000 authorization without exceeding it.
+  const orderNotional = compiled.intent.quantity * compiled.intent.referencePrice;
+  expect(orderNotional).toBeLessThanOrEqual(2000);
+  expect(orderNotional).toBeGreaterThan(2000 - ACME_QUOTE);
 });
 
 it("keeps an unmet target explicit at the cap without repeatedly requesting another buy", async () => {

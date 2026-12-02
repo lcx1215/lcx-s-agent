@@ -124,3 +124,74 @@ describe("backfillOutcomes", () => {
     expect(later.scored[0]).toMatchObject({ instrument: "SPY", outcome: 1, movePct: 20 });
   });
 });
+
+describe("backfillOutcomes against the market", () => {
+  const bars: Record<string, readonly Bar[]> = {
+    SPY: [
+      { date: "2026-01-02", close: 100 },
+      { date: "2026-02-02", close: 110 },
+    ],
+    XLF: [
+      { date: "2026-01-02", close: 50 },
+      { date: "2026-02-02", close: 54 },
+    ],
+    XLP: [
+      { date: "2026-01-02", close: 80 },
+      { date: "2026-02-02", close: 80 },
+    ],
+  };
+  const byName = async (instrument: string) => bars[instrument] ?? [];
+  const call = (instrument: string, direction: string, lastPrice: number): ResearchSample => ({
+    asOf: "2026-01-02T22:00:00.000Z",
+    instrument,
+    direction,
+    conviction: 0.4,
+    lastPrice,
+    lastPriceDate: "2026-01-02",
+    horizonDays: 30,
+  });
+
+  it("calls a buy that rose less than the market wrong", async () => {
+    const result = await backfillOutcomes({
+      samples: [call("XLF", "buy", 50)],
+      asOf: "2026-03-10T00:00:00.000Z",
+      seriesFor: byName,
+    });
+    // XLF +8%, SPY +10%: up in absolute terms, but it lagged the market.
+    expect(result.scored[0]).toMatchObject({
+      outcome: 0,
+      movePct: 8,
+      excessMovePct: -2,
+      outcomeBasis: "excess_vs_benchmark",
+      benchmark: "SPY",
+    });
+  });
+
+  it("calls a sell on a flat name in a rising market right", async () => {
+    const result = await backfillOutcomes({
+      samples: [call("XLP", "sell", 80)],
+      asOf: "2026-03-10T00:00:00.000Z",
+      seriesFor: byName,
+    });
+    expect(result.scored[0]).toMatchObject({ outcome: 1, movePct: 0, excessMovePct: 10 });
+  });
+
+  it("scores the benchmark itself on its absolute move", async () => {
+    const result = await backfillOutcomes({
+      samples: [call("SPY", "buy", 100)],
+      asOf: "2026-03-10T00:00:00.000Z",
+      seriesFor: byName,
+    });
+    expect(result.scored[0]).toMatchObject({ outcome: 1, outcomeBasis: "absolute" });
+  });
+
+  it("keeps a call pending rather than scoring it absolutely when benchmark bars are missing", async () => {
+    const result = await backfillOutcomes({
+      samples: [call("XLF", "buy", 50)],
+      asOf: "2026-03-10T00:00:00.000Z",
+      seriesFor: async (instrument) => (instrument === "SPY" ? [] : byName(instrument)),
+    });
+    expect(result.scored).toHaveLength(0);
+    expect(result.pending).toHaveLength(1);
+  });
+});

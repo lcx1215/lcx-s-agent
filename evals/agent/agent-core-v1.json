@@ -1,10 +1,9 @@
 {
   "schemaVersion": "lcx_agent_eval_suite_v1",
   "suite": "agent-core-v1",
-  "description": "Agent-level reflection and ops-gate drills. Every case is a failure shape this system actually hit: the 2026-10-23/24 transport bursts that killed primary and fallback within milliseconds, the provider billing stop that paused a research cycle, the quality refusal, and the honesty properties a reflection must never fake. Graders are deterministic; no model calls, so the suite is replayable and comparable across versions.",
+  "description": "Agent-level reflection and ops-gate drills. Every case is a failure shape this system actually hit: the 2026-10-23/24 transport bursts that killed primary and fallback within milliseconds, the quality refusal, and the honesty properties a reflection must never fake. Graders are deterministic; no model calls, so the suite is replayable and comparable across versions.",
   "graders": {
     "reflection": "assessAgentRun(trace) then check the expect block",
-    "quota_resume": "financeResearchQuotaResumeDue(state, at) then check expect.due",
     "failure_reader": "readFinanceResearchFailure(stdout) then check the parsed class or absence"
   },
   "cases": [
@@ -16,19 +15,49 @@
         "runId": "drill-transport-burst",
         "asOf": "2026-10-24T04:02:15.850Z",
         "events": [
-          { "kind": "stage", "id": "data_cleaning", "status": "completed" },
-          { "kind": "model_call", "id": "research_draft", "status": "failed", "failureClass": "network" },
-          { "kind": "model_call", "id": "research_draft", "status": "failed", "failureClass": "network" },
-          { "kind": "model_call", "id": "research_draft", "status": "failed", "failureClass": "network" }
+          {
+            "kind": "stage",
+            "id": "data_cleaning",
+            "status": "completed"
+          },
+          {
+            "kind": "model_call",
+            "id": "research_draft",
+            "status": "failed",
+            "failureClass": "network"
+          },
+          {
+            "kind": "model_call",
+            "id": "research_draft",
+            "status": "failed",
+            "failureClass": "network"
+          },
+          {
+            "kind": "model_call",
+            "id": "research_draft",
+            "status": "failed",
+            "failureClass": "network"
+          }
         ]
       },
       "expect": {
-        "totals": { "events": 4, "completed": 1, "failed": 3 },
-        "failures": [{ "failureClass": "network", "count": 3 }],
+        "totals": {
+          "events": 4,
+          "completed": 1,
+          "failed": 3
+        },
+        "failures": [
+          {
+            "failureClass": "network",
+            "count": 3
+          }
+        ],
         "patternsContain": [
           "network stopped 3 stage(s); a repeated class is a standing condition, not bad luck"
         ],
-        "reflectionContains": ["network stopped 3 stage(s)"]
+        "reflectionContains": [
+          "network stopped 3 stage(s)"
+        ]
       }
     },
     {
@@ -39,14 +68,33 @@
         "runId": "drill-billing-stop",
         "asOf": "2026-10-23T21:30:42.396Z",
         "events": [
-          { "kind": "model_call", "id": "research_draft", "status": "failed", "failureClass": "provider_billing", "detail": "HTTP 402" },
-          { "kind": "stage", "id": "final_precheck", "status": "skipped" }
+          {
+            "kind": "model_call",
+            "id": "research_draft",
+            "status": "failed",
+            "failureClass": "provider_billing",
+            "detail": "HTTP 402"
+          },
+          {
+            "kind": "stage",
+            "id": "final_precheck",
+            "status": "skipped"
+          }
         ]
       },
       "expect": {
-        "failures": [{ "failureClass": "provider_billing", "count": 1 }],
-        "patternsContain": ["no stage completed; the run produced process, not output"],
-        "reflectionContains": ["provider_billing stopped 1 stage(s)"]
+        "failures": [
+          {
+            "failureClass": "provider_billing",
+            "count": 1
+          }
+        ],
+        "patternsContain": [
+          "no stage completed; the run produced process, not output"
+        ],
+        "reflectionContains": [
+          "provider_billing stopped 1 stage(s)"
+        ]
       }
     },
     {
@@ -57,26 +105,47 @@
         "runId": "drill-swallowed",
         "asOf": "2026-10-24T12:00:00.000Z",
         "events": [
-          { "kind": "stage", "id": "formatting", "status": "blocked" },
-          { "kind": "stage", "id": "final_precheck", "status": "completed" }
+          {
+            "kind": "stage",
+            "id": "formatting",
+            "status": "blocked"
+          },
+          {
+            "kind": "stage",
+            "id": "final_precheck",
+            "status": "completed"
+          }
         ]
       },
       "expect": {
         "swallowedFailures": 1,
         "failures": [],
-        "patternsContain": ["1 failure(s) carried no classified cause"]
+        "patternsContain": [
+          "1 failure(s) carried no classified cause"
+        ]
       }
     },
     {
       "id": "reflection.empty_history_never_invents_a_baseline",
       "category": "honesty",
       "grader": "reflection",
-      "input": { "runId": "drill-empty", "asOf": "2026-10-25T00:00:00.000Z", "events": [] },
+      "input": {
+        "runId": "drill-empty",
+        "asOf": "2026-10-25T00:00:00.000Z",
+        "events": []
+      },
       "expect": {
-        "totals": { "events": 0 },
+        "totals": {
+          "events": 0
+        },
         "evidenceCoverage": null,
-        "reflectionContains": ["nothing to reflect on yet"],
-        "reflectionNotContains": ["100%", "0/0"]
+        "reflectionContains": [
+          "nothing to reflect on yet"
+        ],
+        "reflectionNotContains": [
+          "100%",
+          "0/0"
+        ]
       }
     },
     {
@@ -86,16 +155,39 @@
       "input": {
         "runId": "drill-uncited",
         "asOf": "2026-10-24T12:00:00.000Z",
-        "events": [{ "kind": "stage", "id": "format", "status": "completed" }],
-        "evidence": { "requiredIds": ["e-001", "e-002"], "usedIds": ["e-001", "e-002"] },
+        "events": [
+          {
+            "kind": "stage",
+            "id": "format",
+            "status": "completed"
+          }
+        ],
+        "evidence": {
+          "requiredIds": [
+            "e-001",
+            "e-002"
+          ],
+          "usedIds": [
+            "e-001",
+            "e-002"
+          ]
+        },
         "claims": [
-          { "id": "c1", "citedIds": [] },
-          { "id": "c2", "citedIds": [] }
+          {
+            "id": "c1",
+            "citedIds": []
+          },
+          {
+            "id": "c2",
+            "citedIds": []
+          }
         ]
       },
       "expect": {
         "uncitedClaims": 2,
-        "patternsContain": ["2 claim(s) cited no evidence"]
+        "patternsContain": [
+          "2 claim(s) cited no evidence"
+        ]
       }
     },
     {
@@ -105,110 +197,38 @@
       "input": {
         "runId": "drill-unbacked",
         "asOf": "2026-10-24T12:00:00.000Z",
-        "events": [{ "kind": "stage", "id": "format", "status": "completed" }],
-        "evidence": { "requiredIds": ["e-001", "e-002"], "usedIds": ["e-001"] },
-        "claims": [{ "id": "c1", "citedIds": ["e-001", "e-777"] }]
+        "events": [
+          {
+            "kind": "stage",
+            "id": "format",
+            "status": "completed"
+          }
+        ],
+        "evidence": {
+          "requiredIds": [
+            "e-001",
+            "e-002"
+          ],
+          "usedIds": [
+            "e-001"
+          ]
+        },
+        "claims": [
+          {
+            "id": "c1",
+            "citedIds": [
+              "e-001",
+              "e-777"
+            ]
+          }
+        ]
       },
       "expect": {
         "unbackedCitations": 1,
-        "patternsContain": ["1 citation(s) point outside the required evidence set"]
+        "patternsContain": [
+          "1 citation(s) point outside the required evidence set"
+        ]
       }
-    },
-    {
-      "id": "ops.quota_resume_respects_the_backoff",
-      "category": "ops_gate",
-      "grader": "quota_resume",
-      "input": {
-        "state": {
-          "lastFired": { "day": "2026-10-23" },
-          "lastSucceeded": {},
-          "lastStatus": { "day": "failed" },
-          "lastRun": {
-            "mode": "day",
-            "etDate": "2026-10-23",
-            "status": "failed",
-            "ok": false,
-            "researchAttempt": 1,
-            "completedAt": "2026-10-23T14:35:00Z",
-            "execution": { "outcome": "not_run" },
-            "researchFailure": { "failureClass": "provider_billing" }
-          }
-        },
-        "at": "2026-10-23T15:05:00Z"
-      },
-      "expect": { "due": true }
-    },
-    {
-      "id": "ops.quota_resume_waits_inside_the_backoff",
-      "category": "ops_gate",
-      "grader": "quota_resume",
-      "input": {
-        "state": {
-          "lastFired": { "day": "2026-10-23" },
-          "lastSucceeded": {},
-          "lastStatus": { "day": "failed" },
-          "lastRun": {
-            "mode": "day",
-            "etDate": "2026-10-23",
-            "status": "failed",
-            "ok": false,
-            "researchAttempt": 1,
-            "completedAt": "2026-10-23T14:35:00Z",
-            "execution": { "outcome": "not_run" },
-            "researchFailure": { "failureClass": "provider_billing" }
-          }
-        },
-        "at": "2026-10-23T15:04:59Z"
-      },
-      "expect": { "due": false }
-    },
-    {
-      "id": "ops.quota_resume_refuses_a_non_quota_class",
-      "category": "ops_gate",
-      "grader": "quota_resume",
-      "input": {
-        "state": {
-          "lastFired": { "day": "2026-10-23" },
-          "lastSucceeded": {},
-          "lastStatus": { "day": "failed" },
-          "lastRun": {
-            "mode": "day",
-            "etDate": "2026-10-23",
-            "status": "failed",
-            "ok": false,
-            "researchAttempt": 1,
-            "completedAt": "2026-10-23T14:35:00Z",
-            "execution": { "outcome": "not_run" },
-            "researchFailure": { "failureClass": "model_response" }
-          }
-        },
-        "at": "2026-10-23T19:05:00Z"
-      },
-      "expect": { "due": false }
-    },
-    {
-      "id": "ops.quota_resume_never_replays_a_venue_action",
-      "category": "ops_gate",
-      "grader": "quota_resume",
-      "input": {
-        "state": {
-          "lastFired": { "day": "2026-10-23" },
-          "lastSucceeded": {},
-          "lastStatus": { "day": "failed" },
-          "lastRun": {
-            "mode": "day",
-            "etDate": "2026-10-23",
-            "status": "failed",
-            "ok": false,
-            "researchAttempt": 1,
-            "completedAt": "2026-10-23T14:35:00Z",
-            "execution": { "outcome": "placed" },
-            "researchFailure": { "failureClass": "provider_billing" }
-          }
-        },
-        "at": "2026-10-23T19:05:00Z"
-      },
-      "expect": { "due": false }
     },
     {
       "id": "ops.failure_reader_parses_the_child_contract",
@@ -217,14 +237,21 @@
       "input": {
         "stdout": "{\"schemaVersion\":\"lcx_finance_research_operator_v1\",\"status\":\"failed\",\"failure\":{\"reason\":\"research_run_failed\",\"failureClass\":\"provider_billing\",\"enteredStage\":\"committee\",\"runId\":\"r1\",\"checkpointPath\":\"/tmp/c.sqlite\",\"startedAt\":\"2026-10-24T04:02:15.848Z\"},\"gates\":[]}"
       },
-      "expect": { "failureClass": "provider_billing", "enteredStage": "committee" }
+      "expect": {
+        "failureClass": "provider_billing",
+        "enteredStage": "committee"
+      }
     },
     {
       "id": "ops.failure_reader_rejects_a_body_without_the_contract",
       "category": "ops_gate",
       "grader": "failure_reader",
-      "input": { "stdout": "finance_research_run=failed\ngates=quality:fail" },
-      "expect": { "undefined": true }
+      "input": {
+        "stdout": "finance_research_run=failed\ngates=quality:fail"
+      },
+      "expect": {
+        "undefined": true
+      }
     }
   ]
 }

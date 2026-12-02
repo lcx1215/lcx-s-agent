@@ -196,4 +196,40 @@ describe("quant_lab foundational actions", () => {
       call({ action: "adf_test", series: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], regression: "cubic" }),
     ).rejects.toThrow(/regression must be one of/u);
   });
+
+  it("runs deflated_sharpe through the tool surface without dropping the trial count", async () => {
+    // End-to-end proof the model can actually call the new action: arguments arrive intact
+    // through the tool host (Value.Check, no Clean) and the computed chance level is positive.
+    const tool = createQuantLabTool();
+    const returns = Array.from({ length: 400 }, (_, i) => 0.0005 + Math.sin(i) * 0.01);
+    const result = (await tool.execute?.("call-dsr", {
+      action: "deflated_sharpe",
+      returns,
+      trials: 45,
+      years: 400 / 252,
+    } as never)) as { details?: Record<string, unknown> };
+    const payload = (result.details ?? result) as Record<string, unknown>;
+    expect(payload.trials).toBe(45);
+    expect(typeof payload.dsr).toBe("number");
+    expect(typeof payload.expectedMaxSharpe).toBe("number");
+    expect(payload.expectedMaxSharpe).toBeGreaterThan(0);
+  });
+
+  it("runs backtest_overfit_probability through the tool surface with nested series intact", async () => {
+    const tool = createQuantLabTool();
+    const t = 240;
+    const series = Array.from({ length: 5 }, () =>
+      Array.from({ length: t }, (_, i) => Math.sin(i / 7) * 0.01),
+    );
+    const result = (await tool.execute?.("call-pbo", {
+      action: "backtest_overfit_probability",
+      trialSeries: series,
+      groups: 6,
+      embargo: 3,
+    } as never)) as { details?: Record<string, unknown> };
+    const payload = (result.details ?? result) as Record<string, unknown>;
+    expect(payload.trials).toBe(5);
+    expect(typeof payload.pbo).toBe("number");
+    expect(payload.splits).toBeGreaterThan(0);
+  });
 });

@@ -13,7 +13,7 @@
  * stated. Nothing in this file reports a p-value it cannot compute.
  */
 
-import { cholesky, inverseSpd, solveSpd } from "./quant-math-advanced.js";
+import { cholesky, inverseSpd, moments, solveSpd } from "./quant-math-advanced.js";
 import { incompleteBeta } from "./quant-math-inference.js";
 
 export type Matrix = number[][];
@@ -735,4 +735,254 @@ function pearsonWindow(a: number[], b: number[]): number {
     return 0;
   }
   return covariance / Math.sqrt(varianceA * varianceB);
+}
+
+// ---------------------------------------------------------------------------
+// Backtest-overfitting guards: Deflated Sharpe Ratio and PBO.
+//
+// A Sharpe computed after screening N strategies is not a Sharpe: the best of N zero-edge
+// strategies has a positive expected Sharpe by construction. DSR (Bailey & Lopez de Prado,
+// JPM 2014) compares the observed Sharpe against that chance threshold, accounting for skew
+// and fat tails. PBO (Bailey et al., JCF 2016) asks the complementary question: does the
+// best in-sample trial still rank well out of sample? Both are deterministic local math;
+// no number here is an execution claim.
+// ---------------------------------------------------------------------------
+
+const EULER_GAMMA = 0.5772156649015329;
+
+/** Standard-normal CDF via Abramowitz-Stegun 7.1.26 (max abs error ~7.5e-8). */
+function normalCdf(x: number): number {
+  const sign = x < 0 ? -1 : 1;
+  const z = Math.abs(x) / Math.SQRT2;
+  const t = 1 / (1 + 0.3275911 * z);
+  const erf =
+    1 -
+    ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) *
+      t *
+      Math.exp(-z * z);
+  return 0.5 * (1 + sign * erf);
+}
+
+/** Standard-normal inverse CDF by bisection on normalCdf — accurate to ~1e-9, no extra deps. */
+function normalQuantile(p: number): number {
+  if (!(p > 0 && p < 1)) {
+    throw new Error("p must be between 0 and 1");
+  }
+  let lo = -40;
+  let hi = 40;
+  for (let i = 0; i < 200; i += 1) {
+    const mid = (lo + hi) / 2;
+    if (normalCdf(mid) < p) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return (lo + hi) / 2;
+}
+
+/**
+ * Expected maximum annualized Sharpe among N zero-edge trials over Y years.
+ * sigma(SR) ~ 1/sqrt(Y) (Lo 2002); the expectation uses the Euler-gamma weighted average of the
+ * 1-1/N and 1-1/(N e) quantiles.
+ */
+export function expectedMaxSharpe(params: { trials: number; years: number }): {
+  srStd: number;
+  expectedMax: number;
+} {
+  const { trials, years } = params;
+  if (!Number.isInteger(trials) || trials < 2) {
+    throw new Error("trials must be an integer >= 2");
+  }
+  if (!(years > 0) || !Number.isFinite(years)) {
+    throw new Error("years must be finite and positive");
+  }
+  const srStd = 1 / Math.sqrt(years);
+  const z =
+    (1 - EULER_GAMMA) * normalQuantile(1 - 1 / trials) +
+    EULER_GAMMA * normalQuantile(1 - 1 / (trials * Math.E));
+  return { srStd, expectedMax: z * srStd };
+}
+
+/**
+ * Probabilistic Sharpe Ratio: probability the true annualized Sharpe exceeds a threshold, given
+ * sample skew and excess kurtosis. Fat tails widen the denominator and lower the probability.
+ */
+export function probabilisticSharpe(params: { returns: number[]; thresholdSharpe: number }): {
+  observations: number;
+  sharpe: number;
+  thresholdSharpe: number;
+  skewness: number;
+  excessKurtosis: number;
+  psr: number;
+} {
+  const returns = params.returns;
+  if (returns.length < 4) {
+    throw new Error("at least 4 return observations required");
+  }
+  assertFiniteValues(returns, "returns");
+  const m = moments(returns);
+  const sharpe = (m.mean / m.stdDev) * Math.sqrt(252);
+  const g4 = m.excessKurtosis + 3; // non-centered kurtosis; normal = 3
+  const denom = Math.sqrt(1 - m.skewness * sharpe + ((g4 - 1) / 4) * sharpe * sharpe);
+  if (!(denom > 0)) {
+    throw new Error("deflated Sharpe denominator is non-positive; series too skewed/fat-tailed");
+  }
+  const z = ((sharpe - params.thresholdSharpe) * Math.sqrt(returns.length - 1)) / denom;
+  return {
+    observations: returns.length,
+    sharpe,
+    thresholdSharpe: params.thresholdSharpe,
+    skewness: m.skewness,
+    excessKurtosis: m.excessKurtosis,
+    psr: normalCdf(z),
+  };
+}
+
+/**
+ * Deflated Sharpe Ratio: PSR with the threshold set to the expected max Sharpe under `trials`.
+ * `effectiveTrials` may be supplied when strategies are correlated (e.g. a parameter grid); it
+ * lowers the chance threshold accordingly. DSR < 0.95 is not evidence of discovery.
+ */
+export function deflatedSharpe(params: {
+  returns: number[];
+  trials: number;
+  years?: number;
+  effectiveTrials?: number;
+}): {
+  observations: number;
+  sharpe: number;
+  trials: number;
+  effectiveTrials: number;
+  years: number;
+  srStd: number;
+  expectedMaxSharpe: number;
+  psr: number;
+  dsr: number;
+  minTrackRecordYears: number;
+} {
+  const years = params.years ?? params.returns.length / 252;
+  const effectiveTrials = params.effectiveTrials ?? params.trials;
+  const chance = expectedMaxSharpe({ trials: effectiveTrials, years });
+  const psr = probabilisticSharpe({ returns: params.returns, thresholdSharpe: chance.expectedMax });
+  return {
+    observations: psr.observations,
+    sharpe: psr.sharpe,
+    trials: params.trials,
+    effectiveTrials,
+    years,
+    srStd: chance.srStd,
+    expectedMaxSharpe: chance.expectedMax,
+    psr: normalCdf(
+      ((psr.sharpe - 0) * Math.sqrt(psr.observations - 1)) /
+        Math.sqrt(
+          1 -
+            psr.skewness * psr.sharpe +
+            ((psr.excessKurtosis + 3 - 1) / 4) * psr.sharpe * psr.sharpe,
+        ),
+    ),
+    dsr: psr.psr,
+    minTrackRecordYears:
+      psr.sharpe > 0 ? (chance.expectedMax / psr.sharpe) ** 2 : Number.POSITIVE_INFINITY,
+  };
+}
+
+/**
+ * Probability of Backtest Overfitting via combinatorially symmetric cross-validation.
+ * `series` is one return series per trial, each of equal length, aligned by date. For each of
+ * `groups` contiguous time splits, pick the best trial in train and measure its rank percentile
+ * in test. PBO = fraction of splits where that percentile is below 0.5 (best in-sample does not
+ * stay best out-of-sample). `embargo` bars adjacent to the test window are purged from train.
+ */
+export function backtestOverfitProbability(params: {
+  series: number[][];
+  groups?: number;
+  embargo?: number;
+}): {
+  pbo: number;
+  splits: number;
+  groups: number;
+  embargo: number;
+  trials: number;
+  meanLogit: number;
+  bestTrialPerSplit: number[];
+} {
+  const series = params.series;
+  const groups = params.groups ?? 6;
+  const embargo = params.embargo ?? 5;
+  if (series.length < 2) {
+    throw new Error("at least two trial series required");
+  }
+  const t = series[0].length;
+  if (t < 30) {
+    throw new Error("at least 30 observations per series required");
+  }
+  // Each test split must hold >=30 observations (checked in the loop below). The declared
+  // upper bound must therefore be floor(t/30), NOT floor(t/10): advertising t/10 lets a caller
+  // pass groups that pass validation but then make every split get skipped, producing the
+  // misleading "no valid splits" error. Declared range == actually usable range.
+  const maxGroups = Math.floor(t / 30);
+  if (!Number.isInteger(groups) || groups < 3 || groups > maxGroups) {
+    throw new Error(`groups must be an integer between 3 and floor(length/30)=${maxGroups}`);
+  }
+  if (!Number.isInteger(embargo) || embargo < 0 || embargo > t / groups) {
+    throw new Error("embargo must be a non-negative integer no larger than one group");
+  }
+  for (const s of series) {
+    if (s.length !== t) {
+      throw new Error("all trial series must have equal length");
+    }
+    assertFiniteValues(s, "series");
+  }
+  const size = Math.floor(t / groups);
+  const logits: number[] = [];
+  const bestTrialPerSplit: number[] = [];
+  for (let g = 0; g < groups; g += 1) {
+    const testStart = g * size;
+    const testEnd = g === groups - 1 ? t : (g + 1) * size;
+    const train: number[] = [];
+    for (let i = 0; i < t; i += 1) {
+      if (i < testStart - embargo || i >= testEnd + embargo) {
+        train.push(i);
+      }
+    }
+    if (train.length < 30 || testEnd - testStart < 30) {
+      continue;
+    }
+    const trialSharpe = (idx: number[]) =>
+      series.map((s) => {
+        let sum = 0;
+        for (const i of idx) {
+          sum += s[i];
+        }
+        const mean = sum / idx.length;
+        let varSum = 0;
+        for (const i of idx) {
+          varSum += (s[i] - mean) ** 2;
+        }
+        const sd = Math.sqrt(varSum / (idx.length - 1));
+        return sd > 0 ? (mean / sd) * Math.sqrt(252) : -Infinity;
+      });
+    const trainSr = trialSharpe(train);
+    const testSr = trialSharpe(
+      Array.from({ length: testEnd - testStart }, (_, k) => testStart + k),
+    );
+    const best = trainSr.indexOf(Math.max(...trainSr));
+    let rank = testSr.filter((v) => v <= testSr[best]).length / series.length;
+    rank = Math.min(Math.max(rank, 1 / series.length), 1 - 1 / series.length);
+    logits.push(Math.log(rank / (1 - rank)));
+    bestTrialPerSplit.push(best);
+  }
+  if (logits.length === 0) {
+    throw new Error("no valid splits after purging; increase series length or reduce groups");
+  }
+  return {
+    pbo: logits.filter((v) => v < 0).length / logits.length,
+    splits: logits.length,
+    groups,
+    embargo,
+    trials: series.length,
+    meanLogit: logits.reduce((a, b) => a + b, 0) / logits.length,
+    bestTrialPerSplit,
+  };
 }

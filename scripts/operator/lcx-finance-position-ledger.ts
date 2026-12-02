@@ -38,8 +38,13 @@
  *
  * Usage:
  *   node --import tsx scripts/operator/lcx-finance-position-ledger.ts --json [--dir PATH] \
- *     [--append-receipt FILE] [--mark SYM=PRICE@ISO]... [--as-of ISO] \
+ *     [--append-receipt FILE] [--mark SYM=PRICE@ISO]... [--mark-correction FILE] [--as-of ISO] \
  *     [--initial-capital N] [--periods-per-year N] [--behaviour-thresholds FILE]
+ *
+ * `--mark-correction` takes one JSON object shaped like `FinancePositionMarkCorrection`. It is
+ * the only way to replace a recorded mark: a second, different price for the same
+ * `(instrument, at)` is refused by the append-only store, and a correction that does not name
+ * the price it supersedes is refused by the projection rather than quietly overriding it.
  */
 
 import fs from "node:fs/promises";
@@ -57,10 +62,12 @@ import {
   advanceFinancePositionProjection,
   appendFinanceExecutionReceipt,
   appendFinancePositionMark,
+  appendFinancePositionMarkCorrection,
   FINANCE_POSITION_LEDGER_PROJECTION,
   readFinancePositionLedger,
   readFinancePositionProjectionStatus,
   type FinancePositionMark,
+  type FinancePositionMarkCorrection,
 } from "../../src/agents/finance-position-ledger.ts";
 import {
   financeBehaviourThresholdsPath,
@@ -82,6 +89,8 @@ export type Options = {
   directory?: string;
   receiptPath?: string;
   marks: FinancePositionMark[];
+  /** JSON file holding one reviewed mark correction; see `FinancePositionMarkCorrection`. */
+  markCorrectionPath?: string;
   asOf?: string;
   initialCapital?: number;
   periodsPerYear?: number;
@@ -136,6 +145,9 @@ export function parseArgs(args: readonly string[]): Options {
     } else if (arg === "--mark") {
       options.marks.push(parseMark(next));
       index += 1;
+    } else if (arg === "--mark-correction") {
+      options.markCorrectionPath = next?.trim() ?? "";
+      index += 1;
     } else if (arg === "--as-of") {
       options.asOf = next ?? "";
       index += 1;
@@ -159,9 +171,9 @@ export function parseArgs(args: readonly string[]): Options {
     } else if (arg === "--help" || arg === "-h") {
       throw new Error(
         "Usage: node --import tsx scripts/operator/lcx-finance-position-ledger.ts [--json] " +
-          "[--dir PATH] [--append-receipt FILE] [--mark SYM=PRICE@ISO] [--as-of ISO] " +
-          "[--initial-capital N] [--periods-per-year N] [--behaviour-thresholds FILE] " +
-          "[--projection NAME] [--advance-projection NAME]",
+          "[--dir PATH] [--append-receipt FILE] [--mark SYM=PRICE@ISO] [--mark-correction FILE] " +
+          "[--as-of ISO] [--initial-capital N] [--periods-per-year N] " +
+          "[--behaviour-thresholds FILE] [--projection NAME] [--advance-projection NAME]",
       );
     } else {
       throw new Error(`unknown argument: ${arg}`);
@@ -373,6 +385,24 @@ export async function buildFinancePositionLedgerPayload(options: Options) {
       ref: result.record.ref,
     });
   }
+  let markCorrection: AppendSummary | null = null;
+  if (options.markCorrectionPath !== undefined && options.markCorrectionPath.length > 0) {
+    const parsed: unknown = JSON.parse(await fs.readFile(options.markCorrectionPath, "utf8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`${options.markCorrectionPath} must contain one JSON object`);
+    }
+    // The stored schema is the validator; this only rejects a file that is not an object.
+    const result = await appendFinancePositionMarkCorrection(
+      location.directory,
+      parsed as FinancePositionMarkCorrection,
+    );
+    markCorrection = {
+      recordKey: result.record.recordKey,
+      appended: result.appended,
+      sequence: result.record.sequence,
+      ref: result.record.ref,
+    };
+  }
 
   // The watermark is advanced only when asked for. Advancing it on every run would make
   // "is this projection current?" unanswerable, which is the only question it exists to answer.
@@ -409,6 +439,7 @@ export async function buildFinancePositionLedgerPayload(options: Options) {
   const wrote =
     receipts.some((item) => item.appended) ||
     marks.some((item) => item.appended) ||
+    markCorrection?.appended === true ||
     advanced !== null;
 
   return {
@@ -427,11 +458,12 @@ export async function buildFinancePositionLedgerPayload(options: Options) {
           "set LCX_FINANCE_STATE_DIR if this is not the book you meant"
         : null,
     database: location.database,
-    appended: { receipts, marks },
+    appended: { receipts, marks, markCorrection },
     ledger: read.ledger,
     recordCount: read.recordCount,
     receiptRecordCount: read.receiptRecordCount,
     markRecordCount: read.markRecordCount,
+    markCorrectionRecordCount: read.markCorrectionRecordCount,
     headRef: read.headRef,
     /**
      * How far `projection` has consumed the stream. `stale` means the stream holds records the
@@ -481,7 +513,8 @@ async function main() {
   const positions = payload.ledger.positions;
   const lines = [
     `持仓账本：${payload.database}（位置来源：${payload.directorySource}）`,
-    `记录：${payload.recordCount} 条（成交 ${payload.receiptRecordCount}，行情标记 ${payload.markRecordCount}）`,
+    `记录：${payload.recordCount} 条（成交 ${payload.receiptRecordCount}，行情标记 ${payload.markRecordCount}，` +
+      `mark 更正 ${payload.markCorrectionRecordCount}）`,
     positions.length === 0
       ? "持仓：空"
       : `持仓：${positions
@@ -493,6 +526,12 @@ async function main() {
         : payload.ledger.unrealizedPnl
     }`,
   ];
+  if (payload.ledger.rejectedMarkCorrections !== undefined) {
+    lines.push(
+      `被拒的 mark 更正 ${payload.ledger.rejectedMarkCorrections.length} 条：` +
+        `${payload.ledger.rejectedMarkCorrections.join("；")}（更正只能替换当前生效的价格，不能凭空造一个 mark）`,
+    );
+  }
   if (payload.directorySourceNotice !== null) {
     lines.push(`注意：${payload.directorySourceNotice}`);
   }

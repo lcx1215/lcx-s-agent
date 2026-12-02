@@ -366,11 +366,13 @@ it("supported allocation changes the real daily target/drift while withholding a
       }),
     );
   }
+  // A fresh entry (nothing held) buys the whole target, not only the part outside the 5% band
+  // (finance-daily-cycle freshEntry, 2026-11-06); the order cap (10k) still bounds it.
   expect(reports[0].drift).toMatchObject([
-    { instrument: "SPY", target: 0.08, action: "buy", notional: 3000 },
+    { instrument: "SPY", target: 0.08, action: "buy", notional: 8000 },
   ]);
   expect(reports[1].drift).toMatchObject([
-    { instrument: "SPY", target: 0.12, action: "buy", notional: 7000 },
+    { instrument: "SPY", target: 0.12, action: "buy", notional: 10000 },
   ]);
   expect(reports[0].portfolio?.withheldStrategies).toMatchObject([
     { strategyId: "fast", budgetFraction: 0 },

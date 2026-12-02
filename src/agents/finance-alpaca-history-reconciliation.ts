@@ -1,12 +1,14 @@
 import {
   alpacaFillDirection,
   createFinanceCashMergerCollector,
+  readAlpacaCashActivity,
   type FinanceCashMerger,
   isAlpacaTradeExecutionType,
   type AlpacaTradeExecutionType,
 } from "./finance-alpaca-activity-contract.js";
 import { readFinanceBrokerHistory } from "./finance-alpaca-history-sync.js";
 import { caseflowFingerprint } from "./finance-caseflow.js";
+import type { FinanceCashFlow } from "./finance-cash-reconciliation.js";
 import type { FinanceExecutionReceipt } from "./finance-execution-adapter.js";
 import { financeBrokerHistoryCoverage } from "./finance-history-sync-coverage.js";
 import { readFinancePositionRecords } from "./finance-position-ledger.js";
@@ -121,6 +123,13 @@ export type FinanceBrokerHistoryReconciliation = Readonly<{
   positions: readonly FinanceBrokerPosition[];
   fills: readonly FinanceBrokerFillObservation[];
   fees: readonly FinanceBrokerFeeObservation[];
+  /**
+   * Non-trade cash decoded in the same pass: dividends, interest, financing and commissions.
+   * The position projection consumes these directly, so it does not have to read the history
+   * again — and so a book's income and its reconciliation cannot disagree about which
+   * activities exist.
+   */
+  cashFlows: readonly FinanceCashFlow[];
   corporateSettlements?: readonly (FinanceCashMerger & {
     costBasis: number;
     settlementPnl: number;
@@ -323,6 +332,12 @@ export async function reconcileFinanceBrokerHistory(
   const orders = raw.facts.filter(({ stream }) => stream === "orders");
   const fills: FinanceBrokerFillObservation[] = [];
   const fees: FinanceBrokerFeeObservation[] = [];
+  /**
+   * Non-trade cash this pass already decoded. The position projection needs exactly these to
+   * attribute dividends, financing and commissions, and reading the history a second time to
+   * get them doubled the cost of every book read. One pass, two products.
+   */
+  const cashFlows: FinanceCashFlow[] = [];
   const feeCoverageTimes: string[] = [];
   let invalidFillCount = 0;
   let invalidFeeCount = 0;
@@ -345,8 +360,41 @@ export async function reconcileFinanceBrokerHistory(
             ? `${String(fact.date)}T23:59:59.999Z`
             : fee.occurredAt,
         );
+        // `parseFee` normalizes to a positive magnitude because a fee *is* a cost; the cash
+        // flow needs the broker's own sign, so the raw debit decides whether this row is a
+        // charge at all. A positive `net_amount` is a correction this model does not book.
+        const rawAmount = Number(fact.net_amount);
+        if (Number.isFinite(rawAmount) && rawAmount < 0 && fee.currency === "USD") {
+          cashFlows.push({
+            kind: "fee",
+            amount: -fee.amount,
+            activityId: fee.activityId,
+            ...(fee.instrument === undefined ? {} : { instrument: fee.instrument }),
+          });
+        } else if (Number.isFinite(rawAmount) && rawAmount > 0) {
+          warnings.push(`${fee.activityId} fee credit is not modelled as a cash flow`);
+        }
       } else if (activityType === "MA") {
         mergers.observe(fact, caseflowFingerprint(fact));
+      } else {
+        // Dividends, interest, financing and transfers: not a fill, but cash the projection
+        // has to explain. Fees are handled above and appended from the parsed observation, so
+        // the same commission cannot enter twice.
+        const cash = readAlpacaCashActivity(fact);
+        if (cash.ok) {
+          if (cash.activity.kind !== "fee") {
+            cashFlows.push({
+              kind: cash.activity.kind,
+              amount: cash.activity.amount,
+              activityId: cash.activity.activityId,
+              ...(cash.activity.instrument === undefined
+                ? {}
+                : { instrument: cash.activity.instrument }),
+            });
+          }
+        } else if (cash.reason !== "not_a_cash_activity") {
+          warnings.push(`${activityType || "unknown"} cash activity excluded: ${cash.reason}`);
+        }
       }
     } catch (error) {
       if (activityType === "FILL") {
@@ -655,6 +703,7 @@ export async function reconcileFinanceBrokerHistory(
     positions: Object.freeze(positions),
     fills: Object.freeze(fills),
     fees: Object.freeze(fees),
+    cashFlows: Object.freeze(cashFlows),
     ...(corporateSettlements.length > 0
       ? { corporateSettlements: Object.freeze(corporateSettlements) }
       : {}),

@@ -127,10 +127,12 @@ export async function buildFinanceReflectionCycle(params: {
     },
   });
 
-  const reflection = buildReflection(
-    backfill.scored,
-    params.instrument ? { instrument: params.instrument } : {},
-  );
+  const reflection = buildReflection(backfill.scored, {
+    ...(params.instrument ? { instrument: params.instrument } : {}),
+    subject: "reviewer",
+    // Every intraday sample above carries the fixed conviction 1: a placeholder, not a claim.
+    convictionIsPlaceholder: true,
+  });
 
   return Object.freeze({
     considered: decisions.length,
@@ -194,6 +196,20 @@ function parseReflectionSummary(value: unknown): ReflectionSummary | null {
     meanClaimed: record.meanClaimed,
     brier: record.brier,
     overconfidenceGap: record.overconfidenceGap,
+    ...(typeof record.meanClaimedProbability === "number"
+      ? { meanClaimedProbability: record.meanClaimedProbability }
+      : {}),
+    ...(typeof record.hitRateLow === "number" ? { hitRateLow: record.hitRateLow } : {}),
+    ...(typeof record.hitRateHigh === "number" ? { hitRateHigh: record.hitRateHigh } : {}),
+    ...(typeof record.overconfidenceSignificant === "boolean"
+      ? { overconfidenceSignificant: record.overconfidenceSignificant }
+      : {}),
+    ...(record.subject === "signal_sampler" || record.subject === "reviewer"
+      ? { subject: record.subject }
+      : {}),
+    ...(typeof record.convictionIsPlaceholder === "boolean"
+      ? { convictionIsPlaceholder: record.convictionIsPlaceholder }
+      : {}),
     instances: instances,
   };
 }

@@ -37,11 +37,28 @@ describe("finance durable reservations", () => {
         status: "completed",
         result: { data: "original evidence" },
       });
+      // No usage was reported, so the worst-case hold is kept.
       expect(resumed.reserved()).toBe(1);
       expect(resumed.reserve("two", 1).status).toBe("reserved");
       expect(resumed.reserve("three", 1).status).toBe("budget_exhausted");
     } finally {
       resumed.close();
+    }
+  });
+  it("gives back the unused part of a worst-case reservation", async () => {
+    const opts = await options();
+    const store = openFinanceRunCheckpoints(opts, "input", 10);
+    try {
+      const reservation = store.reserve("job", 8);
+      if (reservation.status !== "reserved") {
+        throw new Error("missing reservation");
+      }
+      expect(store.reserved()).toBe(8);
+      store.complete("job", reservation.token, { ok: true }, 3);
+      // 8 held for a worst case, 3 actually dispatched: 3 stay charged, 5 go back.
+      expect(store.reserved()).toBe(3);
+    } finally {
+      store.close();
     }
   });
   it("rejects changed input and budget without altering the original run", async () => {

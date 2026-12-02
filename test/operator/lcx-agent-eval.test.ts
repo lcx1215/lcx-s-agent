@@ -112,30 +112,6 @@ describe("agent eval runner", () => {
   it("grades the ops gates through the same runner", async () => {
     const suitePath = writeSuite("ops.json", [
       {
-        id: "ops.quota_resume_backoff",
-        category: "ops_gate",
-        grader: "quota_resume",
-        input: {
-          state: {
-            lastFired: { day: "2026-10-23" },
-            lastSucceeded: {},
-            lastStatus: { day: "failed" },
-            lastRun: {
-              mode: "day",
-              etDate: "2026-10-23",
-              status: "failed",
-              ok: false,
-              researchAttempt: 1,
-              completedAt: "2026-10-23T14:35:00Z",
-              execution: { outcome: "not_run" },
-              researchFailure: { failureClass: "provider_billing" },
-            },
-          },
-          at: "2026-10-23T15:05:00Z",
-        },
-        expect: { due: true },
-      },
-      {
         id: "ops.failure_reader_garbage",
         category: "ops_gate",
         grader: "failure_reader",
@@ -145,7 +121,7 @@ describe("agent eval runner", () => {
     ]);
     const report = await runAgentEvalSuite(loadAgentEvalSuite(suitePath), null);
     expect(report.score.failed).toBe(0);
-    expect(report.categories.ops_gate).toEqual({ total: 2, passed: 2, skipped: 0 });
+    expect(report.categories.ops_gate).toEqual({ total: 1, passed: 1, skipped: 0 });
   });
 
   it("grades state and tool-call expectations without a model", async () => {

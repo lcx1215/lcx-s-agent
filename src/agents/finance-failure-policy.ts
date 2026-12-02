@@ -1,0 +1,168 @@
+/**
+ * Run-outcome classifier for a finance cycle.
+ *
+ * What this is NOT: an order gate. Per-order admission is owned by
+ * `withFinanceExecutionSafety`, which decides from facts about that order (fresh account
+ * and quote, owned quantity, funding, budget, reconciliation scope). This module only
+ * classifies the messages a run already produced, so the run can be reported as
+ * successful, degraded or unsuccessful instead of being collapsed into a single failure.
+ *
+ * The distinction matters because the two used to share a name: a field called
+ * `blocksAllOrders` suggested a second safety layer that never existed, and a reader could
+ * believe orders were stopped by it. Nothing here stops an order. If an order must be
+ * refused, the refusal belongs in the gate, next to the fact that causes it.
+ *
+ * A money/position mismatch is the one class that makes the whole run unsuccessful: the
+ * system cannot prove what it owns or owes, so the day should not be recorded as traded.
+ */
+export type FinanceFailureKind =
+  | "money_mismatch"
+  | "quote_unavailable"
+  | "research_unavailable"
+  | "source_unavailable"
+  | "model_unavailable"
+  | "tool_unavailable"
+  | "auxiliary_unavailable"
+  | "unknown";
+
+export type FinanceFailureClassification = Readonly<{
+  kind: FinanceFailureKind;
+  /** The run outcome: a money mismatch means the cycle is not a successful trading day. */
+  runBlocking: boolean;
+  /** Recorded and carried forward; the run may still complete. */
+  degraded: boolean;
+}>;
+
+const MONEY_PATTERNS: readonly RegExp[] = [
+  /cash[_ ]?difference/i,
+  /broker[_ ]?reconciliation/i,
+  /account[_ ]?snapshot/i,
+  /account.*mismatch/i,
+  /position ledger unreadable/i,
+  /unknown holdings/i,
+  /positions? (?:left |are )?unreconciled/i,
+  /(?:open-)?position ledger (?:unavailable|unreadable)/i,
+  /history.*unreconciled/i,
+  /funding/i,
+  /buying power/i,
+  /insufficient (?:cash|funds|buying power)/i,
+  /drawdown/i,
+  /authorized_drawdown_halt/i,
+  /execution_recovery_incomplete/i,
+  /protection.*(?:incomplete|gap|missing)/i,
+  /reserved.*inventory/i,
+  /short.*position/i,
+];
+
+const QUOTE_PATTERNS: readonly RegExp[] = [
+  /quote.*(?:stale|future|missing|unavailable|no usable)/i,
+  /stale quote/i,
+  /reference price/i,
+  /quote_binding_missing/i,
+];
+
+const RESEARCH_PATTERNS: readonly RegExp[] = [
+  /research_plan_not_accepted/i,
+  /research.*(?:gate|quality|committee|abstention|unavailable)/i,
+  /needs_review/i,
+];
+
+const SOURCE_PATTERNS: readonly RegExp[] = [
+  /source.*(?:unavailable|degraded|heartbeat|failed)/i,
+  /data gateway/i,
+  /bars? (?:missing|unavailable)/i,
+];
+
+const MODEL_PATTERNS: readonly RegExp[] = [
+  /model.*(?:timeout|unavailable|failed|truncated)/i,
+  /provider.*(?:timeout|unavailable|failed)/i,
+  /completion.*failed/i,
+];
+
+const TOOL_PATTERNS: readonly RegExp[] = [
+  /tool.*(?:failed|unavailable|error)/i,
+  /module.*execution.*failed/i,
+];
+
+const AUXILIARY_PATTERNS: readonly RegExp[] = [
+  /calendar.*(?:unavailable|unverified)/i,
+  /source heartbeat/i,
+  /mark.*(?:unavailable|failed)/i,
+  /reflection.*(?:unavailable|failed)/i,
+  /tuning.*(?:unavailable|failed)/i,
+];
+
+function messageOf(value: unknown): string {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (value instanceof Error) {
+    return `${value.name}: ${value.message}`;
+  }
+  if (value && typeof value === "object" && "message" in value) {
+    return String(((value as { message?: unknown }).message as string | number | undefined) ?? "");
+  }
+  return String(value);
+}
+
+export function classifyFinanceFailure(value: unknown): FinanceFailureClassification {
+  const message = messageOf(value).trim();
+  if (MONEY_PATTERNS.some((pattern) => pattern.test(message))) {
+    return Object.freeze({ kind: "money_mismatch", runBlocking: true, degraded: false });
+  }
+  if (QUOTE_PATTERNS.some((pattern) => pattern.test(message))) {
+    // A stale quote is a fact about one order; the cycle skips that instrument and
+    // continues. It does not make the day an unsuccessful trading day.
+    return Object.freeze({ kind: "quote_unavailable", runBlocking: false, degraded: true });
+  }
+  if (RESEARCH_PATTERNS.some((pattern) => pattern.test(message))) {
+    return Object.freeze({ kind: "research_unavailable", runBlocking: false, degraded: true });
+  }
+  if (SOURCE_PATTERNS.some((pattern) => pattern.test(message))) {
+    return Object.freeze({ kind: "source_unavailable", runBlocking: false, degraded: true });
+  }
+  if (MODEL_PATTERNS.some((pattern) => pattern.test(message))) {
+    return Object.freeze({ kind: "model_unavailable", runBlocking: false, degraded: true });
+  }
+  if (TOOL_PATTERNS.some((pattern) => pattern.test(message))) {
+    return Object.freeze({ kind: "tool_unavailable", runBlocking: false, degraded: true });
+  }
+  if (AUXILIARY_PATTERNS.some((pattern) => pattern.test(message))) {
+    return Object.freeze({ kind: "auxiliary_unavailable", runBlocking: false, degraded: true });
+  }
+  return Object.freeze({ kind: "unknown", runBlocking: false, degraded: true });
+}
+
+export function isFinanceMoneyMismatch(value: unknown): boolean {
+  return classifyFinanceFailure(value).kind === "money_mismatch";
+}
+
+export function summarizeFinanceFailures(values: readonly unknown[]): Readonly<{
+  kind: FinanceFailureKind;
+  runBlocking: boolean;
+  degraded: boolean;
+  /** The messages that made the run unsuccessful; empty when it was not. */
+  blocking: readonly string[];
+  degradedKinds: readonly FinanceFailureKind[];
+}> {
+  const classifications = values.map(classifyFinanceFailure);
+  const blocking = values
+    .map((value, index) => ({ value, classification: classifications[index] }))
+    .filter(({ classification }) => classification.runBlocking)
+    .map(({ value }) => messageOf(value));
+  const degradedKinds = [
+    ...new Set(
+      classifications
+        .filter((classification) => classification.degraded)
+        .map((classification) => classification.kind),
+    ),
+  ];
+  const runBlocking = classifications.some((classification) => classification.runBlocking);
+  return Object.freeze({
+    kind: runBlocking ? "money_mismatch" : (degradedKinds[0] ?? "unknown"),
+    runBlocking,
+    degraded: degradedKinds.length > 0,
+    blocking: Object.freeze(blocking),
+    degradedKinds: Object.freeze(degradedKinds),
+  });
+}

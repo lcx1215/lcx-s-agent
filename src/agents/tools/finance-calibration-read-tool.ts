@@ -5,6 +5,7 @@ import {
   deriveDirectionalCalibrationFloor,
   type DirectionalOutcomeSample,
 } from "../finance-calibrated-floor.js";
+import { DISPLAY_Z, convictionToProbability, wilsonBound } from "../finance-confidence-bounds.js";
 import { resolveFinanceStateDir } from "../finance-state-dir.js";
 import type { AnyAgentTool } from "./common.js";
 import { jsonResult, readStringParam } from "./common.js";
@@ -120,7 +121,16 @@ export function createFinanceCalibrationReadTool(): AnyAgentTool {
         if (!Number.isFinite(conviction) || !isOutcome(row.outcome)) {
           return [];
         }
-        return [{ conviction, outcome: row.outcome }];
+        return [
+          {
+            conviction,
+            outcome: row.outcome,
+            ...(typeof row.asOf === "string" ? { asOf: row.asOf } : {}),
+            ...(row.outcomeBasis === "excess_vs_benchmark" || row.outcomeBasis === "absolute"
+              ? { outcomeBasis: row.outcomeBasis }
+              : {}),
+          },
+        ];
       });
 
       const outcomes: number[] = floorSamples.map((row) => row.outcome);
@@ -132,11 +142,28 @@ export function createFinanceCalibrationReadTool(): AnyAgentTool {
         outcomes.length === 0
           ? null
           : outcomes.reduce((sum, value) => sum + value, 0) / outcomes.length;
+      // Brier and the gap use the probability the conviction implies (0 -> 50%, 1 -> 100%),
+      // not the raw intensity; scoring 0.07 as "7% likely right" made every call underconfident.
+      const meanClaimedProbability =
+        floorSamples.length === 0
+          ? null
+          : floorSamples.reduce((sum, row) => sum + convictionToProbability(row.conviction), 0) /
+            floorSamples.length;
       const brier =
         floorSamples.length === 0
           ? null
-          : floorSamples.reduce((sum, row) => sum + (row.conviction - row.outcome) ** 2, 0) /
-            floorSamples.length;
+          : floorSamples.reduce(
+              (sum, row) => sum + (convictionToProbability(row.conviction) - row.outcome) ** 2,
+              0,
+            ) / floorSamples.length;
+      const hitRateInterval =
+        floorSamples.length === 0
+          ? null
+          : wilsonBound(
+              outcomes.reduce((sum, value) => sum + value, 0),
+              floorSamples.length,
+              DISPLAY_Z,
+            );
 
       const counts: Counts = {
         total: samples.length,
@@ -163,7 +190,14 @@ export function createFinanceCalibrationReadTool(): AnyAgentTool {
         hitRate,
         meanClaimedConviction: meanClaimed,
         brier,
-        overconfidenceGap: hitRate === null || meanClaimed === null ? null : meanClaimed - hitRate,
+        meanClaimedProbability,
+        hitRateInterval95: hitRateInterval
+          ? { lower: hitRateInterval.lower, upper: hitRateInterval.upper }
+          : null,
+        overconfidenceGap:
+          hitRate === null || meanClaimedProbability === null
+            ? null
+            : meanClaimedProbability - hitRate,
         floor: derived
           ? { value: derived.floor, basis: derived.basis, samplesUsed: derived.samplesUsed }
           : null,

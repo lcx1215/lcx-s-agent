@@ -193,6 +193,57 @@ describe("lcx-external-channel-binding", () => {
     });
   });
 
+  it("keeps the remote answer path apply-ready without a local adapter", () => {
+    const remotePlan = {
+      boundary: "local_brain_training_plan_only",
+      activeProcesses: [],
+      externalChannelBinding: {
+        boundary: "local_external_channel_binding_plan_only",
+        answerPath: "remote",
+        bindingMode: "current_remote_answer_path",
+        status: "ready_for_apply",
+        action:
+          "route_external_transport_to_current_remote_answer_path_and_collect_user_visible_proof",
+        missingProof: [
+          "external_channel_source_drift_zero_after_current_answer_path",
+          "external_message_channel_gateway_restarted_after_current_answer_path",
+          "external_message_channel_status_ok_after_restart",
+          "fresh_real_external_inbound_and_outbound_user_visible_observed",
+        ],
+      },
+    };
+    const ready = buildExternalChannelBindingDecision({
+      apply: false,
+      liveTouched: false,
+      trainingPlan: remotePlan,
+    });
+    expect(ready).toMatchObject({
+      status: "ready_for_apply",
+      action: "run_apply_when_operator_allows_live_runtime_restart",
+      missingProof: remotePlan.externalChannelBinding.missingProof,
+    });
+    expect(ready.selectedCleanAdapter).toBeUndefined();
+    const applied = buildExternalChannelBindingDecision({
+      apply: true,
+      liveTouched: true,
+      externalChannelStatusOk: true,
+      trainingPlan: remotePlan,
+    });
+    expect(applied).toMatchObject({
+      status: "applied_runtime_probe_ok",
+      action: "keep_waiting_for_real_external_user_seen_proof",
+    });
+    expect(applied.missingProof).not.toContain(
+      "external_channel_source_drift_zero_after_current_answer_path",
+    );
+    expect(applied.missingProof).not.toContain(
+      "external_message_channel_gateway_restarted_after_current_answer_path",
+    );
+    expect(applied.missingProof).toContain(
+      "fresh_real_external_inbound_and_outbound_user_visible_observed",
+    );
+  });
+
   it("keeps user-visible proof separate after a successful runtime probe", () => {
     const decision = buildExternalChannelBindingDecision({
       apply: true,

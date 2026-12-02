@@ -25,11 +25,11 @@
 
 import fs from "node:fs/promises";
 import path from "node:path";
-import { resolveWorkspaceRoot } from "./workspace-dir.js";
+import { resolveFinanceStateDir } from "./finance-state-dir.js";
 
 export const DEFAULT_CLAIM_HORIZON_DAYS = 30;
 
-const CLAIMS_REL = "state/finance/claims.jsonl";
+const CLAIMS_FILENAME = "claims.jsonl";
 
 export type Claim = Readonly<{
   claimId: string;
@@ -47,26 +47,52 @@ export type Claim = Readonly<{
   resolvedAt?: string;
 }>;
 
+/** Same root as the ledgers: a claim recorded under a configured root must be readable there. */
 async function claimsFile(workspaceDir?: string): Promise<string> {
-  const root = resolveWorkspaceRoot(workspaceDir);
-  return path.isAbsolute(CLAIMS_REL) ? CLAIMS_REL : path.join(root, CLAIMS_REL);
+  return path.join(resolveFinanceStateDir({ workspaceDir }).directory, CLAIMS_FILENAME);
+}
+
+/**
+ * Read claims, distinguishing an absent ledger (normal: no claims yet) from a ledger that exists
+ * but is unreadable or contains a damaged line. A damaged line is usually a partial append left
+ * by a crash; silently dropping it is safe for a read-only listing, but catastrophic for the
+ * resolve path, which rewrites the whole file from what was read — the damaged line (or, on a read
+ * error, every claim) would be permanently deleted. That caller must use the strict variant.
+ */
+async function readClaimsStrict(workspaceDir?: string): Promise<Claim[]> {
+  const raw = await fs.readFile(await claimsFile(workspaceDir), "utf8");
+  const claims: Claim[] = [];
+  for (const line of raw.split("\n")) {
+    if (line.trim().length === 0) {
+      continue;
+    }
+    let row: Claim;
+    try {
+      row = JSON.parse(line) as Claim;
+    } catch {
+      throw new Error("claims ledger contains a malformed line; refusing to rewrite it");
+    }
+    if (typeof row?.instrument !== "string") {
+      throw new Error(
+        "claims ledger contains a line without an instrument; refusing to rewrite it",
+      );
+    }
+    claims.push(row);
+  }
+  return claims;
 }
 
 export async function readClaims(workspaceDir?: string): Promise<Claim[]> {
   try {
-    const raw = await fs.readFile(await claimsFile(workspaceDir), "utf8");
-    return raw
-      .split("\n")
-      .filter((line) => line.trim().length > 0)
-      .flatMap((line) => {
-        try {
-          const row = JSON.parse(line) as Claim;
-          return typeof row?.instrument === "string" ? [row] : [];
-        } catch {
-          return [];
-        }
-      });
-  } catch {
+    return await readClaimsStrict(workspaceDir);
+  } catch (error) {
+    // Absent ledger is normal. Any other failure (malformed line / I/O error) is still reported
+    // as empty here to preserve the read-only listing contract; resolveClaims uses the strict
+    // reader so it can never destroy evidence it could not read.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      return [];
+    }
     return [];
   }
 }
@@ -128,7 +154,18 @@ export async function resolveClaims(params: {
   workspaceDir?: string;
   nowMs?: number;
 }): Promise<{ resolved: number; skipped: number }> {
-  const all = await readClaims(params.workspaceDir);
+  // Strict read: a malformed line or read error must abort the rewrite below, otherwise the
+  // filtered set would overwrite the ledger and permanently delete evidence we could not parse.
+  // An absent ledger is the only case treated as "no claims".
+  let all: Claim[];
+  try {
+    all = await readClaimsStrict(params.workspaceDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { resolved: 0, skipped: 0 };
+    }
+    throw error;
+  }
   const nowMs = params.nowMs ?? Date.now();
   let resolved = 0;
   let skipped = 0;

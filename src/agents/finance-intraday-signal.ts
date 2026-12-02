@@ -23,7 +23,8 @@ export type FinanceIntradaySignal = Readonly<{
     | "opening_range_stop"
     | "reward_target"
     | "pre_close"
-    | "no_trigger";
+    | "no_trigger"
+    | "opening_range_flip_exit";
   referencePrice: number;
   referencePriceAt: string;
   stopPrice?: number;

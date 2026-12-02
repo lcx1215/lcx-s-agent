@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+/**
+ * Local brain generalization harness.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 // Runnable generalization harness for the local-brain router.
 //
 // Purpose: give you the ONE number the current fixed-213-bank eval cannot —

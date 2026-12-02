@@ -204,7 +204,112 @@ describe("broker economic reconciliation", () => {
     expect(result.cashDifference).toBeCloseTo(0, 8);
     expect(result.status).toBe("reconciled");
   });
-  it("refuses partial history, conflicting identities and unhandled corporate actions", () => {
+  it("applies the option contract multiplier to cash while keeping quantity in contracts", () => {
+    const optionSymbol = "AAPL261218C00150000";
+    const result = reconcileFinanceBrokerActivities({
+      activities: [
+        {
+          id: "option-buy",
+          activity_type: "FILL",
+          type: "fill",
+          side: "buy",
+          symbol: optionSymbol,
+          qty: "1",
+          price: "5",
+          transaction_time: "2026-10-28T14:14:25.526843Z",
+        },
+      ],
+      positions: [{ symbol: optionSymbol, qty: "1" }],
+      // $5 premium x 100 shares = $500 of cash, but still one contract of inventory.
+      cash: -500,
+      completeFromInception: true,
+    });
+    expect(result.issues).toEqual([]);
+    expect(result.differences).toEqual([]);
+    expect(result.quantities).toEqual([{ instrument: optionSymbol, quantity: 1 }]);
+    expect(result.cashDifference).toBeCloseTo(0, 8);
+    expect(result.status).toBe("reconciled");
+  });
+  it("books a cash transfer (deposit/withdrawal) without a position change", () => {
+    const result = reconcileFinanceBrokerActivities({
+      activities: [
+        {
+          id: "dep",
+          activity_type: "TRANS",
+          status: "executed",
+          currency: "USD",
+          net_amount: "5000",
+        },
+        {
+          id: "fill",
+          activity_type: "FILL",
+          type: "fill",
+          side: "buy",
+          symbol: "AAPL",
+          qty: "10",
+          price: "100",
+        },
+      ],
+      positions: [{ symbol: "AAPL", qty: "10" }],
+      cash: 4000,
+      completeFromInception: true,
+    });
+    expect(result.issues).toEqual([]);
+    expect(result.cashDifference).toBeCloseTo(0, 8);
+    expect(result.status).toBe("reconciled");
+  });
+  it("books a split as a share delta without cash", () => {
+    const result = reconcileFinanceBrokerActivities({
+      activities: [
+        {
+          id: "buy",
+          activity_type: "FILL",
+          type: "fill",
+          side: "buy",
+          symbol: "AAPL",
+          qty: "10",
+          price: "100",
+        },
+        { id: "split", activity_type: "SPLIT", status: "executed", symbol: "AAPL", qty: "10" },
+      ],
+      positions: [{ symbol: "AAPL", qty: "20" }],
+      cash: -1000,
+      completeFromInception: true,
+    });
+    expect(result.issues).toEqual([]);
+    expect(result.quantities).toEqual([{ instrument: "AAPL", quantity: 20 }]);
+    expect(result.status).toBe("reconciled");
+  });
+  it("books an option expiration as a contract removal without cash", () => {
+    const optionSymbol = "AAPL261218C00150000";
+    const result = reconcileFinanceBrokerActivities({
+      activities: [
+        {
+          id: "buy",
+          activity_type: "FILL",
+          type: "fill",
+          side: "buy",
+          symbol: optionSymbol,
+          qty: "1",
+          price: "5",
+        },
+        {
+          id: "exp",
+          activity_type: "OPEXP",
+          status: "executed",
+          symbol: optionSymbol,
+          qty: "-1",
+        },
+      ],
+      positions: [],
+      cash: -500,
+      completeFromInception: true,
+    });
+    expect(result.issues).toEqual([]);
+    expect(result.cashDifference).toBeCloseTo(0, 8);
+    expect(result.status).toBe("reconciled");
+  });
+  it("refuses partial history, conflicting identities and invalid corporate actions", () => {
     const result = reconcileFinanceBrokerActivities({
       activities: [
         ...activities,
@@ -445,6 +550,31 @@ describe("canonical account observation", () => {
     ]);
     expect(snapshot.status).toBe("unresolved");
     expect(snapshot.issues).toContain("cash_difference");
+  });
+  it("does not flag a cash gap within the supplied account tolerance", () => {
+    const base = {
+      activities: [
+        {
+          id: "div-tol",
+          activity_type: "DIV",
+          status: "executed",
+          currency: "USD",
+          net_amount: "1000",
+          created_at: "2019-01-02T16:00:00Z",
+        },
+      ],
+      positions: [],
+      cash: 1006.93,
+      completeFromInception: true,
+      accruedFees: 0,
+    };
+    const strict = reconcileFinanceBrokerActivities(base);
+    expect(strict.status).toBe("unresolved");
+    expect(strict.issues).toContain("cash_difference");
+    const tolerant = reconcileFinanceBrokerActivities({ ...base, cashToleranceUsd: 100 });
+    expect(tolerant.status).toBe("reconciled");
+    expect(tolerant.issues).not.toContain("cash_difference");
+    expect(tolerant.cashDifference).toBeCloseTo(6.93, 6);
   });
   it("treats negative broker cash as a margin debit only under declared margin authority", async () => {
     const { assessFinanceBrokerExecutionReadiness: assess } =

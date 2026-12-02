@@ -1,3 +1,9 @@
+/**
+ * Smoke JSON output.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 export function parseJsonObjectFromOutput(stdout: string): Record<string, unknown> {
   const trimmed = stdout.trim();
   if (!trimmed) {

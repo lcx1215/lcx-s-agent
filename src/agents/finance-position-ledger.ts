@@ -20,8 +20,17 @@
  *    "as of" cannot be called current.
  *
  * Filled quantity and average cost are used, and shorts are handled with the same arithmetic
- * as longs. This is gross price PnL: receipts currently carry no fee/commission amount, and
- * the projection does not model cash flows, dividends, borrow, or financing costs.
+ * as longs. The price PnL basis is gross fill price only — a receipt carries no fee/commission
+ * amount in its price — so `realizedPnl`/`unrealizedPnl` are price-only by design.
+ *
+ * Non-trade broker cash flows are modeled separately and surfaced beside the price basis, not
+ * folded into it: when the caller supplies `cashFlows`, each flow is attributed per instrument
+ * (or to the ledger total when it has none) and rolled into `netPnlAfterCashFlows`. The kinds
+ * handled are `dividend` (net of withholding → cashIncome), `interest` (positive → cashIncome,
+ * negative → financingCost), `financing` (borrow fee → financingCost, the defining short cost),
+ * `fee` (commission → tradingCost), and `transfer` (capital, excluded from PnL). A flow with no
+ * instrument is never dropped — it stays in the ledger totals — because silencing it is how a
+ * dividend becomes unexplained cash drift.
  *
  * The store adds three properties the pure projection cannot have:
  *
@@ -42,7 +51,9 @@ import { z } from "zod";
 import { applySqliteMigrations, type SqliteMigration } from "../memory/sqlite-migrations.js";
 import { requireNodeSqlite } from "../memory/sqlite.js";
 import { LCX_ONTOLOGY_FINANCE_EXECUTION_AUTHORITIES } from "../shared/lcx-ontology.js";
+import { readAlpacaCashActivity } from "./finance-alpaca-activity-contract.js";
 import { caseflowFingerprint } from "./finance-caseflow.js";
+import type { FinanceCashFlow } from "./finance-cash-reconciliation.js";
 import type { FinanceExecutionReceipt } from "./finance-execution-adapter.js";
 import {
   FINANCE_DECISION_REFERENCE_SOURCES,
@@ -51,6 +62,7 @@ import {
   financeExecutionTargetWeightAuthorizationSchema,
   fingerprintFinanceExecutionReceipts,
 } from "./finance-execution-adapter.js";
+import { financeContractMultiplier } from "./finance-instrument-contract.js";
 import { financePositionLedgerPath } from "./finance-state-dir.js";
 
 export const FINANCE_POSITION_LEDGER_SCHEMA = "lcx_finance_position_ledger_v2" as const;
@@ -60,6 +72,30 @@ export type FinancePositionMark = Readonly<{
   price: number;
   /** ISO datetime the mark belongs to. Required: an untimed price is not a mark. */
   at: string;
+}>;
+
+/**
+ * A deliberate replacement for one recorded mark.
+ *
+ * Marks are keyed by `(instrument, at)`, so two sources disagreeing about the same instant
+ * cannot both be stored — the append-only ledger refuses the second one. That refusal is
+ * correct (a silent overwrite would erase which price was used), but without a correction
+ * record it left a wrong mark with no path forward. This is that path: it names the price it
+ * replaces, so a correction can never quietly override a price nobody reviewed.
+ */
+export type FinancePositionMarkCorrection = Readonly<{
+  schemaVersion: "lcx_finance_mark_correction_v1";
+  instrument: string;
+  /** The mark instant being corrected. */
+  at: string;
+  /** The price this correction replaces; must be the mark currently in effect. */
+  supersedesPrice: number;
+  price: number;
+  /** Who observed the corrected price (a source id, a venue, an operator). */
+  source: string;
+  reason: string;
+  evidenceRef: string;
+  recordedAt: string;
 }>;
 
 export type FinancePosition = Readonly<{
@@ -75,6 +111,15 @@ export type FinancePosition = Readonly<{
   unrealizedPnl?: number;
   /** Named reason `unrealizedPnl` is absent. Absence is stated, never zeroed. */
   unrealizedUnavailableReason?: string;
+  /**
+   * Net dividends and interest credited to this instrument, when the caller supplied the
+   * broker's non-trade cash flows. Positive is income; a withholding tax reduces it.
+   */
+  cashIncome?: number;
+  /** Borrow fee / margin interest charged for holding this instrument, as a positive cost. */
+  financingCost?: number;
+  /** Commissions and fees charged on this instrument, as a positive cost. */
+  tradingCost?: number;
 }>;
 
 export type FinancePositionLedger = Readonly<{
@@ -87,16 +132,52 @@ export type FinancePositionLedger = Readonly<{
   /** Real account-maintenance fills whose historic entry cost is outside this receipt book. */
   unattributedMaintenanceReceiptIds?: readonly string[];
   maintenancePnlStatus?: "unknown_requires_broker_history";
-  /** Gross fill-price PnL only; this ledger does not establish net profitability. */
+  /**
+   * Gross fill-price PnL only. `realizedPnl` and `unrealizedPnl` below are price PnL and never
+   * include dividends, financing or commissions; those live in `cashIncome`/`financingCost`/
+   * `tradingCost` so a reader can see which basis a number is on.
+   */
   pnlBasis: "gross_fill_price_only";
+  /** Present only when the caller supplied broker cash flows; states what was modelled. */
+  cashFlowBasis?: "broker_activities";
   positions: readonly FinancePosition[];
   /** Instruments holding an open quantity but no usable mark. */
   instrumentsWithoutMark: readonly string[];
   /** Marks discarded for a missing timestamp or a non-positive price. */
   rejectedMarks: readonly string[];
+  /** Marks whose recorded price was replaced by a reviewed correction. */
+  markCorrections?: readonly {
+    instrument: string;
+    at: string;
+    supersedesPrice: number;
+    price: number;
+    source: string;
+    reason: string;
+    evidenceRef: string;
+  }[];
+  /** Corrections that could not be applied, with the reason, keyed `SYMBOL@ISO:reason`. */
+  rejectedMarkCorrections?: readonly string[];
   realizedPnl: number;
   /** `null` when any open position lacks a mark; a partial sum would overstate certainty. */
   unrealizedPnl: number | null;
+  /** Ledger-wide net of the cash flows above. Present only with `cashFlowBasis`. */
+  cashIncome?: number;
+  financingCost?: number;
+  tradingCost?: number;
+  /** Deposits and withdrawals: capital moved, not performance. */
+  capitalTransfers?: number;
+  /**
+   * Price PnL plus modelled cash flows. `null` when an open position has no mark, because a
+   * total that silently omits unrealized PnL is not a net number. Excludes anything the
+   * broker did not report as an activity — it is net of *recorded* costs, not of all costs.
+   */
+  netPnlAfterCashFlows?: number | null;
+  /**
+   * Realized price PnL plus recorded income minus recorded costs. Present even when open
+   * positions have no mark: a closed book has a realized result whether or not anyone priced
+   * it today, and forcing `null` there would hide a number that is fully determined.
+   */
+  realizedNetPnl?: number;
 }>;
 
 function normalizeInstrument(instrument: string): string {
@@ -118,7 +199,12 @@ type MutablePosition = {
   realizedPnl: number;
 };
 
-function applyFill(position: MutablePosition, signedQuantity: number, fillPrice: number): void {
+function applyFill(
+  position: MutablePosition,
+  signedQuantity: number,
+  fillPrice: number,
+  multiplier: number,
+): void {
   const openQuantity = position.quantity;
   const closing =
     Math.sign(openQuantity) === Math.sign(signedQuantity)
@@ -128,7 +214,8 @@ function applyFill(position: MutablePosition, signedQuantity: number, fillPrice:
   if (closing > 0) {
     // Long closed by a sell gains when the fill is above cost; a short closed by a buy
     // gains when the fill is below cost. `sign(openQuantity)` carries both cases.
-    position.realizedPnl += closing * (fillPrice - position.averageCost) * Math.sign(openQuantity);
+    position.realizedPnl +=
+      closing * (fillPrice - position.averageCost) * Math.sign(openQuantity) * multiplier;
   }
 
   const nextQuantity = openQuantity + signedQuantity;
@@ -153,11 +240,17 @@ function applyFill(position: MutablePosition, signedQuantity: number, fillPrice:
 /**
  * Project receipts into positions. Ordering is by `recordedAt` then `receiptId`, so a
  * receipt set has exactly one projection regardless of the order it was collected in.
+ *
+ * `cashFlows` and `markCorrections` are optional so a caller that has neither gets exactly the
+ * price-only projection it had before: the extra fields appear only when the extra input was
+ * supplied, and an absent field never reads as "zero income".
  */
 export function projectFinancePositions(params: {
   receipts: readonly FinanceExecutionReceipt[];
   marks?: readonly FinancePositionMark[];
   adjustments?: readonly FinancePositionAdjustment[];
+  cashFlows?: readonly FinanceCashFlow[];
+  markCorrections?: readonly FinancePositionMarkCorrection[];
 }): FinancePositionLedger {
   const ordered = params.receipts.toSorted((left, right) =>
     left.recordedAt === right.recordedAt
@@ -165,17 +258,28 @@ export function projectFinancePositions(params: {
       : left.recordedAt.localeCompare(right.recordedAt),
   );
 
-  const byInstrument = new Map<string, MutablePosition>();
+  // Positions are scoped by account: a reconciliation adjustment for one account must never
+  // touch another account's same-instrument position. Without this, an alpaca EFA short and a
+  // moomoo EFA long collapse into one bucket and an alpaca "flatten short" adjustment flips the
+  // combined quantity from negative to positive — either throwing here or manufacturing a phantom
+  // position. Buckets are merged back per instrument only at output time.
+  const accountScope = (accountId: string | undefined, venue: string | undefined) =>
+    `${accountId ?? ""}|${venue ?? ""}`;
+  const byAccountInstrument = new Map<string, MutablePosition>();
   let paperFillCount = 0;
   let venueFillCount = 0;
   const unattributedMaintenanceReceiptIds: string[] = [];
 
   for (const receipt of ordered) {
     if (receipt.decisionRef?.source === "account_position_maintenance") {
+      // Attribution needs a venue adapter and a concrete account; the venue string is
+      // not itself a safety property. Pinning it to `alpaca:paper` rejected a
+      // `moomoo:live` maintenance sell that closes a pre-existing broker position —
+      // exactly the ghost-position case this path exists to absorb. The reconciled
+      // broker-history baseline (not the venue name) is what the fill consumes.
       if (
         receipt.side !== "sell" ||
         receipt.adapterKind !== "venue" ||
-        receipt.venue !== "alpaca:paper" ||
         !receipt.accountId?.trim()
       ) {
         throw new Error("invalid account position maintenance receipt");
@@ -187,7 +291,8 @@ export function projectFinancePositions(params: {
       continue;
     }
     const instrument = normalizeInstrument(receipt.instrument);
-    const position = byInstrument.get(instrument) ?? {
+    const bucketKey = `${accountScope(receipt.accountId, receipt.venue)}|${instrument}`;
+    const position = byAccountInstrument.get(bucketKey) ?? {
       instrument,
       quantity: 0,
       averageCost: 0,
@@ -197,8 +302,13 @@ export function projectFinancePositions(params: {
     // actually reported as filled, especially when an order is only partly filled.
     const signedQuantity =
       receipt.side === "buy" ? receipt.fill.filledQuantity : -receipt.fill.filledQuantity;
-    applyFill(position, signedQuantity, receipt.fill.fillPrice);
-    byInstrument.set(instrument, position);
+    applyFill(
+      position,
+      signedQuantity,
+      receipt.fill.fillPrice,
+      financeContractMultiplier(instrument),
+    );
+    byAccountInstrument.set(bucketKey, position);
     if (receipt.adapterKind === "paper") {
       paperFillCount += 1;
     } else {
@@ -215,7 +325,8 @@ export function projectFinancePositions(params: {
   );
   for (const adjustment of orderedAdjustments) {
     const instrument = normalizeInstrument(adjustment.instrument);
-    const position = byInstrument.get(instrument) ?? {
+    const bucketKey = `${accountScope(adjustment.accountId, adjustment.venue)}|${instrument}`;
+    const position = byAccountInstrument.get(bucketKey) ?? {
       instrument,
       quantity: 0,
       averageCost: 0,
@@ -231,7 +342,31 @@ export function projectFinancePositions(params: {
     if (position.quantity === 0) {
       position.averageCost = 0;
     }
-    byInstrument.set(instrument, position);
+    byAccountInstrument.set(bucketKey, position);
+  }
+
+  // Merge per-account buckets back into one position per instrument. Quantity and realized PnL
+  // add; average cost is weighted by absolute quantity (an opposite-side bucket does not get a
+  // negative weight). A zero-net bucket is dropped so it cannot flip a survivor's average cost.
+  const byInstrument = new Map<string, MutablePosition>();
+  for (const bucket of byAccountInstrument.values()) {
+    const merged = byInstrument.get(bucket.instrument);
+    if (!merged) {
+      byInstrument.set(bucket.instrument, { ...bucket });
+      continue;
+    }
+    merged.realizedPnl += bucket.realizedPnl;
+    const combined = merged.quantity + bucket.quantity;
+    if (combined !== 0 && bucket.quantity !== 0) {
+      const w1 = Math.abs(merged.quantity);
+      const w2 = Math.abs(bucket.quantity);
+      merged.averageCost = (merged.averageCost * w1 + bucket.averageCost * w2) / (w1 + w2);
+    }
+    merged.quantity = combined;
+    if (combined === 0) {
+      merged.averageCost = 0;
+    }
+    byInstrument.set(bucket.instrument, merged);
   }
 
   const marks = new Map<string, FinancePositionMark>();
@@ -245,6 +380,111 @@ export function projectFinancePositions(params: {
     marks.set(instrument, { instrument, price: mark.price, at: mark.at });
   }
 
+  // Corrections run after every mark is in place, in the order they were recorded, so a chain
+  // of corrections resolves to its last reviewed price. Each one must name the price it
+  // replaces: applying a correction whose `supersedesPrice` is not the price in effect would
+  // override a number nobody looked at, which is the failure this record type exists to avoid.
+  const appliedCorrections: NonNullable<FinancePositionLedger["markCorrections"]>[number][] = [];
+  const rejectedMarkCorrections: string[] = [];
+  const orderedCorrections = (params.markCorrections ?? []).toSorted((left, right) =>
+    left.recordedAt === right.recordedAt
+      ? `${left.instrument}@${left.at}`.localeCompare(`${right.instrument}@${right.at}`)
+      : left.recordedAt.localeCompare(right.recordedAt),
+  );
+  for (const correction of orderedCorrections) {
+    const instrument = normalizeInstrument(correction.instrument);
+    const key = `${instrument}@${correction.at}`;
+    if (!isPositiveFinite(correction.price) || !isPositiveFinite(correction.supersedesPrice)) {
+      rejectedMarkCorrections.push(`${key}:non_positive_price`);
+      continue;
+    }
+    const current = marks.get(instrument);
+    if (current === undefined || current.at !== correction.at) {
+      // The base mark is absent or belongs to a different instant. A correction is not a
+      // price observation, so it cannot create the mark it corrects.
+      rejectedMarkCorrections.push(`${key}:no_mark_at_that_instant`);
+      continue;
+    }
+    if (Math.abs(current.price - correction.price) < 1e-9) {
+      // Already in effect: a replayed correction is a no-op, never a second application.
+      continue;
+    }
+    if (Math.abs(current.price - correction.supersedesPrice) > 1e-9) {
+      rejectedMarkCorrections.push(
+        `${key}:supersedes_mismatch(current=${current.price},supersedes=${correction.supersedesPrice})`,
+      );
+      continue;
+    }
+    marks.set(instrument, { instrument, price: correction.price, at: correction.at });
+    appliedCorrections.push({
+      instrument,
+      at: correction.at,
+      supersedesPrice: correction.supersedesPrice,
+      price: correction.price,
+      source: correction.source,
+      reason: correction.reason,
+      evidenceRef: correction.evidenceRef,
+    });
+  }
+
+  // Non-trade cash the broker reported, attributed to the instrument it belongs to. A flow
+  // with no instrument (margin interest, an account fee, a transfer) is still counted in the
+  // ledger totals, because dropping it is how a dividend becomes an unexplained cash drift.
+  type CashTotals = { cashIncome: number; financingCost: number; tradingCost: number };
+  const cashByInstrument = new Map<string, CashTotals>();
+  const ledgerCash: CashTotals & { capitalTransfers: number } = {
+    cashIncome: 0,
+    financingCost: 0,
+    tradingCost: 0,
+    capitalTransfers: 0,
+  };
+  const cashFlowsProvided = params.cashFlows !== undefined;
+  for (const flow of params.cashFlows ?? []) {
+    const amount = Number(flow.amount);
+    if (!Number.isFinite(amount) || amount === 0) {
+      continue;
+    }
+    const instrument =
+      flow.instrument === undefined ? undefined : normalizeInstrument(flow.instrument);
+    const totals =
+      instrument === undefined
+        ? ledgerCash
+        : (cashByInstrument.get(instrument) ?? {
+            cashIncome: 0,
+            financingCost: 0,
+            tradingCost: 0,
+          });
+    switch (flow.kind) {
+      case "dividend":
+        // Net of withholding: a negative dividend reduces income rather than becoming a cost.
+        totals.cashIncome += amount;
+        break;
+      case "interest":
+        // A positive interest credit is income; a negative one is margin interest charged.
+        if (amount > 0) {
+          totals.cashIncome += amount;
+        } else {
+          totals.financingCost += -amount;
+        }
+        break;
+      case "financing":
+        // Borrow fee / financing charge. A credit (rebate) reduces the cost instead of
+        // inflating income, so the two sides cannot be summed into a flattering total.
+        totals.financingCost += -amount;
+        break;
+      case "fee":
+        totals.tradingCost += -amount;
+        break;
+      case "transfer":
+        // Capital moved in or out; it is not performance and never touches PnL.
+        ledgerCash.capitalTransfers += amount;
+        break;
+    }
+    if (instrument !== undefined) {
+      cashByInstrument.set(instrument, totals);
+    }
+  }
+
   const positions: FinancePosition[] = [];
   const instrumentsWithoutMark: string[] = [];
   let realizedPnl = 0;
@@ -253,6 +493,20 @@ export function projectFinancePositions(params: {
   for (const position of byInstrument.values()) {
     realizedPnl += position.realizedPnl;
     const mark = marks.get(position.instrument);
+    const instrumentCash = cashByInstrument.get(position.instrument);
+    const cashFields = instrumentCash
+      ? {
+          ...(Math.abs(instrumentCash.cashIncome) > 1e-9
+            ? { cashIncome: round6(instrumentCash.cashIncome) }
+            : {}),
+          ...(Math.abs(instrumentCash.financingCost) > 1e-9
+            ? { financingCost: round6(instrumentCash.financingCost) }
+            : {}),
+          ...(Math.abs(instrumentCash.tradingCost) > 1e-9
+            ? { tradingCost: round6(instrumentCash.tradingCost) }
+            : {}),
+        }
+      : {};
     if (position.quantity === 0) {
       positions.push({
         instrument: position.instrument,
@@ -260,6 +514,7 @@ export function projectFinancePositions(params: {
         averageCost: 0,
         realizedPnl: round6(position.realizedPnl),
         unrealizedPnl: 0,
+        ...cashFields,
       });
       continue;
     }
@@ -272,6 +527,7 @@ export function projectFinancePositions(params: {
         averageCost: round6(position.averageCost),
         realizedPnl: round6(position.realizedPnl),
         unrealizedUnavailableReason: "mark_required_for_unrealized_pnl",
+        ...cashFields,
       });
       continue;
     }
@@ -282,7 +538,8 @@ export function projectFinancePositions(params: {
     // under the 2026-09-21 audit, where the one non-zero unrealized PnL came from a mark written
     // the day before its fill by hand, and the same rule that would have caught it also catches
     // every ordinary mark-to-close.
-    const positionUnrealized = (mark.price - position.averageCost) * position.quantity;
+    const multiplier = financeContractMultiplier(position.instrument);
+    const positionUnrealized = (mark.price - position.averageCost) * position.quantity * multiplier;
     if (unrealizedPnl !== null) {
       unrealizedPnl += positionUnrealized;
     }
@@ -294,8 +551,39 @@ export function projectFinancePositions(params: {
       markPrice: mark.price,
       markPriceAt: mark.at,
       unrealizedPnl: round6(positionUnrealized),
+      ...cashFields,
     });
   }
+
+  // A per-instrument flow can belong to an instrument that never traded in this book (a
+  // dividend on inventory held before the receipt window). Reporting the total without the
+  // positions would hide it; it stays in the ledger totals, which are not per-position sums.
+  const totalCash = {
+    cashIncome: round6(
+      ledgerCash.cashIncome + [...cashByInstrument.values()].reduce((s, v) => s + v.cashIncome, 0),
+    ),
+    financingCost: round6(
+      ledgerCash.financingCost +
+        [...cashByInstrument.values()].reduce((s, v) => s + v.financingCost, 0),
+    ),
+    tradingCost: round6(
+      ledgerCash.tradingCost +
+        [...cashByInstrument.values()].reduce((s, v) => s + v.tradingCost, 0),
+    ),
+  };
+  const netPnlAfterCashFlows =
+    unrealizedPnl === null
+      ? null
+      : round6(
+          realizedPnl +
+            unrealizedPnl +
+            totalCash.cashIncome -
+            totalCash.financingCost -
+            totalCash.tradingCost,
+        );
+  const realizedNetPnl = round6(
+    realizedPnl + totalCash.cashIncome - totalCash.financingCost - totalCash.tradingCost,
+  );
 
   return Object.freeze({
     schemaVersion: FINANCE_POSITION_LEDGER_SCHEMA,
@@ -310,9 +598,26 @@ export function projectFinancePositions(params: {
         }
       : {}),
     pnlBasis: "gross_fill_price_only",
+    ...(cashFlowsProvided
+      ? {
+          cashFlowBasis: "broker_activities" as const,
+          cashIncome: totalCash.cashIncome,
+          financingCost: totalCash.financingCost,
+          tradingCost: totalCash.tradingCost,
+          capitalTransfers: round6(ledgerCash.capitalTransfers),
+          netPnlAfterCashFlows,
+          realizedNetPnl,
+        }
+      : {}),
     positions: Object.freeze(positions),
     instrumentsWithoutMark: Object.freeze(instrumentsWithoutMark),
     rejectedMarks: Object.freeze(rejectedMarks),
+    ...(appliedCorrections.length > 0
+      ? { markCorrections: Object.freeze(appliedCorrections.map((item) => Object.freeze(item))) }
+      : {}),
+    ...(rejectedMarkCorrections.length > 0
+      ? { rejectedMarkCorrections: Object.freeze(rejectedMarkCorrections) }
+      : {}),
     realizedPnl: round6(realizedPnl),
     unrealizedPnl: unrealizedPnl === null ? null : round6(unrealizedPnl),
   });
@@ -377,11 +682,11 @@ const FinanceExecutionReceiptRecordSchema = z
             orderId: Text,
             clientOrderId: Text,
             side: z.literal("sell"),
-            orderType: z.literal("stop_limit"),
+            orderType: z.enum(["stop", "stop_limit"]),
             quantity: z.number().finite().positive(),
-            timeInForce: z.literal("gtc"),
+            timeInForce: z.enum(["gtc", "day"]),
             stopPrice: z.number().finite().positive(),
-            limitPrice: z.number().finite().positive(),
+            limitPrice: z.number().finite().positive().optional(),
             status: Text,
             venueRef: Text,
           })
@@ -406,16 +711,95 @@ const FinancePositionAdjustmentRecordSchema = z
     accountId: Text,
     venue: Text,
     instrument: Text,
-    quantityDelta: z
-      .number()
-      .finite()
-      .refine((value) => value !== 0, { message: "adjustment delta must be nonzero" }),
+    quantityDelta: z.number().finite(),
+    // Optional cash correction recorded alongside the quantity correction. The ledger's
+    // projection is quantity-only, so this is carried for the reconciliation-gap surface
+    // (which subtracts it from the unrecorded drift) rather than applied to a cash balance
+    // the ledger does not own. A cash-only reconciliation leaves `quantityDelta` at 0 and
+    // carries `cashDelta`; a reconciliation must change quantity or record a nonzero cash
+    // correction, never both-zero.
+    cashDelta: z.number().finite().optional(),
     reason: z.literal("manual_broker_reconciliation"),
     evidenceRef: Text,
     recordedAt: z.string().datetime(),
   })
-  .strict();
+  .strict()
+  .superRefine((record, ctx) => {
+    if (record.quantityDelta === 0 && (record.cashDelta === undefined || record.cashDelta === 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "adjustment must change quantity or record a nonzero cashDelta",
+      });
+    }
+  });
 export type FinancePositionAdjustment = z.infer<typeof FinancePositionAdjustmentRecordSchema>;
+
+/**
+ * A recorded replacement for one mark. Keyed by `(instrument, at, supersedesPrice)` rather
+ * than by `(instrument, at)`: the same mark instant can be corrected more than once, and each
+ * correction supersedes a specific price. Keying only on the instant would make the second
+ * correction collide with the first and leave the ledger with no way to move past a wrong
+ * correction — the same defect the quantity adjustment id had when it named only its target.
+ */
+const FinancePositionMarkCorrectionRecordSchema = z
+  .object({
+    schemaVersion: z.literal("lcx_finance_mark_correction_v1"),
+    instrument: Text,
+    at: z.string().datetime(),
+    supersedesPrice: z.number().finite().positive(),
+    price: z.number().finite().positive(),
+    source: Text,
+    reason: Text,
+    evidenceRef: Text,
+    recordedAt: z.string().datetime(),
+  })
+  .strict()
+  .superRefine((record, ctx) => {
+    if (Math.abs(record.price - record.supersedesPrice) < 1e-9) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "a mark correction must change the price",
+      });
+    }
+  });
+
+/**
+ * Guard for a cash reconciliation write. A `cashDelta` on an instrument with real local
+ * trading must stay within a multiple of that instrument's traded cash, or it is a number
+ * the model cannot have grounded in the book. An instrument with no local trading (an
+ * account-level or synthetic correction) has no traded cash to bound against, so it must
+ * instead cite a broker cash-flow source in its evidence reference.
+ */
+export const CASH_DELTA_TOLERANCE = 2;
+
+export type CashReconciliationCheck = { ok: true } | { ok: false; reason: string };
+
+export function checkCashReconciliation(params: {
+  tradedCash: number;
+  cashDelta: number;
+  evidenceRef: string;
+}): CashReconciliationCheck {
+  const { tradedCash, cashDelta, evidenceRef } = params;
+  if (tradedCash > 0 && Math.abs(cashDelta) > tradedCash * CASH_DELTA_TOLERANCE) {
+    return {
+      ok: false,
+      reason:
+        `--cash-delta ${cashDelta} exceeds ${CASH_DELTA_TOLERANCE}x the instrument's traded cash ` +
+        `${tradedCash.toFixed(2)}; it is not grounded in the book`,
+    };
+  }
+  if (tradedCash === 0) {
+    const evidence = evidenceRef.toLowerCase();
+    if (!/(broker|cash|alpaca|interactive|ibkr|tda|schwab|snap|moomoo)/.test(evidence)) {
+      return {
+        ok: false,
+        reason:
+          "--cash-delta on an instrument with no local trading requires a broker cash-flow evidence-ref",
+      };
+    }
+  }
+  return { ok: true };
+}
 
 /**
  * The record body. `kind` doubles as the SQL discriminator. Receipts and marks carry what was
@@ -426,6 +810,12 @@ const FinancePositionRecordBodySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("mark"), mark: FinancePositionMarkRecordSchema }).strict(),
   z
     .object({ kind: z.literal("adjustment"), adjustment: FinancePositionAdjustmentRecordSchema })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("mark_correction"),
+      markCorrection: FinancePositionMarkCorrectionRecordSchema,
+    })
     .strict(),
 ]);
 
@@ -455,6 +845,7 @@ export type FinancePositionRecordsRead = Readonly<{
   receipts: readonly FinanceExecutionReceipt[];
   marks: readonly FinancePositionMark[];
   adjustments: readonly FinancePositionAdjustment[];
+  markCorrections: readonly FinancePositionMarkCorrection[];
   /** `ref` of the newest record, i.e. the chain head at read time. `null` for an empty ledger. */
   headRef: string | null;
 }>;
@@ -471,10 +862,12 @@ export type FinancePositionLedgerRead = Readonly<{
   receipts: readonly FinanceExecutionReceipt[];
   marks: readonly FinancePositionMark[];
   adjustments: readonly FinancePositionAdjustment[];
+  markCorrections: readonly FinancePositionMarkCorrection[];
   recordCount: number;
   receiptRecordCount: number;
   markRecordCount: number;
   adjustmentRecordCount: number;
+  markCorrectionRecordCount: number;
   headRef: string | null;
 }>;
 
@@ -659,9 +1052,16 @@ async function appendPositionRecordOnTurn(
         if (
           caseflowFingerprint(comparable(existing.body)) !== caseflowFingerprint(comparable(body))
         ) {
+          // Name the price already on file for a mark, so a caller can tell a few cents of
+          // vendor-basis noise from a split or a bad tick. The message prefix is unchanged.
+          const existingMarkPrice =
+            existing.body.kind === "mark"
+              ? (existing.body as { mark: { price: number } }).mark.price
+              : undefined;
           throw new Error(
             `position record ${recordKey} already recorded with different content; ` +
-              "the ledger is append-only and has no correction path",
+              "the ledger is append-only and has no correction path" +
+              (existingMarkPrice === undefined ? "" : ` (existingPrice=${existingMarkPrice})`),
           );
         }
         db.exec("COMMIT");
@@ -749,6 +1149,28 @@ export async function appendFinancePositionAdjustment(
   );
 }
 
+/**
+ * Record one reviewed replacement for a mark.
+ *
+ * Keyed by the price it supersedes, so correcting the same instant twice is two distinct
+ * records rather than a refused write. Re-appending the identical correction is a no-op; a
+ * different correction for the same `(instrument, at, supersedesPrice)` is refused, which is
+ * the append-only rule doing its job — the earlier correction stays the reviewed one.
+ */
+export async function appendFinancePositionMarkCorrection(
+  directory: string,
+  correction: FinancePositionMarkCorrection,
+): Promise<FinancePositionRecordAppend> {
+  const parsed = FinancePositionMarkCorrectionRecordSchema.parse(correction);
+  const instrument = normalizeInstrument(parsed.instrument);
+  return appendRecord(
+    directory,
+    { kind: "mark_correction", markCorrection: { ...parsed, instrument } },
+    `mark-correction:${instrument}@${parsed.at}:supersedes:${parsed.supersedesPrice}`,
+    parsed.recordedAt,
+  );
+}
+
 /** Open the ledger read-only, or `null` when no database file exists yet. */
 async function openReadOnly(directory: string): Promise<PositionDatabase | null> {
   try {
@@ -799,6 +1221,11 @@ export async function readFinancePositionRecords(
     adjustments: Object.freeze(
       records.flatMap((item) => (item.body.kind === "adjustment" ? [item.body.adjustment] : [])),
     ),
+    markCorrections: Object.freeze(
+      records.flatMap((item) =>
+        item.body.kind === "mark_correction" ? [item.body.markCorrection] : [],
+      ),
+    ),
     headRef: read.headRef,
   });
 }
@@ -815,6 +1242,7 @@ async function reduceVerifiedPositionRecords<T>(
   let receiptRecordCount = 0;
   let markRecordCount = 0;
   let adjustmentRecordCount = 0;
+  let markCorrectionRecordCount = 0;
   let headRef: string | null = null;
   const db = await openReadOnly(directory);
   try {
@@ -829,8 +1257,10 @@ async function reduceVerifiedPositionRecords<T>(
           receiptRecordCount += 1;
         } else if (record.body.kind === "mark") {
           markRecordCount += 1;
-        } else {
+        } else if (record.body.kind === "adjustment") {
           adjustmentRecordCount += 1;
+        } else {
+          markCorrectionRecordCount += 1;
         }
         headRef = record.ref;
         value = reduce(value, record);
@@ -848,6 +1278,7 @@ async function reduceVerifiedPositionRecords<T>(
       receiptRecordCount,
       markRecordCount,
       adjustmentRecordCount,
+      markCorrectionRecordCount,
       headRef,
     };
   } finally {
@@ -864,7 +1295,12 @@ async function reduceVerifiedPositionRecords<T>(
  */
 export async function readFinancePositionLedger(
   directory: string,
-  options: { asOf?: string; signal?: AbortSignal } = {},
+  options: {
+    asOf?: string;
+    signal?: AbortSignal;
+    /** Non-trade broker cash (dividends, interest, financing, fees). Omit for price-only PnL. */
+    cashFlows?: readonly FinanceCashFlow[];
+  } = {},
 ): Promise<FinancePositionLedgerRead> {
   const asOf = options.asOf?.trim() ?? "";
   if (asOf.length > 0 && !Number.isFinite(Date.parse(asOf))) {
@@ -877,6 +1313,7 @@ export async function readFinancePositionLedger(
       receipts: [] as FinanceExecutionReceipt[],
       marks: [] as FinancePositionMark[],
       adjustments: [] as FinancePositionAdjustment[],
+      markCorrections: [] as FinancePositionMarkCorrection[],
     },
     (state, record) => {
       if (record.body.kind === "receipt") {
@@ -889,10 +1326,17 @@ export async function readFinancePositionLedger(
         if (cutoff === undefined || Date.parse(mark.at) <= cutoff) {
           state.marks.push(mark);
         }
-      } else {
+      } else if (record.body.kind === "adjustment") {
         const adjustment = record.body.adjustment;
         if (cutoff === undefined || Date.parse(adjustment.recordedAt) <= cutoff) {
           state.adjustments.push(adjustment);
+        }
+      } else {
+        const correction = record.body.markCorrection;
+        // A correction is scoped by when it was reviewed, not by the instant it corrects: a
+        // historical view must not see a price that was only known later.
+        if (cutoff === undefined || Date.parse(correction.recordedAt) <= cutoff) {
+          state.markCorrections.push(correction);
         }
       }
       return state;
@@ -903,23 +1347,31 @@ export async function readFinancePositionLedger(
     receipts: consideredReceipts,
     marks: consideredMarks,
     adjustments: consideredAdjustments,
+    markCorrections: consideredCorrections,
   } = read.value;
   // The projection lets the last mark per instrument win, so sorting by time makes "last"
   // mean "latest"; a stable sort keeps append order as the tie-break.
   const orderedMarks = consideredMarks.toSorted((left, right) => left.at.localeCompare(right.at));
+  const orderedCorrections = consideredCorrections.toSorted((left, right) =>
+    left.recordedAt.localeCompare(right.recordedAt),
+  );
   return Object.freeze({
     ledger: projectFinancePositions({
       receipts: consideredReceipts,
       marks: orderedMarks,
       adjustments: consideredAdjustments,
+      markCorrections: orderedCorrections,
+      ...(options.cashFlows === undefined ? {} : { cashFlows: options.cashFlows }),
     }),
     receipts: Object.freeze(consideredReceipts),
     marks: Object.freeze(orderedMarks),
     adjustments: Object.freeze(consideredAdjustments),
+    markCorrections: Object.freeze(orderedCorrections),
     recordCount: read.recordCount,
     receiptRecordCount: read.receiptRecordCount,
     markRecordCount: read.markRecordCount,
     adjustmentRecordCount: read.adjustmentRecordCount,
+    markCorrectionRecordCount: read.markCorrectionRecordCount,
     headRef: read.headRef,
   });
 }
@@ -1092,7 +1544,22 @@ async function advancePositionProjectionOnTurn(
 export async function readFinanceAccountPositionLedger(
   directory: string,
   scope: { accountId: string; venue: string },
-  options: { signal?: AbortSignal } = {},
+  options: {
+    signal?: AbortSignal;
+    /**
+     * Cash flows a caller has already read. Supplying them skips this reader's own history
+     * pass, so a caller that reconciles the same account does not pay for the same scan twice.
+     */
+    cashFlows?: readonly FinanceCashFlow[];
+    /**
+     * Also project the account's non-trade broker cash (dividends, interest, financing, fees).
+     * Off by default because it costs a full broker-history scan; a caller that already reads
+     * that history can pass `cashFlows` instead and pay nothing extra.
+     */
+    includeActivityCashFlows?: boolean;
+    /** Sealed activity window for the cash flows; defaults to every recorded activity. */
+    cashFlowThrough?: string;
+  } = {},
 ) {
   if (!scope.accountId.trim() || !scope.venue.trim()) {
     throw new Error("explicit account and venue scope required");
@@ -1125,10 +1592,34 @@ export async function readFinanceAccountPositionLedger(
     options,
   );
   const { receipts, adjustments, unassignedReceiptCount } = read.value;
+  const cashFlowRead =
+    options.cashFlows !== undefined
+      ? { cashFlows: options.cashFlows, skippedActivityIds: undefined }
+      : options.includeActivityCashFlows
+        ? await readFinanceAccountCashFlows(
+            directory,
+            scope,
+            options.cashFlowThrough === undefined ? {} : { through: options.cashFlowThrough },
+          )
+        : undefined;
   return Object.freeze({
-    ledger: projectFinancePositions({ receipts, adjustments }),
+    ledger: projectFinancePositions({
+      receipts,
+      adjustments,
+      ...(cashFlowRead === undefined ? {} : { cashFlows: cashFlowRead.cashFlows }),
+    }),
     receipts: Object.freeze(receipts),
     adjustments: Object.freeze(adjustments),
+    ...(cashFlowRead === undefined
+      ? {}
+      : {
+          cashFlows: cashFlowRead.cashFlows,
+          // Absent when the caller supplied the flows: "nothing was skipped" and "nothing was
+          // scanned" are different statements and must not look the same.
+          ...(cashFlowRead.skippedActivityIds === undefined
+            ? {}
+            : { skippedCashFlowActivityIds: cashFlowRead.skippedActivityIds }),
+        }),
     historyStatus:
       receipts.length === 0 ? ("missing" as const) : ("recorded_history_only" as const),
     excludedReceiptCount: read.receiptRecordCount - receipts.length,
@@ -1761,89 +2252,89 @@ export async function readFinanceBrokerHistoryActivities(
   }
 }
 
-/** Latest reconciliations per book, with chain validation and no migration or writes. */
-export async function readFinanceLatestBrokerReconciliations(
+/**
+ * Non-trade cash the broker reported, shaped as projection input.
+ *
+ * The ledger's price PnL cannot see a dividend, a borrow fee or a commission: they are not
+ * fills. Reading them from the broker's own activity stream is what turns "cash changed with
+ * no trade" into an explained number instead of an unexplained drift, and it is also the only
+ * route that works for a real venue, which debits its fees from cash.
+ *
+ * Fills are deliberately excluded — receipts already carry them, and counting both would
+ * double the cash. Activities whose type is not a cash movement are reported as skipped rather
+ * than dropped, so an unrecognized type is visible instead of quietly missing from the total.
+ */
+export async function readFinanceAccountCashFlows(
   directory: string,
-  options: {
-    asOf?: string;
-    scope?: { accountId: string; venue: string };
-    signal?: AbortSignal;
-  } = {},
-) {
-  options.signal?.throwIfAborted();
-  if (options.scope && (!options.scope.accountId.trim() || !options.scope.venue.trim())) {
-    throw new Error("broker reconciliation scope requires account and venue");
+  scope: { accountId: string; venue: string },
+  options: { through?: string; signal?: AbortSignal } = {},
+): Promise<{
+  cashFlows: readonly FinanceCashFlow[];
+  skippedActivityIds: readonly string[];
+  headRef: string | null;
+}> {
+  if (!scope.accountId.trim() || !scope.venue.trim()) {
+    throw new Error("cash flows require an explicit account and venue scope");
   }
-  const cutoff = options.asOf === undefined ? undefined : Date.parse(options.asOf);
-  if (cutoff !== undefined && !Number.isFinite(cutoff)) {
-    throw new Error("invalid broker reconciliation cutoff");
+  const through = options.through?.trim() ?? "";
+  const cutoff = through.length === 0 ? undefined : Date.parse(through);
+  if (through.length > 0 && !Number.isFinite(cutoff)) {
+    throw new Error("cash-flow cutoff must be an ISO datetime");
   }
-  const active = brokerReadSnapshots.getStore();
-  const snapshot = active?.filename === databasePath(directory) ? active : undefined;
-  const db = snapshot?.db ?? (await openReadOnly(directory));
-  if (!db) {
-    options.signal?.throwIfAborted();
-    return { records: [], omittedAccounts: 0 };
-  }
-  try {
-    options.signal?.throwIfAborted();
-    const latest = new Map<string, BrokerHistoryRecord>();
-    const heads = new Map<string, string>();
-    let lastYieldAt = performance.now();
-    for (const verified of snapshot
-      ? readSnapshotBrokerHistoryRows(snapshot)
-      : readVerifiedBrokerHistoryRows(db)) {
-      options.signal?.throwIfAborted();
-      const header = verified.header;
-      // This latest-only projection still audits the whole history. Keep its
-      // pinned SQLite iterator responsive just like the other history readers.
-      if (header.sequence % 64 === 0 || performance.now() - lastYieldAt >= 8) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        lastYieldAt = performance.now();
-        options.signal?.throwIfAborted();
+  const read = await reduceFinanceBrokerHistoryRecords(
+    directory,
+    scope.accountId,
+    scope.venue,
+    {
+      byActivityId: new Map<string, FinanceCashFlow>(),
+      skipped: new Set<string>(),
+    },
+    (state, record) => {
+      if (!record.body.query.startsWith("activities:")) {
+        return state;
       }
-      // Scope retention, not validation: the generator still verifies every tail row.
-      if (
-        options.scope &&
-        (header.accountId !== options.scope.accountId || header.venue !== options.scope.venue)
-      ) {
-        continue;
-      }
-      const key = JSON.stringify([header.venue, header.accountId]);
-      heads.set(key, verified.ref);
-      if (header.query.startsWith("reconciliation:")) {
-        const row = verified.readRecord();
-        const observedAt = row.body.payload[0]?.observedAt;
-        if (
-          cutoff !== undefined &&
-          typeof observedAt === "string" &&
-          Date.parse(observedAt) > cutoff
-        ) {
+      for (const row of record.body.payload) {
+        const parsed = readAlpacaCashActivity(row);
+        if (!parsed.ok) {
+          // A fill, a split or an option lifecycle is not a cash movement, so it is not
+          // "skipped" — only a cash-typed row this reader refused belongs in that list, and
+          // naming it is what stops a smaller total from looking like a complete one.
+          if (parsed.reason !== "not_a_cash_activity") {
+            state.skipped.add(typeof row.id === "string" ? row.id : "missing");
+          }
           continue;
         }
-        latest.set(key, row);
+        const { activity } = parsed;
+        if (cutoff !== undefined && Date.parse(activity.occurredAt) > cutoff) {
+          continue;
+        }
+        const previous = state.byActivityId.get(activity.activityId);
+        if (previous !== undefined) {
+          // The same identity with different content means the history disagrees with itself
+          // about this flow. Modelling either number picks a winner silently, so the flow is
+          // dropped and reported instead.
+          if (previous.amount !== activity.amount || previous.kind !== activity.kind) {
+            state.byActivityId.delete(activity.activityId);
+            state.skipped.add(activity.activityId);
+          }
+          continue;
+        }
+        state.byActivityId.set(activity.activityId, {
+          kind: activity.kind,
+          amount: activity.amount,
+          activityId: activity.activityId,
+          ...(activity.instrument === undefined ? {} : { instrument: activity.instrument }),
+        });
       }
-    }
-    options.signal?.throwIfAborted();
-    const selected = [...latest.entries()].toSorted((a, b) => b[1].sequence - a[1].sequence);
-    return {
-      records: selected.slice(0, 3).map(([key, row]) => ({
-        ref: row.ref,
-        accountId: row.body.accountId,
-        sequence: row.sequence,
-        venue: row.body.venue,
-        // A research cutoff reads the sealed snapshot at that time. Later raw
-        // pages do not replace it; current execution readers retain head checks.
-        superseded: cutoff === undefined && heads.get(key) !== row.ref,
-        snapshot: row.body.payload[0],
-      })),
-      omittedAccounts: Math.max(0, selected.length - 3),
-    };
-  } finally {
-    if (!snapshot) {
-      db.close();
-    }
-  }
+      return state;
+    },
+    { streams: ["activities"], ...(options.signal ? { signal: options.signal } : {}) },
+  );
+  return Object.freeze({
+    cashFlows: Object.freeze([...read.value.byActivityId.values()]),
+    skippedActivityIds: Object.freeze([...read.value.skipped]),
+    headRef: read.headRef,
+  });
 }
 
 /**
@@ -1937,4 +2428,89 @@ export async function markFinanceAccountPositions(
     ),
     rejected: Object.freeze(rejected),
   });
+}
+
+/** Latest reconciliations per book, with chain validation and no migration or writes. */
+export async function readFinanceLatestBrokerReconciliations(
+  directory: string,
+  options: {
+    asOf?: string;
+    scope?: { accountId: string; venue: string };
+    signal?: AbortSignal;
+  } = {},
+) {
+  options.signal?.throwIfAborted();
+  if (options.scope && (!options.scope.accountId.trim() || !options.scope.venue.trim())) {
+    throw new Error("broker reconciliation scope requires account and venue");
+  }
+  const cutoff = options.asOf === undefined ? undefined : Date.parse(options.asOf);
+  if (cutoff !== undefined && !Number.isFinite(cutoff)) {
+    throw new Error("invalid broker reconciliation cutoff");
+  }
+  const active = brokerReadSnapshots.getStore();
+  const snapshot = active?.filename === databasePath(directory) ? active : undefined;
+  const db = snapshot?.db ?? (await openReadOnly(directory));
+  if (!db) {
+    options.signal?.throwIfAborted();
+    return { records: [], omittedAccounts: 0 };
+  }
+  try {
+    options.signal?.throwIfAborted();
+    const latest = new Map<string, BrokerHistoryRecord>();
+    const heads = new Map<string, string>();
+    let lastYieldAt = performance.now();
+    for (const verified of snapshot
+      ? readSnapshotBrokerHistoryRows(snapshot)
+      : readVerifiedBrokerHistoryRows(db)) {
+      options.signal?.throwIfAborted();
+      const header = verified.header;
+      // This latest-only projection still audits the whole history. Keep its
+      // pinned SQLite iterator responsive just like the other history readers.
+      if (header.sequence % 64 === 0 || performance.now() - lastYieldAt >= 8) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        lastYieldAt = performance.now();
+        options.signal?.throwIfAborted();
+      }
+      // Scope retention, not validation: the generator still verifies every tail row.
+      if (
+        options.scope &&
+        (header.accountId !== options.scope.accountId || header.venue !== options.scope.venue)
+      ) {
+        continue;
+      }
+      const key = JSON.stringify([header.venue, header.accountId]);
+      heads.set(key, verified.ref);
+      if (header.query.startsWith("reconciliation:")) {
+        const row = verified.readRecord();
+        const observedAt = row.body.payload[0]?.observedAt;
+        if (
+          cutoff !== undefined &&
+          typeof observedAt === "string" &&
+          Date.parse(observedAt) > cutoff
+        ) {
+          continue;
+        }
+        latest.set(key, row);
+      }
+    }
+    options.signal?.throwIfAborted();
+    const selected = [...latest.entries()].toSorted((a, b) => b[1].sequence - a[1].sequence);
+    return {
+      records: selected.slice(0, 3).map(([key, row]) => ({
+        ref: row.ref,
+        accountId: row.body.accountId,
+        sequence: row.sequence,
+        venue: row.body.venue,
+        // A research cutoff reads the sealed snapshot at that time. Later raw
+        // pages do not replace it; current execution readers retain head checks.
+        superseded: cutoff === undefined && heads.get(key) !== row.ref,
+        snapshot: row.body.payload[0],
+      })),
+      omittedAccounts: Math.max(0, selected.length - 3),
+    };
+  } finally {
+    if (!snapshot) {
+      db.close();
+    }
+  }
 }

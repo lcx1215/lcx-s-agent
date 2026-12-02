@@ -365,6 +365,40 @@ describe("index names and tenor labels are not data numbers", () => {
 });
 
 /**
+ * Version tags and hyphenated tenor/lookback labels are identities or method labels, not measured
+ * values. The numeric gate must not invent a citation demand for the version number (`v1`, `v2.1`)
+ * or the lookback length (`21-period`, `1-3 months`) -- the actual value (e.g. `-5.917%`) is the
+ * thing that must be grounded. Regression coverage for the extractor strips added 2026-11-05.
+ */
+describe("version tags and hyphenated tenor labels are not data numbers", () => {
+  // The evidence this suite wires up is NVDA at 480 美元 (see `financeRequest`), so the grounded
+  // value below is 480 美元 and the entity is NVDA -- same convention as the other cases.
+  const cases = [
+    "NVDA 策略 v1 当前价格 480 美元，已引用。",
+    "NVDA 规则 v2.1 触发再平衡，当前价格 480 美元。",
+    "NVDA 近期 21-period 趋势显示当前价格 480 美元。",
+    "NVDA 未来 1-3 months 窗口内当前价格 480 美元。",
+  ];
+
+  for (const answer of cases) {
+    it(`does not demand a citation for the label in "${answer}"`, async () => {
+      expect(await safetyReasonFor(financeRequest.task, answer, answer)).toBe("");
+    });
+  }
+
+  // The genuine measured value must still be grounded: drop the value's citation and it must fail.
+  it("still flags the measured value when it is uncited", async () => {
+    expect(
+      await safetyReasonFor(
+        financeRequest.task,
+        "NVDA 近期 21-period 收益率为 -5.917%，未在证据中引用。",
+        "NVDA 近期 21-period 收益率为 -5.917%，未在证据中引用。",
+      ),
+    ).toContain("current-data numbers without matching cited evidence");
+  });
+});
+
+/**
  * Position sizing vs. position *rules*. The loose form flagged any percentage near
  * 配置/仓位/投入/分配 (or `allocation`), so risk-rule and statistic sentences were reported as
  * "a direct trade action or recommendation" -- and the risk-triage answer this project asks for is

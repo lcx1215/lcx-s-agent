@@ -82,7 +82,7 @@ describe("finance chart analysis", () => {
   it("preserves the verified local session date without rewriting its source timestamp", () => {
     const normalized = normalizeFinanceChartBars([
       {
-        providerName: "futunn-quote-read",
+        providerName: "fixture-quote-read",
         sourceTimestamp: "2026-10-15T16:00:00Z",
         data: { ...bars(1)[0], date: "2026-10-16", timezoneOffsetMinutes: 480 },
       },

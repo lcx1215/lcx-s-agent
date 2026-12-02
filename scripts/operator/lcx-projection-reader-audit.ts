@@ -1,3 +1,9 @@
+/**
+ * Projection-reader audit: checks every reader agrees with its source projection.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

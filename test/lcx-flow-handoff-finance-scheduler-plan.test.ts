@@ -85,13 +85,18 @@ describe("original scheduler native same-cycle plan consumption", () => {
     const result = await probe(fault, { fault });
     expect(result.nativeProducer.receipt!.status).toBe("candidate");
     expect(result.originalSummary!.status).toBe("candidate");
-    expect(result.children.map((child) => child.kind)).toEqual(["research"]);
+    // A rejected plan must not reach the day trading path. The scheduler still runs a
+    // maintenance-only pass so the book is observed; that pass carries no plan and opens no
+    // exposure.
+    expect(result.children.map((child) => child.kind)).toEqual(["research", "day"]);
+    const maintenance = result.children[1].argv;
+    expect(maintenance).toContain("--maintenance-only");
+    expect(maintenance).not.toContain("--portfolio-plan");
     expect(result.record.researchPlanRefresh.ok).toBe(false);
     expect(result.record.execution).toMatchObject({
-      outcome: "not_run",
+      outcome: "maintenance",
       blockReason: "research_plan_not_accepted",
     });
-    expect(result.dayResult).toBeUndefined();
     expect(result.accepted).toBe(false);
   });
   it.each(["research_timeout", "research_cancel"] as const)(
@@ -99,20 +104,30 @@ describe("original scheduler native same-cycle plan consumption", () => {
     async (fault) => {
       const result = await probe(fault, { fault });
       expect(result.kills).toHaveLength(1);
-      expect(result.children).toHaveLength(1);
-      expect(result.children[0].stdout).toBe(result.originalSummaryBytes);
-      expect(result.children[0].closeCode).toBe(0);
+      // A cancelled run owns the abort: no maintenance pass follows it. A timeout leaves the
+      // signal usable, so the book is still observed by a plan-free maintenance pass.
+      const expectedKinds = fault === "research_cancel" ? ["research"] : ["research", "day"];
+      expect(result.children.map((child) => child.kind)).toEqual(expectedKinds);
+      if (fault === "research_cancel") {
+        expect(result.record.execution).toMatchObject({
+          outcome: "not_run",
+          blockReason: "research_plan_not_accepted",
+        });
+      } else {
+        const maintenance = result.children[1].argv;
+        expect(maintenance).toContain("--maintenance-only");
+        expect(maintenance).not.toContain("--portfolio-plan");
+        expect(result.record.execution).toMatchObject({
+          outcome: "maintenance",
+          blockReason: "research_plan_not_accepted",
+        });
+      }
       expect(result.record.researchPlanRefresh.processResult).toMatchObject({
         ok: false,
         status: fault === "research_timeout" ? "timed_out" : "cancelled",
         exitCode: 0,
       });
-      expect(result.record.execution).toMatchObject({
-        outcome: "not_run",
-        blockReason: "research_plan_not_accepted",
-      });
       expect(result.record.researchPlanRefresh.ok).toBe(false);
-      expect(result.dayResult).toBeUndefined();
     },
   );
 });

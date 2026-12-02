@@ -37,6 +37,7 @@ import {
   normalizeFinanceSchedulerIntradayLastTick,
   readFinanceSchedulerPolicyAuthorization,
   readFinanceSchedulerState,
+  reconcileStaleSchedulerRunningState,
   writeFinanceSchedulerState,
 } from "../../src/agents/finance-scheduler-state.js";
 import {
@@ -47,6 +48,11 @@ import {
   resolveFinanceStateDir,
 } from "../../src/agents/finance-state-dir.js";
 import {
+  composeResearchAskWithOpenQuestions,
+  planFinanceThinkingCycle,
+  renderFinanceThinkingCycle,
+} from "../../src/agents/finance-thinking-cycle.js";
+import {
   runFinanceTuningLifecycle,
   readFinanceTuningProposals,
   type FinanceTuningLifecycleResult,
@@ -56,6 +62,10 @@ import {
   TUNING_PROPOSAL_SCHEMA_VERSION,
 } from "../../src/agents/finance-tuning-proposal.js";
 import { FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME } from "../../src/agents/finance-universe-selection.js";
+// The replayed scheduler source calls this module-level helper. The vm sandboxes below are
+// hand-built, so a missing injection surfaces as `ReferenceError: financeCycleVenueScope is
+// not defined` at the seam rather than as a useful assertion failure.
+import { financeCycleVenueScope, venueBroker } from "../../src/agents/finance-venue.js";
 import { createFinanceTuningProposalTool } from "../../src/agents/tools/finance-tuning-proposal-tool.js";
 import {
   probeOriginalFinanceModuleMain,
@@ -90,7 +100,7 @@ type CompactSummary = {
     sha256: string;
     asOf: string;
     accountId: string;
-    venue: "paper" | "alpaca";
+    venue: "paper" | "alpaca" | "moomoo";
   };
   gates: readonly { id: string; passed: boolean }[];
 };
@@ -169,9 +179,22 @@ export async function probeOriginalFinanceNightScheduler(params: {
         const kind = argv.includes(cycleScript) ? "night" : "universe";
         try {
           if (kind === "night") {
-            actualNightOutput = await runFinanceDailyCycleOperator(
-              argv.slice(argv.indexOf(cycleScript) + 1),
-            );
+            // This probe proves settlement against the sample source it was given. The night
+            // child's own sampler (a second producer, covered by its own tests) would append
+            // today's calls to that source and make the contract unobservable, so it is off here.
+            const priorSkip = process.env.LCX_SKIP_NIGHT_RESEARCH_BATCH;
+            process.env.LCX_SKIP_NIGHT_RESEARCH_BATCH = "1";
+            try {
+              actualNightOutput = await runFinanceDailyCycleOperator(
+                argv.slice(argv.indexOf(cycleScript) + 1),
+              );
+            } finally {
+              if (priorSkip === undefined) {
+                delete process.env.LCX_SKIP_NIGHT_RESEARCH_BATCH;
+              } else {
+                process.env.LCX_SKIP_NIGHT_RESEARCH_BATCH = priorSkip;
+              }
+            }
             const scoredFiled = actualNightOutput.scoredFiled as { path?: string } | undefined;
             if (scoredFiled?.path && fs.existsSync(scoredFiled.path)) {
               const bytes = fs.readFileSync(scoredFiled.path);
@@ -215,9 +238,9 @@ export async function probeOriginalFinanceNightScheduler(params: {
     "refreshFinanceUniverseSelection",
     "preserveUniverseSnapshot",
     "replaceIntradaySystemUniverse",
-    "financeResearchQuotaResumeDue",
-    "financeResearchPreflightRetryDue",
     "readFinanceResearchFailure",
+    "readFinanceResearchFailureFromReceipt",
+    "classifyResearchFailureText",
     "isObjectRecord",
     "FINANCE_RESEARCH_QUOTA_FAILURE_CLASSES",
     "FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS",
@@ -242,6 +265,25 @@ export async function probeOriginalFinanceNightScheduler(params: {
     }
   }
   const context = vm.createContext({
+    financeCycleVenueScope,
+    venueBroker,
+    // Post-run digests are outside the seam this probe exercises; stub their imported owners.
+    readSchedulerPolicyAccountId: () => undefined,
+    digestStrategyRulePerformance: async () => undefined,
+    digestMarketRegimeBrief: async () => undefined,
+    runFinanceRuleOutcomeRetirement: async () => ({ retired: [], failed: [] }),
+    planFinanceThinkingCycle,
+    composeResearchAskWithOpenQuestions,
+    renderFinanceThinkingCycle,
+    FINANCE_RESEARCH_CHILD_BUDGET_ARGS: Object.freeze([
+      "--max-api-calls",
+      "512",
+      "--max-model-calls",
+      "256",
+      "--run-timeout-ms",
+      "1800000",
+    ] as const),
+    FINANCE_SCHEDULER_STDOUT_MAX_BYTES: 2 * 1024 * 1024,
     createHash,
     fs,
     path,
@@ -307,12 +349,19 @@ export async function probeOriginalFinanceNightScheduler(params: {
     FINANCE_TRADING_WEEKDAYS,
     financeEtClock,
     readFinanceSchedulerState,
+    reconcileStaleSchedulerRunningState,
     writeFinanceSchedulerState,
     readFinanceSchedulerPolicyAuthorization,
     normalizeFinanceSchedulerIntradayLastTick,
   });
+  await bindOriginalImports(context, [
+    scheduler.sourcePath,
+    processOwner.sourcePath,
+    ...(params.book ? [] : [lifecycle.sourcePath]),
+  ]);
+  const provided = Object.keys(context);
   const code = ts.transpileModule(
-    `${scheduler.text}\n${processOwner.text}\n${params.book ? "" : lifecycle.text}\nglobalThis.nativeOwners={fire};`,
+    `${scheduler.text}\n${processOwner.text}\n${params.book ? "" : lifecycle.text}\n${originalClosureText(scheduler, provided)}\n${originalClosureText(processOwner, provided)}\nglobalThis.nativeOwners={fire};`,
     {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
     },
@@ -327,6 +376,9 @@ export async function probeOriginalFinanceNightScheduler(params: {
         command: "once",
         timeoutMs: 10_000,
         extraArgs: ["--as-of", asOf, "--venue", "paper"],
+        // The scheduler gates both follow-ups on these options (production defaults: on).
+        nightTuningEnabled: true,
+        nightUniverseRefreshEnabled: true,
       },
       signal: new AbortController().signal,
     },
@@ -431,7 +483,133 @@ function selectOriginal(sourcePath: string, names: readonly string[]) {
   return {
     text: declarations.map((node) => node.getText(ast).replace(/^export\s+/u, "")).join("\n"),
     sourceSha256: sha(source),
+    sourcePath,
+    names,
   };
+}
+
+type SelectedOriginal = ReturnType<typeof selectOriginal>;
+
+/**
+ * GATE (memory/finance-system-map.md, test pitfall 2026-11-25): the vm sandboxes here replay
+ * original owner functions. Every module-level helper or import those functions reach used to be
+ * injected by hand, so each new scheduler dependency (reconcileStaleSchedulerRunningState,
+ * readFinanceIterationBrief) broke dozens of tests with a ReferenceError. These two helpers make
+ * the sandbox complete by construction. Explicit context entries still win: a stub stays a stub.
+ */
+export async function bindOriginalImports(
+  context: Record<string, unknown>,
+  sourcePaths: readonly string[],
+): Promise<void> {
+  for (const sourcePath of sourcePaths) {
+    const source = fs.readFileSync(sourcePath, "utf8");
+    const ast = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true);
+    for (const statement of ast.statements) {
+      if (!ts.isImportDeclaration(statement) || !statement.importClause) {
+        continue;
+      }
+      const clause = statement.importClause;
+      if (clause.isTypeOnly) {
+        continue;
+      }
+      const wanted: Array<[local: string, exported: string]> = [];
+      if (clause.name) {
+        wanted.push([clause.name.text, "default"]);
+      }
+      const bindings = clause.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const element of bindings.elements) {
+          if (!element.isTypeOnly) {
+            wanted.push([element.name.text, (element.propertyName ?? element.name).text]);
+          }
+        }
+      } else if (bindings && ts.isNamespaceImport(bindings)) {
+        wanted.push([bindings.name.text, "*"]);
+      }
+      const pending = wanted.filter(([local]) => !(local in context));
+      if (pending.length === 0) {
+        continue;
+      }
+      const specifier = (statement.moduleSpecifier as ts.StringLiteral).text;
+      const target = specifier.startsWith(".")
+        ? path.resolve(path.dirname(sourcePath), specifier.replace(/\.js$/u, ".ts"))
+        : specifier;
+      let loaded: Record<string, unknown>;
+      try {
+        loaded = (await import(target)) as Record<string, unknown>;
+      } catch {
+        // A historical source tree may name modules that no longer exist; those names stay
+        // unbound, exactly as before this helper, and fail only if actually reached.
+        continue;
+      }
+      for (const [local, exported] of pending) {
+        context[local] =
+          exported === "*"
+            ? loaded
+            : exported === "default"
+              ? (loaded.default ?? loaded)
+              : loaded[exported];
+      }
+    }
+  }
+}
+
+/** Module-level declarations the selected owners reach and the context does not provide. */
+export function originalClosureText(
+  selected: Pick<SelectedOriginal, "sourcePath" | "names">,
+  provided: Iterable<string>,
+): string {
+  const source = fs.readFileSync(selected.sourcePath, "utf8");
+  const ast = ts.createSourceFile(selected.sourcePath, source, ts.ScriptTarget.Latest, true);
+  const declared = new Map<string, ts.Statement>();
+  for (const node of ast.statements) {
+    if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name) {
+      declared.set(node.name.text, node);
+    } else if (ts.isVariableStatement(node)) {
+      for (const declaration of node.declarationList.declarations) {
+        if (ts.isIdentifier(declaration.name)) {
+          declared.set(declaration.name.text, node);
+        }
+      }
+    }
+  }
+  const skip = new Set<string>([...selected.names, ...provided]);
+  const seen = new Set<ts.Node>();
+  const chosen: ts.Statement[] = [];
+  const queue: ts.Node[] = selected.names.flatMap((name) => {
+    const node = declared.get(name);
+    return node ? [node] : [];
+  });
+  queue.forEach((node) => seen.add(node));
+  while (queue.length > 0) {
+    const visit = (child: ts.Node): void => {
+      if (ts.isIdentifier(child) && !skip.has(child.text)) {
+        const dependency = declared.get(child.text);
+        if (dependency && !seen.has(dependency)) {
+          seen.add(dependency);
+          chosen.push(dependency);
+          queue.push(dependency);
+        }
+      }
+      ts.forEachChild(child, visit);
+    };
+    visit(queue.pop()!);
+  }
+  if (chosen.length === 0) {
+    return "";
+  }
+  const names = chosen.flatMap((node) =>
+    ts.isVariableStatement(node)
+      ? node.declarationList.declarations.flatMap((d) =>
+          ts.isIdentifier(d.name) ? [d.name.text] : [],
+        )
+      : [(node as ts.FunctionDeclaration | ts.ClassDeclaration).name!.text],
+  );
+  const body = chosen
+    .toSorted((left, right) => left.pos - right.pos)
+    .map((node) => node.getText(ast).replace(/^export\s+/u, ""))
+    .join("\n");
+  return `;(() => {\n${body}\nconst __lcxAuto = { ${names.join(", ")} };\nfor (const [key, value] of Object.entries(__lcxAuto)) { if (!(key in globalThis)) (globalThis as Record<string, unknown>)[key] = value; }\n})();`;
 }
 
 /** Actual day-only original owner functions; original child deadlines use a local EventEmitter transport. */
@@ -581,6 +759,17 @@ export async function probeOriginalFinanceSchedulerPlan(params: {
     children.push(capture);
     queueMicrotask(async () => {
       try {
+        if (argv.includes("--maintenance-only")) {
+          // A rejected plan still gets a book-observation pass. It has no plan and no exposure.
+          captureOutput(
+            current,
+            capture,
+            JSON.stringify({ ok: true, executionCompleted: true, blocked: false }) + "\n",
+            "",
+            0,
+          );
+          return;
+        }
         if (research) {
           if (
             argvValue(argv, "--as-of") !== asOf ||
@@ -691,15 +880,25 @@ export async function probeOriginalFinanceSchedulerPlan(params: {
               planPath,
               nativeProducer: nativeProducer!,
             })
-          : {
-              ok: false,
-              status: "failed",
-              exitCode: 2,
-              signal: null,
-              stdout: "",
-              stderr: "day consumer deliberately not run in scheduler-only sample",
-              outputTruncated: false,
-            };
+          : argv.includes("--maintenance-only")
+            ? {
+                ok: true,
+                status: "succeeded",
+                exitCode: 0,
+                signal: null,
+                stdout: JSON.stringify({ ok: true, executionCompleted: true, blocked: false }),
+                stderr: "",
+                outputTruncated: false,
+              }
+            : {
+                ok: false,
+                status: "failed",
+                exitCode: 2,
+                signal: null,
+                stdout: "",
+                stderr: "day consumer deliberately not run in scheduler-only sample",
+                outputTruncated: false,
+              };
         captureOutput(
           current,
           capture,
@@ -720,7 +919,6 @@ export async function probeOriginalFinanceSchedulerPlan(params: {
     "writeSchedulerProgress",
     "failedDayResearchPreflight",
     "SchedulerProgressBeforeDispatchError",
-    "financeResearchPreflightRetryDue",
     "financeResearchProcessEnv",
     "readFinanceScheduledResearchFeedback",
     "inspectFinanceResearchControllerHandoff",
@@ -728,8 +926,11 @@ export async function probeOriginalFinanceSchedulerPlan(params: {
     "isObjectRecord",
     "cycleOutputSucceeded",
     "describeFinanceCycleExecution",
-    "financeResearchQuotaResumeDue",
     "readFinanceResearchFailure",
+    "readFinanceResearchFailureFromReceipt",
+    "classifyResearchFailureText",
+    "researchChildFailedOnInfrastructure",
+    "FINANCE_RESEARCH_INFRASTRUCTURE_FAILURE_CLASSES",
     "FINANCE_RESEARCH_QUOTA_FAILURE_CLASSES",
     "FINANCE_RESEARCH_QUOTA_RESUME_DELAYS_MS",
     "FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS",
@@ -751,6 +952,24 @@ export async function probeOriginalFinanceSchedulerPlan(params: {
     }
   }
   const context = vm.createContext({
+    financeCycleVenueScope,
+    venueBroker,
+    readSchedulerPolicyAccountId: () => undefined,
+    digestStrategyRulePerformance: async () => undefined,
+    digestMarketRegimeBrief: async () => undefined,
+    runFinanceRuleOutcomeRetirement: async () => ({ retired: [], failed: [] }),
+    planFinanceThinkingCycle,
+    composeResearchAskWithOpenQuestions,
+    renderFinanceThinkingCycle,
+    FINANCE_RESEARCH_CHILD_BUDGET_ARGS: Object.freeze([
+      "--max-api-calls",
+      "512",
+      "--max-model-calls",
+      "256",
+      "--run-timeout-ms",
+      "1800000",
+    ] as const),
+    FINANCE_SCHEDULER_STDOUT_MAX_BYTES: 2 * 1024 * 1024,
     fs,
     path,
     Buffer,
@@ -795,6 +1014,7 @@ export async function probeOriginalFinanceSchedulerPlan(params: {
     FINANCE_TRADING_WEEKDAYS,
     financeEtClock,
     readFinanceSchedulerState,
+    reconcileStaleSchedulerRunningState,
     writeFinanceSchedulerState,
     readFinanceSchedulerDatabaseRuns,
     readFinanceSchedulerPolicyAuthorization,
@@ -816,8 +1036,10 @@ export async function probeOriginalFinanceSchedulerPlan(params: {
       return { financePortfolioPlanSchema };
     },
   });
+  await bindOriginalImports(context, [scheduler.sourcePath, processOwner.sourcePath]);
+  const dayProvided = Object.keys(context);
   const code = ts.transpileModule(
-    `${scheduler.text}\n${processOwner.text}\nglobalThis.nativeOwners={fire};`,
+    `${scheduler.text}\n${processOwner.text}\n${originalClosureText(scheduler, dayProvided)}\n${originalClosureText(processOwner, dayProvided)}\nglobalThis.nativeOwners={fire};`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
   ).outputText;
   new vm.Script(code, { filename: "original-finance-scheduler-day-seam" }).runInContext(context);
@@ -855,6 +1077,8 @@ export async function probeOriginalFinanceSchedulerPlan(params: {
           contextPath,
           ask: params.researchPreparation?.input.ask ?? nativeProducer!.receipt!.plan.ask,
         },
+        // This probe proves the reviewed-plan handoff, so it opts into the review DAG.
+        researchFullReview: true,
         timeoutMs: params.fault === "research_timeout" ? 30 : 10_000,
         extraArgs: ["--venue", "paper"],
       },

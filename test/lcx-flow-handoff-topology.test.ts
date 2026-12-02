@@ -386,6 +386,84 @@ describe("factory topology describes original source without inventing consumers
       "brokerHistoryFeesReachTradeEconomics",
       "broker_fee_history_to_trade_economics_diagnostic",
     ],
+    [
+      "scripts/operator/lcx-finance-daily-cycle.ts",
+      "runResearchBatch",
+      "nightSettlementSamplesBeforeScoring",
+      "night_settlement_to_fresh_directional_samples",
+    ],
+    [
+      "src/agents/finance-daily-cycle.ts",
+      "tiltTargetsByOpinion",
+      "earnedSecondOpinionsReachTargets",
+      "scored_second_opinions_to_daily_targets",
+    ],
+    [
+      "src/agents/finance-daily-cycle.ts",
+      "planIndexHedge",
+      "marketBetaHedgeOwnedByDailyCycle",
+      "daily_cycle_to_market_beta_hedge",
+    ],
+    [
+      "src/agents/finance-daily-cycle.ts",
+      "persistFinancePositionRoles",
+      "everyInstrumentHasARecordedRole",
+      "daily_cycle_to_position_role_roster",
+    ],
+    [
+      "src/agents/finance-strategy-rule-performance.ts",
+      "meanBound",
+      "outcomeFeedbackUsesOneConfidencePolicy",
+      "outcome_feedback_to_shared_confidence_policy",
+    ],
+    [
+      "src/agents/finance-evidence-arbiter.ts",
+      "effectiveOutcomeRecord",
+      "secondOpinionsCountIndependentEvidence",
+      "scored_outcomes_to_effective_sample_size",
+    ],
+    [
+      "src/agents/finance-execution-safety.ts",
+      "financeExecutionPriceCollarIssue",
+      "everyVenueOrderPassesPreTradeLimits",
+      "execution_gate_to_pre_trade_hard_limits",
+    ],
+    [
+      "src/agents/finance-daily-cycle.ts",
+      "recordExecutionQuality",
+      "fillsCarryImplementationShortfall",
+      "venue_fills_to_implementation_shortfall_record",
+    ],
+    [
+      "scripts/operator/lcx-finance-scheduler.ts",
+      "readMoomooVenueSwitch",
+      "residentCycleReadsVenueSwitchBeforeDispatch",
+      "resident_cycle_to_runtime_venue_switch",
+    ],
+    [
+      "src/agents/finance-moomoo-cycle-controller.ts",
+      "resolveUnknownClaims",
+      "unknownVenueOrdersResolveFromBrokerHistory",
+      "unknown_moomoo_claims_to_broker_history_resolution",
+    ],
+    [
+      "src/agents/finance-moomoo-history-sync.ts",
+      "activitiesFromReceipts",
+      "brokerReconciliationUsesLifetimeLedger",
+      "broker_sync_to_lifetime_reconciliation_with_tolerance",
+    ],
+    [
+      "src/agents/finance-outcome-backfill.ts",
+      "isFinanceUsEquityDailyBarComplete",
+      "directionalCallsJudgedAgainstMarket",
+      "night_settlement_to_market_excess_outcomes",
+    ],
+    [
+      "scripts/operator/lcx-finance-daily-cycle.ts",
+      "probabilisticSharpe",
+      "liveRequiresPaperTrackRecord",
+      "paper_equity_history_to_live_track_record_gate",
+    ],
   ])(
     "refuses false source completion when %s loses actual %s calls",
     async (file, callee, flag, gap) => {
@@ -453,7 +531,8 @@ describe("factory topology describes original source without inventing consumers
       "src/agents/finance-research-runner.ts",
       "runFinanceResearchQualityReview",
     );
-    expect(research).toContain("financeModuleExecution: moduleExecution");
+    // The Quality harness receives the same projection of the module receipt the model saw.
+    expect(research).toContain("financeModuleExecution: qualityModuleInput(moduleExecution)");
     expect(research).toContain("await runQualityHarness({");
     expect(research).toContain("request: qualityRequest");
     const scene = find("finance_automatic_paper_trading_waterflow");

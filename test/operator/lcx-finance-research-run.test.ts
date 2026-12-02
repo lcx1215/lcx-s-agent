@@ -12,6 +12,7 @@ import {
   run,
   readControllerResearchInput,
   readOpenQuestions,
+  publishAgentTradeDecisions,
 } from "../../scripts/operator/lcx-finance-research-run.ts";
 import {
   FINANCE_NIGHT_RESEARCH_SCOPE_EVIDENCE_ID,
@@ -736,6 +737,85 @@ it("keeps the scheduler protocol parseable while full evidence stays in the rece
   expect(parseArgs(["--scheduler-summary"]).json).toBe(true);
 });
 
+describe("direct answer in the operator protocol", () => {
+  it("defaults to direct answer and lets --full-review opt back into the review DAG", () => {
+    expect(parseArgs([]).directAnswer).toBe(true);
+    expect(parseArgs(["--full-review"]).directAnswer).toBe(false);
+    expect(parseArgs(["--full-review"]).quality).toBe(true);
+    // --skip-quality must not silently re-enable the expensive committee path.
+    expect(parseArgs(["--skip-quality"]).directAnswer).toBe(true);
+  });
+
+  it("carries the research answer through the scheduler compact summary", () => {
+    const compact = compactFinanceResearchSummary({
+      schemaVersion: "lcx_finance_research_operator_v1",
+      boundary: "local_finance_research_run_only",
+      status: "needs_review",
+      answerDecision: "return_failed_reason",
+      gates: [{ id: "quality" as const, passed: false, reason: "review_skipped" }],
+      plan: { asOf: "2026-09-29T00:00:00Z" },
+      directAnswer: {
+        boundary: "unreviewed_llm_research_only_no_execution_authority",
+        answer: "LLM research conclusion with explicit uncertainty.",
+        source: "committee_research_draft",
+        review: "skipped",
+        gateDiagnostics: [{ id: "quality", passed: false, reason: "not_run" }],
+      },
+    });
+    // The answer reaches the scheduler stdout, not just the private receipt.
+    expect(compact.directAnswer?.answer).toContain("LLM research conclusion");
+    expect(compact.directAnswer?.review).toBe("skipped");
+    expect(compact.directAnswer?.boundary).toBe(
+      "unreviewed_llm_research_only_no_execution_authority",
+    );
+    // Unreviewed delivery never claims adoption.
+    expect(compact.status).toBe("needs_review");
+    expect(compact.answerDecision).toBe("return_failed_reason");
+    // Wiring 2026-11-07: the compact summary used to drop gate `reason`, so downstream logs
+    // could not tell a skipped review from a real failure. The reason must survive.
+    expect(compact.gates).toEqual([{ id: "quality", passed: false, reason: "review_skipped" }]);
+    expect(JSON.stringify(compact).length).toBeLessThan(65536);
+  });
+
+  it("keeps model spend and a no-authority deterministic read visible when no LLM answer exists", () => {
+    // Wiring 2026-11-08: a provider outage used to leave the scheduler stdout with only
+    // four gates — no call count and no market read. Both must survive the compact summary,
+    // without the fallback ever being mistaken for a researched or adopted answer.
+    const compact = compactFinanceResearchSummary({
+      schemaVersion: "lcx_finance_research_operator_v1",
+      boundary: "local_finance_research_run_only",
+      status: "needs_review",
+      answerDecision: "return_failed_reason",
+      gates: [
+        { id: "source" as const, passed: true, reason: "ready" },
+        { id: "committee" as const, passed: false, reason: "provider_payment_required" },
+      ],
+      plan: { asOf: "2026-11-06T00:00:00Z" },
+      usage: { committeeModelCallCount: 2, qualityAttempts: 0, llmAnswerDelivered: false },
+      deterministicBrief: {
+        boundary: "deterministic_close_only_market_analysis_no_execution_authority",
+        executionAuthority: "none",
+        asOf: "2026-11-06T22:33:18.282Z",
+        text: "breadth 69/124",
+        breadth: { instruments: 124 },
+        dataQuality: { status: "ok" },
+      },
+    });
+    expect(compact.usage).toEqual({
+      committeeModelCallCount: 2,
+      qualityAttempts: 0,
+      llmAnswerDelivered: false,
+    });
+    expect(compact.deterministicBrief?.boundary).toBe(
+      "deterministic_close_only_market_analysis_no_execution_authority",
+    );
+    expect(compact.deterministicBrief?.executionAuthority).toBe("none");
+    expect(compact.directAnswer).toBeUndefined();
+    expect(compact.status).toBe("needs_review");
+    expect(compact.answerDecision).toBe("return_failed_reason");
+  });
+});
+
 it("rejects a portfolio context whose strategy id is not active before research starts", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "finance-research-context-"));
   vi.stubEnv("OPENCLAW_WORKSPACE_DIR", path.join(directory, "workspace"));
@@ -929,5 +1009,230 @@ describe("open questions hand-off", () => {
     await fs.writeFile(filePath, "not json");
     await expect(readOpenQuestions(filePath)).rejects.toThrow();
     await fs.rm(directory, { recursive: true, force: true });
+  });
+});
+
+describe("publishAgentTradeDecisions", () => {
+  it("reports an unwritable journal instead of pretending the model proposed nothing", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "agent-decisions-fail-"));
+    try {
+      // A regular file where the journal directory should be: every append fails.
+      const blocker = path.join(directory, "not-a-directory");
+      await fs.writeFile(blocker, "occupied", "utf8");
+      const result = await publishAgentTradeDecisions({
+        directory: blocker,
+        receipt: {
+          plan: {
+            asOf: "2026-11-08T14:00:00.000Z",
+            targets: [{ instrument: "SPY" }],
+            portfolioContext: { accountId: "acct-1", venue: "moomoo" },
+          },
+          directAnswer: {
+            artifact: {
+              supportingAnalysis: {
+                agentTradeDecisions: [
+                  {
+                    instrument: "SPY",
+                    side: "buy",
+                    quantity: 10,
+                    stopPrice: 700,
+                    thesis: "breakout continuation",
+                  },
+                ],
+              },
+            },
+          },
+        },
+      });
+      expect(result.written).toEqual([]);
+      expect(result.skipped.join(" ")).toContain("journal write failed");
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("writes valid proposals and refuses a buy without a protective stop", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "agent-decisions-"));
+    try {
+      const receipt = {
+        plan: {
+          asOf: "2026-11-08T14:00:00.000Z",
+          targets: [{ instrument: "SPY" }, { instrument: "TLT" }],
+          // Broker-level on purpose: `financeResearchPortfolioContextSchema` only accepts
+          // paper/alpaca/moomoo, so a real research run can never carry "moomoo:paper".
+          portfolioContext: { accountId: "acct-1", venue: "moomoo" },
+        },
+        directAnswer: {
+          artifact: {
+            supportingAnalysis: {
+              agentTradeDecisions: [
+                {
+                  instrument: "SPY",
+                  side: "buy",
+                  quantity: 10,
+                  stopPrice: 700,
+                  thesis: "breakout continuation",
+                  invalidationCondition: "close below the opening range",
+                },
+                { instrument: "TLT", side: "buy", quantity: 5, thesis: "no stop" },
+                { instrument: "QQQ", side: "buy", quantity: 3, stopPrice: 500, thesis: "outside" },
+              ],
+            },
+          },
+        },
+      };
+      const result = await publishAgentTradeDecisions({ directory, receipt });
+      expect(result.written).toEqual(["research-decision:2026-11-08T14:00:00.000Z:SPY:buy"]);
+      expect(result.skipped).toHaveLength(2);
+      const { readFinanceTradeJournal } = await import("../../src/agents/finance-trade-journal.ts");
+      const entries = await readFinanceTradeJournal(directory, {
+        accountId: "acct-1",
+        venue: "moomoo:paper",
+        asOf: "2026-11-08T15:00:00.000Z",
+        limit: 5,
+      });
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({
+        entryId: "research-decision:2026-11-08T14:00:00.000Z:SPY:buy",
+        status: "proposed",
+        quantity: 10,
+        stopPrice: 700,
+      });
+      // The producer's record is exactly what the cycle's selector executes next.
+      const { selectPendingAgentDecision } =
+        await import("../../src/agents/finance-daily-cycle.ts");
+      expect(
+        selectPendingAgentDecision({
+          entries,
+          asOf: "2026-11-08T15:00:00.000Z",
+          instruments: ["SPY", "TLT"],
+        })?.entryId,
+      ).toBe("research-decision:2026-11-08T14:00:00.000Z:SPY:buy");
+      // A proposal recorded for a different mode of the same broker must stay invisible:
+      // the broker-level tolerance is not a licence to read live decisions in a paper cycle.
+      const { appendFinanceTradeJournal } =
+        await import("../../src/agents/finance-trade-journal.ts");
+      await appendFinanceTradeJournal(directory, {
+        entryId: "live-only",
+        at: "2026-11-08T14:30:00.000Z",
+        accountId: "acct-1",
+        venue: "moomoo:live",
+        instrument: "SPY",
+        side: "sell",
+        status: "proposed",
+        thesis: "live-only proposal",
+        quantity: 1,
+      });
+      const paperOnly = await readFinanceTradeJournal(directory, {
+        accountId: "acct-1",
+        venue: "moomoo:paper",
+        asOf: "2026-11-08T15:00:00.000Z",
+        limit: 5,
+      });
+      expect(paperOnly.map((entry) => entry.entryId)).toEqual([
+        "research-decision:2026-11-08T14:00:00.000Z:SPY:buy",
+      ]);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("compact summary keeps provider-stop evidence", () => {
+  it("carries bounded committee role errors so the scheduler can classify the stop", () => {
+    const compact = compactFinanceResearchSummary({
+      schemaVersion: "lcx_finance_research_operator_v1",
+      boundary: "local_finance_research_run_only",
+      status: "needs_review",
+      answerDecision: "return_failed_reason",
+      plan: { asOf: "2026-11-09T14:40:00.000Z" },
+      gates: [{ id: "committee", passed: false, reason: "committee status=failed" }],
+      committee: {
+        model: {
+          status: "failed",
+          roleStatuses: [
+            { taskId: "data_cleaning", status: "completed" },
+            {
+              taskId: "research_draft",
+              status: "failed",
+              error: `model routing failed: provider_payment_required ${"x".repeat(400)}`,
+            },
+          ],
+        },
+      },
+    } as never);
+    const projection = compact.committee as {
+      model: { status: string; roleStatuses: { taskId: string; error?: string }[] };
+    };
+    expect(projection.model.status).toBe("failed");
+    expect(projection.model.roleStatuses[1]?.error).toMatch(
+      /^model routing failed: provider_payment_required/,
+    );
+    expect(projection.model.roleStatuses[1]?.error?.length).toBeLessThanOrEqual(240);
+  });
+});
+
+describe("publishAgentTradeDecisions — names why the decision lane did not run", () => {
+  const directoryFor = () => fs.mkdtemp(path.join(os.tmpdir(), "agent-decisions-silent-"));
+
+  it("names a missing portfolio context instead of returning an empty result", async () => {
+    const directory = await directoryFor();
+    try {
+      const result = await publishAgentTradeDecisions({
+        directory,
+        receipt: {
+          status: "needs_review",
+          plan: { asOf: "2026-11-08T14:00:00.000Z", targets: [{ instrument: "SPY" }] },
+          directAnswer: {
+            artifact: {
+              supportingAnalysis: {
+                agentTradeDecisions: [
+                  { instrument: "SPY", side: "buy", quantity: 1, stopPrice: 1, thesis: "t" },
+                ],
+              },
+            },
+          },
+        },
+      });
+      expect(result.written).toEqual([]);
+      expect(result.skipped.join(" ")).toContain("no portfolioContext");
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("distinguishes a completed draft that proposed nothing from a draft that never completed", async () => {
+    const directory = await directoryFor();
+    try {
+      const withArtifact = await publishAgentTradeDecisions({
+        directory,
+        receipt: {
+          status: "candidate",
+          plan: {
+            asOf: "2026-11-08T14:00:00.000Z",
+            targets: [{ instrument: "SPY" }],
+            portfolioContext: { accountId: "acct-1", venue: "moomoo" },
+          },
+          directAnswer: { artifact: { supportingAnalysis: {} } },
+        },
+      });
+      expect(withArtifact.skipped.join(" ")).toContain("proposed nothing");
+
+      const withoutArtifact = await publishAgentTradeDecisions({
+        directory,
+        receipt: {
+          status: "needs_review",
+          plan: {
+            asOf: "2026-11-08T14:00:00.000Z",
+            targets: [{ instrument: "SPY" }],
+            portfolioContext: { accountId: "acct-1", venue: "moomoo" },
+          },
+        },
+      });
+      expect(withoutArtifact.skipped.join(" ")).toContain("no artifact");
+      expect(withoutArtifact.skipped.join(" ")).toContain("needs_review");
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
   });
 });

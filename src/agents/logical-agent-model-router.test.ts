@@ -645,6 +645,47 @@ it("preserves one artifact author so a reviewer remains available after provider
   ]);
 });
 
+it("classifies budget exhaustion as call_budget_exhausted and does not burn a fallback", async () => {
+  const receipts: { adapterId: string; reason?: string }[] = [];
+  const router = new LogicalAgentModelRouter(
+    routing({
+      adapters: [
+        adapter("small"),
+        adapter("budget", {
+          invoke: async () => {
+            throw new Error("model_call_budget_exhausted");
+          },
+        }),
+        adapter("reviewer"),
+      ],
+      roles: {
+        research_draft: { ...policy, primary: "budget", fallback: ["reviewer"] },
+      },
+    }),
+  );
+  await expect(
+    router.invoke({
+      role: "research_draft",
+      taskId: "research_draft",
+      correlationId: "budget-run",
+      payload: {},
+      capabilities: {
+        allowedTools: [],
+        allowedSideEffects: ["local_compute"],
+        forbiddenSideEffects: [],
+      },
+      signal: new AbortController().signal,
+      dispatch: async (fn) => fn(),
+      record: (r) => {
+        receipts.push(r);
+      },
+    }),
+  ).rejects.toThrow("model routing failed: call_budget_exhausted");
+  expect(receipts.map((r) => [r.adapterId, r.reason])).toEqual([
+    ["budget", "call_budget_exhausted"],
+  ]);
+});
+
 it("rejects an unqualified local model for final review before dispatch", async () => {
   const local = createLocalQualityHarnessAdapter(
     resolveLocalTextModelRuntimeConfig({ adapterPath: "/not-loaded" }),

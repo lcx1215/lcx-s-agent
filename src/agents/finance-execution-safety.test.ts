@@ -1700,6 +1700,46 @@ it("passes a protected reduction plan only to its declared capable paper venue a
   expect(claims[0].binding?.protectiveOrders).toEqual(protection);
 });
 
+it("passes a protected reduction plan to any venue whose adapter declares the capability", async () => {
+  const f = await fixture();
+  const intent = { ...f.input.intent, side: "sell" as const, quantity: 2 };
+  const protection = [{ id: "old-stop", quantity: 5, stopPrice: 90, orderType: "stop" as const }];
+  const execute = vi.fn(async () => ({
+    filledQuantity: 2,
+    fillPrice: 100,
+    filledAt: new Date().toISOString(),
+    venueRef: "moomoo:paper:sale",
+    terminalOrderIdentity: { orderId: "sale", terminal: true as const },
+  }));
+  const adapter = {
+    ...f.adapter,
+    kind: "venue" as const,
+    venue: "moomoo:paper",
+    supportsProtectedReduction: true,
+    execute,
+  };
+  const input = {
+    ...f.input,
+    venue: adapter.venue,
+    intent,
+    policy: { ...f.input.policy, authorizedSide: "sell" as const },
+    readFacts: async () => ({
+      ...f.facts,
+      venue: adapter.venue,
+      reservedSellQuantity: 5,
+      protectiveOrders: protection,
+    }),
+  };
+  const result = await placeFinanceOrder({
+    ...f.request,
+    adapters: [adapter],
+    intent,
+    safetyContext: createFinanceExecutionSafetyContext(input),
+  });
+  expect(result.status).toBe("placed");
+  expect(execute).toHaveBeenCalledOnce();
+});
+
 it.each([
   {
     name: "several stops covering the whole position",
@@ -2470,4 +2510,93 @@ it("holds the execution lock and reserved claim until cancelled adapter cleanup 
   await expect(fs.stat(path.join(f.input.stateDir, lockName!))).rejects.toMatchObject({
     code: "ENOENT",
   });
+});
+
+it("retires a moomoo simulation claim without inventing a fill and still refuses a live venue", async () => {
+  const f = await fixture();
+  const pending = await seedAlpacaPendingClaim(f, "moomoo:paper");
+  const args = { ...retirementParams(pending), venue: "moomoo:paper" };
+  expect(await retireFinancePaperExecutionClaim(args)).toMatchObject({
+    retired: true,
+    alreadyRetired: false,
+  });
+  const claims = await readFinanceExecutionSafetyClaims({
+    stateDir: args.stateDir,
+    accountId: args.accountId,
+    venue: "moomoo:paper",
+  });
+  expect(claims.at(-1)).toMatchObject({
+    status: "operator_retired",
+    operatorRetirement: { authorizedBy: "user", originalStatus: "unknown" },
+  });
+  expect(claims.at(-1)?.fill).toBeUndefined();
+  expect(claims.at(-1)?.receipt).toBeUndefined();
+  await expect(retireFinancePaperExecutionClaim({ ...args, venue: "moomoo:live" })).rejects.toThrow(
+    /simulation venue/,
+  );
+});
+
+it("records an allowlisted errorKind when a venue fill has no terminal order identity", async () => {
+  const f = await fixture();
+  const adapterId = "venue-identity-fixture";
+  const venue = "moomoo:paper";
+  const input = {
+    ...f.input,
+    venue,
+    adapterId,
+    readFacts: async () => ({ ...f.facts, venue, adapterId }),
+  };
+  const error = await withFinanceExecutionSafety({
+    context: createFinanceExecutionSafetyContext(input),
+    intent: f.input.intent,
+    budget: input.budget,
+    adapterId,
+    venue,
+    adapterKind: "venue",
+    execute: async () => ({
+      filledQuantity: 1,
+      fillPrice: 100,
+      filledAt: new Date().toISOString(),
+      venueRef: "venue:no-terminal-identity",
+    }),
+    buildReceipt: () => {
+      throw new Error("receipt must not be built without terminal identity");
+    },
+  }).catch((error: unknown) => error);
+  // The venue identity error is wrapped by UncertainError; its allowlisted kind must survive
+  // in the attempt that reaches both the thrown error and the durable claim.
+  expect(error).toMatchObject({
+    attempt: { errorKind: "venue_identity_unobserved", disposition: "outcome_unresolved" },
+  });
+  if (!(error instanceof Error) || !("attempt" in error)) {
+    throw new Error("typed failure missing");
+  }
+  const journalName = (await fs.readdir(input.stateDir)).find((name) => name.endsWith(".jsonl"))!;
+  const raw = await fs.readFile(path.join(input.stateDir, journalName), "utf8");
+  const claim = JSON.parse(raw.trim().split("\n").at(-1)!) as {
+    status: string;
+    failure?: { errorKind?: string };
+  };
+  expect(claim.status).toBe("unknown");
+  expect(claim.failure?.errorKind).toBe("venue_identity_unobserved");
+  expect(raw).not.toContain("receipt must not be built");
+});
+
+it("surface a bounded known cause code from an uncertain dispatch, dropping vendor prose", async () => {
+  const { FinanceExecutionSafetyUncertainError } = await import("./finance-execution-safety.js");
+  const named = new FinanceExecutionSafetyUncertainError(
+    "claim-1",
+    new Error("moomoo rejected order: MOOMOO_ORDER_REJECTED_NO_FILL and a long private detail"),
+  );
+  expect(named.causeDiagnostic).toBe("MOOMOO_ORDER_REJECTED_NO_FILL");
+
+  const network = new FinanceExecutionSafetyUncertainError(
+    "claim-2",
+    Object.assign(new Error("socket reset"), { code: "ECONNRESET" }),
+  );
+  // No known code in the message -> no arbitrary prose leaks into the log.
+  expect(network.causeDiagnostic).toBe("");
+
+  const codeInMessage = new FinanceExecutionSafetyUncertainError("claim-3", "net ETIMEDOUT here");
+  expect(codeInMessage.causeDiagnostic).toBe("ETIMEDOUT");
 });

@@ -31,6 +31,7 @@ import {
   readFinanceExecutionSafetyClaims,
   type FinanceExecutionSafetyFacts,
 } from "./finance-execution-safety.js";
+import { financeOutcomeFeedbackPolicySchema } from "./finance-outcome-feedback.js";
 import {
   createFinanceUncachedFetch,
   type FinanceUncachedFetch,
@@ -75,6 +76,8 @@ const financeAlpacaCyclePolicyFieldsSchema = z
       .object({ enabled: z.literal(true) })
       .strict()
       .optional(),
+    /** Policy-owned thresholds for the realized-outcome risk multiplier. */
+    outcomeFeedback: financeOutcomeFeedbackPolicySchema.optional(),
     quantityDifferenceIsolation: z
       .object({
         instruments: z.array(z.string().regex(/^[A-Z0-9.]+(?:\/[A-Z]+)?$/)).min(1),
@@ -126,6 +129,7 @@ type Controller = Required<
     "accountId" | "accountBookProvider" | "executionQuoteProvider" | "createSafetyContext"
   >
 > & {
+  venue?: "alpaca:paper";
   prepareExecutionQuote: Controller["executionQuoteProvider"];
   /** Expiry of the policy snapshot validated when this controller was created. */
   executionPolicyExpiresAt: string | null;
@@ -594,6 +598,7 @@ export function createFinanceAlpacaCycleController(options: {
       }
     },
     accountId: policy.accountId,
+    venue: "alpaca:paper",
     executionPolicyExpiresAt: policyExpiresAt,
     executionPolicyAuthorizationMode: policy.authorizationMode,
     accountBookProvider: async (signal, candidate) => {

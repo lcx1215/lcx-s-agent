@@ -1,0 +1,167 @@
+import { describe, expect, it, vi, type Mock } from "vitest";
+import { syntheticSafetyContext } from "./finance-execution-safety.test-support.js";
+import {
+  MoomooOrderTerminalError,
+  type MoomooBridge,
+  type MoomooOrderResult,
+} from "./finance-moomoo-bridge.js";
+import { runFinanceMoomooOrder } from "./finance-moomoo-run.js";
+
+vi.mock("./finance-order-day-guard.js", () => ({
+  assertNotPlacedToday: async () => ({ ok: true }),
+  markPlaced: async () => ({ recordKey: "k", appended: true, sequence: 1, ref: "r" }),
+}));
+vi.mock("./finance-position-ledger.js", () => ({
+  appendFinanceExecutionReceipt: async () => ({
+    recordKey: "k",
+    appended: true,
+    sequence: 1,
+    ref: "r",
+  }),
+}));
+
+function fill(): MoomooOrderResult {
+  return {
+    orderId: "o-1",
+    status: "filled",
+    filledQuantity: 1,
+    fillPrice: 100,
+    filledAt: "2026-09-22T19:30:00.000Z",
+  };
+}
+
+function mockBridge(result: MoomooOrderResult): MoomooBridge & {
+  placeOrder: ReturnType<typeof vi.fn>;
+  close: Mock<() => void>;
+} {
+  return {
+    placeOrder: vi.fn(async () => result),
+    getAccount: vi.fn(async () => ({
+      accountId: "A1",
+      cash: 0,
+      equity: 0,
+      currency: "USD",
+      status: "ACTIVE",
+      tradingBlocked: false,
+      buyingPower: 0,
+    })),
+    getPositions: vi.fn(async () => []),
+    getDeals: vi.fn(async () => []),
+    getQuote: vi.fn(async () => ({
+      instrument: "US.AAPL",
+      price: 100,
+      observedAt: new Date().toISOString(),
+      currency: "USD",
+    })),
+    getOpenOrders: vi.fn(async () => []),
+    close: vi.fn(),
+  };
+}
+
+const readyProbes = {
+  python3Available: () => true,
+  bridgeScriptPresent: () => true,
+  sdkImportable: () => true,
+  liveArmed: () => true,
+  openDReachable: () => true,
+};
+
+const observedAt = new Date().toISOString();
+
+const base = {
+  credentialStateDirectory: "/tmp/lcx-moomoo-test",
+  createSafetyContext: syntheticSafetyContext,
+  conclusion: {
+    conclusionId: "moomoo-test-1",
+    decisionRef: { source: "daily_cycle_candidate" as const, id: "d1" },
+    instrument: "AAPL",
+    direction: "buy" as const,
+    conviction: 1,
+    assetClass: "us_equity",
+    horizonDays: 30,
+    invalidationPrice: 90,
+    thesis: "test",
+    invalidationCondition: "test",
+  },
+  market: { referencePrice: 100, referencePriceAt: observedAt },
+  equity: 100_000,
+  runAuthorizationId: "run-1",
+  budget: {
+    automation: "attended" as const,
+    allowedInstruments: ["AAPL"],
+    maxOrderNotional: 50_000,
+    maxInstrumentNotional: 50_000,
+    maxOrdersPerRun: 2,
+  },
+  instruments: ["AAPL"],
+  recordedAt: observedAt,
+};
+
+describe("runFinanceMoomooOrder", () => {
+  it("refuses before touching the bridge when readiness fails, naming the missing check", async () => {
+    const bridge = mockBridge(fill());
+    const result = await runFinanceMoomooOrder({
+      ...base,
+      mode: "paper",
+      bridge,
+      readiness: { probes: { ...readyProbes, openDReachable: () => false } },
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.stage).toBe("readiness");
+      expect(result.refusals.join("\n")).toContain("opend_reachable");
+    }
+    expect(bridge.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it("places through the moomoo adapter once ready (paper mode, no arm switch needed)", async () => {
+    const bridge = mockBridge(fill());
+    const result = await runFinanceMoomooOrder({
+      ...base,
+      mode: "paper",
+      bridge,
+      readiness: { probes: readyProbes },
+    });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (result.ok) {
+      expect(result.receipt.venue.startsWith("moomoo:paper")).toBe(true);
+    }
+    expect(bridge.placeOrder).toHaveBeenCalledOnce();
+    // The caller injected the bridge, so the run must not close it.
+    expect(bridge.close.mock.calls).toHaveLength(0);
+  });
+
+  it("surfaces a timed-out order cancellation as a placement refusal", async () => {
+    const bridge = mockBridge(fill());
+    bridge.placeOrder.mockRejectedValue(
+      new MoomooOrderTerminalError(
+        "cancelled_no_fill",
+        "MOOMOO_ORDER_CANCELLED_NO_FILL: moomoo order o-1 timed out and was cancelled with no fill",
+      ),
+    );
+    await expect(
+      runFinanceMoomooOrder({
+        ...base,
+        mode: "paper",
+        bridge,
+        readiness: { probes: readyProbes },
+      }),
+    ).rejects.toThrow("execution was not accepted by the venue");
+  });
+
+  it("refuses without a trusted safety context before any readiness or placement", async () => {
+    const bridge = mockBridge(fill());
+    const result = await runFinanceMoomooOrder({
+      ...base,
+      createSafetyContext: undefined,
+      mode: "paper",
+      bridge,
+      readiness: { probes: readyProbes },
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.refusals.join("\n")).toContain("execution_safety_context_required");
+    }
+    expect(bridge.placeOrder).not.toHaveBeenCalled();
+  });
+});

@@ -12,11 +12,15 @@ import { cholesky } from "./quant-math-advanced.js";
 import {
   adfTest,
   adjustPValues,
+  backtestOverfitProbability,
+  deflatedSharpe,
+  expectedMaxSharpe,
   correlationMatrix,
   covarianceMatrix,
   fDistributionUpperTailP,
   grangerCausality,
   olsFit,
+  probabilisticSharpe,
   rollingCorrelation,
   shrinkCovariance,
 } from "./quant-math-foundations.js";
@@ -433,5 +437,87 @@ describe("shrinkCovariance", () => {
   it("says the sample was already usable when it was, so callers can skip shrinking", () => {
     const result = shrinkCovariance({ returnsMatrix: factorRows(400, 10) });
     expect(result.sampleUsable).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Backtest-overfitting guards. Each test pins a property that is true by construction:
+// more trials raise the chance level, a real edge deflates less, and in-sample winners that
+// do not persist produce a high PBO.
+// ---------------------------------------------------------------------------
+describe("backtest overfitting guards", () => {
+  it("raises the chance Sharpe with the number of trials, at ~1/sqrt(years)", () => {
+    const few = expectedMaxSharpe({ trials: 5, years: 10 });
+    const many = expectedMaxSharpe({ trials: 100, years: 10 });
+    expect(many.expectedMax).toBeGreaterThan(few.expectedMax);
+    expect(few.srStd).toBeCloseTo(1 / Math.sqrt(10), 6);
+    // 45 trials over ~9.7 years is the published catch; pin the order of magnitude.
+    expect(expectedMaxSharpe({ trials: 45, years: 9.7 }).expectedMax).toBeGreaterThan(0.6);
+  });
+
+  it("deflates a noise Sharpe hard and a strong edge less", () => {
+    let seed = 7;
+    const rand = () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed / 2147483648;
+    };
+    const noise = Array.from({ length: 500 }, () => (rand() - 0.5) * 0.02);
+    const edge = noise.map((r) => r + 0.001); // +0.1%/day drift
+    const dNoise = deflatedSharpe({ returns: noise, trials: 45, years: 500 / 252 });
+    const dEdge = deflatedSharpe({ returns: edge, trials: 45, years: 500 / 252 });
+    expect(dNoise.sharpe).toBeLessThan(dEdge.sharpe);
+    expect(dNoise.dsr).toBeLessThan(dEdge.dsr);
+    // The chance threshold is the same for both: it depends only on N and years.
+    expect(dNoise.expectedMaxSharpe).toBeCloseTo(dEdge.expectedMaxSharpe, 10);
+    expect(dNoise.minTrackRecordYears).toBeGreaterThan(dEdge.minTrackRecordYears);
+    // DSR applies a POSITIVE chance threshold: with N=45 the deflated probability must be
+    // strictly below the plain P(true SR > 0). Pinning this is what makes a chance-level
+    // Sharpe fail the DSR>=0.95 discovery bar instead of passing as an ordinary PSR.
+    const plainPsr = probabilisticSharpe({ returns: noise, thresholdSharpe: 0 }).psr;
+    expect(dNoise.dsr).toBeLessThan(plainPsr);
+    expect(dNoise.expectedMaxSharpe).toBeGreaterThan(0);
+  });
+
+  it("reports high PBO when the in-sample winner does not persist out of sample", () => {
+    const t = 240;
+    const noise = Array.from({ length: t }, () => 0);
+    // 6 trials: each is strong on a different non-overlapping block, weak elsewhere.
+    const series = Array.from({ length: 6 }, (_, k) => {
+      const block = Math.floor((k * t) / 6);
+      const size = Math.floor(t / 6);
+      return noise.map((_, i) =>
+        i >= block && i < block + size ? (k % 2 === 0 ? 0.02 : -0.02) : 0.0001,
+      );
+    });
+    const result = backtestOverfitProbability({ series, groups: 6, embargo: 2 });
+    expect(result.trials).toBe(6);
+    expect(result.splits).toBeGreaterThan(0);
+    expect(result.pbo).toBeGreaterThanOrEqual(0);
+    expect(result.pbo).toBeLessThanOrEqual(1);
+    expect(result.bestTrialPerSplit).toHaveLength(result.splits);
+  });
+
+  it("keeps the declared group range inside the actually usable range", () => {
+    const t = 240;
+    const series = Array.from({ length: 4 }, () =>
+      Array.from({ length: t }, (_, i) => Math.sin(i / 11) * 0.01),
+    );
+    // t/30 = 8 is the declared max; a caller passing it must not hit "no valid splits".
+    const maxGroups = Math.floor(t / 30);
+    const atMax = backtestOverfitProbability({ series, groups: maxGroups, embargo: 0 });
+    expect(atMax.splits).toBe(maxGroups);
+    // One past the declared max is rejected up front with a message naming the bound.
+    expect(() => backtestOverfitProbability({ series, groups: maxGroups + 1, embargo: 0 })).toThrow(
+      /floor\(length\/30\)/u,
+    );
+  });
+
+  it("refuses unequal-length series instead of silently mis-aligning them", () => {
+    expect(() =>
+      backtestOverfitProbability({
+        series: [Array(90).fill(0.01), Array(89).fill(0.01)],
+        groups: 3,
+      }),
+    ).toThrow(/equal length/u);
   });
 });

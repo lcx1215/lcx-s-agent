@@ -1,0 +1,789 @@
+{
+  "schemaVersion": "lcx_public_console_v1",
+  "snapshotId": "cf551e1b-d855-4f36-87f9-2f282f582e05",
+  "publishedAt": "2026-12-02T06:54:30.604Z",
+  "meta": {
+    "generatedAt": "2026-12-02T06:54:30.604Z",
+    "system": "LCX Agent",
+    "boundary": "public_read_only_projection",
+    "mode": "paper",
+    "sources": [
+      {
+        "key": "runs",
+        "label": "周期运行",
+        "asOf": "2026-12-02T05:39:40.528Z"
+      },
+      {
+        "key": "scheduler",
+        "label": "调度状态",
+        "asOf": "2026-12-02T05:39:40.560Z"
+      },
+      {
+        "key": "equity",
+        "label": "账户权益",
+        "asOf": "2026-11-27T22:36:03.887Z"
+      },
+      {
+        "key": "ledger",
+        "label": "持仓账本",
+        "asOf": "2026-12-02T06:54:01.863Z"
+      },
+      {
+        "key": "pnl",
+        "label": "历史平仓",
+        "asOf": "2026-10-29T08:58:08.268Z"
+      },
+      {
+        "key": "money",
+        "label": "资金循环",
+        "asOf": "2026-11-17T06:37:05.016Z"
+      },
+      {
+        "key": "strategy",
+        "label": "策略归因",
+        "asOf": "2026-12-02T05:39:40.562Z"
+      },
+      {
+        "key": "market",
+        "label": "市场状态",
+        "asOf": "2026-12-02T05:39:40.650Z"
+      },
+      {
+        "key": "roles",
+        "label": "组合暴露",
+        "asOf": "2026-11-24T15:05:13.716Z"
+      }
+    ]
+  },
+  "status": {
+    "lastRun": {
+      "mode": "day",
+      "status": "failed",
+      "ok": false,
+      "firedAt": "2026-12-01T15:12:55.747Z",
+      "completedAt": "2026-12-02T05:39:40.528Z",
+      "durationMs": 52004781,
+      "execution": {
+        "placementEnabled": false,
+        "outcome": "maintenance",
+        "refusalCount": 0,
+        "blockReason": "venue_unavailable_execution_skipped"
+      },
+      "research": "timed_out",
+      "positions": [
+        "BRK.B",
+        "EFA",
+        "EQT",
+        "EWZ",
+        "IEFA",
+        "O",
+        "SPY",
+        "TLT",
+        "XLF",
+        "XLP"
+      ],
+      "venueClass": "unknown"
+    },
+    "scheduler": {
+      "lastFired": {
+        "day": "2026-12-01",
+        "night": "2026-11-30"
+      },
+      "lastSucceeded": {
+        "day": "2026-11-24",
+        "night": "2026-11-24"
+      },
+      "lastStatus": {
+        "day": "failed",
+        "night": "timed_out"
+      }
+    },
+    "equity": 997211.45,
+    "equityAsOf": "2026-12-02T06:54:01.863Z",
+    "baseline": 1000000,
+    "baselineAsOf": "2026-11-02T10:31:01.342Z"
+  },
+  "account": {
+    "currency": "USD",
+    "equity": 997211.45,
+    "cash": 793781,
+    "grossExposure": 203430.45
+  },
+  "positions": [
+    {
+      "instrument": "BRK.B",
+      "side": "long",
+      "quantity": 67,
+      "averageCost": 578.54,
+      "marketValue": 38439.24,
+      "markPrice": 573.7199999999999
+    },
+    {
+      "instrument": "IEFA",
+      "side": "long",
+      "quantity": 317,
+      "averageCost": 93.46,
+      "marketValue": 29813.85,
+      "markPrice": 94.05
+    },
+    {
+      "instrument": "EFA",
+      "side": "long",
+      "quantity": 305,
+      "averageCost": 103,
+      "marketValue": 30805,
+      "markPrice": 101
+    },
+    {
+      "instrument": "XLP",
+      "side": "long",
+      "quantity": 358,
+      "averageCost": 92.79,
+      "marketValue": 32406.16,
+      "markPrice": 90.52
+    },
+    {
+      "instrument": "XLF",
+      "side": "long",
+      "quantity": 590,
+      "averageCost": 58.295,
+      "marketValue": 33535.6,
+      "markPrice": 56.839999999999996
+    },
+    {
+      "instrument": "SPY",
+      "side": "long",
+      "quantity": 52,
+      "averageCost": 746.0609999999999,
+      "marketValue": 38430.6,
+      "markPrice": 739.05
+    }
+  ],
+  "fills": [
+    {
+      "instrument": "BRK.B",
+      "side": "buy",
+      "quantity": 67,
+      "price": 578.54,
+      "filledAt": "2026-11-24T15:13:30Z",
+      "notional": 38762.18
+    },
+    {
+      "instrument": "IEFA",
+      "side": "buy",
+      "quantity": 317,
+      "price": 93.46,
+      "filledAt": "2026-11-19T14:53:54Z",
+      "notional": 29626.82
+    },
+    {
+      "instrument": "EFA",
+      "side": "buy",
+      "quantity": 305,
+      "price": 103,
+      "filledAt": "2026-11-16T18:52:54Z",
+      "notional": 31421.1
+    },
+    {
+      "instrument": "XLP",
+      "side": "buy",
+      "quantity": 358,
+      "price": 92.79,
+      "filledAt": "2026-11-16T18:30:21Z",
+      "notional": 33222.4
+    },
+    {
+      "instrument": "XLF",
+      "side": "buy",
+      "quantity": 590,
+      "price": 58.295,
+      "filledAt": "2026-11-16T18:20:06Z",
+      "notional": 34394.05
+    }
+  ],
+  "reconciliation": {
+    "status": "clear",
+    "reason": null,
+    "asOf": "2026-12-02T06:54:01.863Z"
+  },
+  "equityHistory": [
+    {
+      "date": "2026-11-24",
+      "at": "2026-11-24T15:05:15.275Z",
+      "equity": 995501.03
+    },
+    {
+      "date": "2026-11-26",
+      "at": "2026-11-26T22:38:22.377Z",
+      "equity": 995757.14
+    },
+    {
+      "date": "2026-11-27",
+      "at": "2026-11-27T22:36:03.887Z",
+      "equity": 997800.21
+    },
+    {
+      "date": "2026-12-02",
+      "at": "2026-12-02T06:54:01.863Z",
+      "equity": 997211.45
+    }
+  ],
+  "pnl": {
+    "closedCount": 39,
+    "closedRealizedPnl": 2993.79,
+    "openCount": 56,
+    "rows": [
+      {
+        "rule": "opening_range_breakdown_short_v1",
+        "instrument": "GLD",
+        "fills": 1,
+        "netQty": -268,
+        "netCash": 99186.8,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakdown_short_v1",
+        "instrument": "AAPL",
+        "fills": 1,
+        "netQty": -286,
+        "netCash": 98520.83,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakdown_short_v1",
+        "instrument": "VCIT",
+        "fills": 1,
+        "netQty": -772,
+        "netCash": 61251.38,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakdown_short_v1",
+        "instrument": "KRE",
+        "fills": 1,
+        "netQty": -651,
+        "netCash": 46741.8,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakout_long_dynamic_universe_v3",
+        "instrument": "ORCL",
+        "fills": 2,
+        "netQty": 154,
+        "netCash": -19879.95,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakout_long_dynamic_universe_v3",
+        "instrument": "AMAT",
+        "fills": 2,
+        "netQty": 23,
+        "netCash": -11993.76,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakout_long_dynamic_universe_v3",
+        "instrument": "TLT",
+        "fills": 5,
+        "netQty": 141,
+        "netCash": -10449.7,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakout_long_dynamic_universe_v3",
+        "instrument": "INTC",
+        "fills": 3,
+        "netQty": 105,
+        "netCash": -10044.27,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakout_long_dynamic_universe_v3",
+        "instrument": "HPE",
+        "fills": 1,
+        "netQty": 139,
+        "netCash": -9987.15,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakout_long_dynamic_universe_v3",
+        "instrument": "HYG",
+        "fills": 1,
+        "netQty": 129,
+        "netCash": -9970.41,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakout_long_dynamic_universe_v3",
+        "instrument": "VST",
+        "fills": 1,
+        "netQty": 61,
+        "netCash": -9938.73,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakout_long_dynamic_universe_v3",
+        "instrument": "CSCO",
+        "fills": 1,
+        "netQty": 84,
+        "netCash": -9933.38,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakout_long_dynamic_universe_v3",
+        "instrument": "PEP",
+        "fills": 3,
+        "netQty": 72,
+        "netCash": -9932.96,
+        "closed": false
+      },
+      {
+        "rule": "opening_range_breakout_long_dynamic_universe_v3",
+        "instrument": "ETN",
+        "fills": 1,
+        "netQty": 23,
+        "netCash": -9905.64,
+        "closed": false
+      }
+    ]
+  },
+  "moneyLoop": {
+    "generatedAt": "2026-11-17T06:37:05.016Z",
+    "windowDays": 14,
+    "cycles": {
+      "observed": 14,
+      "lastEtDate": "2026-11-16",
+      "lastStatus": "failed",
+      "outcomes": [
+        [
+          "maintenance",
+          11
+        ],
+        [
+          "failed_or_unknown",
+          1
+        ],
+        [
+          "blocked_or_partial",
+          1
+        ],
+        [
+          "venue_unavailable",
+          1
+        ]
+      ]
+    },
+    "orders": {
+      "intents": 56,
+      "placed": 0,
+      "refused": 56
+    },
+    "decisionLoop": {
+      "proposed": 0,
+      "filled": 0,
+      "refused": 0,
+      "closed": 0,
+      "lastAt": null
+    }
+  },
+  "runs": [
+    {
+      "etDate": "2026-11-24",
+      "firedAt": "2026-11-24T22:30:07.441Z",
+      "mode": "night",
+      "status": "succeeded",
+      "ok": true,
+      "completedAt": "2026-11-24T22:34:51.894Z",
+      "outcome": "settlement",
+      "placementEnabled": false,
+      "refusalCount": 0
+    },
+    {
+      "etDate": "2026-11-25",
+      "firedAt": "2026-11-25T16:42:31.580Z",
+      "mode": "day",
+      "status": "failed",
+      "ok": false,
+      "completedAt": "2026-11-25T17:58:53.011Z",
+      "outcome": "maintenance",
+      "placementEnabled": false,
+      "refusalCount": 0,
+      "blockReason": "venue_unavailable_execution_skipped",
+      "research": "failed"
+    },
+    {
+      "etDate": "2026-11-25",
+      "firedAt": "2026-11-25T22:53:44.282Z",
+      "mode": "night",
+      "status": "timed_out",
+      "ok": false,
+      "completedAt": "2026-11-25T23:34:21.404Z",
+      "outcome": "failed_or_unknown",
+      "placementEnabled": false,
+      "refusalCount": 0
+    },
+    {
+      "etDate": "2026-11-26",
+      "firedAt": "2026-11-26T15:00:50.249Z",
+      "mode": "day",
+      "status": "timed_out",
+      "ok": false,
+      "completedAt": "2026-11-26T17:16:56.018Z",
+      "outcome": "not_run",
+      "placementEnabled": true,
+      "refusalCount": 0,
+      "blockReason": "research_plan_not_accepted",
+      "research": "failed"
+    },
+    {
+      "etDate": "2026-11-26",
+      "firedAt": "2026-11-26T22:37:54.716Z",
+      "mode": "night",
+      "status": "timed_out",
+      "ok": false,
+      "completedAt": "2026-11-26T23:16:59.744Z",
+      "outcome": "settlement",
+      "placementEnabled": false,
+      "refusalCount": 0
+    },
+    {
+      "etDate": "2026-11-27",
+      "firedAt": "2026-11-27T15:23:50.520Z",
+      "mode": "day",
+      "status": "timed_out",
+      "ok": false,
+      "completedAt": "2026-11-27T16:25:06.574Z",
+      "outcome": "not_run",
+      "placementEnabled": true,
+      "refusalCount": 0,
+      "blockReason": "research_plan_not_accepted",
+      "research": "timed_out"
+    },
+    {
+      "etDate": "2026-11-27",
+      "firedAt": "2026-11-27T22:35:35.163Z",
+      "mode": "night",
+      "status": "timed_out",
+      "ok": false,
+      "completedAt": "2026-11-27T23:10:29.349Z",
+      "outcome": "failed_or_unknown",
+      "placementEnabled": false,
+      "refusalCount": 0
+    },
+    {
+      "etDate": "2026-11-30",
+      "firedAt": "2026-11-30T15:51:07.464Z",
+      "mode": "day",
+      "status": "failed",
+      "ok": false,
+      "completedAt": "2026-11-30T17:07:43.573Z",
+      "outcome": "maintenance",
+      "placementEnabled": false,
+      "refusalCount": 0,
+      "blockReason": "venue_unavailable_execution_skipped",
+      "research": "timed_out"
+    },
+    {
+      "etDate": "2026-11-30",
+      "firedAt": "2026-12-01T00:58:21.947Z",
+      "mode": "night",
+      "status": "timed_out",
+      "ok": false,
+      "completedAt": "2026-12-01T01:37:01.164Z",
+      "outcome": "failed_or_unknown",
+      "placementEnabled": false,
+      "refusalCount": 0
+    },
+    {
+      "etDate": "2026-12-01",
+      "firedAt": "2026-12-01T15:12:55.747Z",
+      "mode": "day",
+      "status": "failed",
+      "ok": false,
+      "completedAt": "2026-12-02T05:39:40.528Z",
+      "outcome": "maintenance",
+      "placementEnabled": false,
+      "refusalCount": 0,
+      "blockReason": "venue_unavailable_execution_skipped",
+      "research": "timed_out"
+    }
+  ],
+  "strategy": {
+    "activeCount": 2,
+    "rules": [
+      {
+        "ruleId": "opening_range_breakdown_short_v1",
+        "state": "retired",
+        "form": "intraday_opening_range_breakdown",
+        "sampleSize": 0,
+        "realizedPnl": 0,
+        "meanReturn": null,
+        "returnStandardError": null,
+        "evidenceStrength": "insufficient",
+        "weightMultiplier": 0,
+        "winningCount": 0,
+        "losingCount": 0,
+        "winRate": null
+      },
+      {
+        "ruleId": "opening_range_breakout_long_dynamic_universe_v3",
+        "state": "active",
+        "form": "intraday_opening_range_breakout",
+        "sampleSize": 0,
+        "realizedPnl": 0,
+        "meanReturn": null,
+        "returnStandardError": null,
+        "evidenceStrength": "insufficient",
+        "weightMultiplier": 1,
+        "winningCount": 0,
+        "losingCount": 0,
+        "winRate": null
+      },
+      {
+        "ruleId": "opening_range_breakout_long_next_bar_v1",
+        "state": "retired",
+        "form": "intraday_opening_range_breakout",
+        "sampleSize": 0,
+        "realizedPnl": 0,
+        "meanReturn": null,
+        "returnStandardError": null,
+        "evidenceStrength": "insufficient",
+        "weightMultiplier": 0,
+        "winningCount": 0,
+        "losingCount": 0,
+        "winRate": null
+      },
+      {
+        "ruleId": "opening_range_breakout_long_pre_close_v2",
+        "state": "retired",
+        "form": "intraday_opening_range_breakout",
+        "sampleSize": 0,
+        "realizedPnl": 0,
+        "meanReturn": null,
+        "returnStandardError": null,
+        "evidenceStrength": "insufficient",
+        "weightMultiplier": 0,
+        "winningCount": 0,
+        "losingCount": 0,
+        "winRate": null
+      },
+      {
+        "ruleId": "trend_risk_normalised_v1",
+        "state": "active",
+        "form": "cross_asset_trend",
+        "sampleSize": 0,
+        "realizedPnl": 0,
+        "meanReturn": null,
+        "returnStandardError": null,
+        "evidenceStrength": "insufficient",
+        "weightMultiplier": 1,
+        "winningCount": 0,
+        "losingCount": 0,
+        "winRate": null
+      }
+    ]
+  },
+  "alpha": {
+    "status": "observation",
+    "asOf": "2026-12-02T05:39:40.650Z",
+    "note": "公开市场观察，不构成交易建议",
+    "signals": [
+      {
+        "instrument": "SPY",
+        "trend": "flat",
+        "return12m": 0.09924363424376792,
+        "annualizedVolatility": 0.17170746252802774,
+        "regime": "mid",
+        "ma200DistancePct": 0.010752309113533753
+      },
+      {
+        "instrument": "QQQ",
+        "trend": "down",
+        "return12m": 0.0849100638471667,
+        "annualizedVolatility": 0.2825620194007383,
+        "regime": "mid",
+        "ma200DistancePct": -0.04504371517987371
+      },
+      {
+        "instrument": "IWM",
+        "trend": "flat",
+        "return12m": 0.12851514851811574,
+        "annualizedVolatility": 0.18875738637307057,
+        "regime": "mid",
+        "ma200DistancePct": -0.01768190506219347
+      },
+      {
+        "instrument": "TLT",
+        "trend": "down",
+        "return12m": -0.07694262512850725,
+        "annualizedVolatility": 0.10721303922318308,
+        "regime": "mid",
+        "ma200DistancePct": -0.03226607293911432
+      },
+      {
+        "instrument": "GLD",
+        "trend": "down",
+        "return12m": -0.12031677541570185,
+        "annualizedVolatility": 0.2652420681202459,
+        "regime": "mid",
+        "ma200DistancePct": -0.17069228777312417
+      },
+      {
+        "instrument": "DBC",
+        "trend": "flat",
+        "return12m": 0.2893013100436681,
+        "annualizedVolatility": 0.20786217166591636,
+        "regime": "mid",
+        "ma200DistancePct": -0.004390461032129367
+      },
+      {
+        "instrument": "HYG",
+        "trend": "down",
+        "return12m": -0.05273896376901199,
+        "annualizedVolatility": 0.1246801565615653,
+        "regime": "mid",
+        "ma200DistancePct": -0.029393765465651756
+      },
+      {
+        "instrument": "UUP",
+        "trend": "flat",
+        "return12m": null,
+        "annualizedVolatility": null,
+        "regime": null,
+        "ma200DistancePct": null
+      }
+    ]
+  },
+  "market": {
+    "asOf": "2026-12-02T05:39:40.650Z",
+    "rows": [
+      {
+        "instrument": "SPY",
+        "lastDate": "2026-12-01",
+        "lastClose": 739.16,
+        "return1m": -0.03925340542788813,
+        "return3m": -0.03396719597464548,
+        "return12m": 0.09924363424376792,
+        "annualizedVolatility": 0.17170746252802774,
+        "maxDrawdown1y": -0.1145952328999218,
+        "ma200DistancePct": 0.010752309113533753,
+        "regime": "mid"
+      },
+      {
+        "instrument": "QQQ",
+        "lastDate": "2026-11-27",
+        "lastClose": 650.805,
+        "return1m": -0.10306784823385118,
+        "return3m": -0.07859751953788663,
+        "return12m": 0.0849100638471667,
+        "annualizedVolatility": 0.2825620194007383,
+        "maxDrawdown1y": -0.19900212607702583,
+        "ma200DistancePct": -0.04504371517987371,
+        "regime": "mid"
+      },
+      {
+        "instrument": "IWM",
+        "lastDate": "2026-11-27",
+        "lastClose": 273.85,
+        "return1m": -0.026449571616481204,
+        "return3m": -0.07162882781486124,
+        "return12m": 0.12851514851811574,
+        "annualizedVolatility": 0.18875738637307057,
+        "maxDrawdown1y": -0.1567064854828374,
+        "ma200DistancePct": -0.01768190506219347,
+        "regime": "mid"
+      },
+      {
+        "instrument": "TLT",
+        "lastDate": "2026-12-01",
+        "lastClose": 79.91,
+        "return1m": -0.019388882071419755,
+        "return3m": -0.01990605031091708,
+        "return12m": -0.07694262512850725,
+        "annualizedVolatility": 0.10721303922318308,
+        "maxDrawdown1y": -0.12101315459498896,
+        "ma200DistancePct": -0.03226607293911432,
+        "regime": "mid"
+      },
+      {
+        "instrument": "GLD",
+        "lastDate": "2026-11-27",
+        "lastClose": 334.35,
+        "return1m": -0.10484324382211985,
+        "return3m": -0.18229841766734323,
+        "return12m": -0.12031677541570185,
+        "annualizedVolatility": 0.2652420681202459,
+        "maxDrawdown1y": -0.3489211534583585,
+        "ma200DistancePct": -0.17069228777312417,
+        "regime": "mid"
+      },
+      {
+        "instrument": "DBC",
+        "lastDate": "2026-11-27",
+        "lastClose": 29.525,
+        "return1m": -0.12570328694107213,
+        "return3m": -0.04573367808661932,
+        "return12m": 0.2893013100436681,
+        "annualizedVolatility": 0.20786217166591636,
+        "maxDrawdown1y": -0.16535184600820452,
+        "ma200DistancePct": -0.004390461032129367,
+        "regime": "mid"
+      },
+      {
+        "instrument": "HYG",
+        "lastDate": "2026-11-27",
+        "lastClose": 76.605,
+        "return1m": -0.012694934914293077,
+        "return3m": -0.02469921700935762,
+        "return12m": -0.05273896376901199,
+        "annualizedVolatility": 0.1246801565615653,
+        "maxDrawdown1y": -0.06061837891106192,
+        "ma200DistancePct": -0.029393765465651756,
+        "regime": "mid"
+      },
+      {
+        "instrument": "UUP",
+        "lastDate": "2026-11-27",
+        "lastClose": 29.715,
+        "return1m": null,
+        "return3m": null,
+        "return12m": null,
+        "annualizedVolatility": null,
+        "maxDrawdown1y": null,
+        "ma200DistancePct": null,
+        "regime": null
+      }
+    ]
+  },
+  "roles": {
+    "asOf": "2026-11-24T15:05:13.716Z",
+    "summary": {
+      "count": 68,
+      "byRole": {
+        "trend_long": 52,
+        "watch": 15,
+        "unmanaged": 1
+      },
+      "byFamily": {
+        "trend": 67,
+        "none": 1
+      }
+    },
+    "families": [
+      {
+        "family": "trend",
+        "label": "趋势",
+        "names": 52,
+        "longs": 52,
+        "shorts": 0,
+        "longGross": 0.9995,
+        "shortGross": 0,
+        "net": 0.9995,
+        "betaToMarket": 0.837,
+        "annualisedVol": 0.1592,
+        "riskShare": 1,
+        "realised": null
+      }
+    ]
+  }
+}

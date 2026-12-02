@@ -10,6 +10,7 @@ import { FINANCE_EXECUTION_RECEIPT_SCHEMA } from "./finance-execution-adapter.js
 import { FinanceExecutionSafetyUncertainError } from "./finance-execution-safety.js";
 import { syntheticSafetyContext } from "./finance-execution-safety.test-support.js";
 import { commitFinanceSchedulerDatabaseState } from "./finance-scheduler-ledger.js";
+import type { FinanceStrategyRulePerformance } from "./finance-strategy-rule-performance.js";
 import type {
   FinanceTradeDecisionReviewRequest,
   FinanceTradeDecisionReviewResult,
@@ -22,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   collect: vi.fn(),
   order: vi.fn(),
   paper: vi.fn(),
+  moomoo: vi.fn(),
   venue: vi.fn(),
   ledger: vi.fn(),
   projection: vi.fn(),
@@ -36,6 +38,7 @@ vi.mock("./finance-alpaca-run.js", () => ({
   runFinanceAlpacaOrder: mocks.order,
 }));
 vi.mock("./finance-paper-run.js", () => ({ runFinancePaperOrder: mocks.paper }));
+vi.mock("./finance-moomoo-run.js", () => ({ runFinanceMoomooOrder: mocks.moomoo }));
 vi.mock("./finance-bar-ledger.js", () => ({
   appendFinanceBars: async () => ({ repeatsSkipped: 0, appended: true }),
 }));
@@ -120,6 +123,7 @@ beforeEach(() => {
   });
   mocks.order.mockResolvedValue({ ok: false, stage: "place", refusals: ["synthetic refusal"] });
   mocks.paper.mockResolvedValue({ ok: false, stage: "place", refusals: ["synthetic refusal"] });
+  mocks.moomoo.mockResolvedValue({ ok: false, stage: "place", refusals: ["synthetic refusal"] });
 });
 describe("daily cycle execution data boundary", () => {
   it.each(["completed", "failed"] as const)(
@@ -631,6 +635,251 @@ describe("daily cycle execution data boundary", () => {
     expect(report.modelCalls).toBe(0);
     expect(mocks.paper).toHaveBeenCalledTimes(2);
     expect(mocks.order).not.toHaveBeenCalled();
+  });
+
+  it("dispatches a moomoo venue to the moomoo runner, never to paper", async () => {
+    const report = await runFinanceDailyCycle({
+      ...params,
+      venue: "moomoo",
+      moomooMode: "paper",
+      executionQuoteProvider: async () => ({
+        referencePrice: 100,
+        referencePriceAt: asOf,
+        sourceUrlOrArtifact: "synthetic-moomoo-quote",
+        bidPrice: 99,
+        askPrice: 101,
+        feed: "moomoo-opend",
+        priceBasis: "reference",
+        maxAgeMs: 60_000,
+      }),
+    });
+    expect(mocks.moomoo).toHaveBeenCalled();
+    expect(mocks.paper).not.toHaveBeenCalled();
+    expect(mocks.order).not.toHaveBeenCalled();
+    expect(report.refusals.join("\n")).toContain("synthetic refusal");
+  });
+
+  it("refuses an unknown venue instead of silently falling back to paper", async () => {
+    const report = await runFinanceDailyCycle({
+      ...params,
+      venue: "deribit" as never,
+    });
+    expect(mocks.moomoo).not.toHaveBeenCalled();
+    expect(mocks.paper).not.toHaveBeenCalled();
+    expect(mocks.order).not.toHaveBeenCalled();
+    expect(report.refusals.join("\n")).toContain("not wired to an execution adapter");
+  });
+
+  it("drops an unsupported research sleeve before compose and withholds only its budget", async () => {
+    const portfolioPlan = {
+      asOf,
+      validUntil: "2026-12-31T00:00:00.000Z",
+      venue: "alpaca" as const,
+      accountId: "synthetic-account",
+      conflictPolicy: "block" as const,
+      allocations: [
+        { strategyId: "equity-sleeve", budgetFraction: 0.5 },
+        { strategyId: "option-sleeve", budgetFraction: 0.5 },
+      ],
+      candidates: [],
+      provenance: {
+        kind: "finance_research_allocation" as const,
+        receiptId: "research-receipt",
+        evidenceIds: ["evidence-1"],
+      },
+    };
+    const report = await runFinanceDailyCycle({
+      ...params,
+      place: false,
+      // No trend sleeve in this plan: the default synthetic `daily-trend` strategy would have no
+      // allocation and compose would (correctly) refuse it, masking the research-sleeve assertion.
+      trendStrategies: [],
+      portfolioPlan,
+      researchCandidates: [
+        {
+          strategyId: "equity-sleeve",
+          basis: "price_strategy" as const,
+          evidenceReceiptId: "equity-evidence",
+          targets: [{ instrument: "AAPL", weight: 1, stance: "accumulate" as const }],
+        },
+        {
+          strategyId: "option-sleeve",
+          basis: "price_strategy" as const,
+          evidenceReceiptId: "option-evidence",
+          targets: [
+            { instrument: "AAPL261218C00150000", weight: 1, stance: "accumulate" as const },
+          ],
+        },
+      ],
+    });
+
+    // The OCC sleeve is dropped by the core's own gate, and its 0.5 budget goes to cash rather than
+    // killing the run or being redistributed to the equity sleeve.
+    expect(report.researchCandidateWarnings.join("\n")).toContain("AAPL261218C00150000");
+    expect(report.researchCandidateWarnings.join("\n")).toContain("option-sleeve budget withheld");
+    expect(report.researchCandidateCount).toBe(1);
+    const instruments = report.targets.map((target) => target.instrument);
+    expect(instruments).toContain("AAPL");
+    expect(instruments).not.toContain("AAPL261218C00150000");
+    const aapl = report.targets.find((target) => target.instrument === "AAPL");
+    expect(aapl?.weight).toBeCloseTo(0.5, 10); // only the equity sleeve's half, not 1.0
+  });
+
+  it("applies the realised-outcome rule review to a sleeve's budget before compose", async () => {
+    const portfolioPlan = {
+      asOf,
+      validUntil: "2026-12-31T00:00:00.000Z",
+      venue: "alpaca" as const,
+      accountId: "synthetic-account",
+      conflictPolicy: "block" as const,
+      allocations: [{ strategyId: "rule-a", budgetFraction: 0.5 }],
+      candidates: [],
+      provenance: {
+        kind: "finance_research_allocation" as const,
+        receiptId: "research-receipt",
+        evidenceIds: ["evidence-1"],
+      },
+    };
+    const rulePerformance: FinanceStrategyRulePerformance = {
+      schemaVersion: "lcx_finance_strategy_rule_performance_v1",
+      asOf,
+      accountId: null,
+      venue: null,
+      boundary: "actual_outcomes_rule_attribution_proxy_not_execution_authority",
+      executionAuthority: "none",
+      rules: [
+        {
+          ruleId: "rule-a",
+          state: "active",
+          form: "cross_asset_trend",
+          instruments: ["AAPL"],
+          attributedReceiptCount: 5,
+          attributedNotional: 500,
+          closedInstrumentCount: 5,
+          realizedPnl: -50,
+          winningCount: 0,
+          losingCount: 5,
+          sampleSize: 5,
+          evidenceStrength: "small_sample",
+          suggestedAction: "downweight",
+          suggestedWeightMultiplier: 0.5,
+          reasons: ["fixture"],
+        },
+      ],
+      unattributedRealizedPnl: 0,
+      note: "fixture",
+    };
+    const report = await runFinanceDailyCycle({
+      ...params,
+      place: false,
+      trendStrategies: [],
+      portfolioPlan,
+      rulePerformance,
+      researchCandidates: [
+        {
+          strategyId: "rule-a",
+          basis: "price_strategy" as const,
+          evidenceReceiptId: "rule-a-evidence",
+          targets: [{ instrument: "AAPL", weight: 1, stance: "accumulate" as const }],
+        },
+      ],
+    });
+
+    // The half-budget sleeve is halved again by its own realised-outcome review, and the run's
+    // record names the move so a reader can tell a downweight from a venue drop.
+    expect(report.rulePerformanceApplied).toEqual([
+      {
+        ruleId: "rule-a",
+        action: "downweight",
+        fromBudgetFraction: 0.5,
+        toBudgetFraction: 0.25,
+      },
+    ]);
+    expect(report.researchCandidateWarnings.join("\n")).toContain(
+      "rule rule-a budget downweight (0.5 → 0.25)",
+    );
+    expect(report.targets.find((target) => target.instrument === "AAPL")?.weight).toBeCloseTo(
+      0.25,
+      10,
+    );
+  });
+
+  it("exits a withheld rule's held instruments instead of stranding them", async () => {
+    const portfolioPlan = {
+      asOf,
+      validUntil: "2026-12-31T00:00:00.000Z",
+      venue: "alpaca" as const,
+      accountId: "synthetic-account",
+      conflictPolicy: "block" as const,
+      allocations: [{ strategyId: "rule-a", budgetFraction: 0.5 }],
+      candidates: [],
+      provenance: {
+        kind: "finance_research_allocation" as const,
+        receiptId: "research-receipt",
+        evidenceIds: ["evidence-1"],
+      },
+    };
+    const rulePerformance: FinanceStrategyRulePerformance = {
+      schemaVersion: "lcx_finance_strategy_rule_performance_v1",
+      asOf,
+      accountId: null,
+      venue: null,
+      boundary: "actual_outcomes_rule_attribution_proxy_not_execution_authority",
+      executionAuthority: "none",
+      rules: [
+        {
+          ruleId: "rule-a",
+          state: "active",
+          form: "cross_asset_trend",
+          instruments: ["AAPL"],
+          attributedReceiptCount: 10,
+          attributedNotional: 1000,
+          closedInstrumentCount: 10,
+          realizedPnl: -100,
+          winningCount: 0,
+          losingCount: 10,
+          sampleSize: 10,
+          evidenceStrength: "repeated_sample",
+          suggestedAction: "retire",
+          suggestedWeightMultiplier: 0,
+          reasons: ["fixture"],
+        },
+      ],
+      unattributedRealizedPnl: 0,
+      note: "fixture",
+    };
+    const report = await runFinanceDailyCycle({
+      ...params,
+      place: false,
+      trendStrategies: [],
+      portfolioPlan,
+      rulePerformance,
+      // Wide enough that the 10% exit is not truncated by the per-order cap: the point of this
+      // case is that the no-trade band does not apply to an exit.
+      caps: { ...params.caps, maxOrderNotional: 20_000, maxInstrumentNotional: 20_000 },
+      accountId: "funded-account",
+      accountBookProvider: async () => ({
+        accountId: "funded-account",
+        venue: "alpaca:paper",
+        observedAt: asOf,
+        expiresAt: new Date(Date.parse(asOf) + 60_000).toISOString(),
+        equity: 100000,
+        positions: [{ instrument: "AAPL", quantity: 100, marketValue: 10000 }],
+        reconciliation: {
+          status: "ready",
+          historyStatus: "reconciled",
+          quarantinedInstruments: [],
+          uncertaintyReserve: 0,
+          reasons: [],
+        },
+      }),
+    });
+
+    // The rule's budget is withheld, so it emits no target. Without an explicit zero target its
+    // 10% AAPL position would be counted as unmanaged exposure and never sold.
+    const aapl = report.drift.find((row) => row.instrument === "AAPL");
+    expect(aapl).toMatchObject({ target: 0, action: "sell" });
+    expect(aapl?.notional).toBe(10_000);
   });
 
   it("refuses venue execution when the latest position mark is ahead of the latest EOD bar", async () => {
@@ -1358,7 +1607,8 @@ it("derives the per-order ceiling from account equity instead of the fixed start
   };
   // The declared 500/1000 caps are deliberately far below the strategy target. If the
   // fixed startup constants still bound sizing, both orders would be 500. Deriving the
-  // ceiling from the 100k account lets the strategy's own 45% target (45k) size them.
+  // ceiling from the 100k account lets the strategy's own 50% target (50k) size them;
+  // a fresh entry is not reduced by the rebalance band.
   const report = await runFinanceDailyCycle({
     ...params,
     caps: { maxOrderNotional: 500, maxInstrumentNotional: 1000, maxOrdersPerRun: 2 },
@@ -1367,5 +1617,5 @@ it("derives the per-order ceiling from account equity instead of the fixed start
     executionQuotes: quotes(),
     accountBookProvider: async () => book,
   });
-  expect(report.drift.map((item) => item.notional)).toEqual([45000, 45000]);
+  expect(report.drift.map((item) => item.notional)).toEqual([50000, 50000]);
 });

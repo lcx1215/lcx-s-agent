@@ -26,6 +26,16 @@ import { closeFinancePositionLedger } from "../../src/agents/finance-position-le
 import { financePositionLedgerPath } from "../../src/agents/finance-state-dir.ts";
 import { createFinancePositionLedgerReadTool } from "../../src/agents/tools/finance-position-ledger-read-tool.ts";
 
+const moomooMocks = vi.hoisted(() => ({ ready: vi.fn() }));
+vi.mock("../../src/agents/finance-moomoo-readiness.js", () => ({
+  assertMoomooRunReady: moomooMocks.ready,
+}));
+
+// The shared execution gate refuses a live venue unless the deployment is armed. These fixtures
+// declare `venue: "fixture"` (a real-money venue, not `:paper`), so the arm switch must be on for
+// the placement path to be exercised. This mirrors the adapter suite's own setup.
+process.env.LCX_FINANCE_LIVE_EXECUTION = "1";
+
 // Existing operator behavior fixtures explicitly authorize a synthetic funded account.
 const buildFinanceLiveExecutionPayload = (input: Options) =>
   buildWithoutController(input, { createSafetyContext: syntheticSafetyContext });
@@ -40,6 +50,7 @@ const directories: string[] = [];
 beforeEach(() => {
   AS_OF = new Date(Date.now() - 1_000).toISOString();
   MARK_AT = new Date(Date.now() - 500).toISOString();
+  moomooMocks.ready.mockResolvedValue({ ok: true });
 });
 
 async function storeDirectory(): Promise<string> {
@@ -96,6 +107,26 @@ describe("finance live execution operator entry", () => {
     const written = parseArgs(["--write-ledger", "--ledger-dir", "/book"]);
     expect(written.writeLedger).toBe(true);
     expect(written.ledgerDirectory).toBe("/book");
+  });
+
+  it("parses --adapter moomoo and --moomoo-mode", () => {
+    const parsed = parseArgs(["--adapter", "moomoo", "--moomoo-mode", "paper"]);
+    expect(parsed.adapter).toBe("moomoo");
+    expect(parsed.moomooMode).toBe("paper");
+    expect(() => parseArgs(["--adapter", "moomoo", "--moomoo-mode", "bogus"])).toThrow(
+      /--moomoo-mode expects paper or live/,
+    );
+  });
+
+  it("refuses a moomoo order when the readiness gate fails", async () => {
+    moomooMocks.ready.mockResolvedValue({
+      ok: false,
+      refusal: "moomoo run refused: readiness checks failed\n- opend_reachable: down",
+    });
+    await expect(
+      buildFinanceLiveExecutionPayload(options({ adapter: "moomoo", moomooMode: "paper" })),
+    ).rejects.toThrow(/readiness checks failed/);
+    expect(moomooMocks.ready).toHaveBeenCalledWith("moomoo:paper");
   });
 
   it("writes no execution ledger without --write-ledger (safety claims are separate)", async () => {

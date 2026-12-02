@@ -5,6 +5,7 @@ import { Type } from "@sinclair/typebox";
 import { loadConfig } from "../../config/config.js";
 import type { OpenClawConfig } from "../../config/config.js";
 import { getAgentRunContext } from "../../infra/agent-events.js";
+import { formatErrorMessage } from "../../infra/errors.js";
 import {
   FINANCE_BRAIN_MODULES,
   financeBrainModuleCatalog,
@@ -64,6 +65,10 @@ const moduleCompositionSchema = Type.Object(
           id: Type.String({ minLength: 1, maxLength: 64, pattern: "^[a-z][a-z0-9_-]*$" }),
           moduleId: Type.Union(FINANCE_BRAIN_MODULES.map(({ id }) => Type.Literal(id))),
           dependsOn: Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 24 }),
+          // Optional quant_lab computation for the quant_math module. Declared on the internal
+          // plan type but rejected here by additionalProperties:false, which is why an action
+          // chosen by the model never survived the tool's own input schema.
+          action: Type.Optional(Type.String({ minLength: 1, maxLength: 96 })),
         },
         { additionalProperties: false },
       ),
@@ -114,6 +119,13 @@ const schema = Type.Object({
     ),
   ),
   live: Type.Optional(Type.Boolean({ default: false })),
+  fullReview: Type.Optional(
+    Type.Boolean({
+      default: false,
+      description:
+        "Opt into the full multi-stage review DAG. By default the LLM research draft is returned directly as the answer; gates are retained as diagnostics. No execution authority is granted either way.",
+    }),
+  ),
   executeModules: Type.Optional(
     Type.Boolean({
       default: false,
@@ -252,13 +264,20 @@ export function createFinanceResearchRunTool(options?: {
             ...(targets ? { targets } : {}),
             ...(decisionMode ? { decisionMode } : {}),
             ...(strategyStage ? { strategyStage } : {}),
+            // Pass the caller's raw selection, not the object normalized above: the runner parses
+            // it again, and re-parsing an already-normalized composition (which carries topology
+            // fields) trips the authority-field guard. The runner is the single parse owner.
             ...(moduleSelection ? { moduleSelection } : {}),
+
             ...(params.executeModules === true ? { executeModules: true } : {}),
           },
           workspaceDir: workspace,
           signal,
           liveFetch: params.live === true,
           allowProviderCalls: params.live === true,
+          // Same direct-answer default as the operator CLI. The full review DAG is an
+          // explicit opt-in elsewhere; here the tool's job is to return research text.
+          directAnswer: params.fullReview !== true,
           batchOptions: { maxApiCalls, retry: { attempts: 1 } },
           ...(workflow
             ? { modelRouting: workflow.routing, qualityModelRouting: workflow.routing }
@@ -369,14 +388,31 @@ export function createFinanceResearchRunTool(options?: {
           moduleToolsDispatched: receipt.moduleExecution?.moduleToolsDispatched ?? false,
           moduleExecution: receipt.moduleExecution,
           answerDecision: receipt.answerDecision,
+          // The research draft is the LLM's answer. It used to be discarded here unless
+          // every review gate had passed, so a completed run returned only a failure
+          // reason. Gates remain in `gates` / `gateDiagnostics` as diagnostics; this field
+          // carries text only and grants no adoption or execution authority.
+          directAnswer: receipt.directAnswer,
           artifact:
-            receipt.status === "candidate" && receipt.quality?.status === "verified"
+            receipt.directAnswer?.artifact ??
+            (receipt.status === "candidate" && receipt.quality?.status === "verified"
               ? receipt.quality.finalArtifact
-              : undefined,
+              : undefined),
           externalChannelApplied: false,
           modelWeightAbsorbed: false,
         });
       } catch (error) {
+        // `reason` stays a stable machine-readable class so existing consumers keep working.
+        // The underlying exception used to be discarded here, collapsing an unfunded-model
+        // 402, a bad payload and a timeout into the same opaque "workflow_failed" — a receipt
+        // that reported failure without a cause. `error` carries the real message (bounded so
+        // a model/provider response cannot blow up the journal); abort reasons stay noise-free.
+        const aborted = controller.signal.aborted || callerSignal?.aborted || signal.aborted;
+        const failureReason = controller.signal.aborted
+          ? "total_deadline_exceeded"
+          : callerSignal?.aborted || signal.aborted
+            ? "caller_cancelled"
+            : "workflow_failed";
         await fs
           .mkdir(path.dirname(receiptPath), { recursive: true })
           .then(() =>
@@ -386,11 +422,9 @@ export function createFinanceResearchRunTool(options?: {
                 {
                   boundary: "finance_research_tool_execution_only",
                   status: signal.aborted ? "cancelled" : "failed",
-                  reason: controller.signal.aborted
-                    ? "total_deadline_exceeded"
-                    : callerSignal?.aborted
-                      ? "caller_cancelled"
-                      : "workflow_failed",
+                  reason: failureReason,
+                  // Deliberately absent on abort: "cancelled" is a decision, not a fault.
+                  ...(aborted ? {} : { error: formatErrorMessage(error).slice(0, 2000) }),
                   callKey,
                   externalChannelApplied: false,
                   modelWeightAbsorbed: false,

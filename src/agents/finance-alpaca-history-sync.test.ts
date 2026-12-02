@@ -722,3 +722,78 @@ describe("Alpaca raw history sync", () => {
     expect((await syncAlpacaPaperHistory(malformed)).status).toBe("incomplete");
   });
 });
+
+describe("broker history read reuse", () => {
+  const append = (directory: string, id: string, symbol: string) =>
+    appendFinanceBrokerHistory(directory, {
+      kind: "broker_history",
+      accountId: "synthetic-account",
+      venue: "alpaca:paper",
+      query: "activities:cached",
+      cursor: id,
+      payload: [
+        {
+          id,
+          activity_type: "FILL",
+          type: "fill",
+          order_id: `order-${id}`,
+          symbol,
+          side: "buy",
+          qty: "1",
+          price: "100",
+          transaction_time: "2025-01-02T15:00:00Z",
+        },
+      ],
+    });
+
+  it("reuses the read only while the history head is unchanged", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpaca-history-cache-"));
+    dirs.push(directory);
+    await append(directory, "fill-1", "SPY");
+
+    const first = await readFinanceBrokerHistory(directory, "synthetic-account", {
+      streams: ["activities"],
+    });
+    const again = await readFinanceBrokerHistory(directory, "synthetic-account", {
+      streams: ["activities"],
+    });
+    // Identity, not equality: the second call must not have walked the chain again.
+    expect(again).toBe(first);
+    expect(again.facts).toHaveLength(1);
+
+    // A new row moves the head, so the cached value can no longer describe the stream.
+    await append(directory, "fill-2", "QQQ");
+    const afterAppend = await readFinanceBrokerHistory(directory, "synthetic-account", {
+      streams: ["activities"],
+    });
+    expect(afterAppend).not.toBe(first);
+    expect(afterAppend.facts).toHaveLength(2);
+    expect(afterAppend.facts.map((entry) => entry.fact.symbol)).toEqual(["SPY", "QQQ"]);
+  });
+
+  it("keeps a different stream selection out of another selection's cache entry", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpaca-history-cache-"));
+    dirs.push(directory);
+    await append(directory, "fill-1", "SPY");
+
+    const activitiesOnly = await readFinanceBrokerHistory(directory, "synthetic-account", {
+      streams: ["activities"],
+    });
+    const ordersOnly = await readFinanceBrokerHistory(directory, "synthetic-account", {
+      streams: ["orders"],
+    });
+    expect(activitiesOnly).not.toBe(ordersOnly);
+    expect(activitiesOnly.facts).toHaveLength(1);
+    expect(ordersOnly.facts).toHaveLength(0);
+  });
+
+  it("freezes the shared facts so a caller cannot corrupt later reads", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpaca-history-cache-"));
+    dirs.push(directory);
+    await append(directory, "fill-1", "SPY");
+    const read = await readFinanceBrokerHistory(directory, "synthetic-account", {
+      streams: ["activities"],
+    });
+    expect(Object.isFrozen(read.facts)).toBe(true);
+  });
+});

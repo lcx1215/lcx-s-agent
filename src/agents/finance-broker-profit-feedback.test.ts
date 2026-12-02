@@ -676,6 +676,68 @@ it("records daily-cycle decision lineage only for one exact account/order/instru
   });
 });
 
+it("attributes a moomoo fill to its daily-cycle receipt instead of only recognizing Alpaca refs", () => {
+  const row = {
+    id: "831601:2026-11-16 13:52:36",
+    activity_type: "FILL",
+    type: "fill",
+    side: "buy",
+    symbol: "EFA",
+    qty: "305",
+    price: "103",
+    transaction_time: "2026-11-16T18:52:54Z",
+    order_id: "831601",
+    order_status: "filled",
+  };
+  const receipt: FinanceExecutionReceipt = {
+    schemaVersion: "lcx_finance_execution_receipt_v1",
+    receiptId: "moomoo-efa",
+    intentId: "intent:daily-cycle:2026-11-16:2026-10-30:EFA",
+    decisionRef: {
+      source: "daily_cycle_candidate",
+      id: "daily-cycle:2026-11-16:2026-10-30:EFA:buy",
+    },
+    runAuthorizationId: "daily-cycle:2026-11-16",
+    adapterId: "moomoo-venue",
+    adapterKind: "venue",
+    venue: "moomoo:paper",
+    accountId: "2942168",
+    instrument: "EFA",
+    side: "buy",
+    orderType: "market",
+    quantity: 305,
+    referencePrice: 103,
+    referencePriceAt: row.transaction_time,
+    notional: 31415,
+    fill: {
+      filledQuantity: 305,
+      fillPrice: 103,
+      filledAt: row.transaction_time,
+      venueRef: "moomoo:paper:831601",
+    },
+    executionAuthority: "declared_execution_adapter_required",
+    recordedAt: row.transaction_time,
+  };
+  const result = (receipts: FinanceExecutionReceipt[]) =>
+    attributeFinanceBrokerFills([row], receipts, [], "2942168").decisionSourceLineage;
+  expect(result([receipt])).toMatchObject({
+    dailyCycleCandidateFillCount: 1,
+    unknownOrAmbiguousSourceFillCount: 0,
+  });
+  // A ref under a different broker is not this fill, even when the digits agree.
+  expect(
+    result([
+      {
+        ...receipt,
+        fill: { ...receipt.fill, venueRef: "alpaca:paper:831601" },
+      },
+    ]),
+  ).toMatchObject({
+    dailyCycleCandidateFillCount: 0,
+    unknownOrAmbiguousSourceFillCount: 1,
+  });
+});
+
 describe("sealed readonly instrument economics", () => {
   async function fixture(
     run: (

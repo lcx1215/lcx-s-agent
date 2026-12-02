@@ -1,3 +1,9 @@
+/**
+ * Commercial acceptance harness: grades product readiness from owner outputs.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";

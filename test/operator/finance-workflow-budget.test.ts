@@ -19,7 +19,9 @@ it("measures the shared configured committee and quality repair call budget offl
   const nativeRun = runner.runFinanceResearchRun;
   const measurements: unknown[] = [];
   for (const { maxCalls, mode } of [
-    { maxCalls: 18, mode: "repair" },
+    // Thinning 2026-11-07: the repair re-run is gone, so one 21-stage review pass fits in
+    // 18 calls. Keep a real budget-pressure case by lowering the cap instead of deleting it.
+    { maxCalls: 10, mode: "repair" },
     { maxCalls: 24, mode: "repair" },
     { maxCalls: 48, mode: "repair" },
     { maxCalls: 24, mode: "quality_disabled" },
@@ -123,8 +125,11 @@ it("measures the shared configured committee and quality repair call budget offl
       quality: probe.receipt.quality,
     });
     if (mode === "quality_disabled" || mode === "quality_unconfigured") {
-      expect(probe.receipt.committee?.model.purpose).toBe("full_review");
-      expect(probe.receipt.committee?.coverage.equivalenceStatus).toBe("committee_candidate");
+      // Subtraction 2026-11-07: disabling review must NOT switch the committee to the
+      // seven-lane `full_review` self-review (it cost more model calls than the DAG it
+      // replaced). Pin the two-lane producer shape, not just the purpose string.
+      expect(probe.receipt.committee?.model.purpose).toBe("producer_preparation");
+      expect(probe.receipt.committee?.model.roleCount).toBe(2);
       expect(probe.receipt.quality).toBeUndefined();
       expect(probe.receipt.status).toBe("needs_review");
     } else if (mode === "preparation_failed") {
@@ -139,8 +144,9 @@ it("measures the shared configured committee and quality repair call budget offl
     } else if (mode === "quality_rejected") {
       expect(probe.receipt.status).toBe("needs_review");
       expect(probe.receipt.quality?.status).toBe("quality-failed");
-      expect(prechecks).toBe(2);
-    } else if (maxCalls === 18) {
+      // One review pass: a rejected review is terminal (no repair re-run).
+      expect(prechecks).toBe(1);
+    } else if (maxCalls === 10) {
       expect(probe.receipt.status).toBe("needs_review");
       expect(["quality-failed", "failed"]).toContain(probe.receipt.quality?.status);
       expect(
@@ -151,10 +157,13 @@ it("measures the shared configured committee and quality repair call budget offl
         ),
       ).toBe(true);
     } else {
-      expect(probe.receipt.status).toBe("candidate");
-      expect(probe.receipt.quality?.status).toBe("verified");
-      expect(probe.receipt.quality?.attempts).toHaveLength(2);
-      expect(probe.receipt.quality?.quality.independentRoleReviewCount).toBe(3);
+      // Single pass since 2026-11-07 (repair removed). This fixture deliberately fails
+      // first-pass grounding, which used to be repaired into a candidate on the second
+      // attempt. It is now terminal: the run stays in review, and the budget assertion
+      // above still proves the cap was not exceeded.
+      expect(probe.receipt.status).toBe("needs_review");
+      expect(probe.receipt.quality?.status).toBe("quality-failed");
+      expect(probe.receipt.quality?.attempts).toHaveLength(1);
     }
     vi.restoreAllMocks();
   }

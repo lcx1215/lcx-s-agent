@@ -289,6 +289,45 @@ describe("local text model adapter contract", () => {
     expect(prompt).toContain("values_may_be_clipped:false");
   });
 
+  it("restricts allowed_evidence_ids to the packet in batch mode", () => {
+    const prompt = buildQualityHarnessModelPrompt({
+      schemaVersion: 1,
+      runId: "batch-allowed-ids",
+      attempt: 1,
+      stage: "evidence",
+      agentId: "evidence_integrity",
+      task: "audit this evidence batch",
+      evidence: [{ id: "packet-1", text: "A bounded source fact." }],
+      evidenceCoverage: {
+        sourceEvidenceIds: ["packet-1", "other-batch-2"],
+        selectedEvidenceIds: ["packet-1", "other-batch-2"],
+        runnerOmittedEvidenceIds: [],
+        runnerClippedEvidenceIds: [],
+      },
+      sharedContext: {},
+      repairFeedback: [],
+      instructions: "review only this evidence batch",
+      evidenceBatchMode: "final_artifact_audit",
+      dependencyOutputs: {
+        evidence_batch_extract_1: {
+          status: "completed",
+          output: {
+            kind: "review",
+            review: {
+              verdict: "pass",
+              criticalFindings: [],
+              evidenceGaps: [],
+              notes: ["[other-batch-2] looked fine"],
+            },
+          },
+        },
+      },
+    });
+    // The scope contract accepts only this packet's IDs, so the prompt must not offer
+    // the global selection as an allowed citation list.
+    expect(prompt).toContain('allowed_evidence_ids=["packet-1"]');
+  });
+
   it("still rejects a final artifact audit handoff above its hard prompt cap", () => {
     expect(() =>
       buildQualityHarnessModelPrompt({

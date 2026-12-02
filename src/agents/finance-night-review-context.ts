@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { FinanceCommitteeEvidence } from "./finance-agent-committee.js";
-import { readFinanceBarLedger } from "./finance-bar-ledger.js";
+import { readFinanceBarLedger, type FinanceBarSourceFilter } from "./finance-bar-ledger.js";
 import { readFinanceBrokerProfitFeedback } from "./finance-broker-profit-feedback.js";
 import { brokerSymbol } from "./finance-broker-reconciliation.js";
 import { caseflowFingerprint } from "./finance-caseflow.js";
@@ -383,11 +383,18 @@ function buildFinanceNightResearchScope(params: {
 function projectFinanceNightPositionsAtAsOf(params: {
   positionRead: Awaited<ReturnType<typeof readFinancePositionLedger>>;
   asOf: string;
+  /** Canonical ledger venue; omitted keeps the legacy all-account projection. */
+  venue?: string;
+  /** Exact account; omitted keeps every account at the selected venue. */
+  accountId?: string;
 }) {
   const cutoff = Date.parse(params.asOf);
   const receipts = params.positionRead.receipts.filter(
     (receipt) =>
-      Date.parse(receipt.recordedAt) <= cutoff && Date.parse(receipt.fill.filledAt) <= cutoff,
+      Date.parse(receipt.recordedAt) <= cutoff &&
+      Date.parse(receipt.fill.filledAt) <= cutoff &&
+      (params.venue === undefined || receipt.venue === params.venue) &&
+      (params.accountId === undefined || receipt.accountId === params.accountId),
   );
   return Object.freeze({
     receipts,
@@ -400,8 +407,19 @@ function projectFinanceNightResearchHoldings(params: {
   positionRead: Awaited<ReturnType<typeof readFinancePositionLedger>>;
   brokerRead: Awaited<ReturnType<typeof readFinanceLatestBrokerReconciliations>>;
   asOf: string;
+  /** Canonical ledger venue; omitted keeps the legacy Alpaca paper scope. */
+  venue?: string;
+  /** Exact account; omitted keeps every account at the selected venue. */
+  accountId?: string;
 }) {
-  const records = params.brokerRead.records.filter((record) => record.venue === "alpaca:paper");
+  const venue = params.venue ?? "alpaca:paper";
+  const accountId = params.accountId;
+  // The night review's holdings basis belongs to one canonical account/venue. Mixing
+  // an Alpaca paper book with a moomoo paper book would double-count inventory.
+  const records = params.brokerRead.records.filter(
+    (record) =>
+      record.venue === venue && (accountId === undefined || record.accountId === accountId),
+  );
   if (!records.length && params.brokerRead.omittedAccounts === 0) {
     return { positions: projectFinanceNightPositionsAtAsOf(params).ledger.positions };
   }
@@ -468,11 +486,9 @@ function projectFinanceNightResearchHoldings(params: {
   }
   const receiptFallback = params.positionRead.receipts.filter(
     (receipt) =>
-      !(
-        receipt.venue === "alpaca:paper" &&
-        receipt.accountId &&
-        replacedAccounts.has(receipt.accountId)
-      ),
+      receipt.venue === venue &&
+      (accountId === undefined || receipt.accountId === accountId) &&
+      !(receipt.accountId && replacedAccounts.has(receipt.accountId)),
   );
   const remaining = projectFinanceNightPositionsAtAsOf({
     positionRead: { ...params.positionRead, receipts: receiptFallback },
@@ -494,11 +510,20 @@ function projectFinanceNightResearchHoldings(params: {
 export async function readFinanceNightReviewResearchScope(params: {
   directory: string;
   asOf: string;
+  accountId?: string;
+  venue?: string;
 }): Promise<FinanceNightResearchScope> {
+  const scoped =
+    params.accountId?.trim() && params.venue?.trim()
+      ? { accountId: params.accountId, venue: params.venue }
+      : undefined;
   const [positions, strategyRules, brokerRead] = await Promise.all([
     readFinancePositionLedger(params.directory, { asOf: params.asOf }),
     readFinanceStrategyRuleLedger(params.directory, { asOf: params.asOf }),
-    readFinanceLatestBrokerReconciliations(params.directory, { asOf: params.asOf }),
+    readFinanceLatestBrokerReconciliations(params.directory, {
+      asOf: params.asOf,
+      ...(scoped === undefined ? {} : { scope: scoped }),
+    }),
   ]);
   const activeRules = strategyRules.ledger.rules
     .filter((rule) => rule.state === "active")
@@ -507,6 +532,8 @@ export async function readFinanceNightReviewResearchScope(params: {
     positionRead: positions,
     brokerRead,
     asOf: params.asOf,
+    ...(params.venue === undefined ? {} : { venue: params.venue }),
+    ...(params.accountId === undefined ? {} : { accountId: params.accountId }),
   });
   return buildFinanceNightResearchScope({
     asOf: params.asOf,
@@ -917,6 +944,13 @@ async function readFinanceActiveStrategyResearchEvidenceAndSource(params: {
   historyFormat?: "model_summary" | "daily_calculation";
   /** Internal subset used when hydrating an already supplied controller evidence packet. */
   instrumentIds?: readonly string[];
+  /**
+   * Optional single-source projection for the controller close history. Omitted keeps the
+   * all-sources view (and its explicit divergentDates). Supplying one selects a single adjustment
+   * basis so cross-source vendor divergence does not manufacture price conflicts; the ledger still
+   * reports allSourcesDivergentDates, so nothing is hidden. Never set from model output.
+   */
+  barSource?: FinanceBarSourceFilter;
 }): Promise<{
   evidence: readonly FinanceCommitteeEvidence[];
   source: FinanceActiveStrategyResearchSource;
@@ -970,7 +1004,11 @@ async function readFinanceActiveStrategyResearchEvidenceAndSource(params: {
   const toDate = latestCompletedWeekdaySessionDate(params.asOf);
   const book =
     instruments.length > 0
-      ? await readFinanceBarLedger(params.directory, { instruments, asOf: params.asOf })
+      ? await readFinanceBarLedger(params.directory, {
+          instruments,
+          asOf: params.asOf,
+          ...(params.barSource === undefined ? {} : { source: params.barSource }),
+        })
       : undefined;
   const histories = book
     ? instruments.map((instrument) => {
@@ -1246,14 +1284,19 @@ function projectFinanceBrokerAccountResearchSummary(params: {
               return [];
             }
             const position = value as Record<string, unknown>;
-            const rawQuantity = position.qty;
+            // Venue snapshots do not share one field spelling: Alpaca reconciliation rows
+            // carry `qty` / `market_value`, while the moomoo history bridge records
+            // `quantity` / `marketValue`. Reading only the Alpaca spelling silently dropped
+            // every moomoo holding into `positions.invalid_entries` and left the research
+            // evidence with no book.
+            const rawQuantity = position.qty ?? position.quantity;
             const quantity =
               typeof rawQuantity === "number"
                 ? rawQuantity
                 : typeof rawQuantity === "string" && rawQuantity.trim()
                   ? Number(rawQuantity)
                   : Number.NaN;
-            const rawMarketValue = position.market_value;
+            const rawMarketValue = position.market_value ?? position.marketValue;
             const marketValue =
               typeof rawMarketValue === "number"
                 ? rawMarketValue
@@ -1313,7 +1356,12 @@ function projectFinanceBrokerAccountResearchSummary(params: {
         accountObservationValid && typeof value === "number" && Number.isFinite(value)
           ? value
           : null;
-      const equity = observedNumber(observation?.equity);
+      // The moomoo reconciliation carries its own equity on the snapshot; the account
+      // observation above is Alpaca-shaped and must not be the only source, or the brain
+      // sees cash but no account size.
+      const snapshotNumber = (value: unknown): number | null =>
+        typeof value === "number" && Number.isFinite(value) ? value : null;
+      const equity = observedNumber(observation?.equity) ?? snapshotNumber(snapshotObject.equity);
       const buyingPower = observedNumber(observation?.buyingPower);
       const portfolioValue = observedNumber(observation?.portfolioValue);
       const missingFields = [
@@ -1809,13 +1857,16 @@ async function buildFinanceBrokerAccountResearchEvidenceSnapshot(params: {
     ? {
         ...projected,
         accountScope: { accountId: params.accountId, venue: params.venue },
+        // Decision history is keyed by account, not by broker, so every scoped venue
+        // (paper, Alpaca, moomoo) can see its own past decisions. Only the scheduled
+        // intraday history is Alpaca-specific.
+        executionHistory: readFinanceDailyDecisionHistory({
+          directory: params.directory,
+          accountId: params.accountId,
+          asOf: params.asOf,
+        }),
         ...(params.venue === "alpaca:paper"
           ? {
-              executionHistory: readFinanceDailyDecisionHistory({
-                directory: params.directory,
-                accountId: params.accountId,
-                asOf: params.asOf,
-              }),
               intradayExecutionHistory: await readFinanceScheduledIntradayHistory({
                 directory: params.directory,
                 accountId: params.accountId ?? "",
@@ -1870,17 +1921,31 @@ export async function buildFinanceNightReviewEvidence(params: {
   includeResearchScope?: boolean;
   researchWorkspaceDir?: string;
   preferredAccountId?: string;
+  /** Canonical ledger venue for the review; omitted keeps the legacy Alpaca paper scope. */
+  preferredVenue?: string;
 }): Promise<readonly FinanceCommitteeEvidence[]> {
+  const preferredVenue = params.preferredVenue;
+  const scoped =
+    params.preferredAccountId?.trim() && preferredVenue?.trim()
+      ? { accountId: params.preferredAccountId, venue: preferredVenue }
+      : undefined;
   const positionRead = readFinancePositionLedger(params.directory, { asOf: params.asOf });
-  const reconciliationRead = readFinanceLatestBrokerReconciliations(params.directory);
+  // The legacy all-account report intentionally retains future snapshots as
+  // "outside_cutoff" diagnostics; a caller that names a scope gets the scoped read.
+  const reconciliationRead = readFinanceLatestBrokerReconciliations(
+    params.directory,
+    scoped === undefined ? {} : { asOf: params.asOf, scope: scoped },
+  );
   const [positions, strategyRules, decisions, brokerProfit, brokerReconciliations, scopedHoldings] =
     await Promise.all([
       positionRead,
       readFinanceStrategyRuleLedger(params.directory, { asOf: params.asOf }),
-      readFinanceIntradayDecisions(params.directory, {
-        sessionDate: params.etDate,
-        asOf: params.asOf,
-      }),
+      preferredVenue === undefined || preferredVenue === "alpaca:paper"
+        ? readFinanceIntradayDecisions(params.directory, {
+            sessionDate: params.etDate,
+            asOf: params.asOf,
+          })
+        : Promise.resolve([] as Awaited<ReturnType<typeof readFinanceIntradayDecisions>>),
       readFinanceBrokerProfitFeedback(params.directory, params.asOf, {
         positionObservation: {
           directory: params.directory,
@@ -1894,7 +1959,10 @@ export async function buildFinanceNightReviewEvidence(params: {
         },
       }),
       reconciliationRead,
-      readFinanceLatestBrokerReconciliations(params.directory, { asOf: params.asOf }),
+      readFinanceLatestBrokerReconciliations(params.directory, {
+        asOf: params.asOf,
+        ...(scoped === undefined ? {} : { scope: scoped }),
+      }),
     ]);
   const outcomesBySignal = await readFinanceIntradayOutcomes(
     params.directory,
@@ -1931,15 +1999,38 @@ export async function buildFinanceNightReviewEvidence(params: {
   const positionsAtAsOf = projectFinanceNightPositionsAtAsOf({
     positionRead: positions,
     asOf: params.asOf,
+    ...(preferredVenue === undefined
+      ? {}
+      : {
+          venue: preferredVenue,
+          ...(params.preferredAccountId === undefined
+            ? {}
+            : { accountId: params.preferredAccountId }),
+        }),
   });
-  // Risk inventory belongs to a broker account, never to the combined simulation ledger.
+  // Risk inventory belongs to one broker account/venue when the caller names it;
+  // otherwise the legacy Alpaca paper scope is retained.
   const accountInventories = scopedHoldings.records
-    .filter((record) => record.venue === "alpaca:paper")
+    .filter((record) =>
+      preferredVenue === undefined
+        ? record.venue === "alpaca:paper"
+        : record.venue === preferredVenue &&
+          (params.preferredAccountId === undefined ||
+            record.accountId === params.preferredAccountId),
+    )
     .map((record) => {
       const inventory = projectFinanceNightResearchHoldings({
         positionRead: { ...positions, receipts: [] },
         brokerRead: { ...scopedHoldings, records: [record] },
         asOf: params.asOf,
+        ...(preferredVenue === undefined
+          ? {}
+          : {
+              venue: preferredVenue,
+              ...(params.preferredAccountId === undefined
+                ? {}
+                : { accountId: params.preferredAccountId }),
+            }),
       });
       const usable = inventory.holdingBasis?.source === "broker_reconciliation";
       return {
@@ -1970,6 +2061,14 @@ export async function buildFinanceNightReviewEvidence(params: {
           positionRead: positions,
           brokerRead: scopedHoldings ?? brokerReconciliations,
           asOf: params.asOf,
+          ...(preferredVenue === undefined
+            ? {}
+            : {
+                venue: preferredVenue,
+                ...(params.preferredAccountId === undefined
+                  ? {}
+                  : { accountId: params.preferredAccountId }),
+              }),
         }),
         activeRules,
       })
@@ -1995,6 +2094,10 @@ export async function buildFinanceNightReviewEvidence(params: {
   const dayReceipts = positions.receipts
     .filter(
       (receipt) =>
+        (preferredVenue === undefined ||
+          (receipt.venue === preferredVenue &&
+            (params.preferredAccountId === undefined ||
+              receipt.accountId === params.preferredAccountId))) &&
         Date.parse(receipt.recordedAt) <= asOfMs &&
         Date.parse(receipt.fill.filledAt) <= asOfMs &&
         financeEtClock(new Date(receipt.recordedAt)).date === params.etDate,
@@ -2004,7 +2107,13 @@ export async function buildFinanceNightReviewEvidence(params: {
   const historyAccounts = [
     ...new Set(
       brokerReconciliations.records
-        .filter((record) => record.venue === "alpaca:paper")
+        .filter((record) =>
+          preferredVenue === undefined
+            ? record.venue === "alpaca:paper"
+            : record.venue === preferredVenue &&
+              (params.preferredAccountId === undefined ||
+                record.accountId === params.preferredAccountId),
+        )
         .map((record) => record.accountId),
     ),
   ].toSorted(

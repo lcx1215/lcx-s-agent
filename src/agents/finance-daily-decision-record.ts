@@ -7,7 +7,7 @@ const Run = z.object({
   completedAt: z.string().datetime(),
   outputTruncated: z.literal(false),
   stdout: z.string(),
-  execution: z.object({ placementEnabled: z.literal(true), venue: z.literal("alpaca") }),
+  execution: z.object({ placementEnabled: z.literal(true), venue: z.string().min(1) }),
 });
 const Report = z.object({
   mode: z.literal("day"),

@@ -11,6 +11,7 @@ import {
   appendFinanceBrokerHistory,
   reduceFinanceBrokerHistoryRecords,
 } from "./finance-position-ledger.js";
+import { financePositionLedgerPath } from "./finance-state-dir.js";
 import type { FinanceUncachedFetch } from "./finance-write-transport.js";
 
 export type AlpacaHistoryOptions = {
@@ -297,6 +298,74 @@ async function syncAlpacaPaperHistoryOnTurn(
 }
 
 /** Explicit account selection; raw observations are not a broker position snapshot. */
+/**
+ * Re-reading an unchanged history is pure waste: the whole chain is re-hashed, re-parsed and
+ * re-reduced to produce the same facts. The head `ref` is the proof that nothing changed — it
+ * is the hash of the last record, and the table refuses updates and deletes, so an unchanged
+ * head means an unchanged stream. Probing that one row is O(1); the full read is seconds.
+ *
+ * The cached value is shared, not copied: copying 20k facts would cost as much as the read.
+ * `facts` is frozen so a caller that tries to mutate it fails loudly instead of corrupting
+ * every later read in the process.
+ */
+type BrokerHistoryRead = {
+  directory: string;
+  accountId: string;
+  venue: "alpaca:paper";
+  pageCount: number;
+  facts: readonly { stream: string; fact: Record<string, unknown> }[];
+  latestSyncReceipt: Record<string, unknown> | null;
+  totalFactCount: number;
+  observationCount: number;
+  omittedFactCount: number;
+  streamScope: readonly string[] | null;
+  headRef: string | null;
+  historyStatus: "raw_observations_only" | "missing";
+  positionsReconciled: false;
+  feesInterpreted: false;
+};
+
+const brokerHistoryReadCache = resolveProcessScopedMap<{
+  head: { sequence: number; ref: string | null };
+  result: BrokerHistoryRead;
+}>(Symbol.for("lcx.brokerHistoryReadCache"));
+/**
+ * Budget in facts, not entries: one live account is ~24k facts and measured ~38 MB of heap, so
+ * an entry-count limit would either pin hundreds of megabytes or evict on every alternating
+ * stream selection. Small fixtures cache freely; a real book keeps one or two.
+ */
+const BROKER_HISTORY_READ_CACHE_FACT_BUDGET = 50_000;
+
+function cachedBrokerHistoryFacts(): number {
+  let total = 0;
+  for (const entry of brokerHistoryReadCache.values()) {
+    total += entry.result.facts.length;
+  }
+  return total;
+}
+
+/** Read the last row's identity. `null` sequence means "no table yet", which never matches. */
+function probeBrokerHistoryHead(directory: string): { sequence: number; ref: string | null } {
+  try {
+    const { DatabaseSync } = requireNodeSqlite();
+    const db = new DatabaseSync(financePositionLedgerPath(directory), { readOnly: true });
+    try {
+      const row = db
+        .prepare("SELECT sequence, ref FROM finance_broker_history ORDER BY sequence DESC LIMIT 1")
+        .get() as { sequence?: unknown; ref?: unknown } | undefined;
+      return typeof row?.sequence === "number" && typeof row.ref === "string"
+        ? { sequence: row.sequence, ref: row.ref }
+        : { sequence: 0, ref: null };
+    } finally {
+      db.close();
+    }
+  } catch {
+    // A missing file, a missing table or a locked database all mean "cannot prove unchanged",
+    // and the caller then pays for the real read instead of trusting a cache.
+    return { sequence: -1, ref: null };
+  }
+}
+
 export async function readFinanceBrokerHistory(
   directory: string,
   accountId: string,
@@ -306,6 +375,18 @@ export async function readFinanceBrokerHistory(
     throw new Error("history account required");
   }
   const selectedStreams = options.streams ? new Set(options.streams) : undefined;
+  const cacheKey = `${path.resolve(directory)}|${accountId}|${
+    selectedStreams ? [...selectedStreams].toSorted().join(",") : "all"
+  }`;
+  const head = probeBrokerHistoryHead(directory);
+  const cached = brokerHistoryReadCache.get(cacheKey);
+  if (
+    cached !== undefined &&
+    cached.head.sequence === head.sequence &&
+    cached.head.ref === head.ref
+  ) {
+    return cached.result;
+  }
   const syncState: { latestReceipt: Record<string, unknown> | null } = { latestReceipt: null };
   const latestTimes = new Map<string, number>();
   const factCounts = new Map<string, number>();
@@ -356,22 +437,44 @@ export async function readFinanceBrokerHistory(
     },
     { signal: options.signal },
   );
-  return {
+  const result: BrokerHistoryRead = {
     directory,
     accountId,
     venue: "alpaca:paper",
     pageCount: read.recordCount,
-    facts: [...read.value.values()],
+    facts: Object.freeze([...read.value.values()]),
     latestSyncReceipt: syncState.latestReceipt,
     totalFactCount: latestTimes.size,
     observationCount: latestTimes.size - (factCounts.get("sync_receipt") ?? 0),
     omittedFactCount: latestTimes.size - read.value.size,
-    streamScope: selectedStreams ? [...selectedStreams] : null,
+    streamScope: selectedStreams ? Object.freeze([...selectedStreams]) : null,
     headRef: read.headRef,
     historyStatus: read.recordCount ? "raw_observations_only" : "missing",
     positionsReconciled: false,
     feesInterpreted: false,
-  } as const;
+  };
+  // An aborted read is a partial one; caching it would serve a truncated history to the next
+  // caller that happens to share the same head.
+  if (!options.signal?.aborted && head.sequence >= 0) {
+    const incoming = result.facts.length;
+    while (
+      brokerHistoryReadCache.size > 0 &&
+      cachedBrokerHistoryFacts() + incoming > BROKER_HISTORY_READ_CACHE_FACT_BUDGET
+    ) {
+      const oldest = brokerHistoryReadCache.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      brokerHistoryReadCache.delete(oldest);
+    }
+    // A single read larger than the whole budget still gets cached when nothing else is held:
+    // the alternative is re-reading a giant history on every call, which is the cost this
+    // cache exists to remove.
+    if (brokerHistoryReadCache.size === 0 || incoming <= BROKER_HISTORY_READ_CACHE_FACT_BUDGET) {
+      brokerHistoryReadCache.set(cacheKey, { head, result });
+    }
+  }
+  return result;
 }
 
 /** Controller-owned recurring seam: account identity and history start come from the broker. */

@@ -66,7 +66,6 @@ async function capture(request: FinanceCommitteeInput, role: "data_cleaning" | "
   const executor = createFinanceCommitteeExecutor();
   await runFinanceCommittee<Record<string, unknown>>({
     input: request,
-    purpose: "producer_preparation",
     modelInvoker: async () => {
       throw new Error("unexpected model transport");
     },
@@ -106,6 +105,29 @@ async function capture(request: FinanceCommitteeInput, role: "data_cleaning" | "
 }
 
 describe("producer-preparation intraday request projection", () => {
+  it("tells the draft that a trade direction is an allowed output", async () => {
+    const request = input();
+    const result = await capture(
+      {
+        ...request,
+        userConstraints: {
+          ...request.userConstraints,
+          // Mirrors the contract `runFinanceResearchRun` injects when a portfolio context
+          // exists. Without this the direct-answer draft cannot emit agentTradeDecisions
+          // and the trade journal never receives a proposal.
+          financeAgentDecisionContract: {
+            outputPath: "artifact.supportingAnalysis.agentTradeDecisions",
+          },
+        },
+      },
+      "research_draft",
+    );
+    expect(result.payload.instructions).toContain("agentTradeDecisions");
+    expect(result.payload.sharedContext).toMatchObject({
+      userConstraints: { financeAgentDecisionContract: expect.any(Object) },
+    });
+  });
+
   it("fits original intake and draft requests while preserving full original evidence and source hashes", async () => {
     const request = input();
     const untouched = JSON.stringify(request);

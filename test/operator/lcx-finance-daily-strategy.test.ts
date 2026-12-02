@@ -160,6 +160,8 @@ describe("declared strategy to daily execution", () => {
       drift: [],
       placed: [],
       refusals: [],
+      researchCandidateWarnings: [],
+      researchCandidateCount: 0,
       dataIssues: [],
     });
     const result = await runFinanceDailyCycleOperator([
@@ -252,6 +254,19 @@ describe("declared strategy to daily execution", () => {
     mocks.readiness.mockResolvedValue({
       readiness: { rules: [{ ruleId: "trend", ready: false }] },
     });
+    // The run still completes its computation with placement disabled; a bare vi.fn() used to
+    // be harmless only because the operator returned before calling the cycle at all.
+    mocks.cycle.mockResolvedValue({
+      ok: true,
+      modelCalls: 0,
+      targets: [],
+      drift: [],
+      placed: [],
+      refusals: [],
+      researchCandidateWarnings: [],
+      researchCandidateCount: 0,
+      dataIssues: [],
+    });
 
     const result = await runFinanceDailyCycleOperator([
       "--mode",
@@ -268,8 +283,9 @@ describe("declared strategy to daily execution", () => {
       ok: false,
       failureKind: "execution_readiness_gate",
       error: expect.stringContaining("execution refused"),
+      placementEnabled: false,
     });
-    expect(mocks.cycle).not.toHaveBeenCalled();
+    expect(mocks.cycle).toHaveBeenCalledWith(expect.objectContaining({ place: false }));
   });
 });
 
@@ -305,6 +321,8 @@ it("passes multiple declared horizons and explicit budgets into one daily cycle"
       drift: [],
       placed: [],
       refusals: [],
+      researchCandidateWarnings: [],
+      researchCandidateCount: 0,
       dataIssues: [],
     });
     const result = await runFinanceDailyCycleOperator([
@@ -337,4 +355,78 @@ it("passes multiple declared horizons and explicit budgets into one daily cycle"
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
+});
+
+describe("bindFinanceDailyStrategy — optional selection and risk budget", () => {
+  const base = {
+    ruleId: "trend",
+    state: "active" as const,
+    form: "cross_asset_trend",
+    formVersion: "1",
+    emits: "target_weights",
+    instruments: ["SPY", "TLT", "GLD", "DBC"],
+    schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
+  };
+
+  it("keeps the historical fully-invested contract when neither is declared", () => {
+    const bound = bindFinanceDailyStrategy([
+      { ...base, body: { frozenRule: { lookbackMonths: 12 } } },
+    ]);
+    expect(bound).not.toHaveProperty("selection");
+    expect(bound).not.toHaveProperty("riskBudget");
+  });
+
+  it("carries a declared ranking and budget through to the executor", () => {
+    const bound = bindFinanceDailyStrategy([
+      {
+        ...base,
+        body: {
+          frozenRule: {
+            lookbackMonths: 12,
+            selection: { mode: "top_n_by_trailing_return", topN: 1, absoluteFilter: true },
+            riskBudget: { mode: "volatility_target", annualisedVolTarget: 0.18, maxExposure: 1 },
+          },
+        },
+      },
+    ]);
+    expect(bound.selection).toEqual({
+      mode: "top_n_by_trailing_return",
+      topN: 1,
+      absoluteFilter: true,
+    });
+    expect(bound.riskBudget).toEqual({
+      mode: "volatility_target",
+      annualisedVolTarget: 0.18,
+      maxExposure: 1,
+    });
+  });
+
+  it("refuses a budget with an unknown mode instead of trading fully invested", () => {
+    expect(() =>
+      bindFinanceDailyStrategy([
+        {
+          ...base,
+          body: {
+            frozenRule: { lookbackMonths: 12, riskBudget: { mode: "drawdown_throttle" } },
+          },
+        },
+      ]),
+    ).toThrow(/volatility_target/);
+  });
+
+  it("refuses a ranking wider than the declared universe", () => {
+    expect(() =>
+      bindFinanceDailyStrategy([
+        {
+          ...base,
+          body: {
+            frozenRule: {
+              lookbackMonths: 12,
+              selection: { mode: "top_n_by_trailing_return", topN: 9 },
+            },
+          },
+        },
+      ]),
+    ).toThrow(/exceeds the 4 declared instruments/);
+  });
 });

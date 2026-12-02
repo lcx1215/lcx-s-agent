@@ -13,6 +13,7 @@ import {
   financeBrokerHistoryCoverage,
   financeHistoryInstant,
 } from "./finance-history-sync-coverage.js";
+import { financeContractMultiplier } from "./finance-instrument-contract.js";
 import {
   appendFinanceBrokerHistory,
   reduceFinanceBrokerHistoryRecords,
@@ -45,8 +46,21 @@ type BrokerSnapshotFacts = {
   positions: readonly Record<string, unknown>[];
   cash: number;
   completeFromInception: boolean;
+  /**
+   * Explicit opening balance for a book whose activity stream does not start at inception
+   * (a freshly funded paper account has no deposit activity to reconstruct). When present,
+   * cash is reconciled from this baseline and the inception gap is a stated fact, not an
+   * unexplained difference.
+   */
+  openingCash?: number;
   /** Broker-reported accrued_fees; when ~0 it confirms the broker has not charged recognized fees. */
   accruedFees?: number;
+  /**
+   * Account-level cash tolerance (G7: max(1 USD, 0.0001 * equity)). When supplied, a
+   * cash gap at or below this amount is not classified as `cash_difference`; the raw
+   * difference is still reported. Callers without an account policy default to 1 cent.
+   */
+  cashToleranceUsd?: number;
 };
 
 /** Economic events, not order snapshots: never count both receipts and broker fills. */
@@ -108,10 +122,16 @@ function createBrokerActivityAccumulator(asOf?: string) {
         if (qty <= 0 || price <= 0) {
           throw new Error("invalid fill");
         }
+        const symbol = brokerSymbol(row.symbol);
         const signed = direction === "buy" ? qty : -qty;
-        add(brokerSymbol(row.symbol), signed);
-        cash -= signed * price;
-        cashComponents.fillCash -= signed * price;
+        // One option contract controls 100 shares, so its cash impact is price x 100.
+        // The position is still one contract (the broker reports quantity in contracts);
+        // only the cash leg needs the multiplier, or every option fill manufactures a
+        // 100x cash difference. Equities and futures use the same call (multiplier 1).
+        const cashImpact = signed * price * financeContractMultiplier(symbol);
+        add(symbol, signed);
+        cash -= cashImpact;
+        cashComponents.fillCash -= cashImpact;
       } else if (row.activity_type === "CFEE" || row.activity_type === "FEE") {
         if (asOf !== undefined) {
           // Settlement dates may be future-dated even when the fee has already occurred.
@@ -158,7 +178,12 @@ function createBrokerActivityAccumulator(asOf?: string) {
         fees.push({ id: row.id, instrument, quantity, cash: amount });
       } else if (row.activity_type === "MA" && row.activity_sub_type === "CMA") {
         cashMergers.observe(row, fingerprint);
-      } else if (["JNLC", "CSD", "CSW", "DIV", "INT"].includes(String(row.activity_type))) {
+      } else if (
+        ["JNLC", "CSD", "CSW", "DIV", "INT", "TRANS"].includes(String(row.activity_type))
+      ) {
+        // Cash-only movements: funding, dividends, interest and TRANS deposits/withdrawals.
+        // A transfer is the classic "cash changed with no trade" case; without it a deposit
+        // shows up as an unexplained cash difference.
         if (
           row.status !== "executed" ||
           (row.currency !== undefined && row.currency !== "USD") ||
@@ -169,6 +194,24 @@ function createBrokerActivityAccumulator(asOf?: string) {
         const amount = number(row.net_amount);
         cash += amount;
         cashComponents.otherCash += amount;
+      } else if (["SPLIT", "REORG"].includes(String(row.activity_type))) {
+        // A split or reorganisation changes the share count without cash. `qty` is the
+        // share delta (the activity-stream convention). A wrong delta is not silent: the
+        // resulting quantity is still compared to the broker, so it surfaces as a mismatch.
+        if (row.status !== "executed" || typeof row.symbol !== "string") {
+          throw new Error("unsupported corporate action");
+        }
+        add(brokerSymbol(row.symbol), number(row.qty));
+      } else if (["OPEXP", "OPASN", "OPEXC"].includes(String(row.activity_type))) {
+        // Option expiration / assignment / exercise. This branch books the OPTION leg only:
+        // the contract is removed (qty delta, no cash; premium was paid at entry). An
+        // assignment's stock leg arrives as a separate FILL and is booked there. Symbols
+        // must be space-free OCC (brokerSymbol rejects spaces); a spaced OCC still fails
+        // loudly rather than being mis-booked.
+        if (row.status !== "executed" || typeof row.symbol !== "string") {
+          throw new Error("unsupported option lifecycle");
+        }
+        add(brokerSymbol(row.symbol), number(row.qty));
       } else {
         throw new Error("unsupported activity type");
       }
@@ -209,7 +252,12 @@ function createBrokerActivityAccumulator(asOf?: string) {
         unexplainedQuantity: (actual.get(instrument) ?? 0) - (quantities.get(instrument) ?? 0),
       }))
       .filter((row) => Math.abs(row.unexplainedQuantity) > 1e-10);
-    const rawCashDifference = input.cash - cash;
+    const openingCash =
+      typeof input.openingCash === "number" && Number.isFinite(input.openingCash)
+        ? input.openingCash
+        : 0;
+    const hasOpeningCash = input.openingCash !== undefined && Number.isFinite(input.openingCash);
+    const rawCashDifference = input.cash - (cash + openingCash);
     const recognizedFeeCash = fees.reduce((sum, fee) => sum + fee.cash, 0);
     // The paper broker reports FEE activities but does not always debit them from `cash`
     // (accrued_fees stays 0). When the broker's own accrued_fees confirms it has not charged
@@ -223,12 +271,18 @@ function createBrokerActivityAccumulator(asOf?: string) {
       Math.abs(accruedFees as number) <= 0.01 &&
       Math.abs(rawCashDifference + recognizedFeeCash) <= 0.01;
     const cashDifference = feeNonDebitExplained ? 0 : rawCashDifference;
-    if (!input.completeFromInception) {
+    const cashToleranceUsd =
+      typeof input.cashToleranceUsd === "number" &&
+      Number.isFinite(input.cashToleranceUsd) &&
+      input.cashToleranceUsd >= 0
+        ? input.cashToleranceUsd
+        : 0.01;
+    if (!input.completeFromInception && !hasOpeningCash) {
       issues.push("history_not_complete_from_inception");
     }
     if (
       !Number.isFinite(input.cash) ||
-      (Math.abs(rawCashDifference) > 0.01 && !feeNonDebitExplained)
+      (Math.abs(rawCashDifference) > cashToleranceUsd && !feeNonDebitExplained)
     ) {
       issues.push("cash_difference");
     }
@@ -242,6 +296,7 @@ function createBrokerActivityAccumulator(asOf?: string) {
       ...(corporateActions.length > 0 ? { corporateActions } : {}),
       cashFromActivities: cash,
       cashComponents,
+      ...(hasOpeningCash ? { openingCashBaseline: openingCash } : {}),
       brokerCash: input.cash,
       cashDifference,
       rawCashDifference,

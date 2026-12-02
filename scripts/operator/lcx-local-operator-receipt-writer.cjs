@@ -33,6 +33,33 @@ function findCheck(doctor, name) {
 }
 
 const crypto = require("crypto");
+
+/**
+ * Keep a bounded window of hourly collections. Older runs are still available in
+ * the dated state/archive tarball; retaining every collection forever makes the
+ * state directory grow without adding decision-relevant evidence. The current
+ * run is always kept even if a clock anomaly puts it outside the newest window.
+ */
+const COLLECTION_RETENTION = 48;
+
+function pruneOldCollections(root, keepRunId) {
+  const base = path.join(root, "state/local-operator-collections");
+  const entries = fs
+    .readdirSync(base, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => ({
+      name: entry.name,
+      mtimeMs: fs.statSync(path.join(base, entry.name)).mtimeMs,
+    }))
+    .toSorted((left, right) => right.mtimeMs - left.mtimeMs);
+  for (const [index, entry] of entries.entries()) {
+    if (index < COLLECTION_RETENTION || entry.name === keepRunId) {
+      continue;
+    }
+    fs.rmSync(path.join(base, entry.name), { recursive: true, force: true });
+  }
+}
+
 // Collector-assigned identity; child business run identities remain in original stdout.
 const collectionRunId = process.env.NODE_COLLECTION_RUN_ID;
 if (!/^[a-f0-9-]{36}$/.test(collectionRunId || "")) {
@@ -338,4 +365,10 @@ const receipt = {
 fs.appendFileSync(process.env.NODE_JSONL, JSON.stringify(receipt) + "\n");
 writeJsonAtomically(process.env.NODE_REPO_LATEST, receipt);
 writeJsonAtomically(process.env.NODE_LATEST, receipt);
+try {
+  pruneOldCollections(process.env.NODE_REPO_ROOT, collectionRunId);
+} catch {
+  // Retention is best-effort; a collection that was written successfully must
+  // not be reported as failed because an old directory could not be removed.
+}
 console.log(JSON.stringify(receipt));

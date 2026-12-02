@@ -115,6 +115,9 @@ async function executeOfflineFinanceModuleTool(
         allowProviderCalls: false,
         modelRouting: undefined,
         qualityEnabled: true,
+        // This probe exercises the full review DAG and its quality feedback. The live
+        // tool's direct-answer default would skip both.
+        directAnswer: false,
         modelInvoker: async (request, requestSignal) => {
           const payload = request as QualityHarnessModelRequest;
           preparation.committeeRequests.push(structuredClone(payload));

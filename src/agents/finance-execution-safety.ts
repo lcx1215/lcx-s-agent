@@ -1,3 +1,6 @@
+// GATE (memory/finance-system-map.md G2 G3 G5 G9): the one pre-trade gate for every venue and order path.
+// Never add a check that can block an exit or cover; never retry a write; every new refusal must be
+// a definite no-fill or an unknown that resolveMoomooClaimFromDeals / the Alpaca resolver can clear.
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -23,6 +26,7 @@ import type {
   FinanceExecutionReconciliation,
   FinanceQuantityDifferenceIsolation,
 } from "./finance-broker-reconciliation.js";
+import { financeEtClock } from "./finance-cycle-schedule.js";
 import type {
   FinanceExecutionIntent,
   FinanceExecutionFill,
@@ -84,11 +88,27 @@ export const FINANCE_EXECUTION_SAFETY_FAILURE_OPERATIONS = [
   "record_execution_receipt",
 ] as const;
 
+/**
+ * Allowlisted diagnostic codes that cross the persistence boundary. Only fixed identifiers —
+ * never a raw error message — are recorded, so an unknown or hostile vendor string cannot be
+ * smuggled into the safety journal. `unclassified` is the deliberate catch-all.
+ */
+export const FINANCE_EXECUTION_SAFETY_ERROR_KINDS = Object.freeze({
+  venueIdentityUnobserved: "venue_identity_unobserved",
+  dispatch: "dispatch",
+  protectedReduction: "protected_reduction",
+  unclassified: "unclassified",
+} as const);
+export type FinanceExecutionSafetyErrorKind =
+  (typeof FINANCE_EXECUTION_SAFETY_ERROR_KINDS)[keyof typeof FINANCE_EXECUTION_SAFETY_ERROR_KINDS];
+
 export type FinanceExecutionSafetyAttempt = Readonly<{
   phase: (typeof FINANCE_EXECUTION_SAFETY_ATTEMPT_PHASES)[number];
   disposition: (typeof FINANCE_EXECUTION_SAFETY_ATTEMPT_DISPOSITIONS)[number];
   venueResponse?: Readonly<{ httpStatus?: number; brokerCode?: number }>;
   protectedReduction?: FinanceProtectedReductionDiagnostic;
+  /** Allowlisted cause category; never the raw error message. Absent on legacy records. */
+  errorKind?: FinanceExecutionSafetyErrorKind;
 }>;
 
 /** Typed adapter diagnostic. Only allowlisted numeric fields cross the persistence boundary. */
@@ -183,6 +203,13 @@ export type FinanceExecutionSafetyFacts = Readonly<{
   reservedBuyQuantity?: number;
   protectiveBuyOrderIds?: readonly string[];
   protectiveBuyOrders?: readonly FinanceExecutionProtectiveOrderClaim[];
+  /**
+   * Working (non-protective) orders for **this intent's instrument**. The gate refuses
+   * the order while one is live, because a second order on the same symbol could stack.
+   * Scoped to the instrument on purpose: a fact about an AAPL order is not a fact about
+   * a MSFT order, and a provider that reports the whole account's ids here silently
+   * blocks every order whenever anything is resting.
+   */
   openOrderIds: readonly string[];
   unresolvedOrderIds: readonly string[];
   account: Readonly<{
@@ -274,6 +301,60 @@ const fresh = (observed: string, expires: string, now: number, forwardSkewMs = 0
   Date.parse(observed) <= now + forwardSkewMs &&
   Date.parse(expires) > now &&
   Date.parse(expires) > Date.parse(observed);
+
+/**
+ * Pre-trade hard limits (2026-11-24), modelled on the SEC 15c3-5 market-access checks: one set of
+ * numbers for every venue and every order path, checked under the account lock before dispatch.
+ * They catch a broken or runaway system, not a bad idea: none binds a normal day's rebalance.
+ *  - collar: a limit more than 3% from the fresh venue quote is an erroneous price.
+ *  - daily order count: max(90, 3 x per-run cap) claims in 20 hours (the first-day build is ~50).
+ *  - daily turnover: increasing orders may not push 20-hour notional past 2 x equity.
+ *  - daily loss: no new exposure once equity is 2% below the first equity the gate saw that
+ *    New York trading day. Exits and covers are never blocked by turnover or loss limits.
+ */
+export const FINANCE_EXECUTION_MAX_LIMIT_DEVIATION = 0.03;
+export const FINANCE_EXECUTION_DAILY_WINDOW_MS = 20 * 60 * 60 * 1000;
+export const FINANCE_EXECUTION_MIN_DAILY_ORDERS = 90;
+export const FINANCE_EXECUTION_DAILY_TURNOVER_EQUITY_MULTIPLE = 2;
+export const FINANCE_EXECUTION_DAILY_LOSS_HALT_FRACTION = 0.02;
+
+export function financeExecutionPriceCollarIssue(
+  intent: Readonly<{ limitPrice?: number }>,
+  quotePrice: number,
+): string | undefined {
+  if (intent.limitPrice === undefined) {
+    return undefined;
+  }
+  if (!positive(intent.limitPrice) || !positive(quotePrice)) {
+    return "execution_safety_limit_price_outside_collar";
+  }
+  return Math.abs(intent.limitPrice / quotePrice - 1) > FINANCE_EXECUTION_MAX_LIMIT_DEVIATION
+    ? "execution_safety_limit_price_outside_collar"
+    : undefined;
+}
+
+/** First equity observed on a New York trading date; recorded on first sight, under the lock. */
+async function readOrMarkDayOpenEquity(
+  file: string,
+  date: string,
+  equity: number,
+): Promise<number> {
+  try {
+    const recorded = JSON.parse(await fs.readFile(file, "utf8")) as {
+      date?: unknown;
+      equity?: unknown;
+    };
+    if (recorded.date === date && positive(recorded.equity)) {
+      return recorded.equity;
+    }
+  } catch {
+    // absent or unreadable: this observation opens the day
+  }
+  await fs.writeFile(file, `${JSON.stringify({ date, equity, at: new Date().toISOString() })}\n`, {
+    mode: 0o600,
+  });
+  return equity;
+}
 
 /** Controller-only constructor: never expose this factory or its facts in a model tool schema. */
 export function createFinanceExecutionSafetyContext(
@@ -413,8 +494,27 @@ export class FinanceExecutionSafetyFactsError extends Error {
   }
 }
 
+/**
+ * The venue accepted the dispatch but no terminal order identity was observed, so the outcome
+ * cannot be classified. Distinct from a refusal: this is an unresolved real-world outcome.
+ */
+export class FinanceExecutionSafetyVenueIdentityError extends Error {
+  readonly code = "finance_execution_safety_venue_identity_unobserved";
+  constructor() {
+    super("venue terminal order identity not observed");
+    this.name = "FinanceExecutionSafetyVenueIdentityError";
+  }
+}
+
 export class FinanceExecutionSafetyUncertainError extends Error {
   readonly code = "finance_execution_safety_unknown";
+  /**
+   * A bounded diagnostic for operator logs ONLY — never persisted to the safety journal
+   * (that carries only the allowlisted `errorKind`). Extracts a known error-code token from
+   * the cause so an unresolved order shows why dispatch failed instead of a bare
+   * "outcome unresolved". Unknown causes yield "" rather than arbitrary vendor text.
+   */
+  readonly causeDiagnostic: string;
   constructor(
     readonly claimId: string,
     cause: unknown,
@@ -427,6 +527,18 @@ export class FinanceExecutionSafetyUncertainError extends Error {
       cause,
     });
     this.name = "FinanceExecutionSafetyUncertainError";
+    const raw =
+      cause instanceof Error
+        ? typeof cause.message === "string"
+          ? cause.message
+          : cause.name
+        : typeof cause === "string"
+          ? cause
+          : "";
+    // Only a known error-code token crosses into the operator log; arbitrary vendor prose
+    // is dropped. Codes are UPPER_SNAKE (MOOMOO_ORDER_*, ECONNRESET, ETIMEDOUT, ...).
+    const code = /\b([A-Z][A-Z0-9_]{3,40})\b/u.exec(raw);
+    this.causeDiagnostic = code?.[1] ?? "";
   }
 }
 
@@ -596,7 +708,9 @@ function parseJournal(
             value.receipt !== undefined)) ||
         (value.status === "operator_retired" &&
           (!value.binding ||
-            value.binding.venue !== "alpaca:paper" ||
+            // Any simulation venue may carry an operator retirement; a live venue never can,
+            // because a real-money outcome stays unknown until the broker proves it.
+            !value.binding.venue.endsWith(":paper") ||
             !text(value.binding.accountId) ||
             value.id !==
               digest([
@@ -1059,10 +1173,12 @@ export async function withFinanceExecutionSafety(params: {
         reservedBuyQuantity < 0 ||
         reservedSellQuantity > Math.max(0, facts.positionQuantity) ||
         reservedBuyQuantity > Math.max(0, -facts.positionQuantity) ||
+        // The adapter's own declaration is the capability boundary. A venue is not
+        // allowed to cancel protective orders merely because its name matches; the
+        // reduction must also cover the whole position and re-arm any remainder.
         (exceedsInventory &&
           !(
             params.supportsProtectedReduction === true &&
-            params.venue === "alpaca:paper" &&
             (wholePositionProtection || wholePositionBuyProtection)
           ))
       ) {
@@ -1100,10 +1216,17 @@ export async function withFinanceExecutionSafety(params: {
           return refuse("execution_safety_target_weight_authorization_invalid");
         }
         const expectedSide = signedGap > 0 ? "buy" : signedGap < 0 ? "sell" : undefined;
-        const outsideBand = Math.max(
-          0,
-          Math.abs(signedGap) - targetAuthorization.driftBandFraction * facts.account.equity,
-        );
+        // The no-trade band exists to suppress CHURN around a position already held. It must
+        // not gate opening or closing one: there is no position to be "near", so the whole gap
+        // is new exposure. This mirrors the cycle's `exiting || freshEntry` rule.
+        // Measured on 2026-11-11: the paper book had 76 targets, the largest 4.27% of equity,
+        // against a 5%-of-equity band, so `outsideBand` was 0 for all 56 buy intents and a
+        // diversified book could never open a single position.
+        const bandValue =
+          currentValue === 0 || targetValue === 0
+            ? 0
+            : targetAuthorization.driftBandFraction * facts.account.equity;
+        const outsideBand = Math.max(0, Math.abs(signedGap) - bandValue);
         const freshNotionalCeiling = Math.min(outsideBand, targetAuthorization.maxOrderNotional);
         if (expectedSide !== intent.side || freshNotionalCeiling <= 0) {
           return refuse("execution_safety_target_weight_drift_no_longer_authorizes_side");
@@ -1165,6 +1288,42 @@ export async function withFinanceExecutionSafety(params: {
           (budget.maxOrdersPerRun ?? 0) <= 0
         ) {
           return refuse("execution_safety_increase_requires_complete_budget");
+        }
+      }
+      const collarIssue = financeExecutionPriceCollarIssue(intent, facts.quote.price);
+      if (collarIssue) {
+        return refuse(collarIssue);
+      }
+      const dayClaims = [...latest.values()].filter(
+        (claim) => Date.parse(claim.at) >= now - FINANCE_EXECUTION_DAILY_WINDOW_MS,
+      );
+      if (
+        dayClaims.length + 1 >
+        Math.max(FINANCE_EXECUTION_MIN_DAILY_ORDERS, 3 * (budget.maxOrdersPerRun ?? 0))
+      ) {
+        return refuse("execution_safety_daily_order_count_cap");
+      }
+      if (!reducing) {
+        const dayNotional = dayClaims.reduce(
+          (sum, claim) => sum + (Number.isFinite(claim.notional) ? Math.abs(claim.notional) : 0),
+          0,
+        );
+        if (
+          dayNotional + notional >
+          FINANCE_EXECUTION_DAILY_TURNOVER_EQUITY_MULTIPLE * facts.account.equity
+        ) {
+          return refuse("execution_safety_daily_turnover_cap");
+        }
+        const dayOpenEquity = await readOrMarkDayOpenEquity(
+          path.join(root, `execution-safety-day-open-${accountKey}.json`),
+          financeEtClock(new Date(now)).date,
+          facts.account.equity,
+        );
+        if (
+          (dayOpenEquity - facts.account.equity) / dayOpenEquity >=
+          FINANCE_EXECUTION_DAILY_LOSS_HALT_FRACTION
+        ) {
+          return refuse("execution_safety_daily_loss_halt");
         }
       }
       const runClaims = [...latest.values()].filter(
@@ -1254,7 +1413,7 @@ export async function withFinanceExecutionSafety(params: {
           1_700,
         );
         if (params.adapterKind === "venue" && !fill.terminalOrderIdentity?.terminal) {
-          throw new Error("venue terminal order identity not observed");
+          throw new FinanceExecutionSafetyVenueIdentityError();
         }
         attemptPhase = "receipt";
         failureStage = "receipt";
@@ -1295,10 +1454,21 @@ export async function withFinanceExecutionSafety(params: {
                 phase: attemptPhase,
                 disposition: attemptPhase === "not_started" ? "not_started" : "outcome_unresolved",
               });
-        const attempt: FinanceExecutionSafetyAttempt =
-          error instanceof FinanceProtectedReductionError
-            ? Object.freeze({ ...baseAttempt, protectedReduction: error.diagnostic })
-            : baseAttempt;
+        const causeKind: FinanceExecutionSafetyErrorKind =
+          error instanceof FinanceExecutionSafetyVenueIdentityError
+            ? FINANCE_EXECUTION_SAFETY_ERROR_KINDS.venueIdentityUnobserved
+            : error instanceof FinanceProtectedReductionError
+              ? FINANCE_EXECUTION_SAFETY_ERROR_KINDS.protectedReduction
+              : error instanceof FinanceExecutionSafetyDispatchError
+                ? FINANCE_EXECUTION_SAFETY_ERROR_KINDS.dispatch
+                : FINANCE_EXECUTION_SAFETY_ERROR_KINDS.unclassified;
+        const attempt: FinanceExecutionSafetyAttempt = Object.freeze({
+          ...baseAttempt,
+          errorKind: causeKind,
+          ...(error instanceof FinanceProtectedReductionError
+            ? { protectedReduction: error.diagnostic }
+            : {}),
+        });
         failureStage =
           attempt.phase === "not_started"
             ? "reservation"
@@ -1405,6 +1575,10 @@ export async function readFinanceExecutionSafetyClaims(params: {
 /**
  * Operator-only retirement of one explicitly authorized Paper pending claim.
  * This appends an audit marker; it never represents broker cancellation or fill.
+ *
+ * `venue` defaults to `alpaca:paper` and must name the claim's own venue. Only a
+ * simulation venue can ever be retired here: a real-money claim keeps its unknown
+ * outcome until the broker proves it, which is the whole point of the claim.
  */
 export async function retireFinancePaperExecutionClaim(params: {
   stateDir: string;
@@ -1414,6 +1588,8 @@ export async function retireFinancePaperExecutionClaim(params: {
   reason: string;
   brokerObservationRef: string;
   expectedJournalHash: string;
+  /** Simulation venue owning the claim. Defaults to `alpaca:paper`. */
+  venue?: string;
   signal?: AbortSignal;
 }): Promise<Readonly<{ retired: true; alreadyRetired: boolean; journalHash: string }>> {
   if (
@@ -1428,13 +1604,19 @@ export async function retireFinancePaperExecutionClaim(params: {
   ) {
     throw new Error("invalid Paper execution retirement proof");
   }
+  // Retirement is a simulation-only audit marker. A real-money claim must be settled by
+  // broker evidence, so a live venue is refused before any journal is read.
+  const venue = params.venue ?? "alpaca:paper";
+  if (!venue.endsWith(":paper")) {
+    throw new Error("only a simulation venue claim can be retired");
+  }
   const signal = AbortSignal.any([
     AbortSignal.timeout(30_000),
     ...(params.signal ? [params.signal] : []),
   ]);
   signal.throwIfAborted();
   const root = await fs.realpath(params.stateDir);
-  const accountKey = digest(["alpaca:paper", params.accountId]);
+  const accountKey = digest([venue, params.accountId]);
   const registeredRoot = accountRoots.get(accountKey);
   if (registeredRoot !== undefined && registeredRoot !== root) {
     throw new Error("execution safety account root conflict");
@@ -1494,7 +1676,7 @@ export async function retireFinancePaperExecutionClaim(params: {
       if (
         (claim.status !== "reserved" && claim.status !== "unknown") ||
         claim.adapterKind !== undefined ||
-        claim.binding.venue !== "alpaca:paper" ||
+        claim.binding.venue !== venue ||
         claim.id !==
           digest([
             claim.binding.accountId,

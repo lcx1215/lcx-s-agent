@@ -7,10 +7,8 @@ import { describe, expect, it } from "vitest";
 import {
   assertIsoTimestamp,
   assertResearchAsk,
-  buildFinanceResearchCommitteeRouting,
   buildFinanceResearchRegistryOptions,
   preflightFinanceResearchReceiptDestination,
-  preflightLocalModelPythonRuntime,
   prioritizeFinanceResearchAdaptersByHeartbeat,
 } from "../scripts/operator/lcx-finance-research-run.ts";
 
@@ -69,23 +67,26 @@ describe("lcx-finance-research-run", () => {
     ).toBe(true);
   });
 
-  it("keeps workflow selection alone offline and rejects retired local live routing before writes", async () => {
+  it("keeps workflow selection alone offline and rejects removed local routing flags before writes", async () => {
     const planned = await runResearch(["--workflow-models"]);
     expect(planned.status).toBe("planned");
     expect(planned.batch).toBeUndefined();
     const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "finance-handoff-"));
     try {
+      // 2026-11-08: `--adapter/--model/--python/--allow-model-network` were deleted, not
+      // merely refused. They must now fail as unknown arguments, and the failure must
+      // happen before any receipt is written.
       await expect(
         runResearch(["--live", "--write", "--adapter", "/missing"], {
           OPENCLAW_WORKSPACE_DIR: workspaceDir,
         }),
-      ).rejects.toThrow("local research/review roles retired");
+      ).rejects.toThrow("unknown argument: --adapter");
       expect(await fs.readdir(workspaceDir)).toEqual([]);
       await expect(
         runResearch(["--live", "--write", "--workflow-models", "--adapter", "/missing"], {
           OPENCLAW_WORKSPACE_DIR: workspaceDir,
         }),
-      ).rejects.toThrow("cannot combine local model overrides");
+      ).rejects.toThrow("unknown argument: --adapter");
       expect(await fs.readdir(workspaceDir)).toEqual([]);
     } finally {
       await fs.rm(workspaceDir, { recursive: true, force: true });
@@ -195,7 +196,7 @@ describe("lcx-finance-research-run", () => {
     );
   });
 
-  it("preflights live receipt destinations and the local Python runtime", async () => {
+  it("preflights live receipt destinations", async () => {
     const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "lcx-finance-research-"));
     const blockedRoot = path.join(workspaceDir, "blocked-root");
     try {
@@ -208,12 +209,8 @@ describe("lcx-finance-research-run", () => {
       await expect(
         preflightFinanceResearchReceiptDestination("2026-09-08T12:00:00.000Z", blockedRoot),
       ).rejects.toThrow();
-      await expect(
-        preflightLocalModelPythonRuntime(path.join(workspaceDir, "missing-python")),
-      ).rejects.toThrow("local model Python runtime cannot import mlx_lm");
-      await expect(preflightLocalModelPythonRuntime(process.execPath)).rejects.toThrow(
-        "local model Python runtime cannot import mlx_lm",
-      );
+      // The local Python/mlx preflight was removed with the retired local research
+      // override (2026-11-08). Only configured workflow models can run research now.
     } finally {
       await fs.rm(workspaceDir, { recursive: true, force: true });
     }
@@ -230,18 +227,8 @@ describe("lcx-finance-research-run", () => {
     );
   });
 
-  it("routes committee payloads through the quality-stage adapter contract", () => {
-    const routing = buildFinanceResearchCommitteeRouting({
-      adapterPath: "/tmp/adapter",
-      modelId: "fixture-model",
-      pythonPath: "/tmp/python",
-      maxTokens: 384,
-      timeoutMs: 10_000,
-      allowNetwork: false,
-    });
-    expect(routing.defaultPolicy.requiredCapabilities).toEqual(["quality_harness"]);
-    expect(routing.adapters[0]?.capabilities).toEqual(
-      expect.arrayContaining(["quality_harness", "local_model_inference"]),
-    );
-  });
+  // The local quality-stage routing assertion was removed with the retired local
+  // research/review override (2026-11-08). `createLocalQualityHarnessAdapter` still exists
+  // as an explicit throwing placeholder in the adapter library, but no operator path
+  // builds a routing from it — see the boundary note in local-text-model-adapter.ts.
 });

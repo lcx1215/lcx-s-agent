@@ -57,6 +57,8 @@ export type FinancePaperRunRequest = Readonly<{
   equity: number;
   /** The explicit authorization that admitted this run. Empty is refused. */
   runAuthorizationId: string;
+  /** Controller-owned realized-outcome adjustment; <= 1 and applied to the risk fraction. */
+  riskFractionMultiplier?: number;
   /**
    * Required, never defaulted. A budget is a boundary someone chose; inheriting one
    * silently would be the opposite of a control. An `unattended` budget must declare
@@ -93,7 +95,11 @@ export async function runFinancePaperOrder(
     return {
       ok: false,
       stage: "place",
-      refusals: ["execution_safety_context_required: trusted controller facts unavailable"],
+      // The sole trigger is an absent factory on the request. This is a wiring fact about
+      // the caller, not a statement about whether any controller facts exist or are trusted.
+      refusals: [
+        "execution_safety_context_required: caller did not provide a controller safety-context factory",
+      ],
     };
   }
 
@@ -107,6 +113,9 @@ export async function runFinancePaperOrder(
     runAuthorizationId: request.runAuthorizationId,
     ...(request.strategyClass === undefined ? {} : { strategyClass: request.strategyClass }),
     ...(request.minConviction === undefined ? {} : { minConviction: request.minConviction }),
+    ...(request.riskFractionMultiplier === undefined
+      ? {}
+      : { riskFractionMultiplier: request.riskFractionMultiplier }),
   });
   if (!compiled.ok) {
     return Object.freeze({ ok: false, stage: "compile", refusals: compiled.refusals });

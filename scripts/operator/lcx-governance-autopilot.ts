@@ -1,3 +1,9 @@
+/**
+ * Governance autopilot.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";

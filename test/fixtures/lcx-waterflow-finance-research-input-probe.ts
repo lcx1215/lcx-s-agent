@@ -18,6 +18,16 @@ import {
   activateFinanceStrategyRule,
   declareFinanceStrategyRule,
 } from "../../src/agents/finance-strategy-rule-ledger.js";
+import {
+  composeResearchAskWithOpenQuestions,
+  planFinanceThinkingCycle,
+  renderFinanceThinkingCycle,
+} from "../../src/agents/finance-thinking-cycle.js";
+import { financeCycleVenueScope, venueBroker } from "../../src/agents/finance-venue.js";
+import {
+  bindOriginalImports,
+  originalClosureText,
+} from "./lcx-waterflow-finance-scheduler-plan-probe.js";
 
 const repo = path.resolve(import.meta.dirname, "../..");
 const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -104,6 +114,20 @@ export async function probeOriginalResearchInput(params: {
     createHash,
     Buffer,
     financeScheduledResearchHandoffSchema,
+    financeCycleVenueScope,
+    venueBroker,
+    planFinanceThinkingCycle,
+    composeResearchAskWithOpenQuestions,
+    renderFinanceThinkingCycle,
+    FINANCE_RESEARCH_CHILD_BUDGET_ARGS: Object.freeze([
+      "--max-api-calls",
+      "512",
+      "--max-model-calls",
+      "256",
+      "--run-timeout-ms",
+      "1800000",
+    ] as const),
+    FINANCE_SCHEDULER_STDOUT_MAX_BYTES: 2 * 1024 * 1024,
     process: { env: { OPENCLAW_WORKSPACE_DIR: workspace } },
     URL,
     REPO_ROOT: repo,
@@ -177,7 +201,11 @@ export async function probeOriginalResearchInput(params: {
       }
     },
   });
-  const isolated = `${declarations.map((node) => node.getText(ast).replace(/^export\s+/u, "")).join("\n")}\nglobalThis.preflight = runDayResearchPreflight;`;
+  // Complete the sandbox by construction (see bindOriginalImports): every import and module-level
+  // helper the preflight reaches, unless this probe supplies its own.
+  await bindOriginalImports(context, [sourcePath]);
+  const closure = originalClosureText({ sourcePath, names }, Object.keys(context));
+  const isolated = `${declarations.map((node) => node.getText(ast).replace(/^export\s+/u, "")).join("\n")}\n${closure}\nglobalThis.preflight = runDayResearchPreflight;`;
   new vm.Script(
     ts.transpileModule(isolated, {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },

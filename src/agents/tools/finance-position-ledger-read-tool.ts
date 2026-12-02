@@ -140,6 +140,8 @@ function brokerTradeEconomicsDiagnostic(
         : !hasTradeHistory
           ? "no_trade_history"
           : "realized_trade_pnl_after_fees";
+  const cashFlowActivityCount = book.execution.cashFlows?.length ?? 0;
+  const cashFlowBasis = book.execution.ledger.cashFlowBasis ?? "not_modelled";
   const blockers = [
     ...(brokerHistory.historyStatus !== "reconciled"
       ? ["complete broker fills and fee reconciliation are not available"]
@@ -157,7 +159,13 @@ function brokerTradeEconomicsDiagnostic(
       : []),
     "source-decision references do not yet identify a stable strategy, strategy version, trial, or forecast cohort",
     "this projection does not include current open-position marks or full account equity",
-    "dividends, other corporate actions, borrow, financing, and an aligned benchmark are not included",
+    // Dividends, interest, financing and commissions are modelled from reported activities.
+    // What is still outside the model is named precisely, so the boundary keeps describing the
+    // code: an amount the broker has accrued but not posted, tax withheld at source, and a
+    // benchmark to compare against.
+    cashFlowBasis === "broker_activities"
+      ? "non-trade cash covers reported activities only; an accrued-but-unposted dividend or interest, tax withholding, and an aligned benchmark are not included"
+      : "dividends, interest, financing and commissions are not included in this read",
   ];
 
   return Object.freeze({
@@ -175,6 +183,13 @@ function brokerTradeEconomicsDiagnostic(
     unsupportedFeeCount,
     feeTotals: brokerHistory.feeTotals,
     realizedTradePnlAfterFees,
+    /** What the non-trade cash side of this book is actually built from. */
+    nonTradeCashCoverage: {
+      basis: cashFlowBasis,
+      activityCount: cashFlowActivityCount,
+      boundary:
+        "modelled from reported broker activities; refusals are named in `warnings`, never dropped silently",
+    },
     ...(brokerHistory.corporateSettlements?.length
       ? {
           corporateSettlementOutcomes: {
@@ -942,6 +957,8 @@ export function createFinancePositionLedgerReadTool(options?: {
               accountId: brokerAccountId,
               venue: "alpaca:paper",
               signal,
+              // Cash flows are the book's default; the economics block below depends on them.
+              includeActivityCashFlows: true,
             });
       const brokerSnapshot =
         brokerAccountId === undefined
@@ -1124,6 +1141,24 @@ export function createFinancePositionLedgerReadTool(options?: {
               venue: accountTradingBook.venue,
               baselineSource: accountTradingBook.baselineSource,
               diagnostic: brokerTradeEconomicsDiagnostic(accountTradingBook),
+              /**
+               * Price PnL alone cannot answer "did this account make money". These are the
+               * non-trade cash movements the broker reported for this account, modelled into
+               * the same projection as the fills. `netPnlAfterCashFlows` is null when an open
+               * position has no mark, because a total that omits unrealized PnL is not net.
+               */
+              economics: {
+                basis: accountTradingBook.execution.ledger.cashFlowBasis ?? "not_modelled",
+                cashIncome: accountTradingBook.execution.ledger.cashIncome ?? null,
+                financingCost: accountTradingBook.execution.ledger.financingCost ?? null,
+                tradingCost: accountTradingBook.execution.ledger.tradingCost ?? null,
+                capitalTransfers: accountTradingBook.execution.ledger.capitalTransfers ?? null,
+                netPnlAfterCashFlows:
+                  accountTradingBook.execution.ledger.netPnlAfterCashFlows ?? null,
+                realizedNetPnl: accountTradingBook.execution.ledger.realizedNetPnl ?? null,
+                boundary:
+                  "net of recorded broker cash flows only; excludes tax and any cost the broker did not report as an activity",
+              },
             }
           : { status: "not_requested" },
         realizedPnl: ledger.realizedPnl,

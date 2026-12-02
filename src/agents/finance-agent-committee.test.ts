@@ -108,8 +108,10 @@ describe("finance agent committee", () => {
         });
         await vi.runAllTimersAsync();
         expect((await pending).execution.status).toBe("completed");
-        expect(peak).toBe(maxConcurrency);
-        expect(completed.size).toBe(10);
+        // Since 2026-11-08 only the two producer lanes remain, and `research_draft`
+        // depends on `data_cleaning`, so the plan is serial regardless of maxConcurrency.
+        expect(peak).toBe(1);
+        expect(completed.size).toBe(2);
       } finally {
         vi.useRealTimers();
       }
@@ -119,7 +121,6 @@ describe("finance agent committee", () => {
   it("prepares producer inputs without claiming a complete committee review", async () => {
     const result = await runFinanceCommittee({
       input,
-      purpose: "producer_preparation",
       executor: ({ task }) => ({ output: task.agentId, sideEffects: [] }),
     });
     expect(result.execution.status).toBe("completed");
@@ -142,7 +143,7 @@ describe("finance agent committee", () => {
     }).toThrow();
   });
 
-  it("runs the existing role DAG with shared context and does not claim monolith equivalence", async () => {
+  it("runs the two-lane producer plan with shared context and does not claim review coverage", async () => {
     const observedContexts: unknown[] = [];
     const result = await runFinanceCommittee({
       input,
@@ -161,10 +162,12 @@ describe("finance agent committee", () => {
     });
 
     expect(result.execution.status).toBe("completed");
-    expect(result.coverage.equivalenceStatus).toBe("committee_candidate");
+    // A two-lane producer is a draft, not a committee verdict: it must never claim
+    // equivalence with the retired ten-stage review.
+    expect(result.coverage.equivalenceStatus).toBe("not_ready");
     expect(result.coverage.equivalenceClaim).toBe("not_claimed");
-    expect(result.coverage.missingLanes).toEqual([]);
-    expect(observedContexts).toHaveLength(10);
+    expect(result.coverage.missingRequiredLanes).toContain("final_precheck");
+    expect(observedContexts).toHaveLength(2);
     expect(
       observedContexts.every(
         (context) =>
@@ -236,7 +239,7 @@ describe("finance agent committee", () => {
     });
 
     expect(result.execution.status).toBe("completed");
-    expect(result.execution.tasks).toHaveLength(10);
+    expect(result.execution.tasks).toHaveLength(2);
     expect(
       result.execution.tasks.every(
         (task) =>
@@ -245,5 +248,22 @@ describe("finance agent committee", () => {
           task.modelCalls[0]?.evidence === "not-observed",
       ),
     ).toBe(true);
+  });
+
+  it("has no purpose knob: the two-lane producer is the only plan", async () => {
+    // Subtraction 2026-11-08: `purpose` had exactly one legal value and used to default to
+    // the ten-stage `full_review` plan, so a forgotten argument could spend the whole model
+    // budget on a review nobody read. The parameter is gone from the type entirely; this
+    // pins the only remaining plan.
+    const result = await runFinanceCommittee({
+      input,
+      executor: ({ task }) => ({ output: task.agentId, sideEffects: [] }),
+    });
+    expect(result.purpose).toBe("producer_preparation");
+    expect(result.execution.tasks).toHaveLength(2);
+    expect(result.execution.tasks.map((task) => task.agentId)).toEqual([
+      "data_cleaning",
+      "research_draft",
+    ]);
   });
 });

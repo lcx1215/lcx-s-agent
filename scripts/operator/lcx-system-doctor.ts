@@ -1,3 +1,9 @@
+/**
+ * System doctor: diagnoses the running system's own health.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -744,6 +750,7 @@ async function minimaxTrainingGuardStatusCheck(): Promise<CheckResult> {
         latestTrainingSeedEval: plan.latestTrainingSeedEval,
         latestCandidateEval: plan.latestCandidateEval,
         qwenCapabilityConsolidation: plan.qwenCapabilityConsolidation,
+        localModelLaneRelevance: plan.localModelLaneRelevance,
         externalChannelBinding: plan.externalChannelBinding,
         legacyLiveExternalBrainBinding: plan.liveExternalBrainBinding,
         liveExternalBrainBinding: plan.liveExternalBrainBinding,
@@ -800,6 +807,12 @@ function localBrainCurrentAdapterFromTrainingPlan(trainingPlanCheck: CheckResult
     !Array.isArray(trainingPlanCheck.summary.latestPassingEval)
       ? (trainingPlanCheck.summary.latestPassingEval as Record<string, unknown>)
       : {};
+  const relevance =
+    trainingPlanCheck.summary.localModelLaneRelevance &&
+    typeof trainingPlanCheck.summary.localModelLaneRelevance === "object" &&
+    !Array.isArray(trainingPlanCheck.summary.localModelLaneRelevance)
+      ? (trainingPlanCheck.summary.localModelLaneRelevance as Record<string, unknown>)
+      : {};
   const selectedAdapter =
     typeof qwenCapability.selectedCleanAdapter === "string"
       ? qwenCapability.selectedCleanAdapter
@@ -808,26 +821,45 @@ function localBrainCurrentAdapterFromTrainingPlan(trainingPlanCheck: CheckResult
         : typeof trainingPlanCheck.summary.latestPromotedAdapter === "string"
           ? trainingPlanCheck.summary.latestPromotedAdapter
           : undefined;
+  const summary = {
+    owner: "local-brain-training-plan",
+    planBoundary: trainingPlanCheck.summary.planBoundary,
+    selectedAdapter,
+    selectedCleanEval: qwenCapability.selectedCleanEval,
+    runtimeAdapterPolicy: qwenCapability.runtimeAdapterPolicy,
+    consolidationState: qwenCapability.consolidationState,
+    localModelLaneRelevance: relevance,
+    latestPassingEval,
+    latestPromotedAdapter: trainingPlanCheck.summary.latestPromotedAdapter,
+    externalChannelBinding: trainingPlanCheck.summary.externalChannelBinding,
+    legacyLiveExternalBrainBinding: trainingPlanCheck.summary.legacyLiveExternalBrainBinding,
+    liveExternalBrainBinding: trainingPlanCheck.summary.liveExternalBrainBinding,
+    selectionMode: "training-plan-latest-passing",
+    liveTouched: false,
+    providerConfigTouched: false,
+  };
+  if (
+    relevance.status === "historical_only" &&
+    relevance.configuredSelectionStatus === "remote_only"
+  ) {
+    return {
+      name: "local-brain-current-adapter",
+      ok: true,
+      skipped: true,
+      durationMs: Date.now() - startedAt,
+      summary: {
+        ...summary,
+        policyState: "local_adapter_lane_historical_remote_answer_path",
+        reason:
+          "remote-only model selections; the local adapter lane is auxiliary/historical, not a runtime failure",
+      },
+    };
+  }
   return {
     name: "local-brain-current-adapter",
     ok: trainingPlanCheck.ok && typeof selectedAdapter === "string",
     durationMs: Date.now() - startedAt,
-    summary: {
-      owner: "local-brain-training-plan",
-      planBoundary: trainingPlanCheck.summary.planBoundary,
-      selectedAdapter,
-      selectedCleanEval: qwenCapability.selectedCleanEval,
-      runtimeAdapterPolicy: qwenCapability.runtimeAdapterPolicy,
-      consolidationState: qwenCapability.consolidationState,
-      latestPassingEval,
-      latestPromotedAdapter: trainingPlanCheck.summary.latestPromotedAdapter,
-      externalChannelBinding: trainingPlanCheck.summary.externalChannelBinding,
-      legacyLiveExternalBrainBinding: trainingPlanCheck.summary.legacyLiveExternalBrainBinding,
-      liveExternalBrainBinding: trainingPlanCheck.summary.liveExternalBrainBinding,
-      selectionMode: "training-plan-latest-passing",
-      liveTouched: false,
-      providerConfigTouched: false,
-    },
+    summary,
     error:
       trainingPlanCheck.ok && typeof selectedAdapter === "string"
         ? undefined
@@ -995,6 +1027,13 @@ async function modelCouncilProviderEvidenceCheck(): Promise<CheckResult> {
     !latestLearningCouncil ||
     latestLearningCouncil.status === "degraded" ||
     latestRoleFailures.length > 0;
+  /**
+   * No artifact is an absent observation, not a failed provider. The council is an optional
+   * review lane; with no credit the system still observes and maintains the book through the
+   * deterministic market read. Keep the gap visible as a skipped policy state, and reserve a
+   * failure for an artifact that actually reports degraded role health.
+   */
+  const noRecentProviderEvidence = latestLearningCouncil === undefined;
   const latestLearningCouncilError = latestLearningCouncilDegraded
     ? latestLearningCouncilFailureReason(latestLearningCouncil, latestRoleFailures)
     : undefined;
@@ -1005,10 +1044,12 @@ async function modelCouncilProviderEvidenceCheck(): Promise<CheckResult> {
 
   return {
     name: "model-council-provider-evidence",
-    ok: !latestLearningCouncilDegraded,
+    ok: noRecentProviderEvidence ? true : !latestLearningCouncilDegraded,
+    ...(noRecentProviderEvidence ? { skipped: true } : {}),
     durationMs: Date.now() - startedAt,
     summary: {
       windowDays: MODEL_COUNCIL_AUDIT_WINDOW_MS / (24 * 60 * 60 * 1000),
+      ...(noRecentProviderEvidence ? { reason: "no_provider_evidence_in_window" } : {}),
       learningCouncilArtifacts: learningCouncilArtifacts.length,
       latestProviderEvidenceState: latestLearningCouncil
         ? latestLearningCouncilDegraded
@@ -1036,7 +1077,7 @@ async function modelCouncilProviderEvidenceCheck(): Promise<CheckResult> {
       liveTouched: false,
       providerConfigTouched: false,
     },
-    error: latestLearningCouncilError,
+    ...(noRecentProviderEvidence ? {} : { error: latestLearningCouncilError }),
   };
 }
 

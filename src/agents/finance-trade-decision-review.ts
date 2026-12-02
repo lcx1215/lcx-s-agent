@@ -85,7 +85,7 @@ export type FinanceTradeDecisionCandidate = Readonly<{
 
 export type FinanceDailyTradeDecisionReviewRequest = Readonly<{
   schemaVersion: typeof FINANCE_TRADE_DECISION_REVIEW_SCHEMA;
-  venue: "alpaca:paper";
+  venue: string;
   asOf: string;
   signalAnchor: string;
   ruleIds: readonly string[];
@@ -129,7 +129,8 @@ export type FinanceIntradayTradeDecisionCandidate = Readonly<{
     | "opening_range_breakdown"
     | "opening_range_stop"
     | "reward_target"
-    | "pre_close";
+    | "pre_close"
+    | "opening_range_flip_exit";
   signalReferencePrice: number;
   signalReferencePriceAt: string;
   stopPrice?: number;
@@ -168,7 +169,7 @@ export type FinanceIntradayTradeDecisionCandidate = Readonly<{
 
 export type FinanceIntradayTradeDecisionReviewRequest = Readonly<{
   schemaVersion: typeof FINANCE_INTRADAY_TRADE_DECISION_REVIEW_SCHEMA;
-  venue: "alpaca:paper";
+  venue: string;
   accountId?: string;
   strategyFeedback?: z.infer<typeof FinanceStrategyReviewFeedbackSchema>;
   brokerExitFeedback?: z.infer<typeof FinanceBrokerExitFeedbackSchema>;

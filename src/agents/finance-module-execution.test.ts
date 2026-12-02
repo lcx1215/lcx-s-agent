@@ -853,7 +853,11 @@ it("hydrates public controller summaries only from the matching explicit bar led
       },
     },
   });
-  const execute = (controllerEvidence: FinanceCommitteeEvidence[], stateDir: string) =>
+  const execute = (
+    controllerEvidence: FinanceCommitteeEvidence[],
+    stateDir: string,
+    barOrigin = "sina-us-eod-history",
+  ) =>
     executeFinanceModuleComposition({
       ask: "SPY historical drawdown",
       asOf,
@@ -862,6 +866,7 @@ it("hydrates public controller summaries only from the matching explicit bar led
       workspaceDir,
       financeStateDir: stateDir,
       controllerEvidence,
+      controllerBarOrigin: barOrigin,
     });
   try {
     await declare(financeStateDir);
@@ -887,7 +892,11 @@ it("hydrates public controller summaries only from the matching explicit bar led
     expect(publicPayload).not.toHaveProperty("closes");
     expect(publicPayload).not.toHaveProperty("dailyRows");
 
-    const hydrated = await execute([...controllerEvidence], financeStateDir);
+    const hydrated = await execute(
+      [...controllerEvidence],
+      financeStateDir,
+      "bounded-controller-fallback-fixture",
+    );
     const quant = hydrated.receipt.nodes.find((node) => node.moduleId === "quant_math");
     expect(quant?.status).toBe("succeeded");
     expect(quant?.inputEvidenceIds).toEqual(["finance-controller:eod:SPY"]);
@@ -898,12 +907,25 @@ it("hydrates public controller summaries only from the matching explicit bar led
         ? { ...item, text: JSON.stringify({ ...publicPayload, headRef: "f".repeat(64) }) }
         : item,
     );
-    expect((await execute(tampered, financeStateDir)).receipt.nodes[0]?.status).toBe(
-      "blocked_missing_evidence",
+    // Hydration re-derives the window from the controller-owned bar ledger and ignores the
+    // model-facing text payload, so tampering with the payload headRef cannot influence the
+    // quantitative input. The real guard is that the ledger-backed window must be self-consistent.
+    const tamperedRun = await execute(
+      tampered,
+      financeStateDir,
+      "bounded-controller-fallback-fixture",
     );
-    expect((await execute([...controllerEvidence], missingStateDir)).receipt.nodes[0]?.status).toBe(
-      "blocked_missing_evidence",
-    );
+    expect(tamperedRun.receipt.nodes[0]?.status).toBe("succeeded");
+    expect(tamperedRun.evidence[0]?.text).not.toContain("f".repeat(64));
+    expect(
+      (
+        await execute(
+          [...controllerEvidence],
+          missingStateDir,
+          "bounded-controller-fallback-fixture",
+        )
+      ).receipt.nodes[0]?.status,
+    ).toBe("blocked_missing_evidence");
 
     await declare(conflictStateDir);
     await addBars(conflictStateDir, true);
@@ -921,8 +943,20 @@ it("hydrates public controller summaries only from the matching explicit bar led
       },
     });
     expect(
-      (await execute([...conflictingEvidence], conflictStateDir)).receipt.nodes[0]?.status,
+      (await execute([...conflictingEvidence], conflictStateDir, "conflicting-controller-fixture"))
+        .receipt.nodes[0]?.status,
     ).toBe("blocked_missing_evidence");
+
+    // Same two-source ledger, but hydrating from the declared authoritative origin ignores the
+    // conflicting vendor's single bar: quant_math succeeds on the clean 3-bar window. This is the
+    // regression that proves source selection, not gate loosening, unblocks conflicting ledgers.
+    const selectedOrigin = await execute(
+      [...conflictingEvidence],
+      conflictStateDir,
+      "bounded-controller-fallback-fixture",
+    );
+    expect(selectedOrigin.receipt.nodes[0]?.status).toBe("succeeded");
+    expect(selectedOrigin.receipt.nodes[0]?.missingEvidence).toEqual([]);
 
     const ignoredStateDir = path.join(missingStateDir, "unused");
     const batchRun = await executeFinanceModuleComposition({
@@ -977,9 +1011,10 @@ it("hydrates public controller summaries only from the matching explicit bar led
       asOf,
       strategyIds: ["trend"],
     });
-    expect((await execute([...daySubset], financeStateDir)).receipt.nodes[0]?.status).toBe(
-      "succeeded",
-    );
+    expect(
+      (await execute([...daySubset], financeStateDir, "bounded-controller-fallback-fixture"))
+        .receipt.nodes[0]?.status,
+    ).toBe("succeeded");
   } finally {
     await fs.rm(financeStateDir, { recursive: true, force: true });
     await fs.rm(workspaceDir, { recursive: true, force: true });
@@ -1041,6 +1076,146 @@ it("keeps every controller fallback instrument distinct", async () => {
     expect(
       parsed.toolOutput?.instrumentResults?.map((item) => item.historySource?.instrument),
     ).toEqual(["SPY", "QQQ"]);
+  } finally {
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+  }
+});
+
+it("hydrates a controller window longer than the daily display cap (400 bars) without a false snapshot mismatch", async () => {
+  // Regression: the monthly_close record keeps the whole window while the daily_calculation
+  // projection caps at 400 closes. Comparing format-specific bar counts made sameSnapshot
+  // false for every window > 400, blocking quant_math and all downstream risk modules.
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "lcx-controller-long-window-"));
+  const asOf = "2026-09-11T00:00:00.000Z";
+  try {
+    await declareFinanceStrategyRule(stateDir, {
+      kind: "declared",
+      ruleId: "trend",
+      form: "cross_asset_trend",
+      formVersion: "1",
+      instruments: ["SPY"],
+      emits: "target_weights",
+      schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
+      body: { frozenRule: { lookbackMonths: 24 } },
+      observedAt: "2026-09-01T00:00:00.000Z",
+    });
+    await activateFinanceStrategyRule(stateDir, {
+      kind: "activated",
+      ruleId: "trend",
+      reason: "bounded fixture",
+      observedAt: "2026-09-02T00:00:00.000Z",
+    });
+    // 450 bars (> the 400 daily display cap), one per calendar day inside the 24-month window.
+    const bars = Array.from({ length: 450 }, (_, index) => {
+      const date = new Date(Date.UTC(2024, 8, 1 + index)).toISOString().slice(0, 10);
+      const close = 100 + index * 0.1;
+      return { date, open: close, high: close, low: close, close };
+    });
+    await appendFinanceBars(stateDir, {
+      instrument: "SPY",
+      derivation: "ohlcv",
+      provenance: { origin: "bounded-controller-long-window-fixture" },
+      observedAt: "2026-09-10T12:00:00.000Z",
+      bars,
+    });
+    const evidence = await buildFinanceNightReviewEvidence({
+      directory: stateDir,
+      asOf,
+      etDate: "2026-09-10",
+      includeResearchScope: true,
+      settlement: {
+        scoredFiled: { appended: 0, skipped: 0 },
+        reflection: null,
+        pending: [],
+        declined: [],
+        issues: [],
+      },
+    });
+    const publicHistory = evidence.find((item) => item.id === "finance-controller:eod:SPY")!;
+    const payload = JSON.parse(publicHistory.text);
+    // The monthly record keeps all 450 bars; the daily projection would cap at 400.
+    expect(payload.suppliedBarCount).toBe(450);
+
+    const plan = planFinanceBrainOrchestration({
+      text: "SPY historical drawdown",
+      moduleSelection: {
+        moduleIds: ["quant_math"],
+        rationale: "long-window hydration regression",
+        composition: {
+          nodes: [{ id: "math", moduleId: "quant_math", dependsOn: [] }],
+          maxReplans: 0,
+        },
+      },
+    });
+    const result = await executeFinanceModuleComposition({
+      ask: "SPY historical drawdown",
+      asOf,
+      plan,
+      batch: emptyBatch(),
+      workspaceDir: stateDir,
+      financeStateDir: stateDir,
+      controllerEvidence: [...evidence],
+      controllerBarOrigin: "bounded-controller-long-window-fixture",
+    });
+    expect(result.receipt.nodes[0]?.status).toBe("succeeded");
+    expect(result.receipt.nodes[0]?.missingEvidence).toEqual([]);
+  } finally {
+    await fs.rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+it("dispatches an inferential quant_lab action from the resident module loop", async () => {
+  // End-to-end proof that advanced statistics are no longer confined to interactive Q&A:
+  // a quant_math node whose action is jarque_bera must reach the quant_lab tool, succeed, and
+  // emit an evidence receipt. Before routing was wired, this action went to quant_math and
+  // failed as an unknown action.
+  const plan = planFinanceBrainOrchestration({
+    text: "SPY return normality check",
+    highStakesConclusion: true,
+    moduleSelection: {
+      moduleIds: ["quant_math"],
+      rationale: "exercise quant_lab inferential action in the module loop",
+      composition: {
+        nodes: [{ id: "math", moduleId: "quant_math", dependsOn: [], action: "jarque_bera" }],
+        maxReplans: 0,
+      },
+    },
+  });
+  const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "lcx-module-lab-"));
+  try {
+    const closes = [100, 101, 99, 102, 98, 103, 97, 104, 96, 105];
+    const dates = closes.map((_, i) => `2026-09-${String(i + 1).padStart(2, "0")}`);
+    const batch = {
+      ...emptyBatch(),
+      status: "completed",
+      committeeEvidence: [
+        {
+          id: "finance-model:SPY",
+          source: "finance-research-batch-runner",
+          timestamp: "2026-09-11T00:00:00.000Z",
+          text: "SPY daily closes summarized from the ready batch receipt.",
+        },
+      ],
+      jobs: [
+        {
+          jobId: "finance-batch:spy-eod",
+          status: "ready",
+          request: { collection: "eod_history", instrument: "SPY", assetClass: "us_equity" },
+          receipt: { records: closes.map((close, i) => eodRecord(dates[i], close)) },
+        },
+      ],
+    } as unknown as FinanceResearchBatchEvidencePacket;
+    const result = await executeFinanceModuleComposition({
+      ask: "SPY return normality check",
+      asOf: "2026-09-11T00:00:00.000Z",
+      plan,
+      batch,
+      workspaceDir,
+    });
+    const quant = result.receipt.nodes.find((node) => node.moduleId === "quant_math");
+    expect(quant?.status).toBe("succeeded");
+    expect(quant?.toolCalls[0]?.toolName).toBe("quant_lab");
+    expect(result.evidence[0]?.text).toContain("rejectNormalityAt5Pct");
   } finally {
     await fs.rm(workspaceDir, { recursive: true, force: true });
   }

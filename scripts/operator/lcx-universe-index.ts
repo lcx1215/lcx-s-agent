@@ -1,3 +1,9 @@
+/**
+ * Universe index: the instrument-universe snapshot used by research and execution.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import { execFile, type ChildProcess } from "node:child_process";
 import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
@@ -596,6 +602,19 @@ const GOVERNANCE_COMPONENT_RULES: GovernanceComponentRule[] = [
     proofSurface: "local-brain owner checks and head-tail consistency",
     boundary:
       "optional implementation cannot redefine ontology, promotion, provider, or delivery authority",
+    disposition: "governed_source",
+  },
+  {
+    // The moomoo OpenAPI bridge is the only Python process on the trading path.
+    // It speaks newline-delimited JSON over stdio and returns broker-reported
+    // quantities; the TypeScript adapter owns every gate above it.
+    id: "python_bridge_surface",
+    patterns: [/^python\//u],
+    category: "finance_analysis_engine",
+    routeOwner: "scripts/operator/lcx-moomoo-readiness-check.ts",
+    proofSurface: "moomoo bridge tests plus the read-only readiness probe",
+    boundary:
+      "a bridge response is observed broker data, not an invented fill; live trading still requires the explicit live arm",
     disposition: "governed_source",
   },
   {

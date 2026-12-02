@@ -10,6 +10,7 @@ import { createArtifactMemoryRecallTool } from "../tools/artifact-memory-recall-
 import type { AnyAgentTool } from "../tools/common.js";
 import { createFinanceBarLedgerTool } from "../tools/finance-bar-ledger-tool.js";
 import { createFinanceCalibrationReadTool } from "../tools/finance-calibration-read-tool.js";
+import { createFinanceContextPackTool } from "../tools/finance-context-pack-tool.js";
 import { createFinanceDataGatewaySnapshotTool } from "../tools/finance-data-gateway-tool.js";
 import { createFinancePositionLedgerReadTool } from "../tools/finance-position-ledger-read-tool.js";
 import { createFinanceReflectionReadTool } from "../tools/finance-reflection-read-tool.js";
@@ -19,6 +20,7 @@ import { createFinanceSourceHealthReadTool } from "../tools/finance-source-healt
 import { createFinanceStrategyRuleLedgerReadTool } from "../tools/finance-strategy-rule-ledger-read-tool.js";
 import { createFinanceThesisLedgerReadTool } from "../tools/finance-thesis-ledger-read-tool.js";
 import { createFinanceTuningProposalTool } from "../tools/finance-tuning-proposal-tool.js";
+import { createFinanceWakeTool } from "../tools/finance-wake-tool.js";
 import { createLearningDistillTool } from "../tools/learning-distill-tool.js";
 import { createMemoryGetTool } from "../tools/memory-tool.js";
 import { createQuantMathTool } from "../tools/quant-math-tool.js";
@@ -43,7 +45,11 @@ type OwnerCommand = Readonly<{
 /**
  * Read-only governance owners that are safe for the central harness to invoke.
  * These mirror the canonical OWNER_COMMANDS in lcx-governance-autopilot but are
- * declared HERE so the harness never imports that side-effectful module.
+ * declared HERE so the harness never imports that side-effectful module. The
+ * harness additionally registers system-health owners (`systemDoctor`,
+ * `localFailureTrace`) that the autopilot does not fan out, so the resident
+ * supervisor can diagnose the running system itself rather than only its
+ * governance/architecture surface.
  *
  * Coverage contract: every canonical owner whose command is read-only (`--json`,
  * or an explicit `--no-write` variant) must appear here, so the harness really
@@ -52,7 +58,8 @@ type OwnerCommand = Readonly<{
  * command carries write authority, so it stays out of the model-reachable set.
  * `monotonicDataLedger` is registered WITHOUT `--write`, i.e. dry-run only.
  */
-const READ_ONLY_OWNERS: readonly OwnerCommand[] = [
+/** Governance/architecture owners: the broad system surface (mirrors the autopilot). */
+const GOVERNANCE_OWNERS: readonly OwnerCommand[] = [
   {
     id: "problemRadar",
     script: "scripts/operator/lcx-problem-cluster-radar.ts",
@@ -159,6 +166,108 @@ const READ_ONLY_OWNERS: readonly OwnerCommand[] = [
 ];
 
 /**
+ * System-health owners. The central harness is the resident supervisor of the running
+ * system, so it must be able to diagnose the system itself, not only its
+ * governance/architecture surface. Both are read-only with `--json`; the service
+ * watchdog is deliberately NOT registered here because it restarts services
+ * (write/restart authority), the same reason `selfRepairHands` stays out.
+ */
+const SYSTEM_HEALTH_OWNERS: readonly OwnerCommand[] = [
+  {
+    id: "systemDoctor",
+    script: "scripts/operator/lcx-system-doctor.ts",
+    args: ["--json"],
+    boundary: ["research_only", "system_health_diagnosis_only"],
+  },
+  {
+    id: "localFailureTrace",
+    script: "scripts/operator/lcx-local-failure-trace.ts",
+    args: ["--json"],
+    boundary: ["research_only", "local_failure_trace_only"],
+  },
+];
+
+/**
+ * Finance-selection owners: the trading-specific surfaces that let the alpha
+ * self-selection layer decide which instrument under a rule to retire, keep or weight
+ * up, and whether the book still lines up with the rules. Read-only; they join the
+ * position ledger to the intraday decision ledger and the strategy-rule ledger.
+ */
+const FINANCE_SELECTION_OWNERS: readonly OwnerCommand[] = [
+  // The one clean resident receipt: venue, phase, account, positions, protection,
+  // money, last feedback and the next action in a single bounded read.
+  {
+    id: "financeResidentStatus",
+    script: "scripts/operator/lcx-finance-resident-status.ts",
+    args: ["--json"],
+    boundary: ["research_only", "finance_resident_status_read_only"],
+  },
+  // The finer-grained selection surface: per-rule x per-instrument realized P&L.
+  {
+    id: "perInstrumentPnl",
+    script: "scripts/operator/lcx-finance-per-instrument-pnl.ts",
+    args: ["--json"],
+    boundary: ["research_only", "per_instrument_pnl_read_only"],
+  },
+  // The alignment surface: rule intent vs the actual book, per instrument, with the
+  // realized P&L and the benchmark summary alongside. This is what lets the brain see
+  // whether "short X today / long Y tomorrow / hold Z" actually lines up.
+  {
+    id: "bookAlignment",
+    script: "scripts/operator/lcx-finance-book-alignment.ts",
+    args: ["--json"],
+    boundary: ["research_only", "book_alignment_read_only"],
+  },
+  // Broker-vs-ledger reconciliation: whether the local book still matches the broker,
+  // which positions exist only on one side, and the cash drift from manual reconciliations.
+  {
+    id: "reconciliationGap",
+    script: "scripts/operator/lcx-finance-reconciliation-gap.ts",
+    args: ["--json"],
+    boundary: ["research_only", "reconciliation_gap_read_only"],
+  },
+  // Whether the active moomoo venue can actually start: python3, the bridge
+  // script, the SDK import and OpenD reachability, each named separately. It
+  // probes the environment and never reaches the broker or places an order.
+  {
+    id: "moomooReadiness",
+    script: "scripts/operator/lcx-moomoo-readiness-check.ts",
+    args: ["--venue", "moomoo:paper", "--json"],
+    boundary: ["research_only", "moomoo_readiness_read_only"],
+  },
+  // Actual-outcome review for each declared strategy rule: attributed P&L, sample
+  // size, evidence strength and a conservative downweight/retire proposal. It
+  // never edits the rule ledger or places an order.
+  {
+    id: "strategyRulePerformance",
+    script: "scripts/operator/lcx-finance-strategy-rule-performance.ts",
+    args: ["--json"],
+    boundary: ["research_only", "strategy_rule_performance_read_only"],
+  },
+  // The single gated WRITE owner in the model-reachable set, granted explicitly so the
+  // brain can align the local book with the broker. Append-only; only the
+  // `manual_broker_reconciliation` reason; requires an evidence ref; refuses any delta
+  // above its own cap. It never places an order and never touches cash.
+  {
+    id: "ledgerReconcile",
+    script: "scripts/operator/lcx-finance-ledger-reconcile.ts",
+    args: ["--json"],
+    boundary: ["ledger_write", "manual_broker_reconciliation_only"],
+  },
+];
+
+/**
+ * The flat, model-reachable owner surface, composed from the three named groups above.
+ * Order is governance -> system-health -> finance-selection so a reader sees the broad
+ * surface first and the trading-specific surfaces last; consumers only rely on the set.
+ */
+const READ_ONLY_OWNERS: readonly OwnerCommand[] = [
+  ...GOVERNANCE_OWNERS,
+  ...SYSTEM_HEALTH_OWNERS,
+  ...FINANCE_SELECTION_OWNERS,
+];
+
+/**
  * Canonical owners deliberately NOT reachable by the LLM brain because their
  * command carries write authority. Kept explicit so the coverage claim stays
  * honest instead of looking like an oversight.
@@ -178,12 +287,14 @@ export const CENTRAL_EXCLUDED_WRITE_OWNER_IDS = ["selfRepairHands"] as const;
 export const CENTRAL_CAPABILITY_OWNER_IDS = [
   "finance_bar_ledger",
   "finance_position_ledger_read",
+  "finance_context_pack",
   "finance_research_run",
   "finance_data_gateway_snapshot",
   "finance_source_health_read",
   "finance_calibration_read",
   "finance_reflection_read",
   "finance_tuning_proposal",
+  "finance_wake",
   "finance_research_runs_read",
   "finance_strategy_rule_ledger_read",
   "finance_thesis_ledger_read",
@@ -417,6 +528,7 @@ function createCapabilityTools(
     return { ok: true };
   };
   const financeBarLedger = createFinanceBarLedgerTool({ workspaceDir });
+  const financeWake = createFinanceWakeTool();
   const ledgerRead = createFinancePositionLedgerReadTool({ workspaceDir });
   const learningDistill = createLearningDistillTool({ workspaceDir });
   const memoryGet =
@@ -498,6 +610,7 @@ function createCapabilityTools(
     },
   };
   const reusedReadComputeTools = [
+    createFinanceContextPackTool(),
     createFinanceDataGatewaySnapshotTool({
       workspaceDir,
       availableTools: CENTRAL_CAPABILITY_OWNER_IDS,
@@ -668,6 +781,120 @@ function createCapabilityTools(
         return details !== null && typeof details === "object" && !Array.isArray(details)
           ? (details as Record<string, unknown>)
           : { financeResearchRun: true };
+      },
+    },
+    {
+      ownerId: financeWake.name,
+      name: financeWake.name,
+      label: financeWake.label,
+      description:
+        "Schedule one bounded follow-up for the resident finance scheduler, or read the queue. mode=maintenance observes the book only; day/night run the normal cycle and its own safety gate, and a duplicate same-day attempt is refused there. A wake is a durable request, never an order, and grants no trading authority. Max 7 days ahead; a failed wake retries at most three times. The finance directory is chosen by the host.",
+      inputKeys: ["action", "mode", "reason", "dueAt", "wakeId", "limit"],
+      allowedSideEffects: ["local_read", "local_output"],
+      boundary: ["research_only", "durable_schedule_request_only", "no_execution_authority"],
+      approve: (args) => {
+        // A strict key set, not a denylist: the executor forwards these args to a tool
+        // that writes a durable queue, so an unrecognised key is a request this gate
+        // cannot reason about. `place` is exactly such a key — it means nothing to a
+        // wake and would look like execution authority.
+        const unknownKeys = Object.keys(args).filter(
+          (key) => !["action", "mode", "reason", "dueAt", "wakeId", "limit"].includes(key),
+        );
+        if (unknownKeys.length > 0) {
+          return {
+            ok: false,
+            reason: `capability gate: finance_wake does not accept ${unknownKeys.join(", ")}`,
+          };
+        }
+        const escalation = escalationReason(args);
+        if (escalation) {
+          return { ok: false, reason: `capability gate: ${escalation}` };
+        }
+        const action = args.action ?? "request";
+        if (action !== "request" && action !== "list") {
+          return {
+            ok: false,
+            reason: "capability gate: finance_wake action must be request or list",
+          };
+        }
+        if (action === "list") {
+          if (
+            args.limit !== undefined &&
+            (!Number.isInteger(args.limit) || Number(args.limit) < 1 || Number(args.limit) > 50)
+          ) {
+            return {
+              ok: false,
+              reason: "capability gate: finance_wake list limit must be an integer from 1 to 50",
+            };
+          }
+          return { ok: true };
+        }
+        if ("limit" in args) {
+          return { ok: false, reason: "capability gate: finance_wake limit applies to list only" };
+        }
+        const mode = args.mode ?? "maintenance";
+        if (mode !== "maintenance" && mode !== "day" && mode !== "night") {
+          return {
+            ok: false,
+            reason: "capability gate: finance_wake mode must be maintenance, day or night",
+          };
+        }
+        if (
+          typeof args.reason !== "string" ||
+          args.reason.trim().length === 0 ||
+          args.reason.length > 500
+        ) {
+          return { ok: false, reason: "capability gate: finance_wake reason must be 1-500 chars" };
+        }
+        if (args.wakeId !== undefined) {
+          if (
+            typeof args.wakeId !== "string" ||
+            args.wakeId.trim().length === 0 ||
+            args.wakeId.length > 200
+          ) {
+            return {
+              ok: false,
+              reason: "capability gate: finance_wake wakeId must be 1-200 chars",
+            };
+          }
+        }
+        if (args.dueAt !== undefined) {
+          const due = typeof args.dueAt === "string" ? Date.parse(args.dueAt) : Number.NaN;
+          if (!Number.isFinite(due)) {
+            return { ok: false, reason: "capability gate: finance_wake dueAt must be an ISO time" };
+          }
+          if (due - Date.now() > 7 * 24 * 60 * 60 * 1_000) {
+            return {
+              ok: false,
+              reason: "capability gate: finance_wake dueAt is beyond the 7-day horizon",
+            };
+          }
+        }
+        if (financeLedgerDirectories.length > 1) {
+          return {
+            ok: false,
+            reason: "capability gate: finance_wake needs one book; several are configured",
+          };
+        }
+        return { ok: true };
+      },
+      execute: async (args, signal) => {
+        signal.throwIfAborted();
+        const result = await financeWake.execute(
+          `central-capability-${randomUUID()}`,
+          {
+            ...args,
+            action: args.action ?? "request",
+            ...(financeLedgerDirectories.length === 1
+              ? { directory: financeLedgerDirectories[0] }
+              : {}),
+          },
+          signal,
+        );
+        const details = (result as { details?: unknown } | undefined)?.details;
+        return details !== null && typeof details === "object" && !Array.isArray(details)
+          ? (details as Record<string, unknown>)
+          : { financeWake: true };
       },
     },
     ...reusedReadComputeTools.map(wrapReadComputeTool),

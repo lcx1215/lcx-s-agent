@@ -1,0 +1,68 @@
+#!/bin/bash
+# Canonical verification gate for the finance system (2026-11-25).
+# One command instead of hand-typed lists: type check, the whole finance test suite, the bridge's
+# Python syntax and the scheduler suite under a watchdog (macOS has no `timeout`). Results land in
+# state/verify/; state/verify/summary.txt is the one file a reviewer reads.
+#   bash scripts/operator/lcx-finance-verify.sh            # verify only
+#   bash scripts/operator/lcx-finance-verify.sh --restart  # and restart the scheduler if all pass
+set -u
+cd "$(dirname "$0")/../.." || exit 2
+OUT=state/verify
+mkdir -p "$OUT"
+export NO_COLOR=1 FORCE_COLOR=0
+SUMMARY="$OUT/summary.txt"
+: >"$SUMMARY"
+FAILED=0
+
+run_limited() { # seconds logfile command...
+  local limit=$1 log=$2
+  shift 2
+  "$@" >"$log" 2>&1 &
+  local pid=$! waited=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$waited" -ge "$limit" ]; then
+      pkill -TERM -P "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null; sleep 3
+      pkill -KILL -P "$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null
+      echo "WATCHDOG: stopped after ${limit}s" >>"$log"
+      wait "$pid" 2>/dev/null
+      return 124
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  wait "$pid"
+}
+
+step() { # name seconds logfile command...
+  local name=$1 limit=$2 log=$3
+  shift 3
+  local started=$(date +%s)
+  run_limited "$limit" "$log" "$@"
+  local code=$?
+  local took=$(( $(date +%s) - started ))
+  [ "$code" -ne 0 ] && FAILED=1
+  echo "[$name] exit=$code ${took}s log=$log" >>"$SUMMARY"
+  grep -E "Test Files|^ *Tests |error TS|WATCHDOG|FAIL " "$log" | sed 's/\x1b\[[0-9;]*m//g' | head -n 25 >>"$SUMMARY"
+}
+
+PY=python3
+[ -x python/.local/moomoo-venv/bin/python ] && PY=python/.local/moomoo-venv/bin/python
+{
+  echo "finance verify $(date '+%Y-%m-%d %H:%M:%S %Z')"
+  echo "git head: $(git rev-parse --short HEAD 2>/dev/null || echo unknown); changed files: $(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+} >>"$SUMMARY"
+step tsgo 300 "$OUT/tsgo.txt" ./node_modules/.bin/tsgo --noEmit
+step python 60 "$OUT/python.txt" "$PY" -m py_compile python/moomoo_bridge.py
+step finance-tests 1200 "$OUT/finance-tests.txt" ./node_modules/.bin/vitest run src/agents/finance- src/agents/tools/finance- test/lcx-flow-
+# Measured 467-610 s on this MacBook Air (2026-11-25); the watchdog must not be the failure.
+step operator-tests 1500 "$OUT/operator-tests.txt" ./node_modules/.bin/vitest run test/operator/lcx-finance-
+
+if [ "$FAILED" -eq 0 ]; then
+  echo "RESULT: PASS" >>"$SUMMARY"
+  if [ "${1:-}" = "--restart" ]; then
+    launchctl kickstart -k "gui/$(id -u)/ai.lcx.finance.scheduler" && echo "scheduler restarted $(date '+%H:%M:%S')" >>"$SUMMARY"
+  fi
+else
+  echo "RESULT: FAIL (scheduler not restarted)" >>"$SUMMARY"
+fi
+cat "$SUMMARY"

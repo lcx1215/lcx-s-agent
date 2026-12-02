@@ -1,9 +1,19 @@
-import { execFile } from "node:child_process";
+/**
+ * Finance research run.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ *
+ * 模型出口准则（2026-11-08）：本地模型出口已整体删除 —— `--adapter` / `--model` /
+ * `--python` / `--allow-model-network` 与本地 committee routing 一并移除，现在传入它们
+ * 会报 `unknown argument`。研究/审核只能走 `--live --workflow-models --write` 授权的
+ * configured workflow models。本地 Qwen 不参与研究链路；理由与将来重开的条件见
+ * `src/agents/local-text-model-adapter.ts` 的 `createLocalQualityHarnessAdapter` 准则块。
+ */
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import {
   createApiSourceGovernanceRegistry,
   ApiCallError,
@@ -17,6 +27,7 @@ import {
   type FinanceMarketCollectionAdapter,
   type FinanceMarketCollectionRequest,
 } from "../../src/agents/finance-market-collection-registry.ts";
+import { readFinanceMarketRegimeBriefLatest } from "../../src/agents/finance-market-regime-brief.ts";
 import { createFinanceModelWorkflow } from "../../src/agents/finance-model-workflow.ts";
 import { readLatestNewsHighlights } from "../../src/agents/finance-news-annotation-context.ts";
 import {
@@ -25,6 +36,7 @@ import {
   readFinanceNightReviewResearchScope,
   type FinanceNightResearchInstrument,
 } from "../../src/agents/finance-night-review-context.ts";
+import type { FinancePortfolioPlanVenue } from "../../src/agents/finance-portfolio-composition.ts";
 import {
   createFinanceRealtimeSourceRegistry,
   resolveFinanceRealtimeSourceRegistryOptionsFromEnv,
@@ -68,11 +80,7 @@ import {
 } from "../../src/agents/finance-source-heartbeat.ts";
 import { withFinanceQuotaStateDir } from "../../src/agents/finance-source-quota.ts";
 import { resolveFinanceStateDir } from "../../src/agents/finance-state-dir.ts";
-import {
-  createLocalQualityHarnessAdapter,
-  type LocalTextModelRuntimeConfig,
-} from "../../src/agents/local-text-model-adapter.ts";
-import type { LogicalAgentModelRouting } from "../../src/agents/logical-agent-model-router.ts";
+import { appendFinanceTradeJournal } from "../../src/agents/finance-trade-journal.ts";
 import { createCanonicalStateRootLogicalAgentCheckpointStore } from "../../src/agents/logical-agent-pool-checkpoint-store.ts";
 import { QUALITY_HARNESS_MAX_EVIDENCE_ITEMS } from "../../src/agents/quality-harness-contract.ts";
 import { loadConfig } from "../../src/config/config.ts";
@@ -82,19 +90,14 @@ import {
 } from "./lcx-finance-research-checkpoint-run.ts";
 import { DEFAULT_WORKSPACE_DIR } from "./lcx-local-paths.ts";
 
-const execFileAsync = promisify(execFile);
 const WORKSPACE_DIR = () => process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR;
 
 const DEFAULT_ASK =
   "分析过去六个月加密货币和美股的市场情绪、最近美股上涨的驱动，以及美国中期选举后可能发生什么。";
-const DEFAULT_MODEL_ID = "Qwen/Qwen3-0.6B";
 const MAX_HORIZON_MONTHS = 120;
 const MAX_RESEARCH_ASK_BYTES = 32_768;
 const MAX_MODEL_TOKENS = Number.MAX_SAFE_INTEGER;
 const MAX_MODEL_TIMEOUT_MS = 2_147_483_647;
-// The local adapter compacts evidence and dependency output before prompting; allow the
-// router to receive the contract's bounded 64-item quality packet before that compaction.
-export const QUALITY_ROUTER_MAX_INPUT_BYTES = 1_000_000;
 const FINANCE_SOURCE_HEALTH_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 
 type Options = {
@@ -107,18 +110,16 @@ type Options = {
   nativeTools: boolean;
   executeModules: boolean;
   quality: boolean;
+  /** Default on: deliver the LLM research draft as the answer without the review DAG. */
+  directAnswer: boolean;
   write: boolean;
   persistTheses: boolean;
   financeStateDir?: string;
-  adapterPath?: string;
-  modelId: string;
-  pythonPath?: string;
   maxTokens?: number;
   timeoutMs: number;
   runTimeoutMs: number;
   maxModelCalls: number;
   maxModelConcurrency: 1 | 2;
-  allowModelNetwork: boolean;
   maxApiCalls: number;
   maxConcurrency: number;
   maxSourcesPerJob: number;
@@ -162,15 +163,12 @@ function usage(): string {
     "  --workflow-models                  authorize configured workflow models for research and review",
     "  --execute-modules                  execute the selected finance-module DAG with producer receipts",
     "  --skip-quality                     do not run the quality harness (live only)",
-    "  --adapter DIR                      retired local override (not valid with workflow models)",
-    "  --model MODEL                      retired local model override",
-    "  --python PATH                      retired local Python override",
+    "  --full-review                      run the full multi-stage review DAG (opt out of direct answer)",
     `  --max-tokens N                     explicit workflow output tokens (default: declared model capacity)`,
     `  --timeout-ms N                     bounded workflow model timeout (max: ${MAX_MODEL_TIMEOUT_MS})`,
     "  --run-timeout-ms N                 source + model cancellation deadline (default: 840000)",
     "  --max-model-concurrency N          model DAG slots, 1 or 2 (default: 2)",
     "  --max-model-calls N                whole-run model attempt budget (default: 48)",
-    "  --allow-model-network              retired local network override",
     "  --max-api-calls N                  hard source-attempt budget (default: 48, max: 10000)",
     "  --max-concurrency N                batch concurrency (default: 3)",
     "  --max-sources-per-job N            source adapters per job (default: 2)",
@@ -231,20 +229,24 @@ export function parseArgs(args: readonly string[]): Options {
     nativeTools: false,
     executeModules: false,
     quality: true,
+    directAnswer: true,
     write: false,
     persistTheses: false,
     controllerResearchScope: false,
-    modelId: DEFAULT_MODEL_ID,
     timeoutMs: 120_000,
     runTimeoutMs: 840_000,
     maxModelCalls: 48,
     maxModelConcurrency: 2,
-    allowModelNetwork: false,
-    maxApiCalls: 48,
+    // A broad US-equity ask discovers up to the capped universe and costs roughly
+    // 60 collection jobs; at concurrency 3 and a 30s per-source ceiling the worst case
+    // is ~600s, so the 900s total budget leaves headroom instead of cutting collection
+    // off mid-stream (the source gate would otherwise report timed_out/partial). API
+    // calls are unmetered public data, so the ceiling only guards runaway loops.
+    maxApiCalls: 256,
     maxConcurrency: 3,
     maxSourcesPerJob: 2,
     sourceTimeoutMs: 30_000,
-    totalTimeoutMs: 180_000,
+    totalTimeoutMs: 900_000,
     retryAttempts: 1,
     includeYahooPublicSources: false,
     json: false,
@@ -276,15 +278,10 @@ export function parseArgs(args: readonly string[]): Options {
       options.executeModules = true;
     } else if (arg === "--skip-quality") {
       options.quality = false;
-    } else if (arg === "--adapter") {
-      options.adapterPath = readValue(args, index, arg);
-      index += 1;
-    } else if (arg === "--model") {
-      options.modelId = readValue(args, index, arg);
-      index += 1;
-    } else if (arg === "--python") {
-      options.pythonPath = readValue(args, index, arg);
-      index += 1;
+    } else if (arg === "--full-review") {
+      // Opt back into the multi-stage review DAG. Direct answer stays the default.
+      options.directAnswer = false;
+      options.quality = true;
     } else if (arg === "--max-tokens") {
       options.maxTokens = positiveInteger(readValue(args, index, arg), arg, MAX_MODEL_TOKENS);
       index += 1;
@@ -304,8 +301,6 @@ export function parseArgs(args: readonly string[]): Options {
     } else if (arg === "--max-model-calls") {
       options.maxModelCalls = positiveInteger(readValue(args, index, arg), arg, 10_000);
       index += 1;
-    } else if (arg === "--allow-model-network") {
-      options.allowModelNetwork = true;
     } else if (arg === "--max-api-calls") {
       options.maxApiCalls = positiveInteger(readValue(args, index, arg), arg, 10_000);
       index += 1;
@@ -368,12 +363,6 @@ export function parseArgs(args: readonly string[]): Options {
     } else {
       throw new Error(`unknown argument: ${arg}`);
     }
-  }
-  if (
-    options.workflowModels &&
-    args.some((arg) => ["--adapter", "--model", "--python", "--allow-model-network"].includes(arg))
-  ) {
-    throw new Error("--workflow-models cannot combine local model overrides");
   }
   if (options.portfolioPlanOut && !options.portfolioContextPath) {
     throw new Error("--portfolio-plan-out requires --portfolio-context");
@@ -496,29 +485,6 @@ export function assertIsoTimestamp(value: string): string {
   return new Date(value).toISOString();
 }
 
-function routingRevision(prefix: string, runtime: LocalTextModelRuntimeConfig): string {
-  return `${prefix}-${createHash("sha256")
-    .update(`${runtime.adapterPath}:${runtime.modelId}`)
-    .digest("hex")
-    .slice(0, 12)}`;
-}
-
-export function buildFinanceResearchCommitteeRouting(
-  runtime: LocalTextModelRuntimeConfig,
-): LogicalAgentModelRouting {
-  const adapter = createLocalQualityHarnessAdapter(runtime);
-  return {
-    revision: routingRevision("finance-local-committee-v1", runtime),
-    adapters: [adapter],
-    defaultPolicy: {
-      primary: adapter.id,
-      requiredCapabilities: ["quality_harness"],
-      maxInputBytes: QUALITY_ROUTER_MAX_INPUT_BYTES,
-      timeoutMs: runtime.timeoutMs,
-    },
-  };
-}
-
 function compactApiCall(call: ApiCallReceipt) {
   return {
     provider: call.provider,
@@ -533,6 +499,30 @@ function compactApiCall(call: ApiCallReceipt) {
     authScopeLabel: call.authScopeLabel,
     idempotencyKeyPresent: call.idempotencyKey !== undefined,
   };
+}
+
+/**
+ * Classify a quality failure so the operator can tell a model-compliance gap from a
+ * data-integrity failure. A single `finance_answer_safety` rejection means the model
+ * stated a computed value without declaring `derived_measure` + basis: the gate is
+ * correct, and the lever is the instruction/retry, not a wider gate. Any other failing
+ * gate is treated as substantive.
+ */
+function classifyQualityFailure(quality: unknown): "model_compliance" | "substantive" | undefined {
+  const attempts = (
+    quality as { attempts?: Array<{ gates?: Array<{ id: string; passed: boolean }> }> } | undefined
+  )?.attempts;
+  const gates = attempts?.at(-1)?.gates;
+  if (!gates) {
+    return undefined;
+  }
+  const failed = gates.filter((gate) => !gate.passed).map((gate) => gate.id);
+  if (failed.length === 0) {
+    return undefined;
+  }
+  return failed.length === 1 && failed[0] === "finance_answer_safety"
+    ? "model_compliance"
+    : "substantive";
 }
 
 function summarizeReceipt(receipt: FinanceResearchRunReceipt, options: Options) {
@@ -551,6 +541,32 @@ function summarizeReceipt(receipt: FinanceResearchRunReceipt, options: Options) 
     },
     status: receipt.status,
     answerDecision: receipt.answerDecision,
+    // Diagnostics only: make "spent model work but produced no answer" visible in the
+    // operator/scheduler output instead of looking like a quiet no-op. Deliberately NOT a
+    // total of every model call in the process — `committeeModelCallCount` covers the
+    // committee (the two producer lanes on the default path) and the optional review DAG
+    // reports its own `qualityAttempts`. Neither number feeds a gate or changes adoption.
+    usage: {
+      committeeModelCallCount: receipt.committee?.model.modelCallCount ?? 0,
+      qualityAttempts: receipt.quality?.attempts.length ?? 0,
+      llmAnswerDelivered: receipt.directAnswer !== undefined,
+    },
+    // The LLM research result, independent of review gates. Kept in the summary so the
+    // operator and scheduler can read the answer instead of only a failure reason.
+    ...(receipt.directAnswer
+      ? {
+          directAnswer: {
+            boundary: receipt.directAnswer.boundary,
+            answer: receipt.directAnswer.answer,
+            source: receipt.directAnswer.source,
+            review: receipt.directAnswer.review,
+            gateDiagnostics: receipt.directAnswer.gateDiagnostics,
+          },
+        }
+      : {}),
+    ...(classifyQualityFailure(receipt.quality)
+      ? { qualityFailureClass: classifyQualityFailure(receipt.quality) }
+      : {}),
     ...(receipt.controllerHandoff ? { controllerHandoff: receipt.controllerHandoff } : {}),
     ...(receipt.controllerRuleUse ? { controllerRuleUse: receipt.controllerRuleUse } : {}),
     ...(receipt.portfolioAbstention ? { portfolioAbstention: receipt.portfolioAbstention } : {}),
@@ -714,21 +730,6 @@ export async function preflightFinanceResearchReceiptDestination(
     }
   } finally {
     await Promise.all(probes.map((probe) => fs.rm(probe, { force: true })));
-  }
-}
-
-export async function preflightLocalModelPythonRuntime(pythonPath: string): Promise<void> {
-  const normalized = pythonPath.trim();
-  if (!normalized) {
-    throw new Error("retired local Python override is required");
-  }
-  try {
-    await execFileAsync(normalized, ["-c", "import mlx.core, mlx_lm"], {
-      maxBuffer: 64 * 1024,
-      timeout: 10_000,
-    });
-  } catch {
-    throw new Error(`local model Python runtime cannot import mlx_lm: ${normalized}`);
   }
 }
 
@@ -931,7 +932,7 @@ export type FinancePortfolioPlanWrite = Readonly<{
   sha256: string;
   asOf: string;
   accountId: string;
-  venue: "paper" | "alpaca";
+  venue: FinancePortfolioPlanVenue;
 }>;
 
 async function writeVerifiedPortfolioPlan(
@@ -1016,6 +1017,156 @@ export async function publishResearchCapitalOutcome(
     });
   }
   return undefined;
+}
+
+export type AgentTradeDecisionReceipt = {
+  /** Run outcome, used only to name why no decision was published. */
+  status?: string;
+  plan: {
+    asOf: string;
+    targets: readonly { instrument: string }[];
+    portfolioContext?: { accountId: string; venue: string };
+  };
+  directAnswer?: { artifact?: { supportingAnalysis?: Record<string, unknown> } };
+  quality?: { finalArtifact?: { supportingAnalysis?: Record<string, unknown> } };
+};
+
+/**
+ * Publish the model's own trade decisions into the append-only journal.
+ *
+ * This is the producer half of the One Decision Loop: the research model writes a
+ * bounded proposal (instrument, side, quantity, protective stop, thesis), and the
+ * deterministic daily cycle executes it through the same compiler and shared gate
+ * as every other order. A proposal is not an order and carries no execution authority.
+ */
+export async function publishAgentTradeDecisions(params: {
+  directory: string;
+  receipt: AgentTradeDecisionReceipt;
+}): Promise<{ written: readonly string[]; skipped: readonly string[] }> {
+  const context = params.receipt.plan.portfolioContext;
+  const raw =
+    params.receipt.directAnswer?.artifact?.supportingAnalysis?.agentTradeDecisions ??
+    params.receipt.quality?.finalArtifact?.supportingAnalysis?.agentTradeDecisions;
+  // Two different "nothing happened" states used to collapse into one empty result, so a
+  // decision lane that never ran looked exactly like a model that chose not to propose. Across
+  // 86 recorded receipts (2026-09 → 2026-11) that silence hid the fact that the lane had never
+  // produced a single decision: 84 runs ended `needs_review`, only 6 carried any artifact, and
+  // 0 carried `agentTradeDecisions`. Name the state instead of returning nothing.
+  if (context === undefined) {
+    return {
+      written: [],
+      skipped: [
+        "agentTradeDecisions: the plan carries no portfolioContext, so a proposal could not be attributed to an account and venue; the decision lane did not run",
+      ],
+    };
+  }
+  if (!Array.isArray(raw)) {
+    const hasArtifact =
+      params.receipt.directAnswer?.artifact !== undefined ||
+      params.receipt.quality?.finalArtifact !== undefined;
+    return {
+      written: [],
+      skipped: [
+        hasArtifact
+          ? "agentTradeDecisions: the receipt has an artifact but no decisions array; the model proposed nothing"
+          : `agentTradeDecisions: the receipt has no artifact (status=${params.receipt.status ?? "unknown"}); the draft never completed, so the model was never asked for a decision`,
+      ],
+    };
+  }
+  const allowed = new Set(
+    params.receipt.plan.targets.map((target) => target.instrument.trim().toUpperCase()),
+  );
+  const written: string[] = [];
+  const skipped: string[] = [];
+  if (raw.length > 2) {
+    skipped.push(`agentTradeDecisions: only the first 2 of ${raw.length} were read`);
+  }
+  for (const [index, value] of raw.slice(0, 2).entries()) {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      skipped.push(`agentTradeDecisions[${index}]: not an object`);
+      continue;
+    }
+    const row = value as Record<string, unknown>;
+    const instrument =
+      typeof row.instrument === "string" ? row.instrument.trim().toUpperCase() : "";
+    const side = row.side === "buy" || row.side === "sell" ? row.side : undefined;
+    const thesis = typeof row.thesis === "string" ? row.thesis.trim().slice(0, 240) : "";
+    const quantity =
+      typeof row.quantity === "number" && Number.isFinite(row.quantity) && row.quantity > 0
+        ? Math.floor(row.quantity)
+        : undefined;
+    const stopPrice =
+      typeof row.stopPrice === "number" && Number.isFinite(row.stopPrice) && row.stopPrice > 0
+        ? row.stopPrice
+        : undefined;
+    if (!instrument || !allowed.has(instrument)) {
+      skipped.push(`agentTradeDecisions[${index}]: instrument outside the research universe`);
+      continue;
+    }
+    if (side === undefined || quantity === undefined || thesis.length === 0) {
+      skipped.push(
+        `agentTradeDecisions[${index}]: side, positive quantity and thesis are required`,
+      );
+      continue;
+    }
+    if (side === "buy" && stopPrice === undefined) {
+      skipped.push(`agentTradeDecisions[${index}]: a buy requires a protective stopPrice`);
+      continue;
+    }
+    const entryId = `research-decision:${params.receipt.plan.asOf}:${instrument}:${side}`;
+    // A model-stated distribution is recorded so later closes can score it. Missing or
+    // malformed probabilities are dropped, never replaced by an invented guess.
+    const distribution = (() => {
+      const value = row.outcomeDistribution;
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return undefined;
+      }
+      const { up, flat, down } = value as Record<string, unknown>;
+      const parts = [up, flat, down].map((part) =>
+        typeof part === "number" && Number.isFinite(part) && part >= 0 && part <= 1
+          ? part
+          : undefined,
+      );
+      if (parts.some((part) => part === undefined)) {
+        return undefined;
+      }
+      return Math.abs(parts[0]! + parts[1]! + parts[2]! - 1) <= 0.02
+        ? { up: parts[0]!, flat: parts[1]!, down: parts[2]! }
+        : undefined;
+    })();
+    try {
+      await appendFinanceTradeJournal(params.directory, {
+        entryId,
+        at: params.receipt.plan.asOf,
+        accountId: context.accountId,
+        venue: context.venue,
+        instrument,
+        side,
+        status: "proposed",
+        thesis,
+        quantity,
+        ...(stopPrice === undefined ? {} : { stopPrice }),
+        ...(distribution === undefined ? {} : { outcomeDistribution: distribution }),
+        ...(typeof row.invalidationCondition === "string" && row.invalidationCondition.trim()
+          ? { invalidation: row.invalidationCondition.trim().slice(0, 120) }
+          : {}),
+        ...(typeof row.riskMultiplier === "number" &&
+        Number.isFinite(row.riskMultiplier) &&
+        row.riskMultiplier > 0 &&
+        row.riskMultiplier <= 1
+          ? { riskMultiplier: row.riskMultiplier }
+          : {}),
+      });
+      written.push(entryId);
+    } catch (error) {
+      // One unwritable proposal must neither abort the remaining ones nor disappear:
+      // the caller reports `skipped`, and the next run can see why the journal is empty.
+      skipped.push(
+        `agentTradeDecisions[${index}]: journal write failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  return { written, skipped };
 }
 
 /**
@@ -1160,15 +1311,6 @@ export async function run(options: Options): Promise<{
     throw new Error(
       "local research/review roles retired: use --live --workflow-models --write to authorize the configured finance workflow; omit --live for a plan",
     );
-  }
-  if (
-    options.workflowModels &&
-    (options.adapterPath ||
-      options.pythonPath ||
-      options.modelId !== DEFAULT_MODEL_ID ||
-      options.allowModelNetwork)
-  ) {
-    throw new Error("--workflow-models cannot combine local model overrides");
   }
   if (options.live) {
     await preflightFinanceResearchReceiptDestination(asOf);
@@ -1394,6 +1536,7 @@ export async function run(options: Options): Promise<{
         : {}),
       liveFetch: true,
       qualityEnabled: options.quality,
+      directAnswer: options.directAnswer,
       allowProviderCalls: true,
       maxModelConcurrency: options.maxModelConcurrency,
       modelRouting: workflow.routing,
@@ -1488,12 +1631,31 @@ export async function run(options: Options): Promise<{
   const portfolioPlanWrite = options.portfolioPlanOut
     ? await publishResearchCapitalOutcome(options.portfolioPlanOut, receipt)
     : undefined;
+  const agentDecisions = await publishAgentTradeDecisions({
+    directory: resolveFinanceStateDir(
+      options.financeStateDir ? { directory: path.resolve(options.financeStateDir) } : {},
+    ).directory,
+    receipt,
+  }).catch((error: unknown) => ({
+    written: [],
+    // A silent empty result used to look exactly like "the model proposed nothing", so a
+    // broken journal hid the whole decision lane for months. Name the failure instead.
+    skipped: [
+      `agentTradeDecisions: journal publish failed: ${error instanceof Error ? error.message : String(error)}`,
+    ],
+  }));
   return {
     receipt,
     ...(written === undefined ? {} : { written }),
     ...(portfolioPlanWrite === undefined
       ? {}
       : { portfolioPlanWritten: portfolioPlanWrite.path, portfolioPlanWrite }),
+    ...(agentDecisions.written.length === 0
+      ? {}
+      : { agentDecisionsWritten: agentDecisions.written }),
+    ...(agentDecisions.skipped.length === 0
+      ? {}
+      : { agentDecisionsSkipped: agentDecisions.skipped }),
     ...(thesisLearning === undefined ? {} : { thesisLearning }),
     ...(strategyLearning === undefined ? {} : { strategyLearning }),
   };
@@ -1503,13 +1665,47 @@ export async function run(options: Options): Promise<{
 export function compactFinanceResearchSummary(
   summary: Pick<
     ReturnType<typeof summarizeReceipt>,
-    "schemaVersion" | "boundary" | "status" | "answerDecision" | "gates"
+    "schemaVersion" | "boundary" | "status" | "answerDecision" | "gates" | "directAnswer"
   > & {
     plan: { asOf: string };
+    // Optional so callers/tests that build a compact summary by hand stay valid. `main()`
+    // always supplies `usage` from `summarizeReceipt` and adds `deterministicBrief` when the
+    // provider produced no LLM answer. Both are diagnostics: neither changes the exit code,
+    // `status`, gates or execution authority.
+    usage?: Readonly<{
+      committeeModelCallCount: number;
+      qualityAttempts: number;
+      llmAnswerDelivered: boolean;
+    }>;
+    deterministicBrief?: Readonly<{
+      boundary: string;
+      executionAuthority: string;
+      asOf: string;
+      text: string;
+      breadth: unknown;
+      dataQuality: unknown;
+    }>;
     written?: unknown;
     portfolioPlanWritten?: string;
     portfolioPlanWrite?: FinancePortfolioPlanWrite;
     portfolioAbstention?: FinanceResearchRunReceipt["portfolioAbstention"];
+    /**
+     * Committee role errors are the only evidence that classifies a provider stop when
+     * the run has no top-level `failure` block. The scheduler reads
+     * `committee.model.roleStatuses` to tell "the provider refused us" apart from
+     * "the research reached a verdict"; dropping it here made the deterministic rule
+     * lane unavailable for a whole session on 2026-11-09. Bounded on purpose.
+     */
+    committee?: Readonly<{
+      model: Readonly<{
+        status: string;
+        roleStatuses: readonly Readonly<{
+          taskId: string;
+          status: string;
+          error?: string;
+        }>[];
+      }>;
+    }>;
     controllerHandoff?: FinanceResearchControllerHandoff;
     controllerRuleUse?: FinanceResearchControllerRuleUse;
     intradayFeedbackReview?: FinanceResearchRunReceipt["intradayFeedbackReview"];
@@ -1523,7 +1719,43 @@ export function compactFinanceResearchSummary(
     status: summary.status,
     answerDecision: summary.answerDecision,
     plan: { asOf: summary.plan.asOf },
-    gates: summary.gates.map((gate) => ({ id: gate.id, passed: gate.passed })),
+    ...(summary.usage ? { usage: summary.usage } : {}),
+    // Read-only fallback: a deterministic market read is NOT an LLM research answer. It
+    // carries its own no-authority boundary so no downstream reader can mistake it for an
+    // adopted or reviewed conclusion.
+    ...(summary.deterministicBrief ? { deterministicBrief: summary.deterministicBrief } : {}),
+    ...(summary.directAnswer
+      ? {
+          directAnswer: {
+            boundary: summary.directAnswer.boundary,
+            answer: summary.directAnswer.answer,
+            source: summary.directAnswer.source,
+            review: summary.directAnswer.review,
+            // Wiring 2026-11-08: the full summary and the agent tool both carry
+            // gateDiagnostics, but compact dropped it — and the existing tests hand-built
+            // inputs that *did* include it, so production could lose the field unnoticed.
+            // Keep it bounded (8 gates, 400-char reasons). Deliberately NOT copying the
+            // full artifact: that stays in the written receipt to respect the 2 MB ceiling.
+            ...(Array.isArray(summary.directAnswer.gateDiagnostics)
+              ? {
+                  gateDiagnostics: summary.directAnswer.gateDiagnostics.slice(0, 8).map((gate) => ({
+                    id: gate.id,
+                    passed: gate.passed,
+                    reason: gate.reason.slice(0, 400),
+                  })),
+                }
+              : {}),
+          },
+        }
+      : {}),
+    // Wiring 2026-11-07: the compact summary dropped `reason`, so every downstream log could
+    // only say `gate_not_passed:<id>` — a review skipped by design and a real failure were
+    // indistinguishable. Keep a bounded reason; the whole summary has a 2 MB ceiling.
+    gates: summary.gates.map((gate) => ({
+      id: gate.id,
+      passed: gate.passed,
+      ...(gate.reason ? { reason: gate.reason.slice(0, 400) } : {}),
+    })),
     written: summary.written,
     portfolioPlanWritten: summary.portfolioPlanWritten,
     portfolioPlanWrite: summary.portfolioPlanWrite,
@@ -1554,6 +1786,20 @@ export function compactFinanceResearchSummary(
         }
       : {}),
     ...(summary.portfolioAbstention ? { portfolioAbstention: summary.portfolioAbstention } : {}),
+    ...(summary.committee
+      ? {
+          committee: {
+            model: {
+              status: summary.committee.model.status,
+              roleStatuses: summary.committee.model.roleStatuses.slice(0, 4).map((role) => ({
+                taskId: role.taskId,
+                status: role.status,
+                ...(role.error === undefined ? {} : { error: role.error.slice(0, 240) }),
+              })),
+            },
+          },
+        }
+      : {}),
     ...(summary.controllerHandoff ? { controllerHandoff: summary.controllerHandoff } : {}),
     ...(summary.controllerRuleUse ? { controllerRuleUse: summary.controllerRuleUse } : {}),
     ...(summary.intradayFeedbackReview
@@ -1607,25 +1853,63 @@ async function main(): Promise<number> {
     ...(result.thesisLearning === undefined ? {} : { thesisLearning: result.thesisLearning }),
     ...(result.strategyLearning === undefined ? {} : { strategyLearning: result.strategyLearning }),
   };
+  // Wiring 2026-11-08: when the provider produced no LLM answer (billing/quota/outage),
+  // the compact stdout used to carry only four gates — no market read, no call count. Surface
+  // the deterministic close-only brief that already exists on disk so the cycle still has a
+  // judgement to read. Strictly read-only: its own no-authority boundary, no adoption, no
+  // gate changes, and deliberately NOT a reason to change the exit code below.
+  const fallbackBrief =
+    summary.directAnswer === undefined
+      ? await readFinanceMarketRegimeBriefLatest(
+          resolveFinanceStateDir({ directory: options.financeStateDir }).directory,
+        ).catch(() => null)
+      : null;
+  const output = {
+    ...summary,
+    ...(fallbackBrief
+      ? {
+          deterministicBrief: {
+            boundary: fallbackBrief.boundary,
+            executionAuthority: fallbackBrief.executionAuthority,
+            asOf: fallbackBrief.asOf,
+            text: fallbackBrief.text.slice(0, 1_600),
+            breadth: fallbackBrief.breadth,
+            dataQuality: fallbackBrief.dataQuality,
+          },
+        }
+      : {}),
+  };
   if (options.json) {
     process.stdout.write(
-      `${JSON.stringify(options.schedulerSummary ? compactFinanceResearchSummary(summary) : summary, null, 2)}\n`,
+      `${JSON.stringify(options.schedulerSummary ? compactFinanceResearchSummary(output) : output, null, 2)}\n`,
     );
   } else {
     process.stdout.write(
       [
-        `finance_research_run=${summary.status}`,
-        `answer_decision=${summary.answerDecision}`,
-        `expected_jobs=${summary.plan.expectedJobCount}`,
-        `gates=${summary.gates.map((gate) => `${gate.id}:${gate.passed ? "pass" : "fail"}`).join(",")}`,
+        `finance_research_run=${output.status}`,
+        `answer_decision=${output.answerDecision}`,
+        ...(output.directAnswer ? [`answer=${output.directAnswer.answer}`] : []),
+        ...(output.deterministicBrief
+          ? [
+              `deterministic_brief=${output.deterministicBrief.asOf}:${output.deterministicBrief.boundary}`,
+            ]
+          : []),
+        `committee_model_calls=${output.usage.committeeModelCallCount}`,
+        `expected_jobs=${output.plan.expectedJobCount}`,
+        `gates=${output.gates.map((gate) => `${gate.id}:${gate.passed ? "pass" : "fail"}`).join(",")}`,
         ...(result.thesisLearning ? [`thesis_learning=${result.thesisLearning.status}`] : []),
-        `not_touched=${summary.notTouched.join(",")}`,
+        `not_touched=${output.notTouched.join(",")}`,
       ].join("\n") + "\n",
     );
   }
-  // A persistence failure stays visible in `thesisLearning`; it does not become a new trading
-  // gate or suppress an otherwise valid research candidate.
-  return summary.status === "candidate" || summary.status === "planned" ? 0 : 2;
+  // Exit status answers "did this run deliver a research answer?", not "was the answer
+  // adopted?". A direct answer is a delivered result even though `status` still reports
+  // the unreviewed gates; adoption stays a separate, downstream decision.
+  return summary.status === "candidate" ||
+    summary.status === "planned" ||
+    summary.directAnswer !== undefined
+    ? 0
+    : 2;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

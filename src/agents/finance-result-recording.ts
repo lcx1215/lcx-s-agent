@@ -8,6 +8,7 @@ import type {
 } from "./finance-intraday-control-ledger.js";
 import type { FinanceResearchRunReceipt } from "./finance-research-runner.js";
 import { financeIntradayControlLedgerPath } from "./finance-state-dir.js";
+import { isPaperVenue } from "./finance-venue.js";
 
 /** Trusted owner injection for isolated checks; never supplied by model tool arguments. */
 export type FinanceResultRecordingHost = Readonly<{
@@ -48,9 +49,12 @@ export async function recordFinanceIntradayResult(
   },
 ): Promise<ArtifactRecordingReceipt> {
   try {
+    // Paper-only by design. The intraday control ledger is the simulation learning
+    // book; mixing real-money outcomes into it corrupts the paper feedback loop.
+    // Any paper venue is accepted; a live venue records through its own live path.
     if (
       !input.accountId.trim() ||
-      input.venue !== "alpaca:paper" ||
+      !isPaperVenue(input.venue) ||
       input.decision.input.signalId !== input.outcome.signalId
     ) {
       return { status: "unavailable", reason: "finance_artifact_scope_invalid" };

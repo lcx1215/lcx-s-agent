@@ -17,6 +17,7 @@ import type { AnyAgentTool } from "./tools/common.js";
 import { createFinanceFrameworkCoreInspectTool } from "./tools/finance-framework-core-inspect-tool.js";
 import { createFinanceFrameworkDomainProducerTools } from "./tools/finance-framework-domain-producer-tools.js";
 import { createFinanceLearningCapabilityApplyTool } from "./tools/finance-learning-capability-apply-tool.js";
+import { createQuantLabTool } from "./tools/quant-lab-tool.js";
 import { createQuantMathTool } from "./tools/quant-math-tool.js";
 
 export const FINANCE_MODULE_EXECUTION_SCHEMA_VERSION = "lcx_finance_module_execution_v1" as const;
@@ -343,6 +344,7 @@ async function controllerCloseHistories(
   asOf: string,
   ask: string,
   financeStateDir?: string,
+  barOrigin = "sina-us-eod-history",
 ): Promise<
   Readonly<{
     histories: readonly QuantHistory[];
@@ -438,57 +440,82 @@ async function controllerCloseHistories(
           return ruleId;
         });
       }
-      const dailyEvidence = await buildFinanceActiveStrategyResearchEvidence({
+      // Quantitative features (returns, vol, momentum) consume a price-level series and must not
+      // inherit cross-vendor close conflicts: two sources disagreeing on a session's close would
+      // manufacture a spurious return at the source boundary. Resolve BOTH formats of the pair
+      // from one declared authoritative origin, so the computed projection is internally
+      // consistent. This mirrors the already-established readiness bar origin and never widens a
+      // gate: divergentDates===0 is still required, and all-source divergence stays visible in the
+      // model-facing evidence packet (which we do not touch here).
+      const controllerBarSource = { origin: barOrigin } as const;
+      const buildArgs = {
         directory: financeStateDir,
         asOf: projectionAsOf[0],
         ...(strategyIds === undefined ? {} : { strategyIds }),
         instrumentIds: instruments as string[],
-        historyFormat: "daily_calculation",
-      });
-      const dailyById = new Map(
-        dailyEvidence
-          .filter(
-            (item) =>
-              item.id.startsWith("finance-controller:eod:") && item.source === "finance-bar-ledger",
-          )
-          .map((item) => [item.id, item]),
-      );
-      for (const { item, record } of monthlyItems) {
-        const instrument = record.instrument;
+        barSource: controllerBarSource,
+      };
+      const [monthlySource, dailyEvidence] = await Promise.all([
+        buildFinanceActiveStrategyResearchEvidence({
+          ...buildArgs,
+          historyFormat: "model_summary",
+        }),
+        buildFinanceActiveStrategyResearchEvidence({
+          ...buildArgs,
+          historyFormat: "daily_calculation",
+        }),
+      ]);
+      const eod = (items: typeof dailyEvidence) =>
+        items.filter(
+          (item) =>
+            item.id.startsWith("finance-controller:eod:") && item.source === "finance-bar-ledger",
+        );
+      const monthlyById = new Map(eod(monthlySource).map((item) => [item.id, item]));
+      const dailyById = new Map(eod(dailyEvidence).map((item) => [item.id, item]));
+      for (const { item } of monthlyItems) {
+        const monthlyItem = monthlyById.get(item.id);
         const daily = dailyById.get(item.id);
+        let record: Record<string, unknown> | undefined;
         let projection: Record<string, unknown> | undefined;
         try {
+          record = monthlyItem
+            ? (JSON.parse(monthlyItem.text) as Record<string, unknown>)
+            : undefined;
           projection = daily ? (JSON.parse(daily.text) as Record<string, unknown>) : undefined;
         } catch {
+          record = undefined;
           projection = undefined;
         }
+        // Same declared window in two renderings: compare only window-fingerprint fields.
+        // Format-specific fields (suppliedBarCount / omittedByLimit / closes length) are excluded;
+        // divergentDates===0 is still enforced on BOTH sides.
         const sameSnapshot =
+          record &&
           projection &&
-          projection.instrument === instrument &&
+          typeof record.instrument === "string" &&
+          projection.instrument === record.instrument &&
           projection.headRef === record.headRef &&
           projection.fromDate === record.fromDate &&
           projection.toDate === record.toDate &&
           projection.windowBarCount === record.windowBarCount &&
           projection.rawBarCount === record.rawBarCount &&
           projection.collapsedRepeatedCloses === record.collapsedRepeatedCloses &&
-          projection.suppliedBarCount === record.suppliedBarCount &&
-          projection.omittedByLimit === record.omittedByLimit &&
           JSON.stringify(projection.divergentDates) === JSON.stringify(record.divergentDates) &&
           JSON.stringify(projection.monthlyCloseObservations) ===
             JSON.stringify(record.monthlyCloseObservations) &&
           Array.isArray(record.divergentDates) &&
           record.divergentDates.length === 0 &&
           Array.isArray(projection.closes) &&
-          projection.closes.length === record.suppliedBarCount;
-        if (!sameSnapshot) {
-          issues.push(`controller_history_snapshot_mismatch:${String(instrument)}`);
+          projection.closes.length === projection.suppliedBarCount;
+        if (!sameSnapshot || !record) {
+          issues.push(`controller_history_snapshot_mismatch:${String(item.id.split(":").at(-1))}`);
           continue;
         }
         resolvedItems.push({ ...item, text: JSON.stringify(projection) });
       }
     } catch {
-      for (const { record } of monthlyItems) {
-        issues.push(`controller_history_snapshot_mismatch:${instrumentLabel(record)}`);
+      for (const { item } of monthlyItems) {
+        issues.push(`controller_history_snapshot_mismatch:${String(item.id.split(":").at(-1))}`);
       }
     }
   }
@@ -653,6 +680,54 @@ async function callTool(
       },
     };
   }
+}
+
+/**
+ * The quant_math module historically dispatched every action to the `quant_math` tool (basic
+ * single metrics). The planner, however, may name any action, and the advanced inferential
+ * statistics (deflated_sharpe, backtest_overfit_probability, spurious_regression_check, ADF,
+ * multiple-testing correction, ...) live in the `quant_lab` tool. Routing those actions to
+ * quant_math silently failed them, so the advanced statistics could never run inside the
+ * resident research loop — only in interactive Q&A. This is the single place that decides which
+ * tool owns an action.
+ */
+/**
+ * Only quant_lab actions whose inputs are fully derivable from the controller's price history
+ * may run inside the resident module loop. The loop supplies a returns series and nothing else.
+ * Deflated Sharpe / expected-max Sharpe require a trial count `N` that the research loop does not
+ * produce; routing them here would call the tool with a missing required argument. They remain
+ * available interactively, where a caller can supply N. This whitelist is the boundary between
+ * "reachable and correct" and "reachable but silently wrong".
+ */
+const RESIDENT_QUANT_LAB_ACTIONS: ReadonlySet<string> = new Set([
+  // Each needs only the single returns series the loop can supply (plus PBO, which takes the
+  // cross-instrument returns matrix). Excluded: actions needing benchmark (spurious_regression,
+  // correlation_test, regression_diagnostics), trials (deflated/expected-max Sharpe), or pValues
+  // (adjust_p_values) — the loop cannot supply those, so routing them would fail with a missing
+  // required argument.
+  "jarque_bera",
+  "durbin_watson",
+  "moments",
+  "adf_test",
+  "backtest_overfit_probability",
+]);
+
+export function quantToolForAction(action: string | undefined): "quant_math" | "quant_lab" {
+  return action !== undefined && RESIDENT_QUANT_LAB_ACTIONS.has(action)
+    ? "quant_lab"
+    : "quant_math";
+}
+
+/** Price levels -> simple returns. quant_lab actions consume returns; quant_math gets levels. */
+export function levelsToReturns(levels: readonly number[]): number[] {
+  const out: number[] = [];
+  for (let i = 1; i < levels.length; i += 1) {
+    const prior = levels[i - 1];
+    if (prior > 0 && Number.isFinite(prior) && Number.isFinite(levels[i])) {
+      out.push(levels[i] / prior - 1);
+    }
+  }
+  return out;
 }
 
 function selectedToolName(moduleId: FinanceBrainModuleId): string {
@@ -824,6 +899,8 @@ export async function executeFinanceModuleComposition(
     workspaceDir: string;
     /** Explicit controller-owned finance state root used only for bounded fallback hydration. */
     financeStateDir?: string;
+    /** Authoritative bar origin for controller close hydration. Defaults to the sina EOD basis. */
+    controllerBarOrigin?: string;
     controllerEvidence?: readonly FinanceCommitteeEvidence[];
     /** Structured, source-backed model output for an explicitly selected domain producer. */
     domainProducerInputs?: Readonly<
@@ -852,6 +929,7 @@ export async function executeFinanceModuleComposition(
           params.asOf,
           params.ask,
           params.financeStateDir,
+          params.controllerBarOrigin,
         )
       : undefined;
   const source = controllerSource
@@ -881,7 +959,8 @@ export async function executeFinanceModuleComposition(
     learningQuerySha256: createHash("sha256").update(learningInput.queryText).digest("hex"),
     boundary: "input_bytes_and_projection_not_source_truth_or_module_adoption" as const,
   });
-  const quantTool = createQuantMathTool();
+  const quantMathTool = createQuantMathTool();
+  const quantLabTool = createQuantLabTool();
   const learningTool = createFinanceLearningCapabilityApplyTool({
     workspaceDir: params.workspaceDir,
   });
@@ -960,23 +1039,64 @@ export async function executeFinanceModuleComposition(
           missingEvidence.push("ready_eod_history_with_at_least_two_positive_levels");
         } else {
           const results: Array<{ details: ToolDetails; historySource: QuantHistory }> = [];
-          for (const quantHistory of source.quantHistories) {
-            const result = await callTool(
-              quantTool,
-              toolName,
-              {
-                // The planner may name any quant_lab action; max_drawdown is only the
-                // historical default. Without this the research path could run exactly
-                // one of the 23 available computations.
-                action: compositionNode.action ?? "max_drawdown",
-                series: [...quantHistory.levels],
-                seriesMode: "levels",
-              },
-              [quantHistory.evidenceId],
-              params.signal,
-            );
-            toolCalls.push(result.call);
-            results.push({ details: result.details ?? {}, historySource: quantHistory });
+          const action = compositionNode.action ?? "max_drawdown";
+          const owningTool = quantToolForAction(action);
+          const isLab = owningTool === "quant_lab";
+          const evidenceIds = source.quantHistories.map((history) => history.evidenceId);
+          if (isLab) {
+            // Distribution checks live in quant_lab. Input basis matters: normality / autocorrelation
+            // / moments tests read RETURNS; a unit-root test (ADF) reads PRICE LEVELS, since testing
+            // stationarity on already-differenced returns answers a different question. PBO is the
+            // one action consuming ALL instruments' return series at once.
+            if (action !== "backtest_overfit_probability") {
+              for (const quantHistory of source.quantHistories) {
+                const series =
+                  action === "adf_test"
+                    ? [...quantHistory.levels]
+                    : levelsToReturns(quantHistory.levels);
+                const result = await callTool(
+                  quantLabTool,
+                  "quant_lab",
+                  { action, series },
+                  [quantHistory.evidenceId],
+                  params.signal,
+                );
+                toolCalls.push(result.call);
+                results.push({ details: result.details ?? {}, historySource: quantHistory });
+              }
+            } else {
+              const result = await callTool(
+                quantLabTool,
+                "quant_lab",
+                {
+                  action,
+                  trialSeries: source.quantHistories.map((h) => levelsToReturns(h.levels)),
+                },
+                evidenceIds,
+                params.signal,
+              );
+              toolCalls.push(result.call);
+              results.push({
+                details: result.details ?? {},
+                historySource: source.quantHistories[0],
+              });
+            }
+          } else {
+            for (const quantHistory of source.quantHistories) {
+              const result = await callTool(
+                quantMathTool,
+                toolName,
+                {
+                  action,
+                  series: [...quantHistory.levels],
+                  seriesMode: "levels",
+                },
+                [quantHistory.evidenceId],
+                params.signal,
+              );
+              toolCalls.push(result.call);
+              results.push({ details: result.details ?? {}, historySource: quantHistory });
+            }
           }
           const failedCall = toolCalls.find((call) => call.status !== "succeeded");
           status = failedCall ? statusFromToolCall(failedCall.status, "failed") : "succeeded";

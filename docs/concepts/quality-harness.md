@@ -1,5 +1,13 @@
 # LCX Quality Harness
 
+> **当前定位（2026-11-07 减薄后）**：金融研究的**默认**路径不经过本 harness。
+> 默认走 `producer_preparation` 两阶段委员会（`data_cleaning` + `research_draft`），
+> 研究稿直接作为结果交付（`directAnswer`，boundary 明确标注未审核、无执行授权）。
+> 本 harness 现在是**显式 `--full-review` 才启用**的可选完整审核，且为**单次尝试**：
+> 2026-11-07 起移除了 repair 重跑（第二轮最多会多花 13 次模型调用）。
+> 资金边界不受影响：`allGatesPassed` 仍由本 harness 的通过状态决定，
+> thesis ledger / 组合编译 / 下单授权一字未动。
+
 LCX 的质量 harness 是现有 LogicalAgentPool 之上的控制平面，不是另一套
 Agent runtime。它直接复用 `buildDefaultLogicalAgentPlan` 的十角色 DAG、同一个
 本地模型槽位和既有能力/副作用边界：
@@ -12,7 +20,7 @@ Agent runtime。它直接复用 `buildDefaultLogicalAgentPlan` 的十角色 DAG�
   -> 反方挑战
   -> 最终预审
   -> 本地确定性 verifier
-  -> verified / quality-failed / needs-repair
+  -> verified / quality-failed  (single pass; `needs-repair` re-run removed 2026-11-07)
 ```
 
 ## 它实际增强了什么
@@ -24,10 +32,11 @@ Agent runtime。它直接复用 `buildDefaultLogicalAgentPlan` 的十角色 DAG�
 - `evidence_integrity`、`adversarial_challenge` 和 `final_precheck` 是三个
   强制审查角色。它们使用同一模型绑定，但拥有不同任务合同和依赖上下文；
   这叫独立角色审查，不冒充三个不同模型。
-- 质量闸门是确定性的：十个阶段完成、artifact 合同、证据 grounding、三道
-  审查、无副作用，全部通过后才进入 verifier。
-- 失败最多按配置重跑一次修复（默认最多两次尝试），把有限反馈传给下一轮；
-  不允许无限自我循环。
+- 质量闸门是确定性的：阶段完成、artifact 合同、证据 grounding、审查、无副作用，
+  全部通过后才进入 verifier。
+- **单次尝试**（2026-11-07 起默认 `maxAttempts=1`）：失败即终态，反馈写入 receipt，
+  不再自动重跑第二轮。需要 repair 的调用方必须显式传 `maxAttempts: 2`，
+  且该路径已不在任何默认研究链路上。
 - `maxConcurrency` 可以显式设为 2，但模型调用仍由既有共享槽位串行化；在
   8GB 机器上默认保持 1，避免并发数量制造假的吞吐。
 

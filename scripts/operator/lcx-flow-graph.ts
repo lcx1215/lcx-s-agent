@@ -1,3 +1,9 @@
+/**
+ * Flow graph: the waterflow/loop graph check.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -5031,6 +5037,16 @@ async function financeAutomaticLifecycleAudit() {
     ruleReadinessState,
     strategyRuleLedger,
     barLedger,
+    dailyCycleOperator,
+    rulePerformance,
+    intradayEdge,
+    evidenceArbiter,
+    executionSafety,
+    moomooRun,
+    outcomeBackfill,
+    moomooHistorySync,
+    moomooController,
+    _venueSwitch,
   ] = await Promise.all([
     readSource("scripts/operator/lcx-finance-scheduler.ts"),
     readSource("scripts/operator/lcx-finance-research-run.ts"),
@@ -5051,6 +5067,16 @@ async function financeAutomaticLifecycleAudit() {
     readSource("src/agents/finance-rule-readiness-state.ts"),
     readSource("src/agents/finance-strategy-rule-ledger.ts"),
     readSource("src/agents/finance-bar-ledger.ts"),
+    readSource("scripts/operator/lcx-finance-daily-cycle.ts"),
+    readSource("src/agents/finance-strategy-rule-performance.ts"),
+    readSource("src/agents/finance-intraday-edge.ts"),
+    readSource("src/agents/finance-evidence-arbiter.ts"),
+    readSource("src/agents/finance-execution-safety.ts"),
+    readSource("src/agents/finance-moomoo-run.ts"),
+    readSource("src/agents/finance-outcome-backfill.ts"),
+    readSource("src/agents/finance-moomoo-history-sync.ts"),
+    readSource("src/agents/finance-moomoo-cycle-controller.ts"),
+    readSource("src/agents/finance-venue-switch.ts"),
   ]);
   const handoffs = {
     researchCanProducePortfolioCandidate:
@@ -5122,6 +5148,44 @@ async function financeAutomaticLifecycleAudit() {
       strategyRuleLedger.includes("const db = openReadOnlyDatabase(directory)") &&
       barLedger.includes("new DatabaseSync(financeBarLedgerPath(directory), { readOnly: true })") &&
       barLedger.includes("const db = openReadOnlyDatabase(directory)"),
+    // 2026-11-24 owners. Each is a call the daily-cycle owners must actually make; a module that
+    // exists but is not called by its owner is not part of the system.
+    nightSettlementSamplesBeforeScoring:
+      hasCall(dailyCycleOperator, "runResearchBatch") &&
+      hasCall(dailyCycleOperator, "backfillOutcomes") &&
+      dailyCycleOperator.indexOf("runResearchBatch(") <
+        dailyCycleOperator.indexOf("readFile(samplePath)"),
+    earnedSecondOpinionsReachTargets:
+      hasCall(dailyCycle, "tiltTargetsByOpinion") && hasCall(dailyCycle, "arbitrateEntry"),
+    marketBetaHedgeOwnedByDailyCycle: hasCall(dailyCycle, "planIndexHedge"),
+    everyInstrumentHasARecordedRole:
+      hasCall(dailyCycle, "assignFinancePositionRoles") &&
+      hasCall(dailyCycle, "persistFinancePositionRoles"),
+    outcomeFeedbackUsesOneConfidencePolicy:
+      hasCall(rulePerformance, "meanBound") && hasCall(intradayEdge, "clusteredStandardError"),
+    secondOpinionsCountIndependentEvidence: hasCall(evidenceArbiter, "effectiveOutcomeRecord"),
+    everyVenueOrderPassesPreTradeLimits:
+      hasCall(executionSafety, "financeExecutionPriceCollarIssue") &&
+      hasCall(executionSafety, "readOrMarkDayOpenEquity"),
+    venueOrdersAreMarketableLimits:
+      moomooRun.includes("marketableLimitBps") &&
+      dailyCycle.includes("marketableLimitBps: FINANCE_MOOMOO_MARKETABLE_LIMIT_BPS"),
+    fillsCarryImplementationShortfall: hasCall(dailyCycle, "recordExecutionQuality"),
+    ruleClosesBoundedAsCorrelated: rulePerformance.includes("intraClassCorrelation"),
+    residentCycleReadsVenueSwitchBeforeDispatch:
+      hasCall(scheduler, "readMoomooVenueSwitch") && hasCall(scheduler, "applyMoomooVenueSwitch"),
+    unknownVenueOrdersResolveFromBrokerHistory:
+      hasCall(moomooController, "resolveUnknownClaims") &&
+      hasCall(moomooController, "reconcileFinanceExecutionClaims"),
+    brokerReconciliationUsesLifetimeLedger:
+      hasCall(moomooHistorySync, "activitiesFromReceipts") &&
+      hasCall(moomooHistorySync, "ageReconciliationBreak"),
+    directionalCallsJudgedAgainstMarket:
+      outcomeBackfill.includes('outcomeBasis: "excess_vs_benchmark"') &&
+      hasCall(outcomeBackfill, "isFinanceUsEquityDailyBarComplete"),
+    liveRequiresPaperTrackRecord:
+      hasCall(dailyCycleOperator, "probabilisticSharpe") &&
+      hasCall(dailyCycleOperator, "appendEquityHistory"),
   };
   const missingHandoffs = [
     ...(handoffs.researchCanProducePortfolioCandidate
@@ -5162,6 +5226,43 @@ async function financeAutomaticLifecycleAudit() {
     ...(handoffs.centralHarnessUsesReadOnlyFinanceSnapshots
       ? []
       : ["central_harness_to_read_only_finance_ledgers"]),
+    ...(handoffs.nightSettlementSamplesBeforeScoring
+      ? []
+      : ["night_settlement_to_fresh_directional_samples"]),
+    ...(handoffs.earnedSecondOpinionsReachTargets
+      ? []
+      : ["scored_second_opinions_to_daily_targets"]),
+    ...(handoffs.marketBetaHedgeOwnedByDailyCycle ? [] : ["daily_cycle_to_market_beta_hedge"]),
+    ...(handoffs.everyInstrumentHasARecordedRole ? [] : ["daily_cycle_to_position_role_roster"]),
+    ...(handoffs.outcomeFeedbackUsesOneConfidencePolicy
+      ? []
+      : ["outcome_feedback_to_shared_confidence_policy"]),
+    ...(handoffs.secondOpinionsCountIndependentEvidence
+      ? []
+      : ["scored_outcomes_to_effective_sample_size"]),
+    ...(handoffs.everyVenueOrderPassesPreTradeLimits
+      ? []
+      : ["execution_gate_to_pre_trade_hard_limits"]),
+    ...(handoffs.venueOrdersAreMarketableLimits ? [] : ["daily_cycle_to_marketable_limit_orders"]),
+    ...(handoffs.fillsCarryImplementationShortfall
+      ? []
+      : ["venue_fills_to_implementation_shortfall_record"]),
+    ...(handoffs.ruleClosesBoundedAsCorrelated ? [] : ["rule_closes_to_design_effect_bound"]),
+    ...(handoffs.residentCycleReadsVenueSwitchBeforeDispatch
+      ? []
+      : ["resident_cycle_to_runtime_venue_switch"]),
+    ...(handoffs.unknownVenueOrdersResolveFromBrokerHistory
+      ? []
+      : ["unknown_moomoo_claims_to_broker_history_resolution"]),
+    ...(handoffs.brokerReconciliationUsesLifetimeLedger
+      ? []
+      : ["broker_sync_to_lifetime_reconciliation_with_tolerance"]),
+    ...(handoffs.directionalCallsJudgedAgainstMarket
+      ? []
+      : ["night_settlement_to_market_excess_outcomes"]),
+    ...(handoffs.liveRequiresPaperTrackRecord
+      ? []
+      : ["paper_equity_history_to_live_track_record_gate"]),
   ];
   return {
     complete: missingHandoffs.length === 0,

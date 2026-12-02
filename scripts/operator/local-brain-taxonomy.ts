@@ -1,3 +1,9 @@
+/**
+ * Local brain taxonomy.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import {
   LCX_ONTOLOGY_CORE_RISK_BOUNDARY_IDS,
   LCX_ONTOLOGY_MODULE_ALIASES,

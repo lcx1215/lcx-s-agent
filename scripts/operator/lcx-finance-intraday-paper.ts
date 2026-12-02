@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+/**
+ * Finance intraday paper.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 
 import { pathToFileURL } from "node:url";
 import { syncAlpacaIntradayBars } from "../../src/agents/finance-alpaca-intraday.js";

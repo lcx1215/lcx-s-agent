@@ -524,3 +524,95 @@ describe("default recovery write authority", () => {
     expect(f.writeFactory).not.toHaveBeenCalled();
   });
 });
+
+describe("venue-agnostic dispatch: swapping the platform is one injected adapter", () => {
+  it("executes through an injected paper executor when mode=paper, never calling Alpaca", async () => {
+    const recover = vi
+      .spyOn(executionRecovery, "recoverConfirmedFinanceExecutions")
+      .mockResolvedValue({
+        replayed: [],
+        alreadyRecorded: [],
+        pendingReconciliation: [],
+        legacyUnsupported: [],
+        noFill: [],
+        failures: [],
+      });
+    const place = vi
+      .spyOn(alpacaRun, "runFinanceAlpacaOrder")
+      .mockResolvedValue({ ok: false, stage: "place", refusals: ["must not be called"] });
+    const injected = vi.fn().mockResolvedValue({
+      ok: false,
+      stage: "place",
+      refusals: ["injected venue sentinel"],
+    });
+    const input = {
+      instrument: "BTC/USD",
+      assetClass: "crypto" as const,
+      modelText: JSON.stringify({
+        conclusionId: "injected-venue",
+        instrument: "BTC/USD",
+        assetClass: "crypto",
+        direction: "sell",
+        conviction: 0.9,
+        thesis: "sourced reduction",
+        invalidationPrice: 110,
+        horizonDays: 30,
+        evidence: [{ sourceId: "a" }, { sourceId: "b" }],
+        quantityOverride: 999,
+      }),
+      evidence: ["a", "b"].map((sourceId) => ({
+        sourceId,
+        description: "fixture",
+        detail: "offline evidence",
+        sourceUrlOrArtifact: `fixture:${sourceId}`,
+      })),
+      market: { referencePrice: 100, referencePriceAt: "2026-09-22T00:00:00Z" },
+      equity: 100000,
+      runAuthorizationId: "offline-input",
+    };
+    const control = {
+      mode: "paper" as const,
+      stateDirectory: "offline-only",
+      recovery: {
+        safetyStateDir: "offline-only",
+        accountId: "fixture-account",
+        venue: "moomoo:paper",
+      },
+      riskContext: {
+        drawdownFraction: 0,
+        averagingDown: false,
+        revengeSizing: false,
+        hasSignificantAutocorrelation: true,
+      },
+      execution: {
+        market: input.market,
+        equity: input.equity,
+        runAuthorizationId: "controller-run",
+        budget: {
+          automation: "unattended" as const,
+          allowedInstruments: ["BTC/USD"],
+          maxOrderNotional: 1000,
+          maxInstrumentNotional: 5000,
+          maxOrdersPerRun: 8,
+        },
+        instruments: ["BTC/USD"],
+        quantityOverride: 0.000399,
+        createSafetyContext: () => ({ kind: "controller_execution_safety" as const }),
+      },
+      placementExecutor: injected,
+      recoveryResolver: async () => undefined,
+    };
+    try {
+      const result = await runFinanceResearchExecutionBridge(input, control);
+      expect(result).toMatchObject({
+        status: "refused",
+        placement: { refusals: ["injected venue sentinel"] },
+      });
+      expect(injected).toHaveBeenCalledTimes(1);
+      expect(place).not.toHaveBeenCalled();
+    } finally {
+      place.mockRestore();
+      recover.mockRestore();
+    }
+  });
+});

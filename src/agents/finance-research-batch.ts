@@ -58,6 +58,8 @@ export type BatchRecord = Readonly<{
   priceSource: "live_eod" | "bar_ledger" | "none";
   target: number | null;
   refusals?: readonly string[];
+  /** Settlement horizon in calendar days; absent means the backfill default (30). */
+  horizonDays?: number;
 }>;
 
 export const DEFAULT_POOL = [
@@ -589,6 +591,8 @@ export async function runResearchBatch(
     /** Bars already in the book. Defaults to the finance bar ledger; the last resort when no provider serves an instrument. */
     barFor?: (instrument: string) => Promise<readonly FinanceBar[]>;
     warn?: (message: string) => void;
+    /** Stamped on every record so settlement can score a shorter horizon than the default. */
+    horizonDays?: number;
   } = {},
 ): Promise<{
   asOf: string;
@@ -651,17 +655,20 @@ export async function runResearchBatch(
   const barFor = params.barFor ?? defaultBarFor(params.directory, todo);
   const recorded: BatchRecord[] = [];
   for (const instrument of todo) {
+    const record = await collectOne({
+      instrument,
+      asOf,
+      eodAdapters,
+      targetAdapters,
+      macroFor: params.macroFor ?? defaultMacroFor(env),
+      newsFor: params.newsFor ?? defaultNewsFor(env),
+      barFor,
+      warn,
+    });
     recorded.push(
-      await collectOne({
-        instrument,
-        asOf,
-        eodAdapters,
-        targetAdapters,
-        macroFor: params.macroFor ?? defaultMacroFor(env),
-        newsFor: params.newsFor ?? defaultNewsFor(env),
-        barFor,
-        warn,
-      }),
+      params.horizonDays !== undefined && params.horizonDays > 0
+        ? { ...record, horizonDays: params.horizonDays }
+        : record,
     );
   }
 

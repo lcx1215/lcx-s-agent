@@ -393,6 +393,60 @@ describe("finance research batch runner", () => {
     expect(packet.jobs[0]?.freshnessWarnings).toEqual([]);
   });
 
+  it("does not call an officially lagged monthly series stale at its period-start timestamp", async () => {
+    const macroRecord: FinanceMarketCollectionItem = {
+      itemId: "CUUR0000SA0-2026-M07",
+      collection: "macro_series",
+      providerName: "bls",
+      providerRole: "official_or_issuer_reference",
+      sourceFamily: "official_macro_data",
+      // Period start of the newest observation a September reader can have: July CPI, published
+      // mid-August. Its period-start stamp is ~69 days before AS_OF, so a 31-day window rejected
+      // the freshest macro data that exists.
+      sourceTimestamp: "2026-07-01T00:00:00.000Z",
+      observedAt: AS_OF,
+      delayStatus: "official_lagged",
+      sourceUrlOrArtifact: "https://api.bls.gov/publicAPI/v2/timeseries/data/CUUR0000SA0",
+      data: { seriesId: "CUUR0000SA0", value: "336.940" },
+    };
+    const olderRecord: FinanceMarketCollectionItem = {
+      ...macroRecord,
+      itemId: "CUUR0000SA0-2025-M12",
+      sourceTimestamp: "2025-12-01T00:00:00.000Z",
+      data: { seriesId: "CUUR0000SA0", value: "320.100" },
+    };
+    const adapter: FinanceMarketCollectionAdapter = {
+      id: "bls",
+      providerName: "bls",
+      providerRole: "official_or_issuer_reference",
+      priority: 0,
+      supports: (request) => request.collection === "macro_series",
+      collect: async () => [macroRecord, olderRecord],
+    };
+    const base = options();
+    const packet = await runFinanceResearchBatch({
+      ...base,
+      collectionAdapters: [adapter],
+      targets: [
+        {
+          id: "cpi",
+          instrument: "CUUR0000SA0",
+          assetClass: "macro_series",
+          realtime: false,
+          collections: [
+            {
+              collection: "macro_series",
+              seriesId: "CUUR0000SA0",
+              limit: 12,
+              freshnessMaxMinutes: 31 * 24 * 60,
+            },
+          ],
+        },
+      ],
+    });
+    expect(packet.jobs[0]?.freshnessWarnings).toEqual([]);
+  });
+
   it("withholds implausibly future collection records from live-now evidence", async () => {
     const future = new Date(Date.now() + 10 * 60_000).toISOString();
     const base = options(async () =>

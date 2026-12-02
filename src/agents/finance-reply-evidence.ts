@@ -46,7 +46,13 @@ function selectOriginalAuditInput(
     snapshot,
   };
   if (mode !== "research_only") {
-    const artifact = record(record(native.quality)?.finalArtifact);
+    // A direct-answer receipt has no reviewed `quality.finalArtifact`; its delivered
+    // artifact carries the same claims/evidence shape. Feed the policy from there rather
+    // than declaring the context missing — the decision policy still runs and still
+    // refuses fabricated trade instructions, it just gets the real candidate context.
+    const artifact =
+      record(record(native.quality)?.finalArtifact) ??
+      record(record(native.directAnswer)?.artifact);
     const claims = Array.isArray(artifact?.claims) ? artifact.claims.map(record) : [];
     const evidence = record(native.batch)?.committeeEvidence;
     if (
@@ -254,21 +260,39 @@ export function createFinanceReplyEvidenceTracker(params: {
       if (native?.boundary !== "finance_research_run_research_only") {
         return block(["finance_receipt_owner_invalid"]);
       }
-      const gates = Array.isArray(native.gates) ? native.gates.map(record) : [];
-      const originalFailures = gates.filter(
-        (gate) => (gate?.id === "source" || gate?.id === "quality") && gate.passed !== true,
-      );
-      if (originalFailures.length) {
-        return block(
-          originalFailures.map((gate) => `${String(gate?.id)}_gate_failed:${String(gate?.reason)}`),
+      // A direct-answer receipt already delivered the research draft as its result: the
+      // review DAG was skipped on purpose, so `source`/`quality` are expected to be
+      // unverified. Re-imposing them here was the fifth read of the same judgement and
+      // threw away an answer the receipt had delivered. Only an explicit direct-answer
+      // declaration takes this branch; every legacy receipt keeps the original gate.
+      // The checks that follow (hash pinning, snapshot contract, grounding) are
+      // anti-fabrication boundaries and still run for direct answers.
+      // 立场准则（2026-11-08，用户明确）：保持现状、不收紧直出门槛。自动交易路径由
+      // scheduler 强制完整复核（有计划才可能下单）；临时直出回复继续走这条分支。
+      const directAnswer = record(native.directAnswer);
+      const deliveredDirectAnswer =
+        directAnswer?.boundary === "unreviewed_llm_research_only_no_execution_authority" &&
+        typeof directAnswer.answer === "string" &&
+        directAnswer.answer.trim().length > 0;
+      if (!deliveredDirectAnswer) {
+        const gates = Array.isArray(native.gates) ? native.gates.map(record) : [];
+        const originalFailures = gates.filter(
+          (gate) => (gate?.id === "source" || gate?.id === "quality") && gate.passed !== true,
         );
-      }
-      if (
-        !gates.some((gate) => gate?.id === "source" && gate.passed === true) ||
-        !gates.some((gate) => gate?.id === "quality" && gate.passed === true) ||
-        record(native.quality)?.status !== "verified"
-      ) {
-        return block(["finance_receipt_source_or_quality_not_verified"]);
+        if (originalFailures.length) {
+          return block(
+            originalFailures.map(
+              (gate) => `${String(gate?.id)}_gate_failed:${String(gate?.reason)}`,
+            ),
+          );
+        }
+        if (
+          !gates.some((gate) => gate?.id === "source" && gate.passed === true) ||
+          !gates.some((gate) => gate?.id === "quality" && gate.passed === true) ||
+          record(native.quality)?.status !== "verified"
+        ) {
+          return block(["finance_receipt_source_or_quality_not_verified"]);
+        }
       }
       const pointer =
         typeof reference.snapshotPointer === "string"

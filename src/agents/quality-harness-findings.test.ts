@@ -5,6 +5,8 @@ import {
   buildQualityHarnessModelPrompt,
   buildQualityHarnessModelPromptWithCoverage,
 } from "./local-text-model-adapter.js";
+import { QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH } from "./quality-harness-contract.js";
+import { reconcileQualityFindings } from "./quality-harness-findings.js";
 import { runQualityHarness, type QualityHarnessModelRequest } from "./quality-harness.js";
 
 type Variant =
@@ -39,8 +41,14 @@ async function run(variant: Variant) {
     ...(["extra-packet-evidence", "unrelated-evidence", "mixed-evidence"].includes(variant)
       ? [{ id: "unrelated", text: "A separate channel is configured." }]
       : []),
+    // These variants assert the *second* evidence-batch extraction stage exists and closes
+    // independently. Plan past the canonical per-batch item limit so the harness really
+    // splits into >= 2 batches; a fixture smaller than the limit silently produces no
+    // `evidence_batch_extract_2`, and the assertion then fails with `undefined` instead of
+    // telling us the packet never split. Deliberately only 8 items past the limit: enough
+    // to force a second batch without inflating fixture cost.
     ...(variant.startsWith("batch-context-")
-      ? Array.from({ length: 16 }, (_, index) => ({
+      ? Array.from({ length: QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH + 8 }, (_, index) => ({
           id: `other-${index}`,
           text: "Additional context; missing feed excluded.",
         }))
@@ -397,5 +405,113 @@ describe("version-bound finding closure", () => {
         ),
       ).toBe(true);
     }
+  });
+});
+
+describe("procedural vs security closure failures", () => {
+  // 2026-11-08: the old catch-all `closure_missing_or_invalid` mixed two very different
+  // things. A missing closure block is procedural and must not fail a grounded run; a
+  // closure that pins another artifact/evidence version is forgery and must keep blocking.
+  const evidence = [
+    {
+      id: "e1",
+      text: "SP500 starts March 10.",
+      source: "fixture://source",
+      timestamp: "2026-11-08T00:00:00.000Z",
+    },
+  ];
+  const artifact = {
+    answer: "SP500 starts March 10.",
+    claims: [
+      { id: "c1", text: "SP500 starts March 10.", status: "supported", evidenceIds: ["e1"] },
+    ],
+  };
+  const call = (modelId: string) => ({
+    outcome: "completed" as const,
+    realModelInferenceObserved: true,
+    evidence: "adapter-attested" as const,
+    provider: "fixture",
+    modelId,
+  });
+  const task = (taskId: string, agentId: string, output: unknown, modelId: string) => ({
+    taskId,
+    agentId,
+    status: "completed",
+    output,
+    modelCalls: [call(modelId)],
+  });
+  const tasks = (precheckReview: unknown) =>
+    [
+      task(
+        "adversarial",
+        "adversarial_challenge",
+        {
+          kind: "review",
+          review: {
+            verdict: "revise",
+            criticalFindings: ["State the date."],
+            evidenceGaps: [],
+            notes: [],
+          },
+        },
+        "adversarial",
+      ),
+      // The attestation check needs a distinct draft and formatter model; without the
+      // draft task every failure would look like `review_attestation_invalid`.
+      task(
+        "research_draft",
+        "research_draft",
+        {
+          kind: "review",
+          review: { verdict: "pass", criticalFindings: [], evidenceGaps: [], notes: [] },
+        },
+        "draft",
+      ),
+      task("formatting", "formatting", { kind: "artifact", artifact }, "format"),
+      task(
+        "final_precheck",
+        "final_precheck",
+        { kind: "review", review: precheckReview },
+        "reviewer",
+      ),
+    ] as never;
+
+  it("treats a missing closure block as procedural, not as forgery", () => {
+    const findings = reconcileQualityFindings(
+      tasks({ verdict: "pass", criticalFindings: [], evidenceGaps: [], notes: [] }),
+      artifact as never,
+      evidence as never,
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({
+      role: "adversarial_challenge",
+      status: "unresolved",
+      closureFailure: "closure_missing_or_invalid",
+      failureKind: "procedural",
+    });
+  });
+
+  it("keeps a closure that pins another artifact version blocking", () => {
+    const findings = reconcileQualityFindings(
+      tasks({
+        verdict: "pass",
+        criticalFindings: [],
+        evidenceGaps: [],
+        notes: [],
+        findingClosure: {
+          artifactSha256: "0".repeat(64),
+          evidenceSha256: "0".repeat(64),
+          resolutions: [],
+        },
+      }),
+      artifact as never,
+      evidence as never,
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({
+      status: "unresolved",
+      closureFailure: "closure_version_mismatch",
+      failureKind: "security",
+    });
   });
 });

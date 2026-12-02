@@ -1,5 +1,11 @@
 #!/usr/bin/env node
 /**
+ * Finance thesis ledger.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
+/**
  * Owner entry for the durable thesis ledger.
  *
  * A thesis is a claim the owner made about an instrument plus the conditions that would prove

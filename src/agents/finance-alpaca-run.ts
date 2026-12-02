@@ -417,7 +417,11 @@ export async function runFinanceAlpacaOrder(
     return {
       ok: false,
       stage: "place",
-      refusals: ["execution_safety_context_required: trusted controller facts unavailable"],
+      // The sole trigger is an absent factory on the request. This is a wiring fact about
+      // the caller, not a statement about whether any controller facts exist or are trusted.
+      refusals: [
+        "execution_safety_context_required: caller did not provide a controller safety-context factory",
+      ],
     };
   }
 

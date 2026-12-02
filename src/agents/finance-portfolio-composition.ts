@@ -30,12 +30,12 @@ export function refineFinanceAllocationLifetime(
 
 const targetSchema = z
   .object({
-    instrument: z.string().regex(/^[A-Z][A-Z0-9.-]{0,14}$/),
+    instrument: z.string().regex(/^[A-Z][A-Z0-9.-]{0,20}$/),
     weight: z.number().min(0).max(1),
     stance: z.enum(["accumulate", "reduce", "neutral"]),
   })
   .strict();
-const candidateSchema = z
+export const candidateSchema = z
   .object({
     strategyId: z.string().min(1),
     basis: z.enum(["business_value", "price_strategy"]),
@@ -45,12 +45,18 @@ const candidateSchema = z
   })
   .strict();
 export type FinancePortfolioCandidate = z.infer<typeof candidateSchema>;
+/**
+ * The venue a plan may name. Derived from the schema rather than re-declared: a script that
+ * copies the union silently rejects a venue the schema already accepts, and the failure is a
+ * type error in an unrelated file instead of a missing case here.
+ */
+export type FinancePortfolioPlanVenue = z.infer<typeof financePortfolioPlanSchema>["venue"];
 export const financePortfolioPlanSchema = z
   .object({
     // A controller-owned run input, not a new strategy registry or execution authorization.
     asOf: z.string().datetime(),
     ...financeAllocationLifetimeFields,
-    venue: z.enum(["paper", "alpaca"]),
+    venue: z.enum(["paper", "alpaca", "moomoo"]),
     accountId: z.string().min(1),
     conflictPolicy: z.enum(["block", "budget_weighted"]),
     allocations: z

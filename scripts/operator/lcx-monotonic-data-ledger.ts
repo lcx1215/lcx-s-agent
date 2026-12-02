@@ -1,3 +1,9 @@
+/**
+ * Monotonic data ledger: append-only data history; the harness runs it dry-run only.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";

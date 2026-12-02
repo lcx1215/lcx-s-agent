@@ -89,6 +89,16 @@ export function describeFinanceProducerInputError(error: unknown): string {
   if (message.includes("selected domain evidence gate")) {
     return "evidenceCategories, evidenceSummary, and causal links must satisfy evidenceGateByModule; do not invent or relabel evidence";
   }
+  if (message.includes("financeFrameworkProducerInputs must be an object")) {
+    return "artifact.supportingAnalysis.financeFrameworkProducerInputs is required: one object keyed by every selected module";
+  }
+  if (message.includes("contains unselected modules")) {
+    return "emit only the selected module keys; remove unselected module entries";
+  }
+  const missingMatch = message.match(/missing required module keys:\s*(.+)$/);
+  if (missingMatch) {
+    return `financeFrameworkProducerInputs must contain these selected module keys (add the missing ones): ${missingMatch[1]}`;
+  }
   return "financeFrameworkProducerInputs must contain exactly ALL selectedModuleIds as object keys";
 }
 
@@ -232,6 +242,12 @@ export function parseFinanceDomainProducerInputs(params: {
     throw new Error("financeFrameworkProducerInputs must be an object");
   }
   const raw = params.value as Record<string, unknown>;
+  const missing = selected.filter((moduleId) => raw[moduleId] === undefined);
+  if (missing.length > 0) {
+    throw new Error(
+      `financeFrameworkProducerInputs is missing required module keys: ${missing.join(", ")}`,
+    );
+  }
   const unknown = Object.keys(raw).filter(
     (moduleId) =>
       !selected.includes(moduleId as FinanceBrainModuleId) &&

@@ -31,8 +31,9 @@ afterEach(() => {
 describe("finance_bar_ledger", () => {
   it("rejects malformed source selectors before creating an absent book", async () => {
     const tool = createFinanceBarLedgerTool();
+    // An origin-only selector is valid: rule readiness reads one declared basis by origin
+    // (finance-rule-readiness-state READINESS_BAR_ORIGIN). Malformed means empty or extra fields.
     for (const source of [
-      { origin: "test" },
       { origin: "", sourceUrlOrArtifact: "fixture://missing" },
       { origin: "test", sourceUrlOrArtifact: "fixture://missing", directory: "other" },
     ]) {
@@ -65,7 +66,7 @@ describe("finance_bar_ledger", () => {
         requested: source,
         matchedRecordCount: 1,
         excludedRecordCount: 1,
-        allSourcesDivergentDates: ["600519.SH@2026-07-01"],
+        allSourcesDivergentDateCount: 1,
       },
     });
     const missing = await tool.execute("missing", {

@@ -7,7 +7,13 @@
 - Fundamentals are for filtering and conviction-building.
 - Technicals are for timing and invalidation.
 - Hard risk gates are mandatory.
-- This is not an execution engine, not an HFT system, and not approval theater.
+- Owner goal (user, 2026-11-23): autonomous trading on the user's own computer, staged.
+  Stage 1 is Paper with broker-reconciled fills; Live comes only after Paper results are
+  reconciled and only with separate authorization for venue, instruments, size and run.
+  Paper authorization never grants Live authority. Research stays the decision basis.
+- This is not an HFT system and not approval theater.
+- Trading-system state, owners, gates and pitfalls live in `memory/finance-system-map.md`; read it
+  before trading-path work and update it with every new failure mode.
 
 ## Runtime Entry Surface
 
@@ -62,13 +68,9 @@
 
 ## Decision Convergence Contract
 
-- Do not jump from a broad ask to a fake precise answer.
-- First define the current bracket: the few plausible interpretations, answer-shapes, or hypotheses still alive.
-- Then rule out obvious bad fits before expanding detail.
-- Then run one highest-information next check: the single check that would shrink the uncertainty range fastest.
-- Stop when the actionable range is tight enough for a bounded answer, not when the prose sounds polished.
-- If the operator says the previous answer was imprecise, missed the ask, or felt 词不达意, narrow first on requested action, scope, timeframe, and output shape before rewriting the substance.
-- Only promote a new durable rule when that narrowing loop actually improved future behavior, not when it merely produced a nicer summary.
+- Act on the most likely reading of the owner's ask; do not stall on interpretation.
+- Fix every defect found in the same pass; report what changed and the evidence layer reached.
+- If the owner says the answer missed, correct course immediately and redo the work.
 
 ## What Must Be Preserved
 
@@ -125,6 +127,121 @@
 - Retrain attempt 1 (2026-09-19, `--iters 40 --lr 1e-5` from the 05-26 r2 seed → `thought-flow-v1-qwen3-0.6b-minimax-guard-2026-09-19T01-14-55-r1`) improved but did not unlock: hardened eval now 213/213 pass (raw contract pass 37/213), yet `modelContractReadyCaseIds` stays empty for all 213 because raw output still omits case-required module ids and uses non-canonical module variants (normalization+hardening must patch them). Promotion audit still reports `training_plan_eval_not_promotion_ready`. Evidence: `state/lcx-local-brain-eval-verify-2026-09-19T01-14-55.json`, `state/lcx-local-brain-eval-verify-replay-latest.json`.
 - Retrain attempt 2 (2026-09-19, `--iters 120 --learning-rate 1e-5`, resuming from attempt-1 → `thought-flow-v1-qwen3-0.6b-minimax-guard-2026-09-18T18-16-27-r1`, val loss 0.687) also does not unlock: quick 4-case hardened check passes 4/4 with rawContractPass 2/4 but `modelContractReady` stays 0/4. **Root cause is data-target misalignment, not training intensity.** The eval's `missing_data`/`risk_boundaries` required ids are exact case-specific snake_case strings (e.g. `latest_10q_10k_or_earnings_release`, `current_rates_inflation_fed_path_and_liquidity_inputs`) while the training completions fill the same semantic slot with natural-language prose (e.g. `"public headlines"`, `"ETF issuer notes"`). The model cannot learn to emit the eval's required ids from data that never contains them, so more iters/epochs on the current slice will not flip `modelContractReady`. Do not keep retraining on this slice. The real unblock is rebuilding the train slice so completions use the eval's exact required-id format (data-engineering change), or re-scoping the promotion gate to accept normalization-mapped raw contracts as ready (eval-contract change; previously decided against eval-side fixes, revisit explicitly if chosen).
 - Retrain attempt 3 (2026-09-18/19, user-confirmed base upgrade): **slice rebuilt with contract-vocab alignment** (`scripts/operator/local-brain-contract-vocab-align.ts`, 2980 examples, echo_bad=0, vocab 141/67) and base upgraded Qwen3-0.6B → **Qwen3-1.7B-4bit (Muon, rank8, iters120, lr1e-5, max-seq1536, mask-prompt, grad-checkpoint)** → adapter `thought-flow-v1-qwen3-1.7b-minimax-guard-09-18T19-40-18Z-r1` (peak 3.5GB, final val loss 3.384). Hardened eval (213/213 parse-pass) still shows `modelContractReadyCaseIds=[]`; rawContractPass dropped 78 (0.6B) → 12 (1.7B), i.e. the 1.7B raw output diverges from exact contract-token form even more and needs normalization+hardening for all cases. **Two training lessons (do not repeat):** ① BF16 3.4GB direct training on 8GB M3 METAL-OOMs after ~20 iters (peak 5.6GB) — must quantize base to 4bit first (peak 3.1GB); ② a leftover adapter dir with crashed weights makes resumed training val-loss NaN — `rm -rf` the adapter dir before retraining. **Conclusion: user chose remote-strong-model-first.** Local 1.7B stays an auxiliary fast-gate; primary agent brain is `custom-api-deepseek-com/deepseek-v4-pro` with fallbacks `deepseek-v4-pro`/`deepseek-v4-flash`/`moonshot/kimi-k3`/`moonshot/kimi-k2.6` — all four verified reachable 2026-09-19 (HTTP 200 with content; the earlier "moonshot key is broken (401)" note is obsolete). Promotion audit stays `hold` (correct). Finance proxy: `LCX_FINANCE_HTTP_PROXY` is now **empty (= explicit direct)** in `~/.openclaw/finance-caseflow/credentials.env`; the old `127.0.0.1:7897` proxy is dead (`ECONNREFUSED`) and **going direct is the chosen fix** — do not "start the proxy" to unblock data-source smoke.
+
+## Local Model Lane And Current Runtime (2026-11-03)
+
+- The primary agent brain is still a remote strong model. On this date DeepSeek
+  V4 Pro returns `provider_payment_required`; the central harness stops at
+  `halt_and_report`, so its finance planning path opens no new thesis. That is a
+  provider/billing condition, not a local-model failure.
+- `serve` hosts the resident local preprocessing worker: `Qwen3.5-2B-4bit`,
+  protocol-ready, `weightsLoaded=false` until the first request, single slot,
+  offline, memory-bounded. `GET /healthz` exposes its real snapshot; a cold
+  worker is not a broken worker.
+- `local_specialist` is the only consumer. It classifies, extracts verbatim
+  quotes, or cleans supplied text; output is `completed_requires_review` with
+  `finalAuthority:false`, `modelWeightAbsorbed:false`, and summary disabled.
+  Qualification is 11/12 classification with 1.157GB MLX peak
+  (`available_with_review`). 275 run receipts exist; latest
+  `2026-11-02 13:01 CST`.
+- No selected clean LoRA adapter exists. `local-brain-training-plan` reports
+  `awaiting_clean_adapter`; MiniMax training is disabled and no training/eval
+  process runs. `activeProcessCount:0` means no training/eval process, not no
+  resident inference worker.
+- Doctor `local-brain-current-adapter` now reports `skipped` with
+  `policyState=local_adapter_lane_historical_remote_answer_path` when the configured
+  lane is remote-only; it is no longer a runtime failure. Do not promote an
+  unevaluated adapter or restart the retired MiniMax lane to silence it.
+- External-channel binding now has two modes. When the local lane is historical and
+  all configured selections are remote-only, it proves the current remote answer
+  path and does not require a local LoRA adapter. As of 2026-11-03 it is
+  `ready_for_channel_bind_apply`. External channels are optional compatibility;
+  the internal self-digestion loop must not wait for this binding or an `--apply`
+  restart.
+- Rule-level outcome review is read-only (`finance-strategy-rule-performance`). It
+  attributes instrument realized price P&L by execution research lineage and a
+  contribution-notional proxy, then proposes `observe` / `keep` / `downweight` /
+  `retire` with evidence strength. Only the strategy lifecycle owner may retire a
+  rule; this review never changes an allocation or places an order.
+- Current rule ledger has three active rules (monthly cross-asset trend and two
+  intraday opening-range rules). As of 2026-11-03 all active rules have sample 0
+  because historical receipts carry no rule lineage; `$4,211.61` realized P&L is
+  reported as unattributed. Daily-cycle orders already carry lineage; intraday
+  orders now attach research lineage from their capital budget, so future outcomes
+  can be attributed. Never backfill attribution by instrument name.
+
+## Strategy Generation And Use (2026-11-03)
+
+- No neural training is on the strategy path. Research produces claims and evidence;
+  a reviewed proposal may become a draft strategy rule with exact claim, evidence,
+  invalidation and schedule provenance (`finance-research-strategy-learning`).
+- Draft -> activation is a separate lifecycle act. Activation requires an implemented
+  form and native contract validation; only active rules may emit intents. The
+  context pack now exposes rule form, schedule, origin, invalidation count and
+  declared/active/retired counts, not just opaque rule ids.
+- Active daily/intraday rules produce signals; `finance-intent-compiler` sizes from
+  stop distance, conviction and class risk caps; shared gates place; receipts feed
+  the position ledger. Feedback is actual-outcome based: consecutive losses or
+  negative net reduce a future buy's risk multiplier (never above 1), while the
+  journal and trade-feedback card carry prior thesis, expectation, result and lesson.
+- Small samples are treated as observations, not probabilities. No deep learning,
+  large dataset, or learned weight is required or claimed; the durable learning is
+  rule declaration/activation/retirement plus actual-outcome risk adjustment.
+- The 2026-11-03 system trim archived stale state under
+  `state/archive/20261102-system-trim/` (its `MANIFEST.json` records hashes and
+  restore commands), bounded resumption briefs to 40 pairs, and bounded
+  operator collections to 48 runs. The central harness source now exposes 43 tools
+  and 26 owners.
+
+## Venue Migration (2026-11-04)
+
+- Active resident is `moomoo:paper` (PID 20587) and the daily cycle already selects
+  the moomoo controller. The controller seam now exposes `venue` on both daily
+  controllers, and intraday execution writes the controller's venue into outcomes,
+  recovery, safety claims and review requests. The scheduler still refuses to create
+  an Alpaca controller for a moomoo cycle, and moomoo intraday is not live-enabled.
+- Legacy Alpaca paper book is quarantined, not liquidated: the hourly maintenance
+  lane was unloaded and its plist archived under
+  `state/archive/20261104-alpaca-retirement/`. Old paper positions (SPY long 1,
+  TLT short 1177, O long 5, EQT short 934, EWZ short 1736) are left untouched,
+  receive no new orders, and are excluded from active rule metrics. No Alpaca order
+  was placed. This is a paper-only quarantine, not a protection claim.
+- Rule performance is scoped to the active account/venue (`2942168`,
+  `moomoo:paper`) for both the scheduler digest and context pack. Alpaca paper P&L
+  no longer downweights or retires active rules. Current review: all rules sample 0,
+  unattributed P&L 0. The daily cycle applies `suggestedWeightMultiplier` and the
+  scheduler's retirement owner handles repeated-sample negative rules.
+- Moomoo intraday is a separate build, not a flag flip. The remaining blocker is
+  the dynamic-universe exit proof, which still looks for Alpaca Paper receipts by
+  venue; generalize that proof before enabling moomoo intraday in shadow, then live.
+  Do not delete Alpaca adapters until no runtime or test references remain.
+
+## Market Observation And Scheduler Status (2026-11-05)
+
+- `finance-market-regime-brief.ts` is the model-independent market read: returns,
+  volatility, drawdown, MA distance, HMM rank regime and breadth from the append-only
+  bar ledger, with no provider or LLM call. It is written to
+  `state/finance/market-regime-brief-latest.json` after every scheduler cycle and read
+  by the context pack. Breadth is taken at the most common latest session (not the
+  wall-clock session) so one lagging EOD batch does not collapse the cross-section.
+- Nightly EOD refresh now always includes `FINANCE_MARKET_REGIME_CORE_INSTRUMENTS`
+  (`SPY QQQ IWM TLT GLD DBC HYG UUP`), even with no active rule or position; otherwise
+  the core series go stale and the brief reads 0/0. The scheduler refuses to overwrite
+  a usable brief with a zero-breadth read.
+- Scheduler run status: `succeeded` = research accepted and cycle completed;
+  `completed` = a direct answer was delivered (or the book was maintained) without an
+  accepted capital plan; `failed` = research/process failure. `completed` is a terminal
+  status in the scheduler ledger, and the daily-cycle CLI exits non-zero only when
+  `blocked` is true — a degraded auxiliary read is recorded, not converted into a
+  failed process.
+- A missing learning-council artifact in the 7-day window is a skipped policy state
+  (`no_provider_evidence_in_window`), not a doctor failure; an artifact that reports
+  degraded role health still fails. Current market observation does not depend on it.
+- Known external condition: the declared finance proxy `127.0.0.1:7897` resets
+  foreign HTTPS while mainland Sina/Eastmoney paths work; provider heartbeats stay
+  unhealthy until the proxy node is fixed. Do not read that as a trading halt.
+- Moomoo intraday still needs the dynamic-universe exit proof generalized beyond
+  `alpaca:paper` receipts before shadow, then live.
 
 ## Cleanup Rule
 

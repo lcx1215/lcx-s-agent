@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+/**
+ * Data gateway smoke.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { buildFinanceDataGatewaySnapshot } from "../../src/agents/finance-data-gateway.ts";
 
 // The return type is spelled out because a mutable object-literal property widens to `string`

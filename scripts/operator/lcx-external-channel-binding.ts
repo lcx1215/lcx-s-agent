@@ -1,3 +1,9 @@
+/**
+ * External-channel binding: the operator binding surface.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
@@ -287,6 +293,8 @@ function sidecarDriftIsZero(summary: string | undefined): boolean {
 const RUNTIME_PROOF_NAMES = [
   "external_channel_source_drift_zero_after_selected_adapter",
   "external_message_channel_gateway_restarted_after_selected_adapter",
+  "external_channel_source_drift_zero_after_current_answer_path",
+  "external_message_channel_gateway_restarted_after_current_answer_path",
   "external_message_channel_status_ok_after_restart",
   "live_sidecar_source_drift_zero_after_selected_adapter",
   "live_gateway_and_external_proxy_restarted_after_selected_adapter",

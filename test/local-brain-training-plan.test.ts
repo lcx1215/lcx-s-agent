@@ -299,6 +299,24 @@ describe("local-brain-training-plan", () => {
       status: "historical_only",
       configuredSelectionStatus: "remote_only",
     });
+    expect(planSection(plan, "externalChannelBinding")).toMatchObject({
+      answerPath: "remote",
+      bindingMode: "current_remote_answer_path",
+      status: "ready_for_apply",
+      action:
+        "route_external_transport_to_current_remote_answer_path_and_collect_user_visible_proof",
+      bindingPolicy:
+        "external_transport_may_route_to_current_remote_answer_path_when_local_lane_is_historical",
+      activeTrainingOrEval: false,
+    });
+    expect(planSection(plan, "externalChannelBinding").selectedCleanAdapter).toBeUndefined();
+    expect(planSection(plan, "externalChannelBinding").missingProof).toEqual(
+      expect.arrayContaining([
+        "external_channel_source_drift_zero_after_current_answer_path",
+        "external_message_channel_gateway_restarted_after_current_answer_path",
+        "fresh_real_external_inbound_and_outbound_user_visible_observed",
+      ]),
+    );
     expect(plan.latestEval).toMatchObject({ promotionReady: false, passed: 0, total: 1 });
     expect(plan.decisions).toEqual(
       expect.arrayContaining([

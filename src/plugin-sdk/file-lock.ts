@@ -67,6 +67,14 @@ async function isStaleLock(lockPath: string, staleMs: number): Promise<boolean> 
   if (payload?.pid && !isPidAlive(payload.pid)) {
     return true;
   }
+  // A lock naming this very process, reached via the EEXIST path (re-entrant callers
+  // return before this function), can only be an orphan left by a failed unlink.
+  // isPidAlive(own pid) is always true and stale may be Infinity, so without this the
+  // process deadlocks against its own leftover. Other live processes keep the old path.
+  const normalizedFile = lockPath.slice(0, -".lock".length);
+  if (payload?.pid === process.pid && !HELD_LOCKS.has(normalizedFile)) {
+    return true;
+  }
   if (payload?.createdAt) {
     const createdAt = Date.parse(payload.createdAt);
     if (!Number.isFinite(createdAt) || Date.now() - createdAt > staleMs) {

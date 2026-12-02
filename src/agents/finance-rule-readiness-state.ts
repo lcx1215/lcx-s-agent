@@ -12,6 +12,21 @@ import {
 import { financePositionLedgerPath, financeReadinessThresholdsPath } from "./finance-state-dir.js";
 import type { FinanceStrategyRule } from "./finance-strategy-rule-ledger.js";
 
+/**
+ * The bar ledger is append-only and can hold observations from more than one price basis.
+ * A forward-adjusted series and an unadjusted series disagree on every historical date by
+ * exactly the corporate-action factor; that is a *basis* difference, not two contradictory
+ * observations of the same fact. Mixing them makes trend/volatility math meaningless, so
+ * readiness declares the basis this system's rules were actually calibrated on.
+ *
+ * This is NOT a quality judgement about sources and NOT a relaxed gate: every excluded
+ * cross-source disagreement stays reported in `sourceSelection.allSourcesDivergentDates`
+ * and is surfaced as `crossSourceDivergentDates` below. Only `divergentDates` (same-basis
+ * conflicts) feeds `rule.barConflicts`. If the declared basis is absent from a book, the
+ * reader falls back to the unfiltered ledger rather than reporting an empty book as calm.
+ */
+const READINESS_BAR_ORIGIN = "sina-us-eod-history";
+
 /** A verified read shared only within one observation, never across books or cutoffs. */
 export type FinancePositionLedgerObservation = Readonly<{
   directory: string;
@@ -28,6 +43,10 @@ export type FinanceRuleReadinessState = Readonly<{
       recordCount: number;
       instrumentCount: number;
       newestMarketDate: string | null;
+      /** Basis declared for this read; null means the unfiltered ledger was used. */
+      declaredOrigin: string | null;
+      /** Cross-basis disagreements, reported even though they no longer block readiness. */
+      crossSourceDivergentDates: number;
     }>;
     positions: Readonly<{
       kind: "sqlite";
@@ -112,10 +131,24 @@ export async function readFinanceRuleReadinessState(params: {
   let newestMarketDate: string | null = null;
   let barDatabasePresent = false;
   let barSource: FinanceRuleReadinessState["barSource"] = null;
+  let declaredBarOrigin: string | null = null;
+  let crossSourceDivergentDates = 0;
   try {
     barDatabasePresent = await financeBarLedgerExists(params.directory);
     if (barDatabasePresent) {
-      const ledger = await readFinanceBarLedger(params.directory, { asOf: params.asOf });
+      const basisRead = await readFinanceBarLedger(params.directory, {
+        asOf: params.asOf,
+        source: { origin: READINESS_BAR_ORIGIN },
+      });
+      // An absent declared basis is NOT a calm book. Fall back to the unfiltered ledger so a
+      // brand-new book (or a renamed source) still reports its real conflicts instead of an
+      // empty window that would read as "nothing adverse happened".
+      const ledger =
+        basisRead.sourceSelection?.matchedRecordCount === 0
+          ? await readFinanceBarLedger(params.directory, { asOf: params.asOf })
+          : basisRead;
+      declaredBarOrigin = ledger.sourceSelection ? READINESS_BAR_ORIGIN : null;
+      crossSourceDivergentDates = ledger.sourceSelection?.allSourcesDivergentDateCount ?? 0;
       barRecordCount = ledger.recordCount;
       const instruments = new Set<string>();
       for (const bar of ledger.bars) {
@@ -162,6 +195,8 @@ export async function readFinanceRuleReadinessState(params: {
         recordCount: barRecordCount,
         instrumentCount,
         newestMarketDate,
+        declaredOrigin: declaredBarOrigin,
+        crossSourceDivergentDates,
       },
       positions: {
         kind: "sqlite" as const,
@@ -197,6 +232,10 @@ export function financeRuleReadinessSection(
       barCount: readiness.barCount,
       barSource: state.barSource,
       barConflicts: readiness.barConflicts,
+      // Declaring one price basis is not hiding the others: report both the basis used and
+      // how many cross-basis disagreements were set aside from the readiness conflict count.
+      declaredBarOrigin: state.dataStores.bars.declaredOrigin,
+      crossSourceDivergentDates: state.dataStores.bars.crossSourceDivergentDates,
       thresholdsFile: state.thresholdsFile,
       thresholdsDeclared: state.thresholdsDeclared,
       thresholdsError: state.thresholdsError,

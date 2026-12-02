@@ -1,3 +1,9 @@
+/**
+ * Local-brain training plan: what to train next, from the current record.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import { execFile, type ExecFileOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
@@ -212,13 +218,16 @@ type LegacyLiveExternalBrainBindingSnapshot = {
     | "deferred_active_training_or_eval"
     | "deferred_guard_adapter_mismatch"
     | "deferred_latest_promotion_stale"
-    | "ready_for_live_runtime_binding";
+    | "ready_for_live_runtime_binding"
+    | "ready_for_remote_runtime_binding";
   action:
     | "produce_clean_selected_adapter_before_live_binding"
     | "wait_for_current_eval_then_bind_live_to_selected_clean_adapter"
     | "wait_for_active_guard_then_restart_with_selected_clean_adapter"
     | "run_promotion_audit_then_bind_live_to_selected_clean_adapter"
-    | "route_external_transport_to_selected_clean_answer_path_and_collect_user_visible_proof";
+    | "wait_for_current_eval_then_route_external_transport_to_current_answer_path"
+    | "route_external_transport_to_selected_clean_answer_path_and_collect_user_visible_proof"
+    | "route_external_transport_to_current_remote_answer_path_and_collect_user_visible_proof";
   missingProof: string[];
   externalChannelMissingProof: string[];
   successCondition: string[];
@@ -236,6 +245,9 @@ type ExternalChannelBindingPlanSnapshot = {
   role: "owner_agent_communication_medium";
   objective: "external_receives_current_best_verified_lcx_agent_answer";
   readiness: "external_channel_binding_ready";
+  /** Which answer path this binding proof is for. A remote path needs no local LoRA adapter. */
+  answerPath: "remote" | "local_adapter";
+  bindingMode: "current_remote_answer_path" | "selected_clean_adapter";
   selectedCleanAdapter?: string;
   selectedCleanEval?: LegacyLiveExternalBrainBindingSnapshot["selectedCleanEval"];
   activeTrainingOrEval: boolean;
@@ -252,13 +264,17 @@ type ExternalChannelBindingPlanSnapshot = {
     | "wait_for_current_eval_then_route_external_transport_to_selected_clean_answer_path"
     | "wait_for_active_guard_then_restart_with_selected_clean_adapter"
     | "run_promotion_audit_then_route_external_transport_to_selected_clean_answer_path"
+    | "wait_for_current_eval_then_route_external_transport_to_current_answer_path"
     | "route_external_transport_to_selected_clean_answer_path_and_collect_user_visible_proof"
+    | "route_external_transport_to_current_remote_answer_path_and_collect_user_visible_proof"
     | "keep_waiting_for_real_external_user_visible_proof"
     | "none_external_channel_user_visible_observed";
   missingProof: string[];
   successCondition: string[];
   statusCommand: string;
-  bindingPolicy: "external_transport_may_only_route_to_selected_clean_answer_path";
+  bindingPolicy:
+    | "external_transport_may_only_route_to_selected_clean_answer_path"
+    | "external_transport_may_route_to_current_remote_answer_path_when_local_lane_is_historical";
   userVisibleProofPolicy: "user_visible_observed_requires_fresh_real_external_inbound_and_outbound";
   userVisibleObserved: boolean;
   ownerSnapshotPath?: string;
@@ -2167,17 +2183,30 @@ function externalChannelBindingSnapshot(params: {
   activeGuardAdapterTruth: ActiveGuardAdapterTruthSnapshot;
   latestPromotedAdapter?: string;
   latestPromotedAt?: string;
+  /** True only when the configured model lane is remote-only and the local adapter lane is historical. */
+  localModelLaneHistoricalOnly: boolean;
 }): ExternalChannelBindingPlanSnapshot {
   const selectedCleanAdapter = params.qwenCapabilityConsolidation.selectedCleanAdapter;
+  const remoteAnswerPath = params.localModelLaneHistoricalOnly;
   const activeTrainingOrEval =
     params.activeProcesses.length > 0 ||
     params.activeHeavyEvalCounts.localBrainEval > 0 ||
     params.activeHeavyEvalCounts.externalLocalBrainEval > 0 ||
     params.activeHeavyEvalCounts.mlx > 0;
-  const guardAdapterMismatchReasons = params.activeGuardAdapterTruth.activeGuardMismatchReasons;
-  const latestPromotedAdapterStillClean =
-    params.activeGuardAdapterTruth.latestPromotedAdapterStillClean;
-  const missingProof = [
+  const guardAdapterMismatchReasons = remoteAnswerPath
+    ? []
+    : params.activeGuardAdapterTruth.activeGuardMismatchReasons;
+  const latestPromotedAdapterStillClean = remoteAnswerPath
+    ? null
+    : params.activeGuardAdapterTruth.latestPromotedAdapterStillClean;
+  const remoteAnswerPathMissingProof = [
+    activeTrainingOrEval ? "current_training_eval_or_mlx_finished" : undefined,
+    "external_channel_source_drift_zero_after_current_answer_path",
+    "external_message_channel_gateway_restarted_after_current_answer_path",
+    "external_message_channel_status_ok_after_restart",
+    "fresh_real_external_inbound_and_outbound_user_visible_observed",
+  ].filter((entry): entry is string => Boolean(entry));
+  const localAdapterMissingProof = [
     selectedCleanAdapter ? undefined : "selected_clean_adapter",
     activeTrainingOrEval ? "current_training_eval_or_mlx_finished" : undefined,
     guardAdapterMismatchReasons.length > 0 ? "active_guard_uses_selected_clean_adapter" : undefined,
@@ -2189,11 +2218,26 @@ function externalChannelBindingSnapshot(params: {
     "external_message_channel_status_ok_after_restart",
     "fresh_real_external_inbound_and_outbound_user_visible_observed",
   ].filter((entry): entry is string => Boolean(entry));
+  const missingProof = remoteAnswerPath ? remoteAnswerPathMissingProof : localAdapterMissingProof;
   let status: ExternalChannelBindingPlanSnapshot["status"];
   let action: ExternalChannelBindingPlanSnapshot["action"];
   let legacyStatus: LegacyLiveExternalBrainBindingSnapshot["status"];
   let legacyAction: LegacyLiveExternalBrainBindingSnapshot["action"];
-  if (!selectedCleanAdapter) {
+  if (remoteAnswerPath) {
+    if (activeTrainingOrEval) {
+      status = "deferred_active_training_or_eval";
+      action = "wait_for_current_eval_then_route_external_transport_to_current_answer_path";
+      legacyStatus = "deferred_active_training_or_eval";
+      legacyAction = "wait_for_current_eval_then_route_external_transport_to_current_answer_path";
+    } else {
+      status = "ready_for_apply";
+      action =
+        "route_external_transport_to_current_remote_answer_path_and_collect_user_visible_proof";
+      legacyStatus = "ready_for_remote_runtime_binding";
+      legacyAction =
+        "route_external_transport_to_current_remote_answer_path_and_collect_user_visible_proof";
+    }
+  } else if (!selectedCleanAdapter) {
     status = "blocked_no_selected_clean_adapter";
     action = "produce_clean_selected_adapter_before_external_channel_binding";
     legacyStatus = "blocked_no_selected_clean_adapter";
@@ -2227,22 +2271,38 @@ function externalChannelBindingSnapshot(params: {
     role: "owner_agent_communication_medium",
     objective: "external_receives_current_best_verified_lcx_agent_answer",
     readiness: "external_channel_binding_ready",
-    selectedCleanAdapter,
-    selectedCleanEval: params.qwenCapabilityConsolidation.selectedCleanEval,
+    answerPath: remoteAnswerPath ? "remote" : "local_adapter",
+    bindingMode: remoteAnswerPath ? "current_remote_answer_path" : "selected_clean_adapter",
+    ...(remoteAnswerPath
+      ? {}
+      : {
+          selectedCleanAdapter,
+          selectedCleanEval: params.qwenCapabilityConsolidation.selectedCleanEval,
+        }),
     activeTrainingOrEval,
     status,
     action,
     missingProof,
-    successCondition: [
-      "selectedCleanAdapter is promotionReady with failedCaseIds=[], parseErrorCaseIds=[], parseRecoveredCaseIds=[]",
-      "no active local-brain-distill-eval, mlx_lm generate, mlx_lm lora, or guard restart window",
-      "active guard uses selectedCleanAdapter or is restarted from it after idle",
-      "External transport connector routes to the selected clean LCX answer path with zero source drift",
-      "external channel status is ok",
-      "user-visible-observed remains false until fresh real External inbound/outbound evidence exists",
-    ],
+    successCondition: remoteAnswerPath
+      ? [
+          "runtime configuration observes remote-only model selections and no active local adapter lane",
+          "no active local-brain-distill-eval, mlx_lm generate, mlx_lm lora, or guard restart window",
+          "External transport connector routes to the current remote answer path with zero source drift",
+          "external channel status is ok",
+          "user-visible-observed remains false until fresh real External inbound/outbound evidence exists",
+        ]
+      : [
+          "selectedCleanAdapter is promotionReady with failedCaseIds=[], parseErrorCaseIds=[], parseRecoveredCaseIds=[]",
+          "no active local-brain-distill-eval, mlx_lm generate, mlx_lm lora, or guard restart window",
+          "active guard uses selectedCleanAdapter or is restarted from it after idle",
+          "External transport connector routes to the selected clean LCX answer path with zero source drift",
+          "external channel status is ok",
+          "user-visible-observed remains false until fresh real External inbound/outbound evidence exists",
+        ],
     statusCommand: "node --import tsx scripts/operator/lcx-external-channel-binding.ts --json",
-    bindingPolicy: "external_transport_may_only_route_to_selected_clean_answer_path",
+    bindingPolicy: remoteAnswerPath
+      ? "external_transport_may_route_to_current_remote_answer_path_when_local_lane_is_historical"
+      : "external_transport_may_only_route_to_selected_clean_answer_path",
     userVisibleProofPolicy:
       "user_visible_observed_requires_fresh_real_external_inbound_and_outbound",
     userVisibleObserved: false,
@@ -2275,12 +2335,12 @@ function applyExternalChannelOwnerSnapshot(params: {
   const ownerStatusIsRuntimeProof =
     ownerStatus === "channel_runtime_probe_ok_user_visible_pending" ||
     ownerStatus === "channel_runtime_probe_ok_user_visible_observed";
-  if (
-    !ownerStatusIsRuntimeProof ||
-    !params.plan.selectedCleanAdapter ||
-    ownerSelectedCleanAdapter !== params.plan.selectedCleanAdapter ||
-    params.plan.activeTrainingOrEval
-  ) {
+  const remoteAnswerPath = params.plan.answerPath === "remote";
+  const ownerMatchesAnswerPath =
+    remoteAnswerPath ||
+    (params.plan.selectedCleanAdapter !== undefined &&
+      ownerSelectedCleanAdapter === params.plan.selectedCleanAdapter);
+  if (!ownerStatusIsRuntimeProof || !ownerMatchesAnswerPath || params.plan.activeTrainingOrEval) {
     return params.plan;
   }
   const missingProof = stringArray(ownerBinding?.missingProof);
@@ -3762,6 +3822,13 @@ export async function buildLocalBrainTrainingPlan(
   });
   const activeHeavyEval = activeHeavyEvalSummary(activeProcesses);
   const activeGuardEvolutionCooldown = activeGuardEvolutionCooldownSnapshot(activeProcesses);
+  const runtimeConfiguration = await readRuntimeConfiguration();
+  const miniMaxTeacherRuntime = await readMiniMaxTeacherRuntimeSnapshot(runtimeConfiguration);
+  const localModelLaneRelevance = inspectLocalModelLaneRelevance({
+    configuration: runtimeConfiguration,
+    processObservation: activeProcessObservation,
+    teacherEnabled: miniMaxTeacherRuntime.enabled,
+  });
   const externalChannelBindingOwnerSnapshot = await readJsonRecord(
     DEFAULT_EXTERNAL_CHANNEL_BINDING_SNAPSHOT_PATH,
   );
@@ -3774,6 +3841,7 @@ export async function buildLocalBrainTrainingPlan(
       activeGuardAdapterTruth,
       latestPromotedAdapter,
       latestPromotedAt,
+      localModelLaneHistoricalOnly: localModelLaneRelevance.status === "historical_only",
     }),
   });
   const liveExternalBrainBinding = legacyLiveExternalBrainBindingSnapshot({
@@ -3786,13 +3854,6 @@ export async function buildLocalBrainTrainingPlan(
   });
   const latestTeacher = latestTeacherSnapshot(quotaEvents);
   const latestQuotaStatus = latestQuotaStatusSnapshot(quotaEvents);
-  const runtimeConfiguration = await readRuntimeConfiguration();
-  const miniMaxTeacherRuntime = await readMiniMaxTeacherRuntimeSnapshot(runtimeConfiguration);
-  const localModelLaneRelevance = inspectLocalModelLaneRelevance({
-    configuration: runtimeConfiguration,
-    processObservation: activeProcessObservation,
-    teacherEnabled: miniMaxTeacherRuntime.enabled,
-  });
   const latestGuardStartAt = eventTime(latestGuardStart);
   const stableEvalTimeoutCountAfterLatestStart = countEvalTimeoutsAfter(
     guardEvents,

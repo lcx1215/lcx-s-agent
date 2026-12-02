@@ -1068,6 +1068,22 @@ export async function readAlpacaPaperSafetyFacts(
     if (protection.unresolved.length) {
       refuse("alpaca_safety_facts_inconsistent");
     }
+    // Working orders for *this* instrument, minus the protective ones that the gate
+    // tracks separately. This used to be a hardcoded empty list, so the gate's
+    // "no pending orders" rule was declared and never enforced here while moomoo
+    // enforced it — one rule, two behaviours, depending on the venue.
+    const protectiveIds = new Set(
+      [...protection.protective, ...protection.protectiveBuy].map((order) => order.id),
+    );
+    const workingOpenOrderIds = orders
+      .map(record)
+      .filter(
+        (order) =>
+          string(order.symbol) === options.instrument &&
+          string(order.id).trim() !== "" &&
+          !protectiveIds.has(string(order.id)),
+      )
+      .map((order) => string(order.id));
     let quote: Record<string, unknown>;
     let boundQuote = options.boundQuote;
     if (boundQuote) {
@@ -1145,7 +1161,7 @@ export async function readAlpacaPaperSafetyFacts(
         protectiveBuyOrders: protection.protectiveBuy.filter(
           (order) => order.instrument === options.instrument,
         ),
-        openOrderIds: [],
+        openOrderIds: workingOpenOrderIds,
         unresolvedOrderIds: [],
         ...(evidence.reconciledThroughClaimId === undefined
           ? {}

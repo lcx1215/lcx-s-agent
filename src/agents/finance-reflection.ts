@@ -19,6 +19,16 @@
  * number with nothing behind it.
  */
 
+import {
+  DISPLAY_Z,
+  convictionToProbability,
+  effectiveOutcomeRecord,
+  wilsonBound,
+} from "./finance-confidence-bounds.js";
+
+/** Below this many scored calls the record is shown, but explicitly not as a conclusion. */
+const MIN_CONCLUSIVE_SAMPLES = 30;
+
 export type ScoredSample = Readonly<{
   instrument: string;
   asOf: string;
@@ -28,17 +38,46 @@ export type ScoredSample = Readonly<{
   outcome: 0 | 1;
   /** Percentage move over the horizon, signed. */
   movePct: number;
+  /**
+   * What `outcome` was judged on. `excess_vs_benchmark`: the call's signed move minus the
+   * benchmark's (SPY) over the same bars, so a rising market does not make every buy "right".
+   * `absolute`: the raw signed move (the benchmark itself, and records filed before 2026-11-24).
+   */
+  outcomeBasis?: "excess_vs_benchmark" | "absolute";
+  /** Signed move in excess of the benchmark, percent; present on excess-basis rows. */
+  excessMovePct?: number;
+  benchmark?: string;
 }>;
+
+/**
+ * Whose calls these are. `signal_sampler` = the model-free nightly sampler (chart structure fused
+ * with macro/news); `reviewer` = decisions a model reviewer actually approved. A model must never
+ * be told the sampler's record is its own: it would "correct" itself for calls it never made.
+ */
+export type ReflectionSubject = "signal_sampler" | "reviewer";
 
 export type ReflectionSummary = Readonly<{
   scope: "forecast_directional_accuracy_only";
+  subject?: ReflectionSubject;
+  /** True when every call carried the same fixed conviction: no probability was claimed. */
+  convictionIsPlaceholder?: boolean;
   instrument: string | null;
   samples: number;
   hitRate: number | null;
   meanClaimed: number | null;
+  /**
+   * Mean claimed probability of being right (conviction mapped 0 -> 0.5, 1 -> 1). Brier and
+   * the overconfidence gap are computed on this, not on the raw conviction intensity.
+   */
+  meanClaimedProbability?: number | null;
+  /** Two-sided 95% Wilson interval on the hit rate. */
+  hitRateLow?: number | null;
+  hitRateHigh?: number | null;
   brier: number | null;
   /** Positive means it claimed more confidence than it delivered. */
   overconfidenceGap: number | null;
+  /** True only when the claimed probability lies outside the hit-rate interval. */
+  overconfidenceSignificant?: boolean;
   /** A few concrete past calls, most recent last. */
   instances: readonly string[];
 }>;
@@ -49,7 +88,13 @@ function mean(values: readonly number[]): number | null {
 
 export function buildReflection(
   scored: readonly ScoredSample[],
-  options: { instrument?: string; instanceLimit?: number } = {},
+  options: {
+    instrument?: string;
+    instanceLimit?: number;
+    subject?: ReflectionSubject;
+    /** The caller stored a fixed conviction, not a claim (the intraday ledger stores 1). */
+    convictionIsPlaceholder?: boolean;
+  } = {},
 ): ReflectionSummary {
   const instrument = options.instrument?.toUpperCase();
   const limit = options.instanceLimit ?? 5;
@@ -64,8 +109,12 @@ export function buildReflection(
       samples: 0,
       hitRate: null,
       meanClaimed: null,
+      meanClaimedProbability: null,
+      hitRateLow: null,
+      hitRateHigh: null,
       brier: null,
       overconfidenceGap: null,
+      overconfidenceSignificant: false,
       instances: [],
     };
   }
@@ -74,7 +123,25 @@ export function buildReflection(
   const claimed = pool.map((sample) => sample.conviction);
   const hitRate = mean(outcomes);
   const meanClaimed = mean(claimed);
-  const brier = mean(pool.map((sample) => (sample.conviction - sample.outcome) ** 2));
+  // A fixed conviction (the intraday path stores 1 for every call) is a placeholder, not a
+  // claim. Scoring it would report "overconfident by 1 - hitRate" forever, so no calibration
+  // number is derived from it; the hit rate and its interval still stand.
+  const convictionIsPlaceholder = options.convictionIsPlaceholder === true;
+  const probabilities = pool.map((sample) => convictionToProbability(sample.conviction));
+  const meanClaimedProbability = convictionIsPlaceholder ? null : mean(probabilities);
+  const brier = convictionIsPlaceholder
+    ? null
+    : mean(pool.map((sample, index) => (probabilities[index] - sample.outcome) ** 2));
+  // The range shown is taken on the independent-equivalent record: one night's calls on
+  // correlated ETFs, scored over overlapping weeks, are not that many separate pieces of evidence.
+  const record = effectiveOutcomeRecord(pool);
+  const interval = wilsonBound(record.effectiveCorrect, record.effective, DISPLAY_Z);
+  const overconfidenceGap =
+    hitRate === null || meanClaimedProbability === null ? null : meanClaimedProbability - hitRate;
+  const overconfidenceSignificant =
+    interval !== null &&
+    meanClaimedProbability !== null &&
+    (meanClaimedProbability > interval.upper || meanClaimedProbability < interval.lower);
 
   const instances = pool
     .slice(-limit)
@@ -95,12 +162,18 @@ export function buildReflection(
 
   return {
     scope: "forecast_directional_accuracy_only",
+    ...(options.subject === undefined ? {} : { subject: options.subject }),
+    convictionIsPlaceholder,
     instrument: instrument ?? null,
     samples: pool.length,
     hitRate,
     meanClaimed,
+    meanClaimedProbability,
+    hitRateLow: interval?.lower ?? null,
+    hitRateHigh: interval?.upper ?? null,
     brier,
-    overconfidenceGap: hitRate === null || meanClaimed === null ? null : meanClaimed - hitRate,
+    overconfidenceGap,
+    overconfidenceSignificant,
     instances,
   };
 }
@@ -125,12 +198,57 @@ export function renderReflection(summary: ReflectionSummary): string {
     "Scope: forecast direction accuracy only; these scores do not measure executed or net trading P&L.",
   );
   const scope = summary.instrument ? " on " + summary.instrument : " across the pool";
-  lines.push("Your track record" + scope + " over " + summary.samples + " scored calls:");
+  if (summary.subject === "signal_sampler") {
+    lines.push(
+      "Track record of the system's model-free signal sampler (chart structure fused with " +
+        "macro/news)" +
+        scope +
+        " over " +
+        summary.samples +
+        " scored calls. These are NOT your own calls: use them as a base rate for those " +
+        "signals, never as a reason to adjust your own confidence.",
+    );
+  } else {
+    lines.push("Your track record" + scope + " over " + summary.samples + " scored calls:");
+  }
   if (summary.hitRate !== null) {
-    lines.push("- calls that were right: " + (summary.hitRate * 100).toFixed(1) + "%");
+    const interval =
+      summary.hitRateLow !== undefined &&
+      summary.hitRateLow !== null &&
+      summary.hitRateHigh !== undefined &&
+      summary.hitRateHigh !== null
+        ? { lower: summary.hitRateLow, upper: summary.hitRateHigh }
+        : wilsonBound(Math.round(summary.hitRate * summary.samples), summary.samples, DISPLAY_Z);
+    lines.push(
+      "- calls that were right: " +
+        (summary.hitRate * 100).toFixed(1) +
+        "%" +
+        (interval
+          ? " (95% range " +
+            (interval.lower * 100).toFixed(0) +
+            "%-" +
+            (interval.upper * 100).toFixed(0) +
+            "%)"
+          : ""),
+    );
+    if (summary.samples < MIN_CONCLUSIVE_SAMPLES) {
+      lines.push(
+        "- only " +
+          summary.samples +
+          " scored calls: the range above is too wide to support any adjustment; " +
+          "treat it as no evidence either way",
+      );
+    }
   }
   if (summary.meanClaimed !== null) {
     lines.push("- average conviction you claimed: " + summary.meanClaimed.toFixed(3));
+  }
+  if (summary.meanClaimedProbability !== undefined && summary.meanClaimedProbability !== null) {
+    lines.push(
+      "- that conviction implies being right " +
+        (summary.meanClaimedProbability * 100).toFixed(1) +
+        "% of the time",
+    );
   }
   if (summary.brier !== null) {
     lines.push(
@@ -139,7 +257,13 @@ export function renderReflection(summary: ReflectionSummary): string {
         " (0.25 is what always saying 50/50 would score; lower is better)",
     );
   }
-  if (summary.overconfidenceGap !== null && summary.overconfidenceGap > 0.05) {
+  if (
+    summary.subject !== "signal_sampler" &&
+    summary.overconfidenceGap !== null &&
+    summary.overconfidenceGap > 0.05 &&
+    summary.overconfidenceSignificant !== false &&
+    summary.samples >= MIN_CONCLUSIVE_SAMPLES
+  ) {
     lines.push(
       "- you claimed more confidence than you delivered by " +
         summary.overconfidenceGap.toFixed(3) +

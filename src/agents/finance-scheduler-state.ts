@@ -9,6 +9,7 @@ import {
 } from "./finance-scheduler-ledger.js";
 import { FINANCE_SCHEDULER_LOCK } from "./finance-scheduler-lock.js";
 import { FINANCE_DAILY_CYCLE_RUNS_FILENAME } from "./finance-state-dir.js";
+import { venueBroker } from "./finance-venue.js";
 
 export const FINANCE_SCHEDULER_TICK_MS = 60_000;
 export const FINANCE_SCHEDULER_CYCLE_STAGES = [
@@ -71,6 +72,7 @@ export type FinanceSchedulerIntradayLastTick = Readonly<{
     | "reward_target"
     | "pre_close"
     | "no_trigger"
+    | "opening_range_flip_exit"
     | "monitor_tick_failed"
     | "monitor_result_invalid";
   referenceTime?: string;
@@ -99,6 +101,31 @@ export type SchedulerState = {
   lastRun?: Record<string, unknown>;
 };
 
+/**
+ * A crash can leave `lastStatus[mode] = "running"` forever, which makes `fire()` block every
+ * future attempt for that mode. A same-ET-date status stays running: the previous child may
+ * have reached the venue and replay is unsafe. A status from a prior ET date is stale by
+ * definition; mark it interrupted so the next slot can run without replaying that date.
+ */
+export function reconcileStaleSchedulerRunningState(
+  state: SchedulerState,
+  etDate: string,
+): Array<{ mode: string; attemptedDate: string | null }> {
+  const recovered: Array<{ mode: string; attemptedDate: string | null }> = [];
+  for (const mode of ["day", "night"] as const) {
+    if (state.lastStatus[mode] !== "running") {
+      continue;
+    }
+    const attemptedDate = state.lastFired[mode] ?? null;
+    if (attemptedDate === etDate) {
+      continue;
+    }
+    state.lastStatus[mode] = "interrupted";
+    recovered.push({ mode, attemptedDate });
+  }
+  return recovered;
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -126,6 +153,7 @@ const FINANCE_SCHEDULER_INTRADAY_REASONS = new Set([
   "reward_target",
   "pre_close",
   "no_trigger",
+  "opening_range_flip_exit",
   "monitor_tick_failed",
   "monitor_result_invalid",
 ]);
@@ -276,9 +304,18 @@ function parseSchedulerState(raw: string): SchedulerState {
       ([mode, status]) =>
         (mode === "day" || mode === "night") &&
         typeof status === "string" &&
-        ["running", "succeeded", "failed", "timed_out", "cancelled", "spawn_error"].includes(
-          status,
-        ),
+        [
+          "running",
+          "succeeded",
+          "completed",
+          "failed",
+          "timed_out",
+          "cancelled",
+          "spawn_error",
+          // Written by reconcileStaleSchedulerRunningState; without it the recovered state could
+          // not be read back and the scheduler refused to start (finance-scheduler.test, 2026-11-25).
+          "interrupted",
+        ].includes(status),
     );
   if (
     !isObject(parsed) ||
@@ -337,7 +374,7 @@ export function writeFinanceSchedulerState(directory: string, state: SchedulerSt
   initializeFinanceSchedulerDatabase(directory);
   const terminal =
     state.lastRun &&
-    ["succeeded", "failed", "timed_out", "cancelled", "spawn_error"].includes(
+    ["succeeded", "completed", "failed", "timed_out", "cancelled", "spawn_error"].includes(
       String(state.lastRun.status),
     ) &&
     (state.lastRun.mode === "day" || state.lastRun.mode === "night")
@@ -428,7 +465,9 @@ export function inspectFinanceSchedulerProgress(
       return { status: "invalid" };
     }
     const venue =
-      progress.venue === "paper" || progress.venue === "alpaca" ? progress.venue : "unknown";
+      typeof progress.venue === "string" && progress.venue.trim()
+        ? progress.venue.trim()
+        : "unknown";
     const executionPolicyAuthorizationMode = resolveProgressAuthorizationMode(
       progress.executionPolicyAuthorizationMode,
       progress.executionPolicyExpiresAt,
@@ -440,15 +479,13 @@ export function inspectFinanceSchedulerProgress(
     const executionPolicyStatus =
       venue === "paper"
         ? "not_required"
-        : venue !== "alpaca"
-          ? "unknown"
-          : executionPolicyAuthorizationMode === "until_revoked"
-            ? "until_revoked"
-            : executionPolicyAuthorizationMode !== "until_expiry" || !Number.isFinite(expires)
-              ? "unavailable"
-              : expires <= now
-                ? "expired"
-                : "current";
+        : executionPolicyAuthorizationMode === "until_revoked"
+          ? "until_revoked"
+          : executionPolicyAuthorizationMode !== "until_expiry" || !Number.isFinite(expires)
+            ? "unavailable"
+            : expires <= now
+              ? "expired"
+              : "current";
     const intradayControllerPolicyAuthorizationMode = resolveProgressAuthorizationMode(
       progress.intradayControllerPolicyAuthorizationMode,
       progress.intradayControllerPolicyExpiresAt,
@@ -458,7 +495,9 @@ export function inspectFinanceSchedulerProgress(
         ? Date.parse(progress.intradayControllerPolicyExpiresAt)
         : NaN;
     const intradayControllerPolicyStatus =
-      venue !== "alpaca" || !isObject(progress.intraday) || progress.intraday.enabled !== true
+      venueBroker(venue) !== "alpaca" ||
+      !isObject(progress.intraday) ||
+      progress.intraday.enabled !== true
         ? "not_applicable"
         : intradayControllerPolicyAuthorizationMode === "until_revoked"
           ? "until_revoked"

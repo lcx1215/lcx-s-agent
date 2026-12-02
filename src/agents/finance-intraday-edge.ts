@@ -13,22 +13,39 @@
  *   base fraction and says so; a diagnostic gap is not grounds for a trading halt.
  * - Matched lots are partial fills, so the thresholds require both a lot count and a
  *   fully-closed-entry count. Thirty partial lots from one entry is one trade, not thirty.
- * - It is not a significance test. The bound is one standard error below the mean, used
- *   as a conservative shrinkage rule, not as a claim that the edge is real.
+ * - It is not a significance test. Shrinking acts on one standard error (reversible);
+ *   blocking entries acts on 1.645 standard errors (one-sided 95%), because a block is
+ *   close to terminal. Both use the entry-clustered error, not the per-lot one: lots of
+ *   one entry share its outcome, so the per-lot error understates the uncertainty.
  */
+import { SHRINK_Z, TERMINAL_Z, clusteredStandardError } from "./finance-confidence-bounds.js";
 
 export const FINANCE_EDGE_CONDITIONING_POLICY = Object.freeze({
   /** Partial FIFO matches accumulate quickly; require enough before reading a mean. */
   minMatchedLots: 30,
   /** Distinct fully closed entries, so one large trade cannot masquerade as a sample. */
   minClosedEntries: 10,
-  /** Conservative bound: mean minus this many standard errors. */
-  standardErrorBand: 1,
+  /** Shrink bound: mean minus this many (entry-clustered) standard errors. */
+  standardErrorBand: SHRINK_Z,
+  /** Block bound: mean plus this many (entry-clustered) standard errors must stay below zero. */
+  blockStandardErrorBand: TERMINAL_Z,
   /** Never shrink below half of the declared risk fraction. */
   multiplierFloor: 0.5,
-  /** Positive mean whose lower bound crosses zero keeps three quarters. */
-  weakMultiplier: 0.75,
+  /** Positive mean whose lower bound crosses zero keeps the full fraction (owner: run boldly). */
+  weakMultiplier: 1,
 });
+
+function cohortStandardError(cohort: {
+  netPnlStandardError: number | null;
+  matchedLotCount: number;
+  fullyClosedEntryCount: number;
+}): number {
+  return clusteredStandardError(
+    cohort.netPnlStandardError as number,
+    cohort.matchedLotCount,
+    cohort.fullyClosedEntryCount,
+  );
+}
 
 export type FinanceEdgeCohort = Readonly<{
   matchedLotCount: number;
@@ -209,7 +226,10 @@ export function shouldBlockFinanceEntry(input: {
       `cohort ${cohort.matchedLotCount} lots / ${cohort.fullyClosedEntryCount} closed entries is below the block sample`,
     );
   }
-  const upperBound = cohort.netPnlMean + policy.standardErrorBand * cohort.netPnlStandardError;
+  const clusteredSe = cohortStandardError(cohort);
+  const blockBand =
+    (policy as { blockStandardErrorBand?: number }).blockStandardErrorBand ?? TERMINAL_Z;
+  const upperBound = cohort.netPnlMean + blockBand * clusteredSe;
   if (upperBound >= 0) {
     return Object.freeze({
       blocked: false,
@@ -217,7 +237,7 @@ export function shouldBlockFinanceEntry(input: {
         `optimistic bound ${upperBound.toFixed(4)} per matched lot is not negative; ` +
         "a weak mean shrinks size instead of blocking",
       mean: cohort.netPnlMean,
-      standardError: cohort.netPnlStandardError,
+      standardError: clusteredSe,
       upperBound,
     });
   }
@@ -225,11 +245,11 @@ export function shouldBlockFinanceEntry(input: {
     blocked: true,
     reason:
       `measured net cohort is negative even at its optimistic bound: ` +
-      `mean ${cohort.netPnlMean.toFixed(4)} + 1se ${cohort.netPnlStandardError.toFixed(4)} = ` +
+      `mean ${cohort.netPnlMean.toFixed(4)} + ${blockBand}se(entry-clustered) ${clusteredSe.toFixed(4)} = ` +
       `${upperBound.toFixed(4)} over ${cohort.matchedLotCount} matched lots / ` +
       `${cohort.fullyClosedEntryCount} closed entries; new entries refused`,
     mean: cohort.netPnlMean,
-    standardError: cohort.netPnlStandardError,
+    standardError: clusteredSe,
     upperBound,
   });
 }
@@ -274,7 +294,8 @@ export function conditionFinanceRiskFraction(input: {
         `is below ${policy.minMatchedLots}/${policy.minClosedEntries}; the base risk fraction is retained`,
     ]);
   }
-  const lowerBound = cohort.netPnlMean - policy.standardErrorBand * cohort.netPnlStandardError;
+  const clusteredSe = cohortStandardError(cohort);
+  const lowerBound = cohort.netPnlMean - policy.standardErrorBand * clusteredSe;
   if (cohort.netPnlMean <= 0) {
     return Object.freeze({
       multiplier: policy.multiplierFloor,
@@ -290,7 +311,7 @@ export function conditionFinanceRiskFraction(input: {
       multiplier: policy.weakMultiplier,
       verdict: "weak" as const,
       reasons: Object.freeze([
-        `net mean ${cohort.netPnlMean.toFixed(4)} minus one standard error ${cohort.netPnlStandardError.toFixed(4)} ` +
+        `net mean ${cohort.netPnlMean.toFixed(4)} minus one entry-clustered standard error ${clusteredSe.toFixed(4)} ` +
           `does not clear zero; risk fraction scaled to ${policy.weakMultiplier}`,
       ]),
     });

@@ -1,3 +1,9 @@
+/**
+ * Local paths.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";

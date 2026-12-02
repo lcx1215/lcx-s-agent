@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+/**
+ * Finance source heartbeat.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
@@ -70,8 +76,13 @@ export async function runFinanceSourceHeartbeatCli(
     if (json) {
       process.stdout.write(`${JSON.stringify(last, null, 2)}\n`);
     } else {
+      // `checked=0` used to look like a quiet success. Say explicitly that nothing was
+      // probed because the interval has not elapsed; a human reading this must not
+      // mistake a throttled no-op for a healthy set of sources.
+      const skipped = last.skippedProviders.length;
       process.stdout.write(
         `heartbeat providers=${last.providerCount} checked=${last.checkedProviders.length} ` +
+          `skipped=${skipped}${skipped === last.providerCount ? " (all throttled; no probe ran, use --force)" : ""} ` +
           `healthy=${last.healthyCount} degraded=${last.degradedCount} unhealthy=${last.unhealthyCount}\n`,
       );
     }

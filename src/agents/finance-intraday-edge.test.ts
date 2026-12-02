@@ -46,10 +46,12 @@ describe("conditional risk fraction from measured net outcomes", () => {
       verdict: "non_positive_mean",
     });
   });
-  it("keeps three quarters when a positive mean's lower bound crosses zero", () => {
+  // 2026-11-24: a positive mean that is merely noisy keeps the full fraction (owner: run Paper
+  // boldly); only a measured non-positive mean shrinks it.
+  it("keeps the full fraction when a positive mean's lower bound crosses zero", () => {
     expect(
       conditionFinanceRiskFraction({ cohort: cohort({ netPnlMean: 10, netPnlStandardError: 12 }) }),
-    ).toMatchObject({ multiplier: 0.75, verdict: "weak" });
+    ).toMatchObject({ multiplier: 1, verdict: "weak" });
   });
   it("never widens risk, even for an implausibly strong sample", () => {
     expect(
@@ -84,13 +86,14 @@ describe("conditional risk fraction from measured net outcomes", () => {
 });
 
 describe("negative-edge entry block", () => {
+  // 2026-11-24: the block uses the entry-clustered error (40 lots / 20 entries -> x sqrt(2)) at the
+  // one-sided 95% band (1.645): upper = -5 + 1.645 * sqrt(2) = -2.674.
   it("blocks only when the optimistic bound is still negative", () => {
-    expect(
-      shouldBlockFinanceEntry({ cohort: cohort({ netPnlMean: -5, netPnlStandardError: 1 }) }),
-    ).toMatchObject({
-      blocked: true,
-      upperBound: -4,
+    const blocked = shouldBlockFinanceEntry({
+      cohort: cohort({ netPnlMean: -5, netPnlStandardError: 1 }),
     });
+    expect(blocked.blocked).toBe(true);
+    expect(blocked.upperBound).toBeCloseTo(-5 + 1.645 * Math.SQRT2, 6);
     expect(
       shouldBlockFinanceEntry({ cohort: cohort({ netPnlMean: -0.5, netPnlStandardError: 1 }) }),
     ).toMatchObject({

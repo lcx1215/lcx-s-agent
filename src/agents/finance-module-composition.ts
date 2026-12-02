@@ -75,6 +75,7 @@ function freezeNode(node: FinanceModuleCompositionNode): FinanceModuleCompositio
     id: node.id,
     moduleId: node.moduleId,
     dependsOn: Object.freeze([...node.dependsOn]),
+    ...(node.action === undefined ? {} : { action: node.action }),
   });
 }
 
@@ -98,6 +99,18 @@ export function parseFinanceModuleComposition(
   }
   if (!isRecord(value)) {
     compositionError("must be an object");
+  }
+  // Idempotent: the runner parses a caller's selection, then buildPlan parses it AGAIN via
+  // planFinanceBrainOrchestration. The second time `value` is already a normalized composition
+  // (it carries schemaVersion/topology fields), which the strict proposal validator below would
+  // reject as "authority-changing fields". A value already stamped with our own schema version is
+  // our own output — accept it unchanged rather than re-validating it as a raw proposal.
+  if (
+    value.schemaVersion === FINANCE_MODULE_COMPOSITION_SCHEMA_VERSION &&
+    Array.isArray(value.nodes) &&
+    Array.isArray(value.topologicalOrder)
+  ) {
+    return value as FinanceModuleComposition;
   }
   const unknownKeys = Object.keys(value).filter((key) => !["nodes", "maxReplans"].includes(key));
   if (unknownKeys.length > 0) {
@@ -131,10 +144,19 @@ export function parseFinanceModuleComposition(
       compositionError("nodes must contain objects");
     }
     const nodeKeys = Object.keys(rawNode).filter(
-      (key) => !["id", "moduleId", "dependsOn"].includes(key),
+      (key) => !["id", "moduleId", "dependsOn", "action"].includes(key),
     );
     if (nodeKeys.length > 0) {
       compositionError("nodes cannot contain extra fields");
+    }
+    // `action` is the optional quant_lab computation for the quant_math module. It was declared
+    // on the type but rejected by this parser, which is why the research loop could only ever
+    // run the default max_drawdown despite the toolkit exposing more computations.
+    if (
+      rawNode.action !== undefined &&
+      (typeof rawNode.action !== "string" || rawNode.action.trim().length === 0)
+    ) {
+      compositionError("node action must be a nonempty string when present");
     }
     const id = validateNodeId(rawNode.id);
     if (nodeIds.has(id)) {
@@ -168,7 +190,12 @@ export function parseFinanceModuleComposition(
         `cannot contain more than ${FINANCE_MODULE_COMPOSITION_LIMITS.maxEdges} edges`,
       );
     }
-    nodes.push({ id, moduleId: rawNode.moduleId as FinanceBrainModuleId, dependsOn });
+    nodes.push({
+      id,
+      moduleId: rawNode.moduleId as FinanceBrainModuleId,
+      dependsOn,
+      ...(rawNode.action === undefined ? {} : { action: rawNode.action }),
+    });
   }
   const byId = new Map(nodes.map((node) => [node.id, node]));
   for (const node of nodes) {
@@ -306,6 +333,7 @@ export function buildFinanceModuleComposition(
         defaultDependencies(moduleId, allIds, requiredModuleIds).map(
           (dependency) => proposedByModule.get(dependency)?.id ?? dependency,
         ),
+      ...(proposed?.action === undefined ? {} : { action: proposed.action }),
     };
   });
   const parsed = parseFinanceModuleComposition(

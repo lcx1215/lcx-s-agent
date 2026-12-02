@@ -13,6 +13,7 @@ import {
   receiptsForVenue,
   recordCycleFill,
   refreshFinanceEodBarsAndMarks,
+  selectPendingAgentDecision,
   solveInvalidationPrice,
   venueReconciliationIssue,
 } from "./finance-daily-cycle.js";
@@ -543,6 +544,26 @@ describe("refreshFinanceEodBarsAndMarks", () => {
     ).toEqual([expect.objectContaining({ date: "2026-09-18", close: 710 })]);
   });
 
+  it("re-prices only the scoped account, never another venue's book", async () => {
+    refreshAlpacaCollect.mockResolvedValueOnce([collectionRow("2026-09-18", 710)]);
+    const directory = await storeDirectory();
+    await openPosition(directory); // legacy Alpaca:paper SPY lot
+    const result = await refreshFinanceEodBarsAndMarks({
+      directory,
+      asOf: "2026-09-20T00:00:00.000Z",
+      instruments: ["SPY"],
+      accountScope: { accountId: "moomoo-account", venue: "moomoo:paper" },
+    });
+
+    expect(result.marksFiled).toEqual([]);
+    const ledger = await readFinancePositionLedger(directory);
+    expect(
+      ledger.marks.find(
+        (mark) => mark.instrument === "SPY" && mark.at === "2026-09-18T20:00:00.000Z",
+      ),
+    ).toBeUndefined();
+  });
+
   it("fails open when the source returns nothing, without touching marks", async () => {
     refreshAlpacaCollect.mockResolvedValueOnce([]);
     refreshChinaCollect.mockResolvedValueOnce([]);
@@ -557,10 +578,56 @@ describe("refreshFinanceEodBarsAndMarks", () => {
     expect(result.barsFiled).toEqual([]);
     expect(result.marksFiled).toEqual([]);
     expect(result.unpricedHoldings).toEqual(["SPY"]);
+    expect(result.dataIssues).toEqual([
+      "SPY: no complete OHLC row from configured EOD sources (" +
+        "alpaca_daily_history: returned 0 row(s), none usable as a complete OHLCV bar; " +
+        "china_reachable_us_eod_history: returned 0 row(s), none usable as a complete OHLCV bar)",
+    ]);
     expect(refreshAlpacaCollect).toHaveBeenCalledWith(
       expect.objectContaining({ instrument: "SPY", collection: "eod_history", limit: 1 }),
       expect.any(AbortSignal),
     );
+  });
+
+  it("names each provider's failure so a bar-less night run is attributable", async () => {
+    refreshAlpacaCollect.mockRejectedValueOnce(new Error("alpaca 401 unauthorized"));
+    refreshChinaCollect.mockRejectedValueOnce(new Error("sina timeout after 60s"));
+    const directory = await storeDirectory();
+    const result = await refreshFinanceEodBarsAndMarks({
+      directory,
+      asOf: "2026-09-20T00:00:00.000Z",
+      instruments: ["SPY"],
+    });
+
+    expect(result.barsFiled).toEqual([]);
+    expect(result.dataIssues).toEqual([
+      "SPY: no complete OHLC row from configured EOD sources (" +
+        "alpaca_daily_history: alpaca 401 unauthorized; " +
+        "china_reachable_us_eod_history: sina timeout after 60s)",
+    ]);
+  });
+
+  it("distinguishes a returned-but-unusable row from a provider outage", async () => {
+    refreshAlpacaCollect.mockResolvedValueOnce([
+      {
+        ...collectionRow("2026-09-18", 710),
+        data: { date: "2026-09-18", open: 710, high: 700, low: 720, close: 710 },
+      },
+    ]);
+    refreshChinaCollect.mockRejectedValueOnce(new Error("network unreachable"));
+    const directory = await storeDirectory();
+    const result = await refreshFinanceEodBarsAndMarks({
+      directory,
+      asOf: "2026-09-20T00:00:00.000Z",
+      instruments: ["SPY"],
+    });
+
+    expect(result.barsFiled).toEqual([]);
+    expect(result.dataIssues).toEqual([
+      "SPY: no complete OHLC row from configured EOD sources (" +
+        "alpaca_daily_history: returned 1 row(s), none usable as a complete OHLCV bar; " +
+        "china_reachable_us_eod_history: network unreachable)",
+    ]);
   });
 
   it("falls back to the existing regional EOD source when Alpaca history is unavailable", async () => {
@@ -589,5 +656,128 @@ describe("refreshFinanceEodBarsAndMarks", () => {
     ]);
     expect(refreshAlpacaCollect).toHaveBeenCalledTimes(1);
     expect(refreshChinaCollect).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("selectPendingAgentDecision", () => {
+  const base = {
+    schemaVersion: "lcx_finance_trade_journal_v1" as const,
+    accountId: "acct-1",
+    venue: "moomoo:paper",
+    instrument: "SPY",
+    side: "buy" as const,
+    thesis: "agent thesis",
+    quantity: 10,
+    stopPrice: 700,
+  };
+
+  it("takes the latest entry per id and ignores a decision already resolved", () => {
+    const entries = [
+      {
+        ...base,
+        entryId: "decision-1",
+        at: "2026-11-08T14:00:00.000Z",
+        status: "proposed" as const,
+      },
+      { ...base, entryId: "decision-1", at: "2026-11-08T15:00:00.000Z", status: "filled" as const },
+      {
+        ...base,
+        entryId: "decision-2",
+        at: "2026-11-08T16:00:00.000Z",
+        status: "proposed" as const,
+      },
+    ];
+    expect(
+      selectPendingAgentDecision({
+        entries,
+        asOf: "2026-11-08T17:00:00.000Z",
+        instruments: ["SPY"],
+      })?.entryId,
+    ).toBe("decision-2");
+    expect(
+      selectPendingAgentDecision({
+        entries: [entries[0], entries[1]],
+        asOf: "2026-11-08T17:00:00.000Z",
+        instruments: ["SPY"],
+      }),
+    ).toBeUndefined();
+  });
+
+  it("ignores stale, foreign and sizeless proposals", () => {
+    const entries = [
+      { ...base, entryId: "stale", at: "2026-11-07T10:00:00.000Z", status: "proposed" as const },
+      {
+        ...base,
+        entryId: "foreign",
+        instrument: "QQQ",
+        at: "2026-11-08T16:00:00.000Z",
+        status: "proposed" as const,
+      },
+      {
+        ...base,
+        entryId: "sizeless",
+        quantity: undefined,
+        at: "2026-11-08T16:00:00.000Z",
+        status: "proposed" as const,
+      },
+    ];
+    expect(
+      selectPendingAgentDecision({
+        entries,
+        asOf: "2026-11-08T17:00:00.000Z",
+        instruments: ["SPY"],
+      }),
+    ).toBeUndefined();
+  });
+
+  it("refuses a buy without a protective stop but allows a sell exit", () => {
+    const entry = {
+      ...base,
+      entryId: "buy-no-stop",
+      stopPrice: undefined,
+      at: "2026-11-08T16:00:00.000Z",
+      status: "proposed" as const,
+    };
+    const asOf = "2026-11-08T17:00:00.000Z";
+    expect(
+      selectPendingAgentDecision({ entries: [entry], asOf, instruments: ["SPY"] }),
+    ).toBeUndefined();
+    expect(
+      selectPendingAgentDecision({
+        entries: [{ ...entry, side: "sell" }],
+        asOf,
+        instruments: ["SPY"],
+      })?.entryId,
+    ).toBe("buy-no-stop");
+  });
+  it("honours a caller-supplied freshness window", () => {
+    const entry = {
+      ...base,
+      entryId: "aged-decision",
+      at: "2026-11-08T16:00:00.000Z",
+      status: "proposed" as const,
+    };
+    const asOf = "2026-11-08T17:00:00.000Z";
+    // One hour old: valid under the 24h default, stale under a 5-minute window.
+    expect(
+      selectPendingAgentDecision({ entries: [entry], asOf, instruments: ["SPY"] })?.entryId,
+    ).toBe("aged-decision");
+    expect(
+      selectPendingAgentDecision({
+        entries: [entry],
+        asOf,
+        instruments: ["SPY"],
+        maxAgeMs: 5 * 60_000,
+      }),
+    ).toBeUndefined();
+    // A fresh decision still passes the short window.
+    expect(
+      selectPendingAgentDecision({
+        entries: [{ ...entry, at: "2026-11-08T16:58:00.000Z" }],
+        asOf,
+        instruments: ["SPY"],
+        maxAgeMs: 5 * 60_000,
+      })?.entryId,
+    ).toBe("aged-decision");
   });
 });

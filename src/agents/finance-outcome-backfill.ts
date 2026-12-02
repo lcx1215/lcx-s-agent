@@ -15,10 +15,22 @@
  * There is no model call here either. It is arithmetic over prices that already exist.
  */
 
+import { isFinanceUsEquityDailyBarComplete } from "./finance-cycle-schedule.js";
 import { createChinaReachableUsEodHistoryCollectionAdapter } from "./finance-free-market-collection-adapters.js";
 import type { ScoredSample } from "./finance-reflection.js";
 
 export const DEFAULT_OUTCOME_HORIZON_DAYS = 30;
+/** Round-trip cost a directional call must beat to be scored right: 10 bps. */
+export const FINANCE_OUTCOME_COST_THRESHOLD = 0.001;
+/**
+ * Directional calls are judged against the market, not in absolute terms (2026-11-24). On an
+ * absolute basis every buy is "right" in a rising week and every call of one night succeeds or
+ * fails together with SPY, so the record measured the market, not the judgement, and its
+ * outcomes were so correlated that 20 calls were worth about 2. Judging the move in excess of
+ * SPY removes the shared market leg: what remains is whether this name beat the market in the
+ * called direction, the quantity a second opinion is actually used for.
+ */
+export const FINANCE_OUTCOME_BENCHMARK = "SPY";
 
 export type ResearchSample = Readonly<{
   asOf: string;
@@ -28,6 +40,8 @@ export type ResearchSample = Readonly<{
   lastPrice: number;
   target?: number;
   horizonDays?: number;
+  /** Bar date `lastPrice` belongs to; the benchmark entry is read on the same date. */
+  lastPriceDate?: string;
 }>;
 
 export type OutcomeBackfillResult = Readonly<{
@@ -62,7 +76,13 @@ export async function backfillOutcomes(params: {
    * when omitted the reachable market adapter is used.
    */
   seriesFor?: (instrument: string) => Promise<readonly Bar[]>;
+  /** Benchmark for excess scoring; `null` scores every call on its absolute move. */
+  benchmark?: string | null;
 }): Promise<OutcomeBackfillResult> {
+  const benchmark =
+    params.benchmark === null
+      ? null
+      : (params.benchmark ?? FINANCE_OUTCOME_BENCHMARK).toUpperCase();
   const horizon = params.defaultHorizonDays ?? DEFAULT_OUTCOME_HORIZON_DAYS;
   const asOfMs = Date.parse(params.asOf);
   const issues: string[] = [];
@@ -138,7 +158,11 @@ export async function backfillOutcomes(params: {
   };
 
   const barsByInstrument = new Map<string, readonly Bar[]>();
-  for (const instrument of new Set(closed.map((entry) => entry.sample.instrument.toUpperCase()))) {
+  const needed = new Set(closed.map((entry) => entry.sample.instrument.toUpperCase()));
+  if (benchmark !== null) {
+    needed.add(benchmark);
+  }
+  for (const instrument of needed) {
     try {
       const bars = await loadBars(instrument);
       const cutoffDate = new Date(asOfMs).toISOString().slice(0, 10);
@@ -171,17 +195,48 @@ export async function backfillOutcomes(params: {
     }
     const entryPrice = entry.sample.lastPrice;
     const exitPrice = exitBar.close;
-    const signed =
-      entry.sample.direction.trim().toLowerCase() === "buy"
-        ? (exitPrice - entryPrice) / entryPrice
-        : (entryPrice - exitPrice) / entryPrice;
+    const direction = entry.sample.direction.trim().toLowerCase() === "buy" ? 1 : -1;
+    const signed = (direction * (exitPrice - entryPrice)) / entryPrice;
+    let excess: number | undefined;
+    if (benchmark !== null && instrument !== benchmark) {
+      const benchBars = barsByInstrument.get(benchmark) ?? [];
+      // Benchmark entry: the bar `lastPrice` belongs to when the sample names it; otherwise the
+      // last bar already complete when the call was made. Exit: the instrument's exit bar date.
+      const entryDate = entry.sample.lastPriceDate;
+      const benchEntry =
+        typeof entryDate === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(entryDate)
+          ? benchBars.find((bar) => bar.date === entryDate)
+          : benchBars.findLast((bar) =>
+              isFinanceUsEquityDailyBarComplete(bar.date, entry.sample.asOf),
+            );
+      const benchExit = benchBars.find((bar) => bar.date === exitBar.date);
+      if (benchEntry === undefined || benchExit === undefined) {
+        // Never fall back to an absolute score: that would mix two definitions of "right" in one
+        // record. The call stays pending and is settled the night the benchmark bars are present.
+        issues.push(`${instrument}: ${benchmark} bars missing for excess settlement`);
+        pending.push({ instrument, dueAt: entry.dueAt });
+        continue;
+      }
+      excess = signed - (direction * (benchExit.close - benchEntry.close)) / benchEntry.close;
+    }
+    const judged = excess ?? signed;
     scored.push({
       instrument,
       asOf: entry.sample.asOf,
-      direction: entry.sample.direction.trim().toLowerCase() as "buy" | "sell",
+      direction: direction === 1 ? "buy" : "sell",
       conviction: entry.sample.conviction,
-      outcome: signed > 0 ? 1 : 0,
+      // Right only if the move pays for the round trip (2026-11-24). A 0.01% drift in the called
+      // direction used to count as "right", which inflated the hit rate with calls that lost
+      // money after costs and taught calibration that noise was skill.
+      outcome: judged > FINANCE_OUTCOME_COST_THRESHOLD ? 1 : 0,
       movePct: Number((signed * 100).toFixed(4)),
+      ...(excess === undefined
+        ? { outcomeBasis: "absolute" as const }
+        : {
+            outcomeBasis: "excess_vs_benchmark" as const,
+            excessMovePct: Number((excess * 100).toFixed(4)),
+            benchmark: benchmark as string,
+          }),
     });
   }
 

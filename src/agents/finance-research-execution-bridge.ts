@@ -121,8 +121,32 @@ export function buildFinanceResearchMathEvidence(
   ];
 }
 
+/**
+ * The single venue-agnostic hand-off after the mandate has passed judgement. Both the Alpaca
+ * and Moomoo run functions already produce this shape, so the decisive model->mandate logic
+ * above stays shared and only the final dispatch is pluggable. Callers own the venue choice;
+ * the model never does.
+ */
+export type FinanceResearchPlacementResult = Readonly<
+  | {
+      ok: true;
+      receipt: import("./finance-execution-adapter.js").FinanceExecutionReceipt;
+      notes: readonly string[];
+    }
+  | {
+      ok: false;
+      stage: "readiness" | "compile" | "place";
+      refusals: readonly string[];
+    }
+>;
+export type FinanceResearchPlacementExecutor = (
+  request: Omit<FinanceAlpacaRunRequest, "strategyClass" | "minConviction" | "mode"> & {
+    strategyClass?: FinanceAlpacaRunRequest["strategyClass"];
+  },
+) => Promise<FinanceResearchPlacementResult>;
+
 export type FinanceResearchExecutionControl = Readonly<{
-  mode?: "shadow" | "alpaca_paper";
+  mode?: "shadow" | "alpaca_paper" | "paper";
   /** Canonical controller-owned finance database root, never from model JSON. */
   stateDirectory?: string;
   recovery?: Readonly<
@@ -134,6 +158,21 @@ export type FinanceResearchExecutionControl = Readonly<{
     FinanceAlpacaRunRequest,
     "conclusion" | "strategyClass" | "minConviction" | "mode"
   >;
+  /**
+   * Controller-injected final dispatcher. Omitted keeps the legacy Alpaca behaviour, so
+   * existing research-turn callers are unchanged. The venue is a controller decision;
+   * model output can never select or widen it.
+   */
+  placementExecutor?: FinanceResearchPlacementExecutor;
+  /**
+   * Venue-specific resolver for unresolved safety claims during recovery (query the broker for
+   * the terminal order). The local receipt replay is venue-agnostic either way. Omitted keeps
+   * the legacy Alpaca resolver for backwards compatibility.
+   */
+  recoveryResolver?: (
+    claim: import("./finance-execution-safety.js").FinanceExecutionSafetyClaim,
+    signal: AbortSignal,
+  ) => Promise<import("./finance-execution-adapter.js").FinanceExecutionFill | undefined>;
 }>;
 export type FinanceResearchBridgeInput = Readonly<{
   instrument: string;
@@ -261,16 +300,29 @@ function parseObservation(raw: unknown): ReturnType<typeof parseResearchConclusi
 }
 
 export async function recoverFinanceResearchHistory(control: FinanceResearchExecutionControl) {
-  if (!control.stateDirectory || !control.recovery || control.recovery.venue !== "alpaca:paper") {
+  // The recovery binding is venue-agnostic: any declared account/venue pair may recover its
+  // own locally-confirmed receipts. Only the broker query for unresolved claims is venue-
+  // specific, and that is supplied by `recoveryResolver` (or the legacy Alpaca default).
+  if (
+    !control.stateDirectory ||
+    !control.recovery ||
+    !control.recovery.accountId?.trim() ||
+    !control.recovery.venue?.trim()
+  ) {
     return { ok: false as const, reason: "controller account recovery binding required" };
   }
+  const venue = control.recovery.venue;
   const recovery = await recoverConfirmedFinanceExecutions({
     ...control.recovery,
     ledgerDir: control.stateDirectory,
     signal: control.execution?.signal,
     resolvePending:
       control.recovery.resolvePending ??
+      control.recoveryResolver ??
       (async (claim, signal) => {
+        if (venue !== "alpaca:paper") {
+          return undefined;
+        }
         if (
           !claim.binding ||
           claim.binding.accountId !== control.recovery?.accountId ||
@@ -506,7 +558,12 @@ export async function runFinanceResearchExecutionBridge(
     };
   }
 
-  const execute = control.mode === "alpaca_paper";
+  // Execution is triggered by a declared mode, never by model JSON. `alpaca_paper` is the
+  // legacy mode; `paper` requires a controller-injected executor so the venue is an explicit
+  // controller choice. `shadow` and absent never place.
+  const execute =
+    control.mode === "alpaca_paper" ||
+    (control.mode === "paper" && control.placementExecutor !== undefined);
   if (
     execute &&
     (!control.execution?.createSafetyContext || !control.stateDirectory || !control.recovery)
@@ -557,12 +614,14 @@ export async function runFinanceResearchExecutionBridge(
     return { status: "shadow" as const, receipt, decision };
   }
   try {
-    const placement = await runFinanceAlpacaOrder({
+    const placementRequest = {
       ...execution,
       conclusion: decision.conclusion,
       ...(decision.strategyClass === "unknown" ? {} : { strategyClass: decision.strategyClass }),
-      mode: "paper",
-    });
+    };
+    const placement = control.placementExecutor
+      ? await control.placementExecutor(placementRequest)
+      : await runFinanceAlpacaOrder({ ...placementRequest, mode: "paper" });
     if (placement.ok) {
       try {
         const persisted = await appendFinanceExecutionReceipt(

@@ -13,6 +13,7 @@ import { ModelAdapterError } from "./logical-agent-model-router.js";
 import { createInMemoryLogicalAgentCheckpointStore } from "./logical-agent-pool.js";
 import {
   FINANCE_WORKFLOW_MAX_MODEL_INPUT_BYTES,
+  parseStageOutput,
   QUALITY_HARNESS_EVIDENCE_BATCH_LIMIT,
   QUALITY_HARNESS_MAX_EVIDENCE_ITEMS_PER_BATCH,
   QUALITY_HARNESS_MAX_EVIDENCE_SECTION_CHARS,
@@ -34,6 +35,33 @@ const request: QualityHarnessRequest = {
   task: "基于已提供材料写一份研究摘要，并明确证据缺口。",
   evidence: [{ id: "brief", text: "材料显示项目在 2026-09-03 有一个已记录的状态。" }],
 };
+
+describe("parseStageOutput tolerates model JSON wrappers", () => {
+  it("parses a fenced ```json block for the intake stage", () => {
+    const fenced = '```json\n{"kind":"plan","requirements":["a"],"missingEvidence":[]}\n```';
+    const parsed = parseStageOutput("intake", fenced);
+    expect(parsed.kind).toBe("plan");
+    if (parsed.kind === "plan") {
+      expect(parsed.requirements).toEqual(["a"]);
+    }
+  });
+
+  it("parses prose-prefixed JSON for the intake stage", () => {
+    const prose = 'Here is the plan:\n{"kind":"plan","requirements":["a"],"missingEvidence":[]}';
+    const parsed = parseStageOutput("intake", prose);
+    expect(parsed.kind).toBe("plan");
+  });
+
+  it("tolerates a trailing comma before the closing brace", () => {
+    const trailing = '{"kind":"plan","requirements":["a"],"missingEvidence":[],}';
+    const parsed = parseStageOutput("intake", trailing);
+    expect(parsed.kind).toBe("plan");
+  });
+
+  it("still rejects non-object output", () => {
+    expect(() => parseStageOutput("intake", "just text")).toThrow();
+  });
+});
 
 describe("supporting evidence references", () => {
   it("excludes context, contrary and unknown citations while preserving legacy artifacts", () => {

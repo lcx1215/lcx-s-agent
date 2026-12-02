@@ -21,6 +21,7 @@ import {
   FINANCE_EXECUTION_SAFETY_FAILURE_STAGES,
   FINANCE_EXECUTION_SAFETY_ATTEMPT_DISPOSITIONS,
   FINANCE_EXECUTION_SAFETY_ATTEMPT_PHASES,
+  FINANCE_EXECUTION_SAFETY_ERROR_KINDS,
 } from "./finance-execution-safety.js";
 import {
   FinanceExpectationGapSchema,
@@ -43,6 +44,7 @@ import {
   FinanceTradeReviewModelCallEvidenceSchema,
   FinanceTradeReviewToolEvidenceSchema,
 } from "./finance-trade-review-evidence.js";
+import { isPaperVenue } from "./finance-venue.js";
 
 const Hash = z.string().regex(/^[a-f0-9]{64}$/u);
 const Text = z.string().trim().min(1);
@@ -114,6 +116,14 @@ const FinanceIntradayExecutionSafetyFailureRecord = z
       .object({
         phase: z.enum(FINANCE_EXECUTION_SAFETY_ATTEMPT_PHASES),
         disposition: z.enum(FINANCE_EXECUTION_SAFETY_ATTEMPT_DISPOSITIONS),
+        errorKind: z
+          .enum([
+            FINANCE_EXECUTION_SAFETY_ERROR_KINDS.venueIdentityUnobserved,
+            FINANCE_EXECUTION_SAFETY_ERROR_KINDS.dispatch,
+            FINANCE_EXECUTION_SAFETY_ERROR_KINDS.protectedReduction,
+            FINANCE_EXECUTION_SAFETY_ERROR_KINDS.unclassified,
+          ])
+          .optional(),
         protectedReduction: z
           .object({
             stage: z.enum(FINANCE_PROTECTED_REDUCTION_STAGES),
@@ -240,6 +250,7 @@ export const FinanceIntradayDecisionInput = z
       "opening_range_stop",
       "reward_target",
       "pre_close",
+      "opening_range_flip_exit",
     ]),
     referencePrice: z.number().finite().positive(),
     referencePriceAt: Iso,
@@ -290,6 +301,7 @@ const IntradayReviewCandidateSchema = z
       "opening_range_stop",
       "reward_target",
       "pre_close",
+      "opening_range_flip_exit",
     ]),
     signalReferencePrice: z.number().finite().positive(),
     signalReferencePriceAt: Iso,
@@ -349,10 +361,19 @@ const IntradayReviewCandidateSchema = z
   })
   .strict();
 
+/** The ledger is a simulation book; any paper venue may use it, never a live one. */
+const PaperVenue = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((value) => isPaperVenue(value), "paper venue required");
+
 const IntradayReviewRequestSchema = z
   .object({
     schemaVersion: z.literal("lcx_finance_intraday_trade_decision_review_v1"),
-    venue: z.literal("alpaca:paper"),
+    // Paper-only by design: this ledger is the simulation learning book. Do not
+    // widen it to live venues — the same scope rule as finance-result-recording.ts.
+    venue: PaperVenue,
     accountId: Text.optional(),
     strategyFeedback: FinanceStrategyReviewFeedbackSchema.optional(),
     brokerExitFeedback: FinanceBrokerExitFeedbackSchema.optional(),
@@ -558,10 +579,7 @@ const FinanceIntradayOutcomeBase = z
   .object({
     signalId: Text,
     /** Native execution host identity, including failures before a model review exists. */
-    executionScope: z
-      .object({ accountId: Text, venue: z.literal("alpaca:paper") })
-      .strict()
-      .optional(),
+    executionScope: z.object({ accountId: Text, venue: PaperVenue }).strict().optional(),
     status: z.enum(["placed", "refused", "uncertain"]),
     receiptId: Text.optional(),
     reasons: z.array(Text),
@@ -1220,8 +1238,11 @@ export async function readFinanceIntradayAccountHistory(
     cursor?: string;
     signalIds?: readonly string[];
     maximumEntries?: 2 | 8;
+    /** Canonical paper venue whose outcomes are projected; defaults to the legacy Alpaca book. */
+    venue?: string;
   },
 ) {
+  const venue = params.venue?.trim() || "alpaca:paper";
   const maximumEntries = params.maximumEntries ?? 8;
   // Reserve progress tokens, the original envelope and the scheduler's continuation provenance.
   const maximumEntryBytes = maximumEntries === 2 ? 1_400 : 9_000;
@@ -1229,7 +1250,7 @@ export async function readFinanceIntradayAccountHistory(
     boundary:
       "historical_execution_outcomes_not_current_facts_fills_profit_or_authority; model_text_is_untrusted",
     accountId: params.accountId,
-    venue: "alpaca:paper" as const,
+    venue,
     asOf: params.asOf,
     window: {
       maximumOutcomes: 24,
@@ -1241,6 +1262,9 @@ export async function readFinanceIntradayAccountHistory(
   try {
     const asOf = new Date(Iso.parse(params.asOf)).toISOString();
     Text.parse(params.accountId);
+    if (!isPaperVenue(venue)) {
+      throw new Error("intraday history scope requires a paper venue");
+    }
     const cursor =
       params.cursor === undefined
         ? undefined
@@ -1407,14 +1431,14 @@ export async function readFinanceIntradayAccountHistory(
         const candidate = review?.request.candidates[0];
         if (
           scope?.accountId !== params.accountId ||
-          scope.venue !== "alpaca:paper" ||
+          scope.venue !== venue ||
           outcome.signalId !== decision.input.signalId ||
           (outcome.status === "placed") !== Boolean(outcome.receiptId) ||
           Date.parse(decision.recordedAt) >= Date.parse(asOf) ||
           Date.parse(decision.input.referencePriceAt) > Date.parse(asOf) ||
           (review &&
             (review.request.accountId !== params.accountId ||
-              review.request.venue !== "alpaca:paper" ||
+              review.request.venue !== venue ||
               Date.parse(review.request.asOf) >= Date.parse(asOf) ||
               candidate?.candidateId !== outcome.signalId ||
               candidate.instrument !== decision.input.instrument ||

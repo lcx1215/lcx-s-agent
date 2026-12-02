@@ -64,7 +64,11 @@ describe("research CLI checkpoint budget", () => {
   it("distinguishes batch, model and whole-run limits", () => {
     expect(parseArgs([])).toMatchObject({
       timeoutMs: 120000,
-      totalTimeoutMs: 180000,
+      // 15 min since 2026-11-07: the research child's own source+model work was being
+      // cut off by the old 3 min whole-run deadline before the cycle-level timeout even
+      // mattered. `totalTimeoutMs` bounds the batch, NOT the model run (`runTimeoutMs`)
+      // and NOT the cycle process timeout — the three limits are independent on purpose.
+      totalTimeoutMs: 900000,
       runTimeoutMs: 840000,
       maxModelCalls: 48,
       maxModelConcurrency: 2,

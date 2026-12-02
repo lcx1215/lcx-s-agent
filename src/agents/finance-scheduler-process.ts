@@ -1,8 +1,37 @@
 import { spawn } from "node:child_process";
 import { killProcessTree } from "../process/kill-tree.js";
 
-export const DEFAULT_FINANCE_CYCLE_TIMEOUT_MS = 15 * 60_000;
-const OUTPUT_LIMIT = 1024 * 1024;
+/**
+ * Ceiling for one scheduled cycle. Was 15 minutes, which killed legitimate night work:
+ * the 2026-11-11 night ran 15 minutes of settlement/research and was then reported
+ * `timed_out` before finishing. 25 minutes leaves room for the same work while still
+ * bounding a genuinely hung child; the scheduler passes its own value when configured.
+ */
+export const DEFAULT_FINANCE_CYCLE_TIMEOUT_MS = 25 * 60_000;
+
+/**
+ * Child output cap, in characters.
+ *
+ * This used to be a bare `1024 * 1024`. Measured on the live book (2026-11-10 ET day slot): a
+ * completed cycle emitted 1,048,576 characters and was cut mid-JSON, so the scheduler could not
+ * read its own successful run and recorded `failed_or_unknown` — the day counted as a failure
+ * even though the cycle had exited 0 with a full target set. The declared cap
+ * (`LCX_FINANCE_SCHEDULER_STDOUT_MAX_BYTES`, default 2 MiB, hard ceiling 256 MiB) existed but
+ * nothing consumed it; this is that declaration finally being read.
+ */
+function resolveOutputLimit(): number {
+  const fallback = 2 * 1024 * 1024;
+  const raw = process.env.LCX_FINANCE_SCHEDULER_STDOUT_MAX_BYTES?.trim();
+  if (!raw) {
+    return fallback;
+  }
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 256 * 1024 * 1024
+    ? parsed
+    : fallback;
+}
+
+const OUTPUT_LIMIT = resolveOutputLimit();
 
 export type FinanceCycleProcessResult = {
   exitCode: number | null;
@@ -22,6 +51,13 @@ export async function runFinanceCycleProcess(params: {
   timeoutMs: number;
   signal?: AbortSignal;
   killGraceMs?: number;
+  /**
+   * After a timeout/cancel, how long to wait for the child's stdio to close before
+   * returning. The direct child can exit from SIGTERM while a detached descendant
+   * (a tsx/esbuild helper or a broker bridge) keeps the inherited pipe open; without
+   * this bound the scheduler waited 13 extra minutes on a 15-minute cycle.
+   */
+  closeTimeoutMs?: number;
 }): Promise<FinanceCycleProcessResult> {
   const result: FinanceCycleProcessResult = {
     exitCode: null,
@@ -43,8 +79,18 @@ export async function runFinanceCycleProcess(params: {
     return { ...result, status: "cancelled" };
   }
   const graceMs = params.killGraceMs ?? 1000;
+  const closeTimeoutMs =
+    typeof params.closeTimeoutMs === "number" &&
+    Number.isSafeInteger(params.closeTimeoutMs) &&
+    params.closeTimeoutMs >= 0
+      ? params.closeTimeoutMs
+      : graceMs + 5_000;
   const deadlineAtMs = Date.now() + params.timeoutMs;
   let termination: Promise<void> | undefined;
+  let markTerminationStarted: (() => void) | undefined;
+  const terminationStarted = new Promise<void>((resolve) => {
+    markTerminationStarted = resolve;
+  });
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stop: () => void = () => {};
   try {
@@ -91,26 +137,56 @@ export async function runFinanceCycleProcess(params: {
         // the direct child exits while a descendant ignores SIGTERM.
         termination = new Promise((resolve) => setTimeout(resolve, graceMs + 10));
       }
+      markTerminationStarted?.();
     };
     stop = () => terminate("cancelled");
     params.signal?.addEventListener("abort", stop, { once: true });
     timer = setTimeout(() => terminate("timed_out"), params.timeoutMs);
-    await new Promise<void>((resolve) => {
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    const closed = new Promise<void>((resolve) => {
       child.once("error", (error) => {
         result.status = "spawn_error";
         append("stderr", error.message);
       });
       child.once("close", (code, signal) => {
-        result.exitCode = result.status === "spawn_error" ? null : code;
-        result.signal = signal;
-        if (!termination && result.status !== "spawn_error") {
-          result.status =
-            Date.now() >= deadlineAtMs ? "timed_out" : code === 0 ? "succeeded" : "failed";
+        if (!settled) {
+          result.exitCode = result.status === "spawn_error" ? null : code;
+          result.signal = signal;
+          if (!termination && result.status !== "spawn_error") {
+            result.status =
+              Date.now() >= deadlineAtMs ? "timed_out" : code === 0 ? "succeeded" : "failed";
+          }
+        }
+        if (closeTimer) {
+          clearTimeout(closeTimer);
         }
         resolve();
       });
     });
+    // A detached helper can inherit the child's stdio and outlive the tree kill. Once
+    // termination has started, do not let that pipe hold the scheduler past the grace
+    // window; return a timed_out/cancelled result and release our ends instead.
+    const boundedClose = new Promise<void>((resolve) => {
+      void terminationStarted.then(() => {
+        closeTimer = setTimeout(() => {
+          settled = true;
+          append(
+            "stderr",
+            `\n[lcx] ${result.status}: descendant kept stdio open for more than ${closeTimeoutMs}ms; returning without its exit status\n`,
+          );
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          child.unref();
+          resolve();
+        }, closeTimeoutMs);
+      });
+    });
+    await Promise.race([closed, boundedClose]);
     clearTimeout(timer);
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+    }
     params.signal?.removeEventListener("abort", stop);
     await termination;
     result.ok = result.status === "succeeded";

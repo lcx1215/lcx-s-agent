@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#f3efe4">
+  <meta name="description" content="LCX Agent 公开账本：账户权益、周期运行、当前持仓、最近成交、策略与市场状态的只读记录。">
+  <title>LCX Agent · 公开账本</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="ticker">
+    <div class="ticker-inner">
+      <span class="brand-mark">LCX</span>
+      <span class="ticker-item">公开账本</span>
+      <span class="ticker-item">模式 <b id="mode-label">只读</b></span>
+      <span class="ticker-item">数据 <b id="connection-label">快照</b></span>
+      <span class="ticker-item">更新 <b id="snap-time">—</b></span>
+      <span class="ticker-spacer"></span>
+      <span class="ticker-status" id="ticker-status"><i class="dot"></i> 最近周期失败</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="masthead">
+      <p class="eyebrow">公开账本 · 只读</p>
+      <h1><span class="serif">LCX</span><span class="thin">Agent</span></h1>
+      <div class="masthead-row">
+        <p class="lede">本页记录账户权益、周期运行、当前持仓、最近成交、策略与市场状态。只读，不构成交易建议；账户标识与内部推理不出系统。</p>
+        <div class="masthead-meta">
+          <span id="live-state">快照</span>
+          <span id="last-updated">—</span>
+          <span id="masthead-date">—</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="connection-banner" id="connection-banner" hidden></div>
+
+    <section class="hero-grid">
+      <article class="panel equity-panel">
+        <header class="panel-head">
+          <h2>账户权益</h2>
+          <span class="asof" id="equity-asof">—</span>
+        </header>
+        <div class="equity-number" id="equity-value">—</div>
+        <div class="equity-sub" id="equity-delta">—</div>
+        <div class="chart" id="equity-chart" role="img" aria-label="账户权益曲线"></div>
+        <div class="chart-foot">
+          <span class="legend"><i class="legend-line"></i> 权益</span>
+          <span class="legend"><i class="legend-dash"></i> 初始资金基准</span>
+          <span class="chart-note">USD · 权益历史为 venue 记账</span>
+        </div>
+      </article>
+
+      <aside class="panel status-panel">
+        <header class="panel-head">
+          <h2>运行状态</h2>
+          <span class="pill pill-fail" id="run-pill">最近周期失败</span>
+        </header>
+        <p class="status-headline" id="status-headline">—</p>
+        <p class="status-note" id="status-note">—</p>
+        <dl class="stat-list" id="status-list"></dl>
+      </aside>
+    </section>
+
+    <section class="kpi-grid" id="kpis" aria-label="关键指标"></section>
+
+    <section class="split-grid">
+      <article class="panel">
+        <header class="panel-head">
+          <h2>当前持仓</h2>
+          <span class="asof stale" id="positions-asof">—</span>
+        </header>
+        <div class="table-wrap">
+          <table id="positions-table">
+            <thead>
+              <tr><th>标的</th><th>方向</th><th class="num">数量</th><th class="num">均价</th><th class="num">最新价</th><th class="num">市值</th><th class="num">未实现</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p class="panel-foot" id="positions-foot"></p>
+      </article>
+
+      <aside class="panel">
+        <header class="panel-head">
+          <h2>组合暴露</h2>
+          <span class="asof" id="roles-asof">—</span>
+        </header>
+        <div class="exposure-headline">
+          <span class="exposure-value" id="exposure-net">—</span>
+          <span class="exposure-label">净敞口</span>
+        </div>
+        <div class="role-bar" id="role-bar" aria-label="目标仓位角色分布"></div>
+        <dl class="stat-list compact" id="roles-list"></dl>
+      </aside>
+    </section>
+
+    <section class="panel">
+      <header class="panel-head">
+        <h2>最近成交</h2>
+        <span class="asof" id="fills-asof">—</span>
+      </header>
+      <div class="table-wrap">
+        <table id="fills-table">
+          <thead>
+            <tr><th>时间</th><th>标的</th><th>方向</th><th class="num">数量</th><th class="num">成交价</th><th class="num">金额</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="panel-foot">来自券商回执账本的真实成交；不含账户标识。</p>
+    </section>
+
+    <section class="split-grid">
+      <article class="panel">
+        <header class="panel-head">
+          <h2>最近运行</h2>
+          <span class="asof">最近 10 个周期</span>
+        </header>
+        <div class="table-wrap">
+          <table id="runs-table">
+            <thead>
+              <tr><th>周期</th><th>模式</th><th>状态</th><th>结果</th><th class="num">拒单</th><th>阻塞原因</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </article>
+
+      <aside class="panel">
+        <header class="panel-head">
+          <h2>策略规则</h2>
+          <span class="asof" id="strategy-asof">—</span>
+        </header>
+        <ul class="rule-list" id="strategy-rules"></ul>
+        <p class="panel-foot">样本量为 0 的活跃规则处于观察期，未产生可归因结果；权重倍数为公开归因代理。</p>
+      </aside>
+    </section>
+
+    <section class="panel" id="alpha-panel">
+      <header class="panel-head">
+        <h2>Alpha 信号</h2>
+        <span class="asof" id="alpha-asof">—</span>
+      </header>
+      <div class="table-wrap">
+        <table id="alpha-table">
+          <thead>
+            <tr><th>标的</th><th>趋势</th><th class="num">12M</th><th class="num">年化波动</th><th class="num">MA200 距离</th><th>状态</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="panel-foot" id="alpha-foot"></p>
+    </section>
+
+    <section class="panel">
+      <header class="panel-head">
+        <h2>市场状态</h2>
+        <span class="asof" id="market-asof">—</span>
+      </header>
+      <div class="table-wrap">
+        <table id="market-table">
+          <thead>
+            <tr><th>标的</th><th class="num">收盘</th><th class="num">日期</th><th class="num">1M</th><th class="num">3M</th><th class="num">12M</th><th class="num">年化波动</th><th>状态</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="panel-foot">12M 收益以 0 为轴；绿色为正、红色为负。缺失数据以 — 表示。</p>
+    </section>
+
+    <footer class="site-foot">
+      <div>
+        <p class="foot-title">数据边界</p>
+        <p>本页是本地交易系统的公开只读投影，不包含下单、转账、凭据、账户标识或内部推理入口，无执行权限。实时更新来自签名的单向推送；通道中断时保留最后一次有效快照并明确标记。</p>
+      </div>
+      <div class="source-list" id="source-list"></div>
+    </footer>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

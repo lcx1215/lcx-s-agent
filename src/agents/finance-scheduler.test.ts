@@ -19,7 +19,6 @@ vi.mock("../config/config.js", () => ({
 }));
 import {
   cycleOutputSucceeded,
-  financeResearchPreflightRetryDue,
   parseFinanceSchedulerArgs,
   runFinanceScheduler,
 } from "../../scripts/operator/lcx-finance-scheduler.js";
@@ -119,12 +118,15 @@ describe("durable scheduler claims on the unified lifecycle", () => {
           "Review opportunities",
         ]),
       ).toBe(1);
-      expect(mocks.run).toHaveBeenCalledTimes(1);
+      // Research preflight plus the no-new-exposure maintenance pass; the latter keeps
+      // marks/protection observed even when research did not produce an accepted plan.
+      expect(mocks.run).toHaveBeenCalledTimes(2);
+      expect(mocks.run.mock.calls[1][0].argv).toContain("--maintenance-only");
       const state = readFinanceSchedulerState(root);
       expect(state.lastSucceeded.day).toBeUndefined();
       expect(state.lastStatus.day).toBe("failed");
       expect(state.lastRun?.execution).toMatchObject({
-        outcome: "not_run",
+        outcome: "maintenance",
         blockReason: "research_plan_not_accepted",
         reportedPlacements: null,
       });
@@ -238,6 +240,8 @@ describe("durable scheduler claims on the unified lifecycle", () => {
           "Review opportunities",
         ]),
       ).toBe(1);
+      // Invalid controller evidence is not a research verdict. A maintenance pass
+      // would read the same evidence that just failed, so no child is dispatched.
       expect(mocks.run).not.toHaveBeenCalled();
       const state = readFinanceSchedulerState(root);
       expect(state.lastSucceeded.day).toBeUndefined();
@@ -252,7 +256,10 @@ describe("durable scheduler claims on the unified lifecycle", () => {
     expect(await runFinanceScheduler(["--once", "day", "--dir", root])).toBe(1);
     expect(mocks.run).not.toHaveBeenCalled();
   });
-  it("does not overwrite an interrupted attempt from an earlier day", async () => {
+  it("recovers a stale running attempt from an earlier day and runs today", async () => {
+    // reconcileStaleSchedulerRunningState: a prior-ET-date "running" is a crash leftover. It is
+    // marked interrupted (never replayed) and today's slot runs; an unresolved order from that
+    // attempt is still held by the execution-safety journal, not by the scheduler.
     fs.writeFileSync(
       path.join(root, "daily-cycle-scheduler.json"),
       JSON.stringify({
@@ -261,8 +268,9 @@ describe("durable scheduler claims on the unified lifecycle", () => {
         lastSucceeded: {},
       }),
     );
-    expect(await runFinanceScheduler(["--once", "day", "--dir", root])).toBe(1);
-    expect(mocks.run).not.toHaveBeenCalled();
+    expect(await runFinanceScheduler(["--once", "day", "--dir", root])).toBe(0);
+    expect(mocks.run).toHaveBeenCalledOnce();
+    expect(readFinanceSchedulerState(root).lastFired.day).not.toBe("2026-09-21");
   });
   it("forwards explicit quote authorization through the unified argument parser and cycle", async () => {
     const flags = ["--execution-quote-feed", "sip", "--execution-max-age-ms", "1500"];
@@ -386,32 +394,6 @@ describe("durable scheduler claims on the unified lifecycle", () => {
       },
     });
   });
-});
-
-it("keeps the bounded failed-preflight retry available after cash open", () => {
-  const state = {
-    lastFired: { day: "2026-09-22" },
-    lastSucceeded: {},
-    lastStatus: { day: "failed" as const },
-    lastRun: {
-      mode: "day",
-      etDate: "2026-09-22",
-      status: "failed",
-      researchAttempt: 1,
-      ok: false,
-      execution: { outcome: "not_run", blockReason: "research_plan_not_accepted" },
-      researchPlanRefresh: { ok: false },
-      completedAt: "2026-09-22T13:35:00.000Z",
-    },
-  };
-  expect(financeResearchPreflightRetryDue(state, new Date("2026-09-22T13:44:00Z"))).toBe(false);
-  expect(financeResearchPreflightRetryDue(state, new Date("2026-09-22T13:45:00Z"))).toBe(true);
-  expect(
-    financeResearchPreflightRetryDue(
-      { ...state, lastRun: { ...state.lastRun, researchAttempt: 2 } },
-      new Date("2026-09-22T14:00:00Z"),
-    ),
-  ).toBe(false);
 });
 
 describe("research ask file argument", () => {

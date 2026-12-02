@@ -56,6 +56,15 @@ function providerQuotaRefusal(retryAfterMs?: number) {
   return new ApiCallError("budget_exhausted", undefined, retryAfterMs, undefined, "provider_quota");
 }
 
+/**
+ * A quota wait longer than a day cannot be a real pacing interval. It means the stored
+ * `nextStartAt`/clock pair is corrupt (a state file from another time base, or a skewed
+ * host clock). Node clamps such a `setTimeout` to 1 ms, which turns the wait into a busy
+ * retry loop that burns attempts and quota without ever pacing. Refuse with the observed
+ * retry hint so the caller reports a provider pause instead.
+ */
+const FINANCE_QUOTA_MAX_WAIT_MS = 26 * 60 * 60 * 1000;
+
 const laneContext = new AsyncLocalStorage<FinanceQuotaLane>();
 const stateDirectoryContext = new AsyncLocalStorage<string>();
 
@@ -534,6 +543,9 @@ export function createFinanceQuotaGuard(
             }
           });
         };
+      }
+      if (waitMs > FINANCE_QUOTA_MAX_WAIT_MS) {
+        throw providerQuotaRefusal(waitMs);
       }
       await delay(waitMs, undefined, { signal });
     }

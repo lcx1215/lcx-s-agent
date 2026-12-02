@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -104,6 +104,21 @@ describe("finance order day guard", () => {
   it("treats a missing ledger as empty rather than as an error", async () => {
     expect(await readPlaced(dir)).toEqual([]);
     expect(await placedToday("SPY", "2026-09-21", dir)).toBeNull();
+  });
+
+  it("fails closed on a corrupt ledger instead of reading it as no orders", async () => {
+    // A duplicate-order guard that answers "nothing placed today" when it cannot read its
+    // own record is worse than no guard: it authorises the second order.
+    mkdirSync(join(dir, "state", "finance"), { recursive: true });
+    writeFileSync(
+      join(dir, "state", "finance", "placed-orders.jsonl"),
+      '{"instrument":"SPY","day":"2026-09-21"}\nnot-json\n',
+      "utf8",
+    );
+    await expect(readPlaced(dir)).rejects.toThrow(/not valid JSON/);
+    await expect(
+      assertNotPlacedToday({ instrument: "SPY", day: "2026-09-21", workspaceDir: dir }),
+    ).rejects.toThrow(/not valid JSON/);
   });
 
   it("normalises the instrument so case cannot slip past it", async () => {

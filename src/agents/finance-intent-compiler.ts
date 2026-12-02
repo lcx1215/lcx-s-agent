@@ -97,7 +97,23 @@ export type CompileExecutionIntentParams = Readonly<{
   maxEntryNotional?: number;
   /** Trusted controller notional ceiling for either order side. */
   maxAuthorizedNotional?: number;
+  /**
+   * Trusted controller offset for a marketable limit order, in bps beyond the side's touch
+   * (buy: above the ask, sell: below the bid). Absent keeps a market order. A market order can
+   * fill anywhere in a gap; a marketable limit fills like one in a normal market and refuses to
+   * chase a bad print (2026-11-24 execution review). Exact closing quantities stay market orders
+   * so an exit is never left behind by its own price cap.
+   */
+  marketableLimitBps?: number;
 }>;
+
+/** Round a marketable limit away from the touch to the venue tick (cent above $1). */
+export function marketableLimitPrice(reference: number, side: "buy" | "sell", bps: number): number {
+  const tick = reference >= 1 ? 0.01 : 0.0001;
+  const raw = reference * (side === "buy" ? 1 + bps / 10_000 : 1 - bps / 10_000);
+  const ticks = side === "buy" ? Math.ceil(raw / tick - 1e-9) : Math.floor(raw / tick + 1e-9);
+  return Number((ticks * tick).toFixed(tick === 0.01 ? 2 : 4));
+}
 
 const DEFAULT_MIN_CONVICTION: Record<FinanceStrategyClass, number> = {
   A: 0.6,
@@ -332,6 +348,11 @@ export function compileExecutionIntent(
             `refuse: invalid position size: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
+        // Boundary (2026-11-12 independent review): this sizing is GROSS of costs. Commission,
+        // spread, slippage and financing are not in the compiled intent; the executed book
+        // accounts for them afterwards through `netPnlAfterCashFlows`. The research ask's
+        // "positive net returns after attributable costs" is a target for the evaluation
+        // layer, not a property of this compiler. A directional hit rate here is not alpha.
         notes.push(
           `sized from stop distance ${distance.toFixed(4)} at ${(riskFraction * 100).toFixed(2)}% planned risk${riskFractionNoteSuffix()}; costs excluded and gap loss is not capped`,
         );
@@ -405,6 +426,36 @@ export function compileExecutionIntent(
     }
   }
 
+  let limitPrice: number | undefined;
+  if (
+    params.marketableLimitBps !== undefined &&
+    params.quantityOverride === undefined &&
+    refusals.length === 0
+  ) {
+    const bps = params.marketableLimitBps;
+    if (!Number.isFinite(bps) || bps < 0 || bps > 300) {
+      refusals.push("refuse: marketable limit offset must be between 0 and 300 bps");
+    } else if (Number.isFinite(market.referencePrice) && market.referencePrice > 0) {
+      const limitSide = conclusion.direction === "buy" ? "buy" : "sell";
+      limitPrice = marketableLimitPrice(market.referencePrice, limitSide, bps);
+      // The safety gate prices a buy at its limit, so size it there too.
+      if (limitSide === "buy" && limitPrice > market.referencePrice) {
+        const ceilings = [params.maxAuthorizedNotional, params.maxEntryNotional].filter(
+          (value): value is number => value !== undefined && Number.isFinite(value) && value >= 0,
+        );
+        for (const ceiling of ceilings) {
+          const bounded = Math.min(quantity, Math.floor(ceiling / limitPrice));
+          if (bounded < quantity) {
+            notes.push(
+              `order size reduced from ${quantity} to ${bounded} so the marketable limit ${limitPrice} stays within ${ceiling}`,
+            );
+            quantity = bounded;
+          }
+        }
+      }
+    }
+  }
+
   if (quantity <= 0 && refusals.length === 0) {
     refusals.push("refuse: computed size rounds to zero; refusing rather than trading a token");
   }
@@ -423,7 +474,9 @@ export function compileExecutionIntent(
       ...(decisionRef === undefined ? {} : { decisionRef }),
       instrument,
       side,
-      orderType: "market",
+      ...(limitPrice === undefined
+        ? { orderType: "market" as const }
+        : { orderType: "limit" as const, limitPrice }),
       quantity,
       referencePrice: market.referencePrice,
       referencePriceAt: market.referencePriceAt,

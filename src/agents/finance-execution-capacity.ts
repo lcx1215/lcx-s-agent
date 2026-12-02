@@ -15,8 +15,10 @@ export function freshExecutionCapacity(
     capacity.source !== "controller_account_safety_facts" ||
     capacity.accountId !== accountId ||
     account.accountId !== accountId ||
+    // The capacity snapshot must belong to this exact account and venue. There is no
+    // separate "venue must be alpaca:paper" pin: a moomoo:live account book carries
+    // the same controller-owned safety facts and must not lose capacity by broker.
     capacity.venue !== account.venue ||
-    account.venue !== "alpaca:paper" ||
     capacity.observedAt !== account.observedAt ||
     capacity.expiresAt !== account.expiresAt ||
     !Number.isFinite(Date.parse(account.observedAt)) ||

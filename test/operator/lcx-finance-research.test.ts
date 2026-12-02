@@ -2,7 +2,6 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { QUALITY_ROUTER_MAX_INPUT_BYTES } from "../../scripts/operator/lcx-finance-research-run.ts";
 import { runFinanceResearchCli } from "../../scripts/operator/lcx-finance-research.ts";
 import { buildFinanceCaseRun, saveFinanceCaseRun } from "../../src/agents/finance-caseflow.ts";
 import { runFinanceResearchRun } from "../../src/agents/finance-research-runner.ts";
@@ -10,9 +9,9 @@ import { runFinanceResearchRun } from "../../src/agents/finance-research-runner.
 const input = ["--ask", "过去六个月加密货币和美股市场情绪", "--as-of", "2026-09-08T00:00:00Z"];
 
 describe("finance research operator", () => {
-  it("leaves room for the bounded quality packet before adapter prompt compaction", () => {
-    expect(QUALITY_ROUTER_MAX_INPUT_BYTES).toBeGreaterThan(256_000);
-  });
+  // The local-adapter prompt-budget assertion was removed with the retired local
+  // research/review override (2026-11-08). Only configured workflow models can produce
+  // research now, so there is no local adapter prompt to size.
 
   it("rejects reasoning overrides outside an explicit workflow", async () => {
     await expect(

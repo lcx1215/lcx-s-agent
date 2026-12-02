@@ -283,6 +283,23 @@ const EXPECTED_READ_ONLY_OWNER_IDS = [
   "flowGraph",
   "headTail",
   "contextRecovery",
+  // System-health owners added so the resident harness governs the running
+  // system's own health, not only its governance/architecture surface.
+  "systemDoctor",
+  "localFailureTrace",
+  // Finer selection surface: per-rule x per-instrument realized P&L for ④.
+  "financeResidentStatus",
+  "perInstrumentPnl",
+  // Rule intent vs actual book alignment, plus the benchmark summary.
+  "bookAlignment",
+  // Broker-vs-ledger reconciliation gap and the manual-reconciliation cash drift.
+  "reconciliationGap",
+  // Active-venue readiness: python3, bridge script, SDK import and OpenD reachability.
+  "moomooReadiness",
+  // Per-rule actual-outcome attribution and conservative weight/lifecycle proposal.
+  "strategyRulePerformance",
+  // The single gated write owner: append-only manual broker reconciliation.
+  "ledgerReconcile",
 ] as const;
 
 function perception(overrides: Partial<CentralPerception> = {}): CentralPerception {

@@ -22,11 +22,13 @@ export type FinanceCycleSlot = Readonly<{
 }>;
 
 /**
- * `day` starts at the first eligible US cash-session tick (09:30-16:00 ET) so a rebalance can still be filled the
- * same day; `night` sits after the close, which is where matured outcomes are settled.
+ * `day` runs at 10:00 ET, thirty minutes into the cash session: quoted spreads are widest right
+ * after the open and narrow through the first half hour, so a rebalance placed at 09:30 paid the
+ * worst spread of the day on every order (2026-11-24 execution review). 10:00 still leaves the
+ * whole session for fills. `night` sits after the close, which is where matured outcomes are settled.
  */
 export const DEFAULT_FINANCE_CYCLE_SLOTS: readonly FinanceCycleSlot[] = Object.freeze([
-  Object.freeze({ mode: "day", hour: 9, minute: 30 }),
+  Object.freeze({ mode: "day", hour: 10, minute: 0 }),
   Object.freeze({ mode: "night", hour: 17, minute: 30 }),
 ]);
 
@@ -174,4 +176,22 @@ export function isFinanceCycleSlotDue(
     return false;
   }
   return lastFired[slot.mode] !== clock.date;
+}
+
+/**
+ * Whether a universe snapshot's declared completed-session date is current for `now`.
+ * Freshness must follow the completed session, not the snapshot file's mtime: a refresh
+ * that happens intraday declares the prior session and stays mtime-young while the next
+ * day cycle already requires a newer completed session. Comparing the declared date
+ * makes an intraday refresh a no-op and a post-close refresh the one that advances it.
+ */
+export function universeSnapshotSessionIsCurrent(sessionDate: unknown, nowIso: string): boolean {
+  if (typeof sessionDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(sessionDate)) {
+    return false;
+  }
+  try {
+    return sessionDate === latestCompletedWeekdaySessionDate(nowIso);
+  } catch {
+    return false;
+  }
 }

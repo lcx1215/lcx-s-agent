@@ -865,6 +865,10 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
           }
           const selection = details.sourceSelection as
             | {
+                // Current ledgers report the count; receipts written before 2026-11-12
+                // carry the full array. Read both so an old receipt is not read as "zero
+                // cross-source disagreement".
+                allSourcesDivergentDateCount?: number;
                 allSourcesDivergentDates?: unknown[];
                 matchedRecordCount?: number;
                 boundary?: string;
@@ -875,7 +879,10 @@ export function createFinanceTradeReviewEvidenceExecutor(scope: FinanceTradeRevi
               ? {
                   sourceSelection: {
                     requested: request.source,
-                    allSourcesDivergentDateCount: selection?.allSourcesDivergentDates?.length ?? 0,
+                    allSourcesDivergentDateCount:
+                      selection?.allSourcesDivergentDateCount ??
+                      selection?.allSourcesDivergentDates?.length ??
+                      0,
                     matchedRecordCount: selection?.matchedRecordCount ?? 0,
                     boundary:
                       selection?.boundary ??
@@ -1545,6 +1552,7 @@ async function buildBrokerFillFeedbackEvidence(
     const feedback = await readFinanceBrokerInstrumentFeedback({
       directory: scope.directory,
       accountId: scope.accountId,
+      venue: packet.venue,
       instrument: candidate.instrument,
       asOf: packet.asOf,
     });

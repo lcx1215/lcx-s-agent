@@ -1,3 +1,9 @@
+/**
+ * Farm web server.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";

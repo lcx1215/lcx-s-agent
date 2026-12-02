@@ -132,10 +132,22 @@ export function openFinanceRunCheckpoints(
         throw error;
       }
     },
-    complete(jobId: string, token: string, result: unknown) {
+    /**
+     * A reservation is a worst-case hold, not a spent call. Completing a job releases
+     * the part it did not use (`usedCalls`), because the hold was sized for retries and
+     * sources that never ran. Without this the hold is permanent: a 56-job batch at ~16
+     * reserved calls per job exhausts a 512-call budget after ~30 jobs while having
+     * dispatched ~120 calls, and every later job is refused as `budget_exhausted` before
+     * it can ask a source anything. Measured 2026-10-30: 26 of 56 jobs blocked that way,
+     * which made the batch partial and failed the committee gate.
+     */
+    complete(jobId: string, token: string, result: unknown, usedCalls?: number) {
       const encoded = JSON.stringify(result);
       if (encoded === undefined) {
         throw new Error("checkpoint result must be JSON");
+      }
+      if (usedCalls !== undefined && (!Number.isSafeInteger(usedCalls) || usedCalls < 0)) {
+        throw new Error("checkpoint completion usage must be a nonnegative integer");
       }
       const changed = db
         .prepare(
@@ -145,6 +157,20 @@ export function openFinanceRunCheckpoints(
       if (changed.changes !== 1) {
         throw new Error("checkpoint completion owner mismatch");
       }
+      if (usedCalls === undefined) {
+        // No usage reported: keep the worst-case hold. This is the conservative default
+        // for callers that cannot say how much they spent.
+        return;
+      }
+      // Clamp at zero: a crashed-and-resumed run may have already released, and the
+      // budget must never go negative through a double completion.
+      db.prepare(
+        `UPDATE finance_checkpoint_runs
+           SET reserved = MAX(0, reserved - COALESCE(
+             (SELECT cost FROM finance_checkpoint_nodes WHERE run_id=? AND job_id=? AND token=?), 0
+           ) + ?)
+         WHERE run_id=?`,
+      ).run(options.runId, jobId, token, usedCalls, options.runId);
     },
     reserved(): number {
       return Number(

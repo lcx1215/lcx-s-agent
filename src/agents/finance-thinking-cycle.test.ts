@@ -75,6 +75,26 @@ describe("thinking cycle phases", () => {
     );
   });
 
+  it("marks a deliberately disabled step skipped instead of a broken hand-off", () => {
+    const scoped = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-thinking-disabled-"));
+    try {
+      fs.writeFileSync(
+        path.join(scoped, "world-opportunities-latest.json"),
+        JSON.stringify({ opportunities: [] }),
+      );
+      const plan = planFinanceThinkingCycle({
+        directory: scoped,
+        at: new Date("2026-10-26T14:00:00.000Z"), // Monday 10:00 ET, premarket has ended
+        disabledSteps: ["premarket_research"],
+      });
+      expect(plan.steps.find((step) => step.id === "premarket_research")!.status).toBe("skipped");
+      expect(plan.gaps.join(" ")).not.toContain("premarket_research");
+      expect(plan.gaps.join(" ")).not.toContain("overnight scan has not been taken up");
+    } finally {
+      fs.rmSync(scoped, { recursive: true, force: true });
+    }
+  });
+
   it("calls a step done only when its output exists and is from today", () => {
     const now = new Date();
     const etDate = new Intl.DateTimeFormat("en-CA", {
@@ -148,6 +168,50 @@ describe("open questions hand-off", () => {
     expect(result.ask).toContain("- USD/CNY moved down 2.3σ with no coverage. Falsifier:");
     expect(result.ask).not.toContain("fourth");
     expect(result.ask).not.toContain("{{OPEN_QUESTIONS}}");
+  });
+
+  it("default budget admits all four standing US equity topics without silent truncation", () => {
+    const ask = "{{OPEN_QUESTIONS}}";
+    const us = [
+      opportunity({
+        id: "us_large_cap",
+        label: "S&P 500 trend",
+        falsifier: "a data revision would remove the gap",
+      }),
+      opportunity({
+        id: "us_tech",
+        label: "Nasdaq composite trend",
+        falsifier: "a data revision would remove the gap",
+      }),
+      opportunity({
+        id: "us_earnings_revisions",
+        label: "US earnings revisions",
+        falsifier: "a data revision would remove the gap",
+      }),
+      opportunity({
+        id: "us_sector_rotation",
+        label: "US sector rotation",
+        falsifier: "a data revision would remove the gap",
+      }),
+    ];
+    const result = composeResearchAskWithOpenQuestions({ ask, opportunities: us });
+    expect(result.injected).toBe(true);
+    expect(result.used).toBe(4);
+    expect(result.ask).toContain("US sector rotation");
+    expect(result.ask).not.toContain("{{OPEN_QUESTIONS}}");
+  });
+
+  it("default byte budget fits six generous lines instead of dropping the tail", () => {
+    const ask = "{{OPEN_QUESTIONS}}";
+    const long = opportunity({
+      label: "美元兑人民币下行 2.3σ 且无人报道，这一条足够长以测试字节预算是否按 UTF-8 计算",
+      falsifier: "如果这是数据修订，或者新闻源本身太薄，就不存在信息差",
+    });
+    const result = composeResearchAskWithOpenQuestions({
+      ask,
+      opportunities: [long, long, long, long, long, long],
+    });
+    expect(result.used).toBe(6);
   });
 
   it("does not send a question whose silence was thin", () => {

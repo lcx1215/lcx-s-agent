@@ -181,6 +181,8 @@ export async function readFinanceLinkHealth(
     schedulerAt?: Date;
     env?: NodeJS.ProcessEnv;
     read?: FinanceUncachedFetch;
+    /** Configured trading venue; non-Alpaca books are not read through Alpaca credentials. */
+    venue?: string;
   }> = {},
 ): Promise<FinanceLinkHealth> {
   const state = resolveFinanceStateDir({ directory: options.directory, env: options.env });
@@ -230,7 +232,15 @@ export async function readFinanceLinkHealth(
       newestBarDate: newestBarDate ?? null,
       barAgeDays: Number.isFinite(barAge) ? barAge : null,
       collapsedRepeats: bars.collapsedRepeats,
-      divergentDates: [...bars.divergentDates],
+      // A book with years of cross-source history can carry hundreds of thousands of
+      // conflicting instrument/date pairs. The full list made this diagnostic alone exceed
+      // the scheduler's 1 MiB child-output cap, so a completed cycle was unreadable. Keep the
+      // exact count and a bounded sample; `bar_source_consistency` already reports the total.
+      divergentDateCount: bars.divergentDates.length,
+      divergentDates: bars.divergentDates.slice(0, 20),
+      ...(bars.divergentDates.length > 20
+        ? { omittedDivergentDates: bars.divergentDates.length - 20 }
+        : {}),
     },
   });
   checks.push({
@@ -628,9 +638,39 @@ export async function readFinanceLinkHealth(
   } catch {
     credentialStoreUnavailable = true;
   }
+  const configuredVenue = options.venue?.trim();
+  const alpacaVenue =
+    configuredVenue === undefined ||
+    configuredVenue === "paper" ||
+    configuredVenue.startsWith("alpaca");
   const alpacaKeyId = credentialEnv.ALPACA_API_KEY_ID?.trim() ?? "";
   const alpacaSecret = credentialEnv.ALPACA_API_SECRET_KEY?.trim() ?? "";
-  if (alpacaKeyId.length === 0 || alpacaSecret.length === 0) {
+  if (!alpacaVenue) {
+    // A moomoo cycle must not report "no Alpaca credentials" as a venue failure. Its own
+    // reconciliation owns account parity; this Alpaca-only reader is not applicable.
+    checks.push({
+      id: "venue_ledger_parity",
+      severity: "info",
+      ok: true,
+      summary: `venue parity is owned by ${configuredVenue} reconciliation; Alpaca read skipped`,
+      detail: { checked: false, reason: "venue_not_alpaca", venue: configuredVenue },
+    });
+    const orphanIndex = checks.findIndex((check) => check.id === "orphan_holdings");
+    if (orphanIndex >= 0) {
+      checks[orphanIndex] = {
+        id: "orphan_holdings",
+        severity: "info",
+        ok: true,
+        summary: `${configuredVenue} holdings are not read by this Alpaca-scoped check`,
+        detail: {
+          scope: "venue_not_checked",
+          venue: configuredVenue,
+          unscopedReceiptOrphanHoldings: orphanHoldings,
+          unscopedReceiptHeldCount: held.length,
+        },
+      };
+    }
+  } else if (alpacaKeyId.length === 0 || alpacaSecret.length === 0) {
     checks.push({
       id: "venue_ledger_parity",
       severity: "error",

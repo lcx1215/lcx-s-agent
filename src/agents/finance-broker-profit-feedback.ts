@@ -18,6 +18,7 @@ import {
 } from "./finance-position-ledger.js";
 import type { FinanceBrokerReconciliationObservation } from "./finance-position-management-feedback.js";
 import type { FinancePositionLedgerObservation } from "./finance-rule-readiness-state.js";
+import { venueBroker } from "./finance-venue.js";
 
 function uniqueBrokerActivities(activities: readonly Record<string, unknown>[]) {
   const identities = new Map<string, Record<string, unknown>>();
@@ -684,7 +685,13 @@ export function attributeFinanceBrokerFills(
       (receipt) =>
         receipt.accountId === accountId &&
         receipt.adapterKind === "venue" &&
-        receipt.fill?.venueRef === `alpaca:paper:${String(fill.order_id)}` &&
+        // Join on the venue order id, not one hardcoded broker prefix. The receipt may carry
+        // its cycle venue ("alpaca") while its fill ref is canonical ("alpaca:paper:..."),
+        // so the broker segment is what has to agree; the account filter already separates
+        // paper from live books.
+        receipt.fill?.venueRef !== undefined &&
+        receipt.fill.venueRef.endsWith(`:${String(fill.order_id)}`) &&
+        venueBroker(receipt.fill.venueRef) === venueBroker(receipt.venue) &&
         receipt.instrument === brokerSymbol(fill.symbol) &&
         receipt.side === fill.side,
     );
@@ -856,12 +863,14 @@ export async function readFinanceBrokerProfitFeedback(
 export async function readFinanceBrokerInstrumentFeedback(options: {
   directory: string;
   accountId: string;
+  /** Canonical broker venue of the reviewed account; legacy callers stay on Alpaca paper. */
+  venue?: string;
   instrument: string;
   asOf: string;
 }) {
   const scope = {
     accountId: options.accountId,
-    venue: "alpaca:paper" as const,
+    venue: options.venue ?? "alpaca:paper",
     instrument: options.instrument,
   };
   const base = {

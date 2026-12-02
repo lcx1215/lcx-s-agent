@@ -1,3 +1,8 @@
+// GATE (memory/finance-system-map.md G4 G5 G6): the single place where evidence becomes target weights.
+// New capabilities change `targets` here and nowhere else, and are registered in lcx-flow-graph.ts
+// financeAutomaticLifecycleAudit with a reverse test. Entries may wait or shrink; exits never wait.
+import fs from "node:fs";
+import path from "node:path";
 import { withTimeout } from "../utils/with-timeout.js";
 import { readFinanceAccountEconomicFeedback } from "./finance-account-economic-feedback.js";
 import { isAlpacaOrderUncertain } from "./finance-alpaca-execution-adapter.js";
@@ -57,6 +62,14 @@ import {
 } from "./finance-execution-capacity.js";
 export { annualisedVol } from "./finance-daily-strategy.js";
 import {
+  arbitrateEntry,
+  latestOpinions,
+  opinionReliability,
+  tiltTargetsByOpinion,
+  type OpinionReliability,
+  type SecondOpinion,
+} from "./finance-evidence-arbiter.js";
+import {
   financeExecutionResearchLineageSchema,
   financeExecutionTargetWeightAuthorizationSchema,
   type FinanceExecutionResearchLineage,
@@ -77,6 +90,14 @@ import {
   type FinanceMarketCollectionAdapter,
   type FinanceMarketCollectionItem,
 } from "./finance-market-collection-registry.js";
+import type { MoomooReadinessConfig } from "./finance-moomoo-readiness.js";
+import { runFinanceMoomooOrder } from "./finance-moomoo-run.js";
+import {
+  readFinanceOutcomeFeedback,
+  summarizeFinanceOutcomeFeedback,
+  type FinanceOutcomeFeedback,
+  type FinanceOutcomeFeedbackPolicy,
+} from "./finance-outcome-feedback.js";
 import { runFinancePaperOrder } from "./finance-paper-run.js";
 import {
   composeFinancePortfolioTargets,
@@ -89,9 +110,33 @@ import {
   appendFinanceExecutionReceipt,
   appendFinancePositionMark,
   projectFinancePositions,
+  readFinanceAccountPositionLedger,
   readFinancePositionLedger,
 } from "./finance-position-ledger.js";
-import { resolveFinanceStateDir } from "./finance-state-dir.js";
+import {
+  assignFinancePositionRoles,
+  financeFamilyBookStats,
+  persistFinancePositionRoles,
+  readFinanceUnmanagedInstruments,
+  planIndexHedge,
+  summarizeFinancePositionRoles,
+  type FinanceIndexHedgePlan,
+} from "./finance-position-roles.js";
+import { filterResearchCandidatesForVenue } from "./finance-research-candidate-filter.js";
+import {
+  financeBasketAnnualisedVol,
+  financeRiskBudgetExposure,
+  financeRiskBudgetedWeights,
+  selectFinanceTopN,
+  type FinanceRiskBudgetDeclaration,
+  type FinanceSelectionDeclaration,
+} from "./finance-risk-budget.js";
+import { resolveFinanceStateDir, FINANCE_THESIS_LEDGER_FILENAME } from "./finance-state-dir.js";
+import {
+  applyFinanceRulePerformanceToAllocations,
+  type FinanceRulePerformanceAction,
+  type FinanceStrategyRulePerformance,
+} from "./finance-strategy-rule-performance.js";
 import { buildFinanceThesisDecisionContext } from "./finance-thesis-decision-context.js";
 import {
   FINANCE_TRADE_DECISION_REVIEW_SCHEMA,
@@ -102,8 +147,33 @@ import {
   type FinanceTradeDecisionReviewResult,
   type FinanceTradeDecisionReviewer,
 } from "./finance-trade-decision-review.js";
+import {
+  compactFinanceTradeFeedback,
+  type FinanceTradeExpectation,
+} from "./finance-trade-feedback.js";
+import {
+  appendFinanceTradeJournal,
+  FINANCE_TRADE_JOURNAL_FILENAME,
+  readFinanceTradeJournal,
+  type FinanceTradeJournalEntry,
+} from "./finance-trade-journal.js";
+import { financeCycleVenueScope, venueBroker } from "./finance-venue.js";
 
 export const FINANCE_DAILY_CYCLE_SCHEMA = "lcx_finance_daily_cycle_v1" as const;
+
+/** Venues the daily cycle can dispatch to. Anything else is refused, never downgraded to paper. */
+export type FinanceDailyCycleVenue = "paper" | "alpaca" | "moomoo";
+
+type CycleVenueKind = "paper" | "alpaca" | "moomoo" | "unknown";
+
+/** Classify a venue by its broker segment; unknown brokers stay unknown rather than becoming paper. */
+function cycleVenueKind(venue: string): CycleVenueKind {
+  const broker = venueBroker(venue);
+  if (broker === "paper" || broker === "alpaca" || broker === "moomoo") {
+    return broker;
+  }
+  return "unknown";
+}
 
 /**
  * Both order paths return the same shape, so the cycle can treat them identically and a
@@ -111,6 +181,7 @@ export const FINANCE_DAILY_CYCLE_SCHEMA = "lcx_finance_daily_cycle_v1" as const;
  */
 type FinanceCycleOrderOutcome =
   | Awaited<ReturnType<typeof runFinanceAlpacaOrder>>
+  | Awaited<ReturnType<typeof runFinanceMoomooOrder>>
   | Awaited<ReturnType<typeof runFinancePaperOrder>>
   | Readonly<{ ok: false; stage: "place"; refusals: readonly string[]; uncertain: true }>;
 
@@ -119,6 +190,132 @@ export type FinanceDailyCycleCaps = Readonly<{
   maxInstrumentNotional: number;
   maxOrdersPerRun: number;
 }>;
+
+/**
+ * moomoo orders are marketable limits this many bps through the touch: they fill like market orders
+ * in a normal market and refuse a gap or bad print instead of chasing it.
+ */
+export const FINANCE_MOOMOO_MARKETABLE_LIMIT_BPS = 20;
+
+/**
+ * Post-trade cost record (implementation shortfall). One row per attempted venue order so the
+ * real cost of trading is measured rather than assumed: decision price (the signal's close),
+ * arrival quote, fill, and a conservative shadow fill (buy at ask + 1 bp, sell at bid - 1 bp)
+ * because paper fills are systematically kinder than live ones. Signed so positive is a cost.
+ */
+export type FinanceExecutionQualityRow = Readonly<{
+  at: string;
+  runAuthorizationId: string;
+  instrument: string;
+  side: "buy" | "sell";
+  status: "filled" | "unfilled";
+  decisionPrice: number;
+  decisionAt: string;
+  arrivalBid?: number;
+  arrivalAsk?: number;
+  arrivalMid: number;
+  arrivalAt: string;
+  limitPrice?: number;
+  fillPrice?: number;
+  filledQuantity: number;
+  notional: number;
+  delayBps: number;
+  halfSpreadBps?: number;
+  executionBps?: number;
+  shadowFillPrice: number;
+  /** Shadow minus actual, signed as a cost: how much kinder the venue fill was than a live one. */
+  shadowGapBps?: number;
+}>;
+
+const bps = (value: number) => Number((value * 10_000).toFixed(2));
+
+export function financeExecutionQualityRow(input: {
+  at: string;
+  runAuthorizationId: string;
+  instrument: string;
+  side: "buy" | "sell";
+  decisionPrice: number;
+  decisionAt: string;
+  quote: FinanceDailyCycleExecutionQuote;
+  limitPrice?: number;
+  fillPrice?: number;
+  filledQuantity: number;
+  notional: number;
+}): FinanceExecutionQualityRow | undefined {
+  const direction = input.side === "buy" ? 1 : -1;
+  const bid = input.quote.bidPrice;
+  const ask = input.quote.askPrice;
+  const mid =
+    bid !== undefined && ask !== undefined && bid > 0 && ask >= bid
+      ? (bid + ask) / 2
+      : input.quote.referencePrice;
+  if (!(mid > 0) || !(input.decisionPrice > 0)) {
+    return undefined;
+  }
+  const touch =
+    input.side === "buy"
+      ? (ask ?? input.quote.referencePrice)
+      : (bid ?? input.quote.referencePrice);
+  const shadowFillPrice = Number((touch * (1 + direction * 0.0001)).toFixed(6));
+  const filled = input.fillPrice !== undefined && input.fillPrice > 0 && input.filledQuantity > 0;
+  return Object.freeze({
+    at: input.at,
+    runAuthorizationId: input.runAuthorizationId,
+    instrument: input.instrument,
+    side: input.side,
+    status: filled ? "filled" : "unfilled",
+    decisionPrice: input.decisionPrice,
+    decisionAt: input.decisionAt,
+    ...(bid === undefined ? {} : { arrivalBid: bid }),
+    ...(ask === undefined ? {} : { arrivalAsk: ask }),
+    arrivalMid: Number(mid.toFixed(6)),
+    arrivalAt: input.quote.referencePriceAt,
+    ...(input.limitPrice === undefined ? {} : { limitPrice: input.limitPrice }),
+    ...(filled ? { fillPrice: input.fillPrice } : {}),
+    filledQuantity: filled ? input.filledQuantity : 0,
+    notional: input.notional,
+    delayBps: bps(direction * (mid / input.decisionPrice - 1)),
+    ...(bid !== undefined && ask !== undefined && ask >= bid
+      ? { halfSpreadBps: bps((ask - bid) / 2 / mid) }
+      : {}),
+    ...(filled ? { executionBps: bps(direction * ((input.fillPrice as number) / mid - 1)) } : {}),
+    shadowFillPrice,
+    ...(filled
+      ? { shadowGapBps: bps(direction * (shadowFillPrice / (input.fillPrice as number) - 1)) }
+      : {}),
+  });
+}
+
+export async function appendFinanceExecutionQuality(
+  directory: string,
+  row: FinanceExecutionQualityRow,
+): Promise<void> {
+  await fs.promises.mkdir(directory, { recursive: true });
+  await fs.promises.appendFile(
+    path.join(directory, "execution-quality.jsonl"),
+    `${JSON.stringify(row)}\n`,
+    "utf8",
+  );
+}
+
+export function summarizeFinanceExecutionQuality(rows: readonly FinanceExecutionQualityRow[]) {
+  const mean = (values: number[]) =>
+    values.length === 0
+      ? null
+      : Number((values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(2));
+  const filled = rows.filter((row) => row.status === "filled");
+  const pick = (key: "delayBps" | "halfSpreadBps" | "executionBps" | "shadowGapBps") =>
+    filled.flatMap((row) => (typeof row[key] === "number" ? [row[key]] : []));
+  return Object.freeze({
+    orders: rows.length,
+    filled: filled.length,
+    unfilled: rows.length - filled.length,
+    meanDelayBps: mean(pick("delayBps")),
+    meanHalfSpreadBps: mean(pick("halfSpreadBps")),
+    meanExecutionBps: mean(pick("executionBps")),
+    meanShadowGapBps: mean(pick("shadowGapBps")),
+  });
+}
 
 /** A trusted caller supplies an execution quote independently of research history. */
 export type FinanceDailyCycleExecutionQuote = Readonly<
@@ -185,6 +382,57 @@ export function executionQuoteIssue(
   return null;
 }
 
+/** A pending agent decision older than one full cycle is stale and must be re-proposed. */
+export const FINANCE_AGENT_DECISION_MAX_AGE_MS = 24 * 60 * 60_000;
+
+/**
+ * The One Decision Loop selector.
+ *
+ * The journal is append-only, so a status update is a later entry with the same
+ * entryId. Take the latest entry per id, then keep only `proposed` decisions that
+ * are still fresh, belong to the cycle's instrument scope and carry a real size.
+ * A buy without a protective stop is not executable: sizing from a stop and
+ * placing none is worse than not proposing the order.
+ */
+export function selectPendingAgentDecision(params: {
+  entries: readonly FinanceTradeJournalEntry[];
+  asOf: string;
+  instruments: readonly string[];
+  maxAgeMs?: number;
+}): FinanceTradeJournalEntry | undefined {
+  const asOfMs = Date.parse(params.asOf);
+  if (!Number.isFinite(asOfMs)) {
+    return undefined;
+  }
+  const allowed = new Set(params.instruments.map((instrument) => instrument.trim().toUpperCase()));
+  const latest = new Map<string, FinanceTradeJournalEntry>();
+  for (const entry of params.entries) {
+    const atMs = Date.parse(entry.at);
+    if (!Number.isFinite(atMs) || atMs > asOfMs) {
+      continue;
+    }
+    const current = latest.get(entry.entryId);
+    if (current === undefined || Date.parse(current.at) < atMs) {
+      latest.set(entry.entryId, entry);
+    }
+  }
+  const maxAgeMs = params.maxAgeMs ?? FINANCE_AGENT_DECISION_MAX_AGE_MS;
+  return [...latest.values()]
+    .filter((entry) => {
+      if (entry.status !== "proposed" || !allowed.has(entry.instrument)) {
+        return false;
+      }
+      if (asOfMs - Date.parse(entry.at) > maxAgeMs) {
+        return false;
+      }
+      if (entry.quantity === undefined || entry.quantity <= 0) {
+        return false;
+      }
+      return entry.side !== "buy" || (entry.stopPrice !== undefined && entry.stopPrice > 0);
+    })
+    .toSorted((left, right) => Date.parse(right.at) - Date.parse(left.at))[0];
+}
+
 function executionQuoteProviderFailure(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
   if (message === "timeout") {
@@ -203,7 +451,8 @@ function executionQuoteProviderFailure(error: unknown): string {
 export type FinanceDailyAccountBook = Readonly<{
   reconciliation?: FinanceExecutionReconciliation;
   accountId: string;
-  venue: "alpaca:paper";
+  /** Broker-level venue of the account that produced this book (`moomoo:paper`, `alpaca:paper`, …). */
+  venue: string;
   observedAt: string;
   expiresAt: string;
   equity: number;
@@ -212,7 +461,7 @@ export type FinanceDailyAccountBook = Readonly<{
   executionCapacity?: Readonly<{
     source: "controller_account_safety_facts";
     accountId: string;
-    venue: "alpaca:paper";
+    venue: string;
     observedAt: string;
     expiresAt: string;
     policyPlanId: string;
@@ -236,12 +485,22 @@ export type FinanceDailyCycleParams = Readonly<{
     signal: AbortSignal,
     candidate?: { instrument: string; side: "buy" | "sell" },
   ) => Promise<FinanceDailyAccountBook>;
+  /** Exact book to re-price when no broker accountBook is supplied (a preview run). */
+  positionAccountScope?: Readonly<{ accountId: string; venue: string }>;
   instruments: readonly string[];
   equity: number;
   asOf: string;
   caps: FinanceDailyCycleCaps;
   /** Derive the per-order ceiling from account equity instead of the declared caps. */
   capsFromEquity?: boolean;
+  /**
+   * Long/short trend book (2026-11-24): maximum short sleeve as a fraction of equity. Absent
+   * keeps the long-only book. Shorting also needs the venue policy's short authorization; the
+   * execution gate still owns that decision.
+   */
+  shortSleeveMax?: number;
+  /** Short the market index against the book's beta while the market trend is down. */
+  indexHedge?: boolean;
   runAuthorizationId: string;
   /** Absolute weight difference that must be exceeded before a position is touched. */
   rebalanceBand?: number;
@@ -249,22 +508,50 @@ export type FinanceDailyCycleParams = Readonly<{
   lookbackMonths?: number;
   /** Fraction kept in the inverse-volatility core sleeve; the remainder is tactical trend. */
   coreWeightFraction?: number;
+  /**
+   * Controller-owned capital ramp in (0, 1]: every target weight is scaled by it before drift.
+   * Scaling the weights (not the sizing equity) keeps current weights, the drift and the execution
+   * gate's target-weight check on the same real-equity basis, so a ramp can trim as well as add.
+   */
+  exposureScale?: number;
   /** Controller-declared account budgets and reviewed research targets. Never model authority. */
   portfolioPlan?: FinancePortfolioPlan;
   trendStrategies?: readonly {
     ruleId: string;
     lookbackMonths: number;
     instruments: readonly string[];
+    /** Optional ranking; absent keeps "every instrument with a positive trend". */
+    selection?: FinanceSelectionDeclaration;
+    /** Optional absolute exposure budget; absent keeps the fully-invested core/tactical split. */
+    riskBudget?: FinanceRiskBudgetDeclaration;
   }[];
+  /**
+   * Controller-reviewed portfolio candidates emitted by a non-trend research strategy
+   * (pair/stat-arb, options, cross-asset, …). They are composed into the same
+   * budget-controlled portfolio as the trend sleeve: every candidate's `strategyId` must
+   * already carry a budget allocation in `portfolioPlan`, so a research brain can never
+   * spend equity it was not budgeted for. The trend sleeve stays the default; this only
+   * opens the plug-in the daily-trend path hardcoded shut.
+   */
+  researchCandidates?: readonly FinancePortfolioCandidate[];
   /**
    * Actually place orders. Off by default: a plan is not an order.
    *
    * `paper` is the local simulator: no venue, no credential, fills labelled `paper:`.
    * `alpaca` reaches Alpaca's paper host with the configured `PK…` key; live has to be
    * asked for separately and is never the default here.
+   * `moomoo` reaches the moomoo OpenAPI bridge through a readiness gate; `moomoo:paper`
+   * and `moomoo:live` select the mode explicitly. Any other venue is refused, never
+   * silently downgraded to the paper simulator.
    */
   place?: boolean;
-  venue?: "paper" | "alpaca";
+  venue?: FinanceDailyCycleVenue;
+  /** Moomoo execution mode; `"live"` (real money, arm-switch gated) unless explicitly `"paper"`. */
+  moomooMode?: "paper" | "live";
+  /** Readiness probes for a moomoo run; injectable so tests need no real OpenD/SDK. */
+  moomooReadiness?: MoomooReadinessConfig;
+  /** Policy-owned thresholds for the realized-outcome risk multiplier. */
+  outcomeFeedbackPolicy?: FinanceOutcomeFeedbackPolicy;
   directory?: string;
   slippageBps?: number;
   /** Internal caller seam; no default feed and no promotion of EOD data to an execution quote. */
@@ -274,12 +561,21 @@ export type FinanceDailyCycleParams = Readonly<{
   tradeDecisionReviewer?: FinanceTradeDecisionReviewer;
   /** Trusted control-layer clock; never use the strategy's historical asOf for live quote age. */
   executionNow?: () => number;
+  /**
+   * Latest realised-outcome performance review for each declared rule. When supplied (or read
+   * from the state directory), the run multiplies each allocation's `budgetFraction` by the
+   * rule's `suggestedWeightMultiplier` so a losing or unproven rule is downweighted and a
+   * retired-eligible rule is withheld — without ever widening an allocation or deleting a rule.
+   * It is a read-only proposal applied to the next allocation; retirement still requires the
+   * strategy lifecycle owner.
+   */
+  rulePerformance?: FinanceStrategyRulePerformance;
 }>;
 
 export type FinanceDailyCycleTarget = Readonly<{
   instrument: string;
-  /** Tactical trend state; `cash` leaves the core sleeve intact. */
-  signal: "hold" | "cash";
+  /** Tactical trend state; `cash` leaves the core sleeve intact; `short` is the signed sleeve. */
+  signal: "hold" | "cash" | "short";
   weight: number;
   annualisedVol: number;
   lastBarDate: string;
@@ -293,6 +589,8 @@ export type FinanceDailyCycleDrift = Readonly<{
   delta: number;
   action: "buy" | "sell" | "none";
   notional: number;
+  /** `open` on a sell opens/adds a short; `close` on a buy covers one. Absent = long-only. */
+  positionEffect?: "open" | "close";
 }>;
 
 export type FinanceDailyCycleReport = Readonly<{
@@ -313,15 +611,72 @@ export type FinanceDailyCycleReport = Readonly<{
     sizingEquity: number;
     reconciliation?: FinanceExecutionReconciliation;
   };
+  /**
+   * Actual realized outcomes from this account's receipt book and the bounded risk
+   * multiplier this run applied to new buys. A losing streak reduces size; a winning
+   * close restores it. The multiplier never exceeds 1.
+   */
+  outcomeFeedback?: FinanceOutcomeFeedback;
   portfolio?: ReturnType<typeof composeFinancePortfolioTargets>;
   targets: readonly FinanceDailyCycleTarget[];
   drift: readonly FinanceDailyCycleDrift[];
   dataIssues: readonly string[];
   placed: readonly { instrument: string; quantity: number; notional: number }[];
   refusals: readonly string[];
+  /** Signed (long/short) trend book status for this run. */
+  signedBook?: Readonly<{
+    enabled: boolean;
+    reason: string;
+    longGross: number;
+    shortGross: number;
+  }>;
+  /** Implementation shortfall of this run's venue orders (see FinanceExecutionQualityRow). */
+  executionQuality?: ReturnType<typeof summarizeFinanceExecutionQuality>;
+  /** The roster: every instrument's job (trend long/short, hedge, watch, exit, unmanaged). */
+  positionRoles?: Readonly<{
+    summary: ReturnType<typeof summarizeFinancePositionRoles>;
+    families: ReturnType<typeof financeFamilyBookStats>;
+    hedge: FinanceIndexHedgePlan | null;
+    persistError?: string;
+    entries: ReturnType<typeof assignFinancePositionRoles>;
+  }>;
+  /** How second opinions and overnight gaps changed entries this run. */
+  secondOpinionArbitration?: readonly Readonly<{
+    instrument: string;
+    verdict: string;
+    reason: string;
+    side?: "buy" | "sell";
+  }>[];
+  /**
+   * One Decision Loop outcomes for the agent's own proposed decisions. A refusal is a
+   * judgement about that decision, recorded here, and never turns the whole day red.
+   */
+  agentDecisions: readonly {
+    entryId: string;
+    instrument: string;
+    status: "placed" | "refused";
+    reason?: string;
+  }[];
+  /** Which single decision source the cycle acted on; the other lane is the fallback. */
+  decisionSource: "agent_decision" | "rule_drift" | "preview";
+  /** Non-fatal: research candidates dropped because their instrument class has no execution adapter. */
+  researchCandidateWarnings: readonly string[];
+  /**
+   * Budget adjustments applied from the realised-outcome performance review. Each entry names
+   * the rule, the action and the before/after `budgetFraction`, so the run's own record shows
+   * why a strategy was downweighted or withheld. Empty when no adjustment was warranted.
+   */
+  rulePerformanceApplied: readonly {
+    ruleId: string;
+    action: FinanceRulePerformanceAction;
+    fromBudgetFraction: number;
+    toBudgetFraction: number;
+  }[];
+  /** Research candidates that survived the venue-support gate and reached compose. */
+  researchCandidateCount: number;
   executionFailures: readonly {
     instrument: string;
-    orderStage: "compile" | "place";
+    orderStage: "readiness" | "compile" | "place";
     refusalReasons: readonly string[];
     safetyFailure?: FinanceExecutionSafetyFailure;
   }[];
@@ -455,6 +810,46 @@ function monthEnds(series: readonly Bar[]): Bar[] {
  * trend strategy can actually survive. Inside the band the sizing is exact; outside it the cap
  * still binds and the residual is carried to the next session.
  */
+const FINANCE_SPLIT_RATIOS = [2, 3, 4, 5, 6, 7, 8, 10, 15, 20, 25, 30, 40, 50] as const;
+
+/**
+ * Split-adjust a daily close series. A one-day ratio within 5% of 1/n (forward split) or n
+ * (reverse split) for a common split ratio n is treated as a split and every earlier close is
+ * scaled by it. A genuine one-day halving of a liquid name is rarer than a 2:1 split; the price
+ * a trade is placed at is the live quote, never this adjusted history.
+ */
+export function adjustFinanceSplits<T extends { date: string; close: number }>(
+  series: readonly T[],
+): { series: T[]; splits: { date: string; ratio: string }[] } {
+  const factors = Array.from({ length: series.length }, () => 1);
+  const splits: { date: string; ratio: string }[] = [];
+  for (let index = 1; index < series.length; index += 1) {
+    const ratio = series[index].close / series[index - 1].close;
+    if (!Number.isFinite(ratio) || (ratio > 0.6 && ratio < 1.7)) {
+      continue;
+    }
+    for (const n of FINANCE_SPLIT_RATIOS) {
+      const forward = Math.abs(ratio * n - 1) < 0.05;
+      const reverse = Math.abs(ratio / n - 1) < 0.05;
+      if (forward || reverse) {
+        const scale = forward ? 1 / n : n;
+        for (let earlier = 0; earlier < index; earlier += 1) {
+          factors[earlier] *= scale;
+        }
+        splits.push({ date: series[index].date, ratio: forward ? `${n}:1` : `1:${n}` });
+        break;
+      }
+    }
+  }
+  if (splits.length === 0) {
+    return { series: [...series], splits };
+  }
+  return {
+    series: series.map((row, index) => ({ ...row, close: row.close * factors[index] })),
+    splits,
+  };
+}
+
 export function solveInvalidationPrice(
   close: number,
   notional: number,
@@ -553,13 +948,16 @@ export function venueReconciliationIssue(params: {
  */
 export function receiptsForVenue(
   receipts: readonly FinanceExecutionReceipt[],
-  venue: "paper" | "alpaca",
+  venue: FinanceDailyCycleVenue,
 ): readonly FinanceExecutionReceipt[] {
-  if (venue === "paper") {
+  const broker = venueBroker(venue);
+  if (broker === "paper") {
     return receipts.filter((receipt) => receipt.adapterKind === "paper");
   }
+  // A venue book only carries fills placed at that same broker. Mixing an alpaca receipt into a
+  // moomoo run (or the reverse) would make venue reconciliation disagree on every instrument.
   return receipts.filter(
-    (receipt) => receipt.adapterKind === "venue" && receipt.venue.startsWith("alpaca"),
+    (receipt) => receipt.adapterKind === "venue" && venueBroker(receipt.venue) === broker,
   );
 }
 
@@ -679,7 +1077,10 @@ export async function attemptCycleOrder(
         ? { uncertain: true as const }
         : {}),
       refusals: Object.freeze([
-        `order path threw — ${error instanceof Error ? error.message : String(error)}`,
+        `order path threw — ${error instanceof Error ? error.message : String(error)}` +
+          (error instanceof FinanceExecutionSafetyUncertainError && error.causeDiagnostic
+            ? ` (cause=${error.causeDiagnostic})`
+            : ""),
       ]),
     });
   }
@@ -790,19 +1191,19 @@ export async function runFinanceDailyCycle(
     // The existing live account seam does not yet carry a controller-bound portfolio account.
     if (
       params.place &&
-      params.venue === "alpaca" &&
+      (params.venue === "alpaca" || params.venue === "moomoo") &&
       (!params.accountId || !params.accountBookProvider || !params.createSafetyContext)
     ) {
       throw new Error(
-        "portfolio Alpaca placement requires account-bound controller integration; preview only",
+        "portfolio venue placement requires account-bound controller integration; preview only",
       );
     }
     if (
       params.place &&
-      params.venue === "alpaca" &&
+      (params.venue === "alpaca" || params.venue === "moomoo") &&
       params.portfolioPlan.accountId !== params.accountId
     ) {
-      throw new Error("portfolio plan account does not match Alpaca execution account");
+      throw new Error("portfolio plan account does not match the execution account");
     }
   }
   const band = params.rebalanceBand ?? 0.05;
@@ -811,10 +1212,26 @@ export async function runFinanceDailyCycle(
   }
   const instruments = params.instruments.map((item) => item.toUpperCase());
   const dataIssues: string[] = [];
+  const researchCandidateWarnings: string[] = [];
   const refusals: string[] = [];
   const executionFailures: FinanceDailyCycleReport["executionFailures"][number][] = [];
   let modelVetoCount = 0;
   const placed: { instrument: string; quantity: number; notional: number }[] = [];
+  const executionQualityRows: FinanceExecutionQualityRow[] = [];
+  const recordExecutionQuality = async (row: FinanceExecutionQualityRow | undefined) => {
+    if (row === undefined) {
+      return;
+    }
+    executionQualityRows.push(row);
+    // A diagnostic write never fails an order the venue already handled.
+    await appendFinanceExecutionQuality(directory, row).catch(() => undefined);
+  };
+  const agentDecisions: {
+    entryId: string;
+    instrument: string;
+    status: "placed" | "refused";
+    reason?: string;
+  }[] = [];
 
   const adapter = createChinaReachableUsEodHistoryCollectionAdapter();
   const monthSeries = new Map<string, Bar[]>();
@@ -823,6 +1240,13 @@ export async function runFinanceDailyCycle(
   // Resolved once, so the bars this run reads are filed into the same book the run then trades
   // against — a supply written to a second directory is invisible to every read that matters.
   const directory = params.directory ?? resolveFinanceStateDir().directory;
+  // Positions yesterday's roster found with no owning strategy are priced and exited today;
+  // only the trend sleeve's execution budget admits them, and only to close them.
+  const orphanInstruments = readFinanceUnmanagedInstruments(directory).filter(
+    (instrument) => !instruments.includes(instrument),
+  );
+  const collectionInstruments = [...instruments, ...orphanInstruments];
+  const executionInstruments = collectionInstruments;
   const barsFiled: {
     instrument: string;
     barCount: number;
@@ -830,7 +1254,7 @@ export async function runFinanceDailyCycle(
     appended: boolean;
   }[] = [];
 
-  for (const instrument of instruments) {
+  for (const instrument of collectionInstruments) {
     try {
       const rows = await adapter.collect(
         {
@@ -854,6 +1278,17 @@ export async function runFinanceDailyCycle(
             /^\d{4}-\d{2}-\d{2}$/u.test(row.date) && Number.isFinite(row.close) && row.close > 0,
         )
         .toSorted((a, b) => a.date.localeCompare(b.date));
+      // The China-reachable EOD source is not split-adjusted (AAPL 2020-08-31 reads -74%,
+      // BRK.B 2010 -98%). A split inside the 12-month lookback or the 253-close volatility
+      // window flips the trend signal and inflates volatility, so the prices used for the
+      // signal are split-adjusted here. Filed bars below stay exactly as observed.
+      const adjusted = adjustFinanceSplits(series);
+      if (adjusted.splits.length > 0) {
+        dataIssues.push(
+          `${instrument}: split-adjusted for signal (${adjusted.splits.map((s) => `${s.date} ${s.ratio}`).join(", ")})`,
+        );
+      }
+      const signalSeries = adjusted.series;
 
       // Supply: this run already paid for these bars, so file them where every later read looks.
       // Range measures have no other source of history, and a book that is only ever filled by
@@ -894,16 +1329,17 @@ export async function runFinanceDailyCycle(
         );
       }
 
-      if (series.length < 400) {
-        dataIssues.push(`${instrument}: only ${series.length} bars, need >= 400`);
+      if (signalSeries.length < 400) {
+        dataIssues.push(`${instrument}: only ${signalSeries.length} bars, need >= 400`);
         continue;
       }
-      monthSeries.set(instrument, monthEnds(series));
+      monthSeries.set(instrument, monthEnds(signalSeries));
       closes.set(
         instrument,
-        series.slice(-FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES).map((row) => row.close),
+        signalSeries.slice(-FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES).map((row) => row.close),
       );
-      lastBar.set(instrument, series[series.length - 1]);
+      // The last bar is unaffected by adjustment (factors only scale earlier prices).
+      lastBar.set(instrument, signalSeries[signalSeries.length - 1]);
     } catch (error) {
       dataIssues.push(`${instrument}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -919,12 +1355,14 @@ export async function runFinanceDailyCycle(
     const now = (params.executionNow ?? Date.now)();
     const symbols = new Set<string>();
     if (
-      params.venue !== "alpaca" ||
       !params.accountId ||
       accountBook.accountId !== params.accountId ||
-      accountBook.venue !== "alpaca:paper" ||
+      venueBroker(accountBook.venue) !== venueBroker(params.venue ?? "paper") ||
       !Number.isFinite(accountBook.equity) ||
-      accountBook.equity <= 0 ||
+      // Zero equity is a funding fact, not a broken snapshot. Treating it as invalid used to
+      // abort the whole cycle on an unfunded live account, which stopped research, drift and
+      // the agent decision lane together. A negative book still means the snapshot is wrong.
+      accountBook.equity < 0 ||
       !Number.isFinite(Date.parse(accountBook.observedAt)) ||
       Date.parse(accountBook.observedAt) > now ||
       !(Date.parse(accountBook.expiresAt) > now)
@@ -937,9 +1375,10 @@ export async function runFinanceDailyCycle(
         position.instrument !== position.instrument.toUpperCase() ||
         symbols.has(position.instrument) ||
         !Number.isFinite(position.quantity) ||
-        position.quantity <= 0 ||
+        position.quantity === 0 ||
         !Number.isFinite(position.marketValue) ||
-        position.marketValue < 0
+        // Signed book: a short carries a non-positive value, a long a non-negative one.
+        (position.quantity > 0 ? position.marketValue < 0 : position.marketValue > 0)
       ) {
         throw new Error("invalid account-bound position");
       }
@@ -949,12 +1388,23 @@ export async function runFinanceDailyCycle(
     if (
       accountBook.reconciliation?.status === "blocked" ||
       !Number.isFinite(reserve) ||
-      reserve < 0 ||
-      reserve >= accountBook.equity
+      reserve < 0
     ) {
       throw new Error("account reconciliation cannot support execution sizing");
     }
-    equity = Math.min(equity, accountBook.equity - reserve);
+    // An empty account is not a broken account. "No room to size" is a fact about this run's
+    // orders, never a reason to stop thinking: targets, drift and the agent decision lane
+    // still run, and the execution gate refuses each order against real buying power.
+    // Throwing here used to abort the whole cycle on a zero-equity (live, unfunded) account,
+    // which is the one case where the brain must keep working while the hands stay still.
+    if (reserve >= accountBook.equity) {
+      dataIssues.push(
+        `account equity ${accountBook.equity} cannot cover the ${reserve} uncertainty reserve; sizing room is zero`,
+      );
+      equity = 0;
+    } else {
+      equity = Math.min(equity, accountBook.equity - reserve);
+    }
   }
 
   // Marks: price the book with the bars this run just measured.
@@ -971,7 +1421,9 @@ export async function runFinanceDailyCycle(
   try {
     const held = accountBook
       ? { ledger: { positions: [] } }
-      : await readFinancePositionLedger(directory);
+      : params.positionAccountScope
+        ? await readFinanceAccountPositionLedger(directory, params.positionAccountScope)
+        : await readFinancePositionLedger(directory);
     for (const position of held.ledger.positions) {
       if (position.quantity === 0) {
         continue;
@@ -1004,10 +1456,31 @@ export async function runFinanceDailyCycle(
           appended: result.appended,
         });
       } catch (error) {
-        dataIssues.push(
-          `${position.instrument}: mark write failed: ` +
-            (error instanceof Error ? error.message : String(error)),
-        );
+        const message = error instanceof Error ? error.message : String(error);
+        // The ledger is append-only and the first close filed for an instant wins. A second
+        // EOD source disagreeing by cents on the same 21:00 close is not a data defect: the
+        // instant is already marked, so record it as filed-by-another-writer, not an issue.
+        const existingPrice = Number(/existingPrice=([0-9.]+)/u.exec(message)?.[1]);
+        const relativeGap =
+          Number.isFinite(existingPrice) && existingPrice > 0
+            ? Math.abs(bar.close - existingPrice) / existingPrice
+            : Number.NaN;
+        // Vendor-basis noise was measured at <= 0.42% (bar-ledger note). Anything wider is a
+        // split, an adjustment mismatch or a bad tick, and must stay a reported issue.
+        if (
+          message.includes("already recorded with different content") &&
+          Number.isFinite(relativeGap) &&
+          relativeGap <= 0.01
+        ) {
+          marksFiled.push({
+            instrument: position.instrument,
+            price: bar.close,
+            at,
+            appended: false,
+          });
+        } else {
+          dataIssues.push(`${position.instrument}: mark write failed: ` + message);
+        }
       }
     }
   } catch (error) {
@@ -1053,8 +1526,13 @@ export async function runFinanceDailyCycle(
     ) {
       continue;
     }
-    const raw: { instrument: string; signal: "hold" | "cash"; inverseVol: number; vol: number }[] =
-      [];
+    const raw: {
+      instrument: string;
+      signal: "hold" | "cash";
+      inverseVol: number;
+      vol: number;
+      totalReturn: number;
+    }[] = [];
     for (const instrument of strategy.instruments) {
       const months = monthSeries.get(instrument);
       const anchor = anchorMonthEnds.get(instrument);
@@ -1070,28 +1548,88 @@ export async function runFinanceDailyCycle(
         );
         continue;
       }
-      raw.push({ instrument, signal: totalReturn > 0 ? "hold" : "cash", inverseVol: 1 / vol, vol });
+      raw.push({
+        instrument,
+        signal: totalReturn > 0 ? "hold" : "cash",
+        inverseVol: 1 / vol,
+        vol,
+        totalReturn,
+      });
     }
-    const inverseSum = raw
-      .filter((r) => r.signal === "hold")
-      .reduce((sum, r) => sum + r.inverseVol, 0);
-    const coreInverseSum = raw.reduce((sum, r) => sum + r.inverseVol, 0);
-    const targets = raw.map(
-      (row): FinanceDailyCycleTarget => ({
-        instrument: row.instrument,
-        signal: row.signal,
-        // The trend signal controls only the tactical sleeve. The core sleeve is a
-        // buy-and-hold baseline, so a negative trend no longer liquidates the whole name.
-        weight:
-          (coreInverseSum > 0 ? (coreWeightFraction * row.inverseVol) / coreInverseSum : 0) +
-          (row.signal === "hold" && inverseSum > 0
-            ? ((1 - coreWeightFraction) * row.inverseVol) / inverseSum
-            : 0),
-        annualisedVol: row.vol,
-        lastBarDate: lastBar.get(row.instrument)?.date ?? "",
-        close: lastBar.get(row.instrument)?.close ?? Number.NaN,
-      }),
-    );
+    // Two target computations, selected by the declaration itself:
+    //  - no selection/riskBudget: the historical core/tactical split, whose weights sum to 1
+    //    and therefore can never reduce total exposure;
+    //  - selection and/or riskBudget: an absolute exposure that may leave cash uninvested, so
+    //    the rule can honour a drawdown budget. Both are declared in `frozenRule`, validated by
+    //    `validateFinanceDailyStrategyDeclaration`, and absent from the live trend declaration.
+    let targets: FinanceDailyCycleTarget[];
+    let evidenceSuffix = "";
+    if (strategy.selection !== undefined || strategy.riskBudget !== undefined) {
+      const declared = strategy.instruments;
+      const declaredIndex = new Map(declared.map((instrument, index) => [instrument, index]));
+      const byInstrument = new Map(raw.map((row) => [row.instrument, row]));
+      const ranked = declared
+        .map((instrument, index) => ({
+          index,
+          score: byInstrument.get(instrument)?.totalReturn ?? Number.NaN,
+        }))
+        .filter((candidate) => Number.isFinite(candidate.score));
+      const chosen =
+        strategy.selection !== undefined
+          ? selectFinanceTopN({ candidates: ranked, selection: strategy.selection })
+          : ranked.filter((candidate) => candidate.score > 0);
+      let exposure = 1;
+      if (strategy.riskBudget !== undefined) {
+        const basket = chosen
+          .map((candidate) => closes.get(declared[candidate.index]))
+          .filter((closes): closes is number[] => closes !== undefined);
+        exposure = financeRiskBudgetExposure({
+          basketAnnualisedVol: financeBasketAnnualisedVol(basket),
+          budget: strategy.riskBudget,
+        });
+      }
+      const weights = financeRiskBudgetedWeights({
+        selectedIndexes: chosen.map((candidate) => candidate.index),
+        instrumentCount: declared.length,
+        exposure,
+      });
+      targets = raw.map((row): FinanceDailyCycleTarget => {
+        const weight = weights[declaredIndex.get(row.instrument) ?? -1] ?? 0;
+        return {
+          instrument: row.instrument,
+          signal: weight > 0 ? "hold" : "cash",
+          weight,
+          annualisedVol: row.vol,
+          lastBarDate: lastBar.get(row.instrument)?.date ?? "",
+          close: lastBar.get(row.instrument)?.close ?? Number.NaN,
+        };
+      });
+      evidenceSuffix =
+        `:top${strategy.selection?.topN ?? "all"}` +
+        `:vol${strategy.riskBudget === undefined ? "none" : strategy.riskBudget.annualisedVolTarget.toFixed(4)}` +
+        `:exposure${exposure.toFixed(4)}`;
+    } else {
+      const inverseSum = raw
+        .filter((r) => r.signal === "hold")
+        .reduce((sum, r) => sum + r.inverseVol, 0);
+      const coreInverseSum = raw.reduce((sum, r) => sum + r.inverseVol, 0);
+      targets = raw.map(
+        (row): FinanceDailyCycleTarget => ({
+          instrument: row.instrument,
+          signal: row.signal,
+          // The trend signal controls only the tactical sleeve. The core sleeve is a
+          // buy-and-hold baseline, so a negative trend no longer liquidates the whole name.
+          weight:
+            (coreInverseSum > 0 ? (coreWeightFraction * row.inverseVol) / coreInverseSum : 0) +
+            (row.signal === "hold" && inverseSum > 0
+              ? ((1 - coreWeightFraction) * row.inverseVol) / inverseSum
+              : 0),
+          annualisedVol: row.vol,
+          lastBarDate: lastBar.get(row.instrument)?.date ?? "",
+          close: lastBar.get(row.instrument)?.close ?? Number.NaN,
+        }),
+      );
+    }
     for (const target of targets) {
       metadata.set(target.instrument, target);
     }
@@ -1103,7 +1641,7 @@ export async function runFinanceDailyCycle(
     candidates.push({
       strategyId: strategy.ruleId,
       basis: "price_strategy",
-      evidenceReceiptId: `trend:${strategy.ruleId}:${signalAnchor}:${strategy.lookbackMonths}`,
+      evidenceReceiptId: `trend:${strategy.ruleId}:${signalAnchor}:${strategy.lookbackMonths}${evidenceSuffix}`,
       targets: targets.map((t) => ({
         instrument: t.instrument,
         weight: t.weight,
@@ -1111,13 +1649,67 @@ export async function runFinanceDailyCycle(
       })),
     });
   }
-  const portfolio = params.portfolioPlan
-    ? composeFinancePortfolioTargets(params.portfolioPlan, [
+  // Single venue-support gate for research candidates: the operator and direct callers hand over
+  // the raw ledger rows, and this is the one place that decides which are placeable. An unsupported
+  // instrument (OCC/crypto/forex/unknown) can never reach compose. Warnings are surfaced non-fatally
+  // in `researchCandidateWarnings`.
+  const researchFilter = filterResearchCandidatesForVenue(params.researchCandidates ?? [], {
+    venue: params.venue ?? "paper",
+  });
+  researchCandidateWarnings.push(...researchFilter.warnings);
+  const researchCandidateCount = researchFilter.candidates.length;
+  // A funded sleeve whose only candidate was dropped must not kill the whole run: compose refuses a
+  // positive budget with no candidate. Withhold that budget to cash (never redistribute it to other
+  // sleeves) and say so, instead of throwing away the day's trend orders too.
+  const keptStrategyIds = new Set(
+    researchFilter.candidates.map((candidate) => candidate.strategyId),
+  );
+  const droppedStrategyIds = new Set(
+    (params.researchCandidates ?? [])
+      .filter((candidate) => !keptStrategyIds.has(candidate.strategyId))
+      .map((candidate) => candidate.strategyId),
+  );
+  // The realised-outcome performance review is what lets the loop learn: a rule that has lost
+  // money across enough closed outcomes is downweighted, a rule eligible for retirement is
+  // withheld (budget → cash), and an unproven rule is left at its authorised weight. The review
+  // is a read-only proposal supplied by the caller (the operator reads it from the state
+  // directory); it never widens an allocation or deletes a rule, and it is ignored when its
+  // evidence is insufficient (the module returns multiplier 1 then).
+  const rulePerformance = params.rulePerformance;
+  const rulePerformanceAdjustment = applyFinanceRulePerformanceToAllocations({
+    allocations: params.portfolioPlan?.allocations ?? [],
+    rules: rulePerformance?.rules ?? [],
+    droppedStrategyIds,
+  });
+  const rulePerformanceApplied = rulePerformanceAdjustment.applied;
+  const planForCompose = params.portfolioPlan
+    ? {
+        ...params.portfolioPlan,
+        allocations: rulePerformanceAdjustment.allocations,
+      }
+    : undefined;
+  if (params.portfolioPlan) {
+    for (const allocation of params.portfolioPlan.allocations) {
+      if (droppedStrategyIds.has(allocation.strategyId) && allocation.budgetFraction > 0) {
+        researchCandidateWarnings.push(
+          `strategy ${allocation.strategyId} budget withheld (${allocation.budgetFraction} → cash): every candidate was dropped by venue ${params.venue ?? "paper"} support filter`,
+        );
+      }
+    }
+    for (const applied of rulePerformanceApplied) {
+      researchCandidateWarnings.push(
+        `rule ${applied.ruleId} budget ${applied.action} (${applied.fromBudgetFraction} → ${applied.toBudgetFraction}): realised-outcome performance review`,
+      );
+    }
+  }
+  const portfolio = planForCompose
+    ? composeFinancePortfolioTargets(planForCompose, [
         ...candidates,
-        ...params.portfolioPlan.candidates,
+        ...planForCompose.candidates,
+        ...researchFilter.candidates,
       ])
     : undefined;
-  const targets: FinanceDailyCycleTarget[] = portfolio
+  let targets: FinanceDailyCycleTarget[] = portfolio
     ? portfolio.targets.map((t) => ({
         instrument: t.instrument,
         weight: t.weight,
@@ -1148,6 +1740,12 @@ export async function runFinanceDailyCycle(
   const unpricedPositions = new Set<string>();
   const inconsistentMarkBars = new Map<string, string>();
   const ledgerQuantity = new Map<string, number>();
+  let outcomeLedger:
+    | {
+        positions: readonly FinancePosition[];
+        receipts: readonly FinanceExecutionReceipt[];
+      }
+    | undefined;
   try {
     if (accountBook) {
       currentWeight = new Map(
@@ -1160,10 +1758,12 @@ export async function runFinanceDailyCycle(
       const ledger = await readFinancePositionLedger(directory, { asOf });
       // Sizing and reconciliation both have to see the book this run trades, not every fill the
       // ledger has ever seen. See `receiptsForVenue`.
+      const venueReceipts = receiptsForVenue(ledger.receipts, params.venue ?? "paper");
       const book = projectFinancePositions({
-        receipts: receiptsForVenue(ledger.receipts, params.venue ?? "paper"),
+        receipts: venueReceipts,
         marks: ledger.marks,
       });
+      outcomeLedger = { positions: book.positions, receipts: venueReceipts };
       const derived = currentWeightsFromPositions(book.positions, equity);
       currentWeight = derived.weights;
       for (const symbol of derived.unpriced) {
@@ -1196,6 +1796,145 @@ export async function runFinanceDailyCycle(
   }
   for (const [instrument, issue] of inconsistentMarkBars) {
     dataIssues.push(`${instrument}: ${issue}`);
+  }
+
+  // A rule whose budget was withheld (retire proposal) or whose ledger record is retired stops
+  // emitting a target, so its held instruments would silently drop out of `targets`. They would
+  // then be counted as unmanaged exposure: the book keeps the position forever, and the funding
+  // check below either strands that capital or refuses the whole day. Give every held instrument
+  // of a withheld rule an explicit zero target so the normal drift path exits it.
+  const withheldInstruments = new Set<string>();
+  for (const entry of params.rulePerformance?.rules ?? []) {
+    const withheld =
+      entry.state === "retired" ||
+      rulePerformanceApplied.some(
+        (applied) => applied.ruleId === entry.ruleId && applied.toBudgetFraction === 0,
+      );
+    if (!withheld) {
+      continue;
+    }
+    for (const instrument of entry.instruments) {
+      withheldInstruments.add(instrument.trim().toUpperCase());
+    }
+  }
+  const targetedInstruments = new Set(
+    targets.map((target) => target.instrument.trim().toUpperCase()),
+  );
+  for (const [instrument, weight] of currentWeight) {
+    const key = instrument.trim().toUpperCase();
+    if (Math.abs(weight) === 0 || targetedInstruments.has(key)) {
+      continue;
+    }
+    if (!withheldInstruments.has(key)) {
+      continue;
+    }
+    // Keep the ledger's own spelling as the key: the drift step looks `currentWeight` up by
+    // `target.instrument`, and an uppercased key would miss a lower-case book entry and silently
+    // plan no exit.
+    const bar = lastBar.get(key);
+    targets.push({
+      instrument,
+      weight: 0,
+      signal: "cash",
+      annualisedVol: annualisedVol(closes.get(key) ?? []),
+      lastBarDate: bar?.date ?? "",
+      close: bar?.close ?? Number.NaN,
+    });
+    targetedInstruments.add(key);
+  }
+
+  // Actual outcomes are read once per cycle, before any proposed order. The multiplier
+  // changes the next buy's risk budget only; it never blocks a supported trade, never
+  // widens it, and never reduces an exit. When the book was already read above, reuse
+  // those positions/receipts instead of reading the same ledger a second time.
+  const scopeVenue = financeCycleVenueScope(params.venue ?? "paper", params.moomooMode);
+  const outcomeFeedback = outcomeLedger
+    ? summarizeFinanceOutcomeFeedback({
+        positions: outcomeLedger.positions,
+        receipts: outcomeLedger.receipts,
+        ...(params.outcomeFeedbackPolicy === undefined
+          ? {}
+          : { policy: params.outcomeFeedbackPolicy }),
+      })
+    : await readFinanceOutcomeFeedback({
+        directory,
+        asOf,
+        venue: scopeVenue,
+        ...(params.accountId === undefined ? {} : { accountId: params.accountId }),
+        ...(params.outcomeFeedbackPolicy === undefined
+          ? {}
+          : { policy: params.outcomeFeedbackPolicy }),
+      });
+  // One bounded prior-decision read for the whole cycle, not one file read per order.
+  const priorJournal =
+    params.accountId === undefined ||
+    !fs.existsSync(path.join(directory, FINANCE_TRADE_JOURNAL_FILENAME))
+      ? []
+      : await readFinanceTradeJournal(directory, {
+          asOf,
+          // 50, the reader's maximum: a Paper run now places up to 30 orders and records its
+          // refusals, so a 20-entry tail would push out pending proposals and prior theses.
+          limit: 50,
+          accountId: params.accountId,
+          venue: scopeVenue,
+        }).catch(() => []);
+  // Open forward theses are the agent's prior predictions. Read them once, bounded, and
+  // attach the matching one to each order so a decision can see what it expected.
+  const expectationByInstrument = new Map<string, FinanceTradeExpectation>();
+  /** Active, unexpired theses that take a side; used to arbitrate entries against the trend. */
+  const thesisStanceByInstrument = new Map<
+    string,
+    {
+      thesisId: string;
+      direction: "long" | "short";
+      invalidationPrice?: number;
+      validUntil: string;
+    }
+  >();
+  const thesisLedgerPath = path.join(directory, FINANCE_THESIS_LEDGER_FILENAME);
+  if (fs.existsSync(thesisLedgerPath)) {
+    try {
+      const thesisContext = await buildFinanceThesisDecisionContext({
+        directory,
+        asOf,
+        instruments: [],
+      });
+      for (const thesis of thesisContext.theses) {
+        const stance = thesis.applicability;
+        if (stance?.direction !== undefined && Date.parse(stance.validUntil) > Date.parse(asOf)) {
+          thesisStanceByInstrument.set(thesis.instrument.trim().toUpperCase(), {
+            thesisId: thesis.thesisId,
+            direction: stance.direction,
+            ...(stance.invalidationPrice === undefined
+              ? {}
+              : { invalidationPrice: stance.invalidationPrice }),
+            validUntil: stance.validUntil,
+          });
+        }
+      }
+      for (const thesis of thesisContext.theses.slice(0, 5)) {
+        expectationByInstrument.set(thesis.instrument.trim().toUpperCase(), {
+          instrument: thesis.instrument,
+          claim: thesis.claim,
+          ...(thesis.expectationGap?.variantView === null ||
+          thesis.expectationGap?.variantView === undefined
+            ? {}
+            : { variantView: thesis.expectationGap.variantView }),
+          ...(thesis.expectationGap?.invalidation === null ||
+          thesis.expectationGap?.invalidation === undefined
+            ? {}
+            : { invalidation: thesis.expectationGap.invalidation }),
+          ...(thesis.applicability === undefined
+            ? {}
+            : {
+                horizon: thesis.applicability.horizon,
+                validUntil: thesis.applicability.validUntil,
+              }),
+        });
+      }
+    } catch {
+      // A missing thesis ledger is an absent prediction, not a trading halt.
+    }
   }
 
   if (portfolio) {
@@ -1233,12 +1972,229 @@ export async function runFinanceDailyCycle(
   // blow the per-order cap (SPY alone wants ~21k of a 100k book). Trading the excess instead
   // means the book converges over a few sessions, which is both cap-safe and honest: a target
   // weight is a destination, not a single order.
+  // Unmanaged holdings: held, priced, but owned by no strategy. Give them a zero target so the
+  // drift closes them instead of leaving capital in positions nothing will ever manage.
+  if (!portfolio) {
+    for (const [instrument, weight] of currentWeight) {
+      if (weight === 0 || targets.some((target) => target.instrument === instrument)) {
+        continue;
+      }
+      const bar = lastBar.get(instrument);
+      if (bar === undefined) {
+        continue;
+      }
+      targets = [
+        ...targets,
+        {
+          instrument,
+          weight: 0,
+          signal: "cash",
+          annualisedVol: annualisedVol(closes.get(instrument) ?? []),
+          lastBarDate: bar.date,
+          close: bar.close,
+        },
+      ];
+    }
+  }
+
+  // Long/short trend book (2026-11-24). Down-trending names are shorted at inverse-vol risk,
+  // sized by their share of the universe's risk but capped (SHORT_SLEEVE per name, and
+  // params.shortSleeveMax in total) so low-volatility bond funds cannot dominate the short side.
+  // The long sleeve keeps its own trend weights, scaled by (1 - short gross), so the whole book
+  // stays fully funded: shorts are collateralised by cash under the current execution model.
+  // It turns itself off for this run when the venue recently rejected a short open, so a
+  // cash-only account is not left under-invested chasing shorts it cannot hold.
+  const SHORT_NAME_CAP = 0.03;
+  const signedBook: { enabled: boolean; reason: string; longGross: number; shortGross: number } = {
+    enabled: false,
+    reason: "not requested",
+    longGross: 0,
+    shortGross: 0,
+  };
+  if (params.shortSleeveMax !== undefined && params.shortSleeveMax > 0 && !portfolio) {
+    try {
+      const asOfMs = Date.parse(asOf);
+      const shortRejected = priorJournal.find(
+        (entry) =>
+          entry.status === "refused" &&
+          entry.thesis.startsWith("ShortOpen ") &&
+          /reject|422|short|margin|borrow|融券|卖空|不支持/iu.test(entry.thesis) &&
+          asOfMs - Date.parse(entry.at) <= 5 * 86_400_000,
+      );
+      if (shortRejected !== undefined) {
+        signedBook.reason = `venue rejected a short open on ${shortRejected.instrument} at ${shortRejected.at}; long-only this run`;
+      } else {
+        const usable = (target: FinanceDailyCycleTarget) =>
+          Number.isFinite(target.annualisedVol) &&
+          target.annualisedVol > 0 &&
+          Number.isFinite(target.close) &&
+          target.close > 0 &&
+          !blockedInstruments.has(target.instrument);
+        const rows = targets.filter(usable);
+        const downTrend = (instrument: string) => metadata.get(instrument)?.signal === "cash";
+        const shortRows = rows.filter((row) => downTrend(row.instrument));
+        const allInverse = rows.reduce((sum, row) => sum + 1 / row.annualisedVol, 0);
+        const shortInverse = shortRows.reduce((sum, row) => sum + 1 / row.annualisedVol, 0);
+        if (allInverse > 0 && shortInverse > 0) {
+          const sleeve = Math.min(params.shortSleeveMax, shortInverse / allInverse);
+          const shortWeights = new Map(
+            shortRows.map((row) => [
+              row.instrument,
+              -Math.min(SHORT_NAME_CAP, (sleeve * (1 / row.annualisedVol)) / shortInverse),
+            ]),
+          );
+          const shortGross = -[...shortWeights.values()].reduce((a, b) => a + b, 0);
+          const longScale = 1 - shortGross;
+          targets = targets.map((target) => {
+            const shortWeight = shortWeights.get(target.instrument);
+            if (shortWeight !== undefined) {
+              return { ...target, weight: shortWeight, signal: "short" as const };
+            }
+            return target.weight > 0 ? { ...target, weight: target.weight * longScale } : target;
+          });
+          signedBook.enabled = true;
+          signedBook.shortGross = shortGross;
+          signedBook.longGross = targets.reduce((sum, row) => sum + Math.max(0, row.weight), 0);
+          signedBook.reason =
+            `long/short trend book: long ${signedBook.longGross.toFixed(3)} / short ` +
+            `${shortGross.toFixed(3)} of equity across ${shortRows.length} down-trend names`;
+        } else {
+          signedBook.reason = "no down-trend names to short; long-only this run";
+        }
+      }
+    } catch (error) {
+      signedBook.reason = `long/short book skipped: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+
+  // Index hedge (2026-11-24): a separate capability from a trend short, sized from the book's
+  // measured beta and present only while the market's own trend is down (~20% of months since
+  // 2007). Backtest 2007-2026 on this universe, net of costs: long-only CAGR 10.9% / max DD -31%;
+  // with this hedge CAGR 10.3% / max DD -19% / 2008 -9% instead of -22%. The hedge is funded
+  // from the long sleeve (longs scaled by 1 - hedge), so it needs no margin.
+  const HEDGE_INSTRUMENT = "SPY";
+  let hedgePlan: FinanceIndexHedgePlan | null = null;
+  if (
+    params.indexHedge === true &&
+    !portfolio &&
+    targets.some((target) => target.instrument === HEDGE_INSTRUMENT)
+  ) {
+    try {
+      hedgePlan = planIndexHedge({
+        instrument: HEDGE_INSTRUMENT,
+        marketTrend: metadata.get(HEDGE_INSTRUMENT)?.signal === "hold" ? "up" : "down",
+        weights: new Map(targets.map((target) => [target.instrument, target.weight])),
+        closes,
+      });
+      if (hedgePlan.applied) {
+        const plan = hedgePlan;
+        const existingShort = Math.max(
+          0,
+          -(targets.find((target) => target.instrument === HEDGE_INSTRUMENT)?.weight ?? 0),
+        );
+        const added = Math.max(0, -plan.hedgeWeight - existingShort);
+        targets = targets.map((target) =>
+          target.instrument === HEDGE_INSTRUMENT
+            ? { ...target, weight: plan.hedgeWeight, signal: "short" as const }
+            : target.weight > 0
+              ? { ...target, weight: target.weight * (1 - added) }
+              : target,
+        );
+      }
+    } catch (error) {
+      dataIssues.push(
+        `index hedge skipped: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  // Second opinions (2026-11-24): one rule for every independent opinion. It earns weight only
+  // through its own scored record (finance-evidence-arbiter); earned influence resizes positions
+  // the strategy already holds in both directions - adds where it agrees, trims where it does
+  // not - inside the same gross. Unproven, it is recorded and changes nothing.
+  const arbitration: {
+    instrument: string;
+    verdict: string;
+    reason: string;
+    side?: "buy" | "sell";
+  }[] = [];
+  const readStateLines = (name: string): string[] => {
+    const file = path.join(directory, name);
+    return fs.existsSync(file)
+      ? fs
+          .readFileSync(file, "utf8")
+          .split("\n")
+          .filter((line) => line.trim().length > 0)
+      : [];
+  };
+  let secondOpinions: ReadonlyMap<string, SecondOpinion> = new Map();
+  let secondOpinionReliability: OpinionReliability = { scored: 0, correct: 0 };
+  try {
+    secondOpinions = latestOpinions(readStateLines("research-samples.jsonl"));
+    secondOpinionReliability = opinionReliability(readStateLines("research-scored.jsonl"));
+    const tilt = tiltTargetsByOpinion({
+      targets,
+      opinions: secondOpinions,
+      reliability: secondOpinionReliability,
+      asOf,
+      exclude: new Set([
+        ...blockedInstruments,
+        ...(hedgePlan?.applied ? [hedgePlan.instrument] : []),
+      ]),
+    });
+    if (tilt.changes.length > 0) {
+      targets = targets.map((target) => {
+        const weight = tilt.weights.get(target.instrument);
+        return weight === undefined ? target : { ...target, weight };
+      });
+      for (const change of tilt.changes) {
+        arbitration.push({
+          instrument: change.instrument,
+          verdict: change.multiplier > 1 ? "opinion_added" : "opinion_trimmed",
+          reason: change.reason,
+        });
+      }
+    }
+  } catch (error) {
+    // Opinions are advisory evidence. A failure to read them leaves the trend's targets intact.
+    dataIssues.push(
+      `second-opinion sizing skipped: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  if (
+    params.exposureScale !== undefined &&
+    Number.isFinite(params.exposureScale) &&
+    params.exposureScale > 0 &&
+    params.exposureScale < 1
+  ) {
+    const scale = params.exposureScale;
+    targets = targets.map((target) => ({ ...target, weight: target.weight * scale }));
+  }
+
   let drift: FinanceDailyCycleDrift[] = targets.map((target) => {
     const current = currentWeight.get(target.instrument) ?? 0;
-    const delta = target.weight - current;
+    // Never cross zero in one order (the execution gate refuses it): a long that must become a
+    // short is closed this cycle and shorted the next; a short that must become a long is covered first.
+    const crossing = (current > 0 && target.weight < 0) || (current < 0 && target.weight > 0);
+    const goal = crossing ? 0 : target.weight;
+    const delta = goal - current;
+    // A zero target is an exit, not a destination inside a no-trade band. Applying the band here
+    // would leave its residue behind forever, so a withheld or retired rule's capital could never
+    // leave the book.
+    const exiting = goal === 0 && Math.abs(delta) > 0;
+    // The band is a rebalance tolerance: it suppresses churn around a position that is
+    // already held. With no position there is nothing to be near — the whole target is
+    // the entry. Applying the band here made a diversified target unbuildable: on
+    // 2026-11-06 the 70-name inverse-vol target carried a 4.4% largest weight against a
+    // 5% band, so every row read `none` and the book could never be assembled from cash.
+    const freshEntry = current === 0 && delta > 0;
+    const freshShort = current === 0 && goal < 0;
     const excess = blockedInstruments.has(target.instrument)
       ? 0
-      : Math.max(0, Math.abs(delta) - band);
+      : exiting || freshEntry || freshShort
+        ? Math.abs(delta)
+        : Math.max(0, Math.abs(delta) - band);
     const desiredNotional = excess * equity;
     // Decide action at the same currency precision sent downstream. Floating
     // point residue at the band must not create repeated zero-notional reviews.
@@ -1254,7 +2210,12 @@ export async function runFinanceDailyCycle(
                 100,
             ) / 100,
           )
-        : Number.POSITIVE_INFINITY;
+        : goal < 0
+          ? Math.max(
+              0,
+              Math.floor((caps.maxInstrumentNotional - Math.abs(current) * equity) * 100) / 100,
+            )
+          : Number.POSITIVE_INFINITY;
     const notional = Number(Math.min(desiredNotional, caps.maxOrderNotional, headroom).toFixed(2));
     if (delta > 0 && desiredNotional >= 0.01 && headroom < 0.01) {
       refusals.push(
@@ -1262,6 +2223,12 @@ export async function runFinanceDailyCycle(
       );
     }
     const action = notional <= 0 ? "none" : delta > 0 ? "buy" : "sell";
+    const positionEffect =
+      action === "sell" && goal < 0
+        ? ("open" as const)
+        : action === "buy" && current < 0
+          ? ("close" as const)
+          : undefined;
     return {
       instrument: target.instrument,
       target: Number(target.weight.toFixed(4)),
@@ -1269,16 +2236,119 @@ export async function runFinanceDailyCycle(
       delta: Number(delta.toFixed(4)),
       action,
       notional,
+      ...(positionEffect === undefined ? {} : { positionEffect }),
     };
   });
+
+  // Entry timing: a proven, strong disagreement makes an entry wait a cycle (at most twice).
+  try {
+    const deferralsOf = (instrument: string): number => {
+      let count = 0;
+      for (const entry of priorJournal) {
+        if (entry.instrument !== instrument) {
+          continue;
+        }
+        if (entry.status === "refused" && entry.thesis.startsWith("Deferred:")) {
+          count += 1;
+          continue;
+        }
+        break;
+      }
+      return count;
+    };
+    drift = drift.map((item) => {
+      const decision = arbitrateEntry({
+        action: item.action,
+        ...(item.positionEffect === undefined ? {} : { positionEffect: item.positionEffect }),
+        opinion: secondOpinions.get(item.instrument.toUpperCase()),
+        reliability: secondOpinionReliability,
+        priorConsecutiveDeferrals: deferralsOf(item.instrument),
+        asOf,
+      });
+      if (decision.verdict !== "not_an_entry" && decision.verdict !== "no_opinion") {
+        arbitration.push({
+          instrument: item.instrument,
+          verdict: decision.verdict,
+          reason: decision.reason,
+          side: item.action === "sell" ? "sell" : "buy",
+        });
+      }
+      if (decision.defer) {
+        refusals.push(`${item.instrument}: deferred one cycle — ${decision.reason}`);
+        return { ...item, action: "none" as const, notional: 0 };
+      }
+      let adjusted = item;
+      // Thesis vs trend (2026-11-24). A live research thesis that takes the other side of an
+      // entry halves it: research is evidence the trend has not seen, but an unscored thesis
+      // never vetoes the trend outright. A thesis whose own invalidation price has been crossed
+      // is dead and says nothing. Exits and covers never wait on a thesis.
+      const entrySide =
+        adjusted.action === "buy" && adjusted.positionEffect !== "close"
+          ? "long"
+          : adjusted.action === "sell" && adjusted.positionEffect === "open"
+            ? "short"
+            : null;
+      const thesis = thesisStanceByInstrument.get(adjusted.instrument.toUpperCase());
+      if (entrySide !== null && thesis !== undefined && thesis.direction !== entrySide) {
+        const price = targets.find((target) => target.instrument === adjusted.instrument)?.close;
+        const invalidated =
+          thesis.invalidationPrice !== undefined &&
+          price !== undefined &&
+          (thesis.direction === "long"
+            ? price < thesis.invalidationPrice
+            : price > thesis.invalidationPrice);
+        if (invalidated) {
+          arbitration.push({
+            instrument: adjusted.instrument,
+            verdict: "thesis_invalidated",
+            reason: `thesis ${thesis.thesisId} (${thesis.direction}) is past its invalidation price ${thesis.invalidationPrice}; ignored`,
+          });
+        } else {
+          adjusted = { ...adjusted, notional: Number((adjusted.notional * 0.5).toFixed(2)) };
+          arbitration.push({
+            instrument: adjusted.instrument,
+            verdict: "thesis_conflict_half",
+            reason: `research thesis ${thesis.thesisId} is ${thesis.direction} against a ${entrySide} entry (valid until ${thesis.validUntil}); entry halved`,
+            side: adjusted.action === "sell" ? "sell" : "buy",
+          });
+        }
+      }
+      return adjusted;
+    });
+    if (params.accountId !== undefined) {
+      for (const entry of arbitration) {
+        if (entry.verdict !== "deferred") {
+          continue;
+        }
+        await appendFinanceTradeJournal(directory, {
+          entryId: `deferred:${params.runAuthorizationId}:${entry.instrument}`,
+          at: asOf,
+          accountId: params.accountId,
+          venue: scopeVenue,
+          instrument: entry.instrument,
+          side: entry.side ?? "buy",
+          status: "refused",
+          thesis: `Deferred: ${entry.reason}`,
+        }).catch(() => undefined);
+      }
+    }
+  } catch (error) {
+    // Arbitration is advisory evidence. A failure to read it leaves the plan as the trend set it.
+    dataIssues.push(
+      `second-opinion arbitration skipped: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 
   // Converge toward the approved allocation with scarce order slots: reduce
   // overweights before adding exposure, then address the largest target gap.
   // This is execution priority, not a new investment score. Every order still
   // passes the original review, fresh account/quote, and execution gates.
+  const reducesRisk = (item: FinanceDailyCycleDrift) =>
+    (item.action === "sell" && item.positionEffect !== "open") ||
+    (item.action === "buy" && item.positionEffect === "close");
   let executionDrift = drift.toSorted(
     (a, b) =>
-      Number(b.action === "sell") - Number(a.action === "sell") ||
+      Number(reducesRisk(b)) - Number(reducesRisk(a)) ||
       Math.abs(b.delta) - Math.abs(a.delta) ||
       a.instrument.localeCompare(b.instrument),
   );
@@ -1339,7 +2409,8 @@ export async function runFinanceDailyCycle(
               currentWeight: item.current,
               weightDelta: item.delta,
               notional: item.notional,
-              strategySignal: target.signal,
+              // The review contract predates the short sleeve; a short target is "no long".
+              strategySignal: target.signal === "short" ? "cash" : target.signal,
               annualisedVol: target.annualisedVol,
               researchClose: target.close,
               lastBarDate: target.lastBarDate,
@@ -1621,7 +2692,11 @@ export async function runFinanceDailyCycle(
     }
   }
 
-  if (params.place === true) {
+  // Unified lane: the agent decision, when it actually places, is the day's decision;
+  // otherwise the deterministic rule drift runs as the fallback.
+  const agentDecisionPlaced = await executeAgentDecisionLane();
+
+  if (params.place === true && !agentDecisionPlaced) {
     // A stopped account run also explains why later approved candidates did not
     // execute. Keep that cause in their original per-instrument feedback so the
     // next judgment does not see an unexplained approve-without-placement.
@@ -1632,12 +2707,27 @@ export async function runFinanceDailyCycle(
         }
       }
     };
-    for (const [executionIndex, item] of executionDrift.entries()) {
-      if (item.action === "none") {
+    for (const [executionIndex, plannedItem] of executionDrift.entries()) {
+      if (plannedItem.action === "none") {
         continue;
       }
+      // Declared with the narrowed action so a later size-only reassignment keeps it narrowed.
+      let item: FinanceDailyCycleDrift & { readonly action: "buy" | "sell" } = {
+        ...plannedItem,
+        action: plannedItem.action,
+      };
       const target = targets.find((row) => row.instrument === item.instrument);
-      if (!target || !Number.isFinite(target.close) || target.close <= 0) {
+      // An exit needs a price, not a research bar: on a venue that supplies a live execution
+      // quote, a held name with no bar in the book (IEFA on 2026-11-23, outside the universe)
+      // is still closed at that quote. Entries keep requiring the bar, which sizes and checks them.
+      const exitOrder =
+        (item.action === "sell" && item.positionEffect !== "open") ||
+        (item.action === "buy" && item.positionEffect === "close");
+      const liveQuotedVenue = params.venue === "alpaca" || params.venue === "moomoo";
+      if (
+        !target ||
+        ((!Number.isFinite(target.close) || target.close <= 0) && !(exitOrder && liveQuotedVenue))
+      ) {
         refusals.push(`${item.instrument}: no usable reference price`);
         continue;
       }
@@ -1675,11 +2765,12 @@ export async function runFinanceDailyCycle(
         );
         continue;
       }
+      // Venue execution always needs a fresh quote; the paper simulator does not.
+      const requiresExecutionQuote = params.venue === "alpaca" || params.venue === "moomoo";
       let executionQuote =
-        params.venue === "alpaca"
-          ? executionQuotesByInstrument.get(item.instrument)
-          : params.executionQuotes?.get(item.instrument);
-      if (params.venue === "alpaca") {
+        executionQuotesByInstrument.get(item.instrument) ??
+        params.executionQuotes?.get(item.instrument);
+      if (requiresExecutionQuote) {
         let quoteError = executionQuoteErrors.get(item.instrument);
         let issue = executionQuoteIssue(executionQuote, (params.executionNow ?? Date.now)());
         if ((quoteError || issue !== null) && params.executionQuoteProvider) {
@@ -1698,6 +2789,8 @@ export async function runFinanceDailyCycle(
           refusals.push(`${item.instrument}: ${issue}`);
           continue;
         }
+      }
+      if (params.venue === "alpaca") {
         const candidateId = reviewCandidateId(item);
         if (tradeDecisionReview.status === "completed" && !reviewCandidateById.has(candidateId)) {
           refusals.push(
@@ -1752,14 +2845,48 @@ export async function runFinanceDailyCycle(
         }
       }
       const referencePrice =
-        params.venue === "alpaca" && executionQuote ? executionQuote.referencePrice : target.close;
+        requiresExecutionQuote && executionQuote ? executionQuote.referencePrice : target.close;
       const referencePriceAt =
-        params.venue === "alpaca" && executionQuote
+        requiresExecutionQuote && executionQuote
           ? executionQuote.referencePriceAt
           : `${target.lastBarDate}T20:00:00.000Z`;
+      // Overnight-gap judgement (2026-11-24), entries only; exits never wait. A move from the
+      // last close beyond 3 sigma of the instrument's own volatility (scaled by the sessions in
+      // between) is news the trend has not seen: take half now, the drift buys the rest next cycle.
+      // A move beyond 20% is far more likely a split or a bad print than a market: skip the entry.
+      const isEntry =
+        (item.action === "buy" && item.positionEffect !== "close") ||
+        (item.action === "sell" && item.positionEffect === "open");
+      const gapElapsedMs =
+        Date.parse(referencePriceAt) - Date.parse(`${target.lastBarDate}T21:00:00.000Z`);
+      const sessions = Number.isFinite(gapElapsedMs)
+        ? Math.max(1, Math.round(((gapElapsedMs / 86_400_000) * 5) / 7))
+        : Number.POSITIVE_INFINITY;
+      // Only an overnight move is a gap. Against a close older than a week the comparison says
+      // nothing about today's news, so it is not judged (stale bars are a data issue elsewhere).
+      if (isEntry && requiresExecutionQuote && target.annualisedVol > 0 && sessions <= 5) {
+        const gap = referencePrice / target.close - 1;
+        const sigma = (target.annualisedVol / Math.sqrt(252)) * Math.sqrt(sessions);
+        if (Math.abs(gap) > 0.2) {
+          refusals.push(
+            `${item.instrument}: quote ${referencePrice} is ${(gap * 100).toFixed(1)}% from the last close ${target.close}; likely a split or bad print, entry skipped until bars catch up`,
+          );
+          continue;
+        }
+        if (sigma > 0 && Math.abs(gap) / sigma > 3) {
+          item = { ...item, notional: Number((item.notional * 0.5).toFixed(2)) };
+          arbitration.push({
+            instrument: item.instrument,
+            verdict: "gap_half_entry",
+            reason: `overnight move ${(gap * 100).toFixed(2)}% is ${(Math.abs(gap) / sigma).toFixed(1)} sigma over ${sessions} session(s); half the entry now, rest next cycle`,
+          });
+        }
+      }
       if (!params.createSafetyContext) {
         refusals.push(
-          `${item.instrument}: execution_safety_context_required: trusted controller facts unavailable`,
+          // The sole trigger is an absent controller factory on the cycle params — a wiring
+          // fact, not a claim that controller facts are missing or untrustworthy.
+          `${item.instrument}: execution_safety_context_required: caller did not provide a controller safety-context factory`,
         );
         continue;
       }
@@ -1797,6 +2924,22 @@ export async function runFinanceDailyCycle(
         driftBandFraction: band,
         maxOrderNotional: item.notional,
       });
+      const baseThesis =
+        `Daily drift rebalance against frozen monthly target (anchor ${signalAnchor}). ` +
+        `target=${item.target} current=${item.current} band=${band}.` +
+        (requiresExecutionQuote && executionQuote
+          ? ` Execution quote source: ${executionQuote.sourceUrlOrArtifact}; feed=${executionQuote.feed ?? "caller-supplied"}; basis=${executionQuote.priceBasis ?? "reference"}; bid=${executionQuote.bidPrice ?? "unknown"}; ask=${executionQuote.askPrice ?? "unknown"}; risk reference, not a guaranteed fill.`
+          : "");
+      const priorThought =
+        priorJournal.find((entry) => entry.instrument === item.instrument) ?? null;
+      const tradeFeedback = compactFinanceTradeFeedback({
+        asOf,
+        outcome: outcomeFeedback,
+        instrument: item.instrument,
+        priorThought,
+        expectation: expectationByInstrument.get(item.instrument.toUpperCase()) ?? null,
+        maxChars: 360,
+      });
       const shared = {
         credentialStateDirectory: directory,
         createSafetyContext: params.createSafetyContext,
@@ -1817,12 +2960,7 @@ export async function runFinanceDailyCycle(
             equity,
             item.action,
           ),
-          thesis:
-            `Daily drift rebalance against frozen monthly target (anchor ${signalAnchor}). ` +
-            `target=${item.target} current=${item.current} band=${band}.` +
-            (params.venue === "alpaca" && executionQuote
-              ? ` Execution quote source: ${executionQuote.sourceUrlOrArtifact}; feed=${executionQuote.feed ?? "caller-supplied"}; basis=${executionQuote.priceBasis ?? "reference"}; bid=${executionQuote.bidPrice ?? "unknown"}; ask=${executionQuote.askPrice ?? "unknown"}; risk reference, not a guaranteed fill.`
-              : ""),
+          thesis: `${baseThesis} Prior feedback: ${tradeFeedback.text}.`,
           invalidationCondition: "monthly signal flips to cash, or drift returns inside band",
         },
         market: {
@@ -1831,16 +2969,18 @@ export async function runFinanceDailyCycle(
         },
         equity,
         runAuthorizationId: params.runAuthorizationId,
+        riskFractionMultiplier: isEntry ? outcomeFeedback.riskMultiplier : 1,
+        ...(item.positionEffect === undefined ? {} : { positionEffect: item.positionEffect }),
         ...(researchLineage === undefined ? {} : { researchLineage }),
         targetWeightAuthorization,
         budget: {
           automation: "unattended",
-          allowedInstruments: instruments,
+          allowedInstruments: executionInstruments,
           maxOrderNotional: caps.maxOrderNotional,
           maxInstrumentNotional: caps.maxInstrumentNotional,
           maxOrdersPerRun: caps.maxOrdersPerRun,
         },
-        instruments,
+        instruments: executionInstruments,
         ordersPlacedThisRun: placed.length,
         committedInstrumentNotional:
           item.action === "buy"
@@ -1854,7 +2994,7 @@ export async function runFinanceDailyCycle(
       // an Alpaca fill reports the price it actually got, so passing a modelled one would
       // silently overwrite a real observation with a guess.
       //
-      if (params.venue === "alpaca" && params.portfolioPlan) {
+      if ((params.venue === "alpaca" || params.venue === "moomoo") && params.portfolioPlan) {
         try {
           // Collection, review and earlier orders can outlive the plan lease.
           // Reuse its owner validation at dispatch time, not the cycle's frozen asOf.
@@ -1872,16 +3012,74 @@ export async function runFinanceDailyCycle(
           break;
         }
       }
-      const result = await attemptCycleOrder(() =>
-        params.venue === "alpaca"
-          ? runFinanceAlpacaOrder(shared)
-          : runFinancePaperOrder({
+      const result = await attemptCycleOrder(async () => {
+        switch (cycleVenueKind(params.venue ?? "paper")) {
+          case "alpaca":
+            return runFinanceAlpacaOrder(shared);
+          case "moomoo":
+            return runFinanceMoomooOrder({
+              ...shared,
+              // Entries are capped; exits and covers never wait on their own price cap.
+              ...(isEntry ? { marketableLimitBps: FINANCE_MOOMOO_MARKETABLE_LIMIT_BPS } : {}),
+              mode: params.moomooMode ?? "live",
+              ...(params.moomooReadiness === undefined
+                ? {}
+                : { readiness: params.moomooReadiness }),
+            });
+          case "paper":
+            return runFinancePaperOrder({
               ...shared,
               ...(params.slippageBps === undefined ? {} : { slippageBps: params.slippageBps }),
-            }),
-      );
+            });
+          default:
+            // An unknown venue must not silently become the paper simulator: a mis-typed
+            // `--venue` would otherwise report a simulated fill as if the real venue had traded.
+            return {
+              ok: false as const,
+              stage: "place" as const,
+              refusals: Object.freeze([
+                `venue ${params.venue ?? "paper"} is not wired to an execution adapter; refusing instead of falling back to paper`,
+              ]),
+            };
+        }
+      });
       if (!result.ok) {
         refusals.push(`${item.instrument}: ${result.refusals.join("; ")}`);
+        // The next cycle reads this back through `priorJournal`, so a refused rebalance is
+        // remembered with its reason instead of being retried blind. Account-wide blocks are
+        // skipped: they say nothing about this instrument and would crowd fills out of the tail.
+        const refusalText = result.refusals.join("; ");
+        if (/NO_FILL/u.test(refusalText) && requiresExecutionQuote && executionQuote) {
+          await recordExecutionQuality(
+            financeExecutionQualityRow({
+              at: asOf,
+              runAuthorizationId: params.runAuthorizationId,
+              instrument: item.instrument,
+              side: item.action === "buy" ? "buy" : "sell",
+              decisionPrice: target.close,
+              decisionAt: target.lastBarDate,
+              quote: executionQuote,
+              filledQuantity: 0,
+              notional: item.notional,
+            }),
+          );
+        }
+        if (
+          params.accountId !== undefined &&
+          (item.action === "buy" || item.action === "sell") &&
+          !/account_requires_reconciliation|not attempted after/u.test(refusalText)
+        ) {
+          await appendFinanceTradeJournal(directory, {
+            entryId: `refused:${params.runAuthorizationId}:${item.instrument}:${item.action}`,
+            at: asOf,
+            accountId: params.accountId,
+            venue: scopeVenue,
+            instrument: item.instrument,
+            side: item.action,
+            status: "refused",
+            thesis: `${item.positionEffect === "open" ? "ShortOpen " : ""}${baseThesis} Refused: ${refusalText}`,
+          }).catch(() => undefined);
+        }
         executionFailures.push({
           instrument: item.instrument,
           orderStage: result.stage,
@@ -1917,6 +3115,45 @@ export async function runFinanceDailyCycle(
           quantity: record.quantity,
           notional: record.notional,
         });
+        if (requiresExecutionQuote && executionQuote) {
+          await recordExecutionQuality(
+            financeExecutionQualityRow({
+              at: result.receipt.recordedAt,
+              runAuthorizationId: params.runAuthorizationId,
+              instrument: item.instrument,
+              side: item.action === "buy" ? "buy" : "sell",
+              decisionPrice: target.close,
+              decisionAt: target.lastBarDate,
+              quote: executionQuote,
+              ...(result.receipt.limitPrice === undefined
+                ? {}
+                : { limitPrice: result.receipt.limitPrice }),
+              fillPrice: result.receipt.fill.fillPrice,
+              filledQuantity: result.receipt.fill.filledQuantity,
+              notional: result.receipt.notional,
+            }),
+          );
+        }
+        // The next decision reads this line back. A journal write failure is a
+        // diagnostic gap, never a reason to fail a fill that the venue already executed.
+        const journalAccountId = result.receipt.accountId ?? params.accountId;
+        if (journalAccountId !== undefined) {
+          await appendFinanceTradeJournal(directory, {
+            entryId: `fill:${result.receipt.receiptId}`,
+            at: result.receipt.recordedAt,
+            accountId: journalAccountId,
+            venue: result.receipt.venue ?? scopeVenue,
+            instrument: result.receipt.instrument,
+            side: result.receipt.side,
+            status: "filled",
+            thesis: baseThesis,
+            intentId: result.receipt.intentId,
+            quantity: result.receipt.fill.filledQuantity,
+            price: result.receipt.fill.fillPrice,
+            notional: result.receipt.notional,
+            riskMultiplier: item.action === "buy" ? outcomeFeedback.riskMultiplier : 1,
+          }).catch(() => undefined);
+        }
       }
       if (!record.recorded || !record.marked) {
         recordUnattempted(
@@ -1935,6 +3172,188 @@ export async function runFinanceDailyCycle(
     }
   }
 
+  // One Decision Loop: one decision source per cycle. The agent's proposed decision, when
+  // present and placed, is the day's decision and the deterministic drift lane is skipped.
+  // If there is no pending decision or its attempt is refused, the rule lane runs as the
+  // fallback. Both paths use the same compiler, safety context and placeFinanceOrder gate;
+  // neither widens a cap nor bypasses a refusal.
+  async function executeAgentDecisionLane(): Promise<boolean> {
+    if (params.place !== true || params.accountId === undefined || !params.createSafetyContext) {
+      return false;
+    }
+    const pending = selectPendingAgentDecision({ entries: priorJournal, asOf, instruments });
+    if (!pending) {
+      return false;
+    }
+    let placedByAgent = false;
+    {
+      let agentFailure: string | undefined;
+      try {
+        let quote = params.executionQuotes?.get(pending.instrument);
+        if (quote === undefined && params.executionQuoteProvider) {
+          quote = await withTimeout(
+            params.executionQuoteProvider(
+              { instrument: pending.instrument, assetClass: "us_equity", side: pending.side },
+              AbortSignal.timeout(20_000),
+            ),
+            20_000,
+          );
+          if (quote.bidPrice !== undefined && quote.askPrice !== undefined) {
+            quote = {
+              ...quote,
+              referencePrice: pending.side === "buy" ? quote.askPrice : quote.bidPrice,
+              priceBasis: pending.side === "buy" ? "ask" : "bid",
+            };
+          }
+        }
+        const quoteIssue = executionQuoteIssue(quote, (params.executionNow ?? Date.now)());
+        if (quoteIssue !== null || quote === undefined) {
+          agentFailure = quoteIssue ?? "no execution quote";
+        } else {
+          const budget = {
+            automation: "unattended",
+            allowedInstruments: instruments,
+            maxOrderNotional: caps.maxOrderNotional,
+            maxInstrumentNotional: caps.maxInstrumentNotional,
+            maxOrdersPerRun: caps.maxOrdersPerRun,
+          } as const;
+          const riskMultiplier = pending.riskMultiplier ?? 1;
+          const shared = {
+            credentialStateDirectory: directory,
+            createSafetyContext: params.createSafetyContext,
+            conclusion: {
+              conclusionId: `agent_journal:${pending.entryId}`,
+              decisionRef: {
+                source: "daily_cycle_candidate" as const,
+                id: `agent_journal:${pending.entryId}`,
+              },
+              instrument: pending.instrument,
+              direction: pending.side,
+              conviction: 1,
+              assetClass: "us_equity",
+              horizonDays: 30,
+              ...(pending.stopPrice === undefined ? {} : { invalidationPrice: pending.stopPrice }),
+              thesis: pending.thesis,
+              invalidationCondition:
+                pending.invalidation ?? "agent decision invalidated by the next read",
+            },
+            market: {
+              referencePrice: quote.referencePrice,
+              referencePriceAt: quote.referencePriceAt,
+            },
+            equity,
+            runAuthorizationId: `agent-journal:${pending.entryId}`,
+            riskFractionMultiplier: riskMultiplier,
+            budget,
+            instruments,
+            ordersPlacedThisRun: placed.length,
+            committedInstrumentNotional:
+              pending.side === "buy"
+                ? Math.max(
+                    committedNotional.get(pending.instrument) ?? 0,
+                    heldInstrumentNotional(pending.instrument, quote.referencePrice),
+                  )
+                : (committedNotional.get(pending.instrument) ?? 0),
+          } as const;
+          const result = await (cycleVenueKind(params.venue ?? "paper") === "alpaca"
+            ? runFinanceAlpacaOrder(shared)
+            : cycleVenueKind(params.venue ?? "paper") === "moomoo"
+              ? runFinanceMoomooOrder({
+                  ...shared,
+                  mode: params.moomooMode ?? "live",
+                  ...(params.moomooReadiness === undefined
+                    ? {}
+                    : { readiness: params.moomooReadiness }),
+                })
+              : cycleVenueKind(params.venue ?? "paper") === "paper"
+                ? runFinancePaperOrder({
+                    ...shared,
+                    ...(params.slippageBps === undefined
+                      ? {}
+                      : { slippageBps: params.slippageBps }),
+                  })
+                : {
+                    ok: false as const,
+                    stage: "place" as const,
+                    refusals: Object.freeze([
+                      `venue ${params.venue ?? "paper"} is not wired to an execution adapter; refusing instead of falling back to paper`,
+                    ]),
+                  });
+          if (!result.ok) {
+            agentFailure = result.refusals.join("; ");
+          } else {
+            const record = await recordCycleFill({
+              directory,
+              receipt: result.receipt,
+              committedNotional: committedNotional.get(pending.instrument) ?? 0,
+            });
+            committedNotional.set(pending.instrument, record.committedNotional);
+            if (record.refusal !== null) {
+              agentFailure = record.refusal;
+            } else if (record.recorded) {
+              placedByAgent = true;
+              placed.push({
+                instrument: pending.instrument,
+                quantity: record.quantity,
+                notional: record.notional,
+              });
+              agentDecisions.push({
+                entryId: pending.entryId,
+                instrument: pending.instrument,
+                status: "placed",
+              });
+              const journalAccountId = result.receipt.accountId ?? params.accountId;
+              await appendFinanceTradeJournal(directory, {
+                entryId: pending.entryId,
+                at: result.receipt.recordedAt,
+                accountId: journalAccountId,
+                venue: result.receipt.venue ?? scopeVenue,
+                instrument: pending.instrument,
+                side: pending.side,
+                status: "filled",
+                thesis: pending.thesis,
+                intentId: result.receipt.intentId,
+                quantity: result.receipt.fill.filledQuantity,
+                price: result.receipt.fill.fillPrice,
+                notional: result.receipt.notional,
+                riskMultiplier,
+              }).catch(() => undefined);
+            }
+          }
+        }
+      } catch (error) {
+        agentFailure = error instanceof Error ? error.message : "agent decision execution failed";
+      }
+      if (agentFailure !== undefined) {
+        agentDecisions.push({
+          entryId: pending.entryId,
+          instrument: pending.instrument,
+          status: "refused",
+          reason: agentFailure,
+        });
+        executionFailures.push({
+          instrument: pending.instrument,
+          orderStage: "place",
+          refusalReasons: [agentFailure],
+        });
+        // Record the refusal so the same stale proposal is not replayed every cycle.
+        await appendFinanceTradeJournal(directory, {
+          entryId: pending.entryId,
+          at: asOf,
+          accountId: params.accountId,
+          venue: scopeVenue,
+          instrument: pending.instrument,
+          side: pending.side,
+          status: "refused",
+          thesis: pending.thesis,
+          ...(pending.quantity === undefined ? {} : { quantity: pending.quantity }),
+          ...(pending.stopPrice === undefined ? {} : { stopPrice: pending.stopPrice }),
+        }).catch(() => undefined);
+      }
+    }
+    return placedByAgent;
+  }
+
   return Object.freeze({
     schemaVersion: FINANCE_DAILY_CYCLE_SCHEMA,
     ok: dataIssues.length === 0 && (refusals.length === 0 || refusals.length === modelVetoCount),
@@ -1951,12 +3370,88 @@ export async function runFinanceDailyCycle(
       sizingEquity: equity,
       ...(accountBook?.reconciliation ? { reconciliation: accountBook.reconciliation } : {}),
     },
+    outcomeFeedback,
     ...(portfolio ? { portfolio } : {}),
     targets,
     drift,
     dataIssues,
     placed,
     refusals,
+    signedBook,
+    secondOpinionArbitration: arbitration,
+    ...(executionQualityRows.length === 0
+      ? {}
+      : { executionQuality: summarizeFinanceExecutionQuality(executionQualityRows) }),
+    positionRoles: (() => {
+      const entries = assignFinancePositionRoles({
+        directory,
+        asOf,
+        targets,
+        current: currentWeight,
+        hedge: hedgePlan,
+        waiting: new Set(
+          arbitration.filter((a) => a.verdict === "deferred").map((a) => a.instrument),
+        ),
+        building: new Set(
+          arbitration.filter((a) => a.verdict === "gap_half_entry").map((a) => a.instrument),
+        ),
+        blocked: blockedInstruments,
+        lookbackMonths,
+        bandFraction: band,
+        owned: new Set([
+          ...instruments,
+          ...(portfolio?.targets.map((target) => target.instrument) ?? []),
+        ]),
+        ownership: {
+          // Who owns each instrument: the largest research/strategy contribution when a portfolio
+          // plan composed the book, otherwise the single trend rule that produced the targets.
+          owner: new Map(
+            targets.map((target) => {
+              const contributions =
+                portfolio?.targets.find((row) => row.instrument === target.instrument)
+                  ?.contributions ?? [];
+              const top = contributions
+                .toSorted((a, b) => Math.abs(b.accountWeight) - Math.abs(a.accountWeight))
+                .at(0);
+              return [
+                target.instrument,
+                top?.strategyId ?? strategyDefinitions[0]?.ruleId ?? "daily-trend",
+              ] as const;
+            }),
+          ),
+          forms: new Map(
+            (params.rulePerformance?.rules ?? []).map((rule) => [rule.ruleId, rule.form] as const),
+          ),
+        },
+        closes,
+        marketInstrument: "SPY",
+      });
+      const families = financeFamilyBookStats({
+        entries,
+        closes,
+        rulePerformance: params.rulePerformance?.rules ?? [],
+      });
+      const persistError =
+        params.accountId !== undefined
+          ? persistFinancePositionRoles(directory, asOf, entries, families)
+          : null;
+      return {
+        summary: summarizeFinancePositionRoles(entries),
+        families,
+        hedge: hedgePlan,
+        ...(persistError === null ? {} : { persistError }),
+        entries,
+      };
+    })(),
+    agentDecisions,
+    decisionSource: agentDecisionPlaced
+      ? "agent_decision"
+      : params.place === true
+        ? "rule_drift"
+        : "preview",
+    researchCandidateWarnings,
+    rulePerformanceApplied: Object.freeze(rulePerformanceApplied),
+    researchCandidateCount,
     executionFailures,
     barsFiled,
     marksFiled,
@@ -1987,12 +3482,21 @@ export type FinanceEodRefreshResult = Readonly<{
  * current session. `markInstantForBarDate` prevents an in-progress bar from being filed as a close.
  *
  * Fail-open by design: a data source that returns nothing must not stop settlement or a research
- * cycle, so collection errors are reported in `dataIssues` instead of being thrown.
+ * cycle, so collection errors are reported in `dataIssues` instead of being thrown, each with its
+ * per-adapter reason. Deliberately NOT done: substituting the newest bar already in the ledger.
+ * An earlier session's close is not this session's close, and filing it as a fresh mark would
+ * price the book with a number nobody observed today. A failed instrument gets no fresh mark and
+ * is named in `unpricedHoldings`; settlement reads the ledger on its own path.
  */
 export async function refreshFinanceEodBarsAndMarks(params: {
   directory: string;
   asOf: string;
   instruments: readonly string[];
+  /**
+   * Exact book to re-price. Omitted keeps the legacy all-account ledger; a venue-scoped
+   * cycle passes its own account so a quarantined Alpaca book is never marked by moomoo.
+   */
+  accountScope?: Readonly<{ accountId: string; venue: string }>;
 }): Promise<FinanceEodRefreshResult> {
   const directory = params.directory;
   const collectionAdapters = createFinanceMarketCollectionRegistry(
@@ -2029,6 +3533,7 @@ export async function refreshFinanceEodBarsAndMarks(params: {
         limit: 1,
       } as const;
       let batch: ReturnType<typeof toOhlcvBatch> = null;
+      const collectionFailures: string[] = [];
       for (const adapter of eodAdapters) {
         try {
           const rows = await adapter.collect(request, AbortSignal.timeout(60_000));
@@ -2037,12 +3542,27 @@ export async function refreshFinanceEodBarsAndMarks(params: {
             batch = candidate;
             break;
           }
-        } catch {
-          // Try the existing regional source when the configured broker history feed is unavailable.
+          collectionFailures.push(
+            `${adapter.id}: returned ${rows.length} row(s), none usable as a complete OHLCV bar`,
+          );
+        } catch (error) {
+          // Try the next source, never the silent catch. On 2026-11-13 the night cycle
+          // emitted 81 identical "no complete OHLC row" issues: a provider outage, a
+          // credential failure and a row rejected by the OHLC invariant were all reported
+          // as the same sentence, so the run could not be attributed at all. Bound the
+          // reason because a fetch error may carry a whole response body into the receipt.
+          const reason = (error instanceof Error ? error.message : String(error)).slice(0, 240);
+          collectionFailures.push(`${adapter.id}: ${reason}`);
         }
       }
       if (batch === null) {
-        dataIssues.push(`${instrument}: no complete OHLC row from configured EOD sources`);
+        dataIssues.push(
+          `${instrument}: no complete OHLC row from configured EOD sources (` +
+            (collectionFailures.length === 0
+              ? "no EOD adapter is registered"
+              : collectionFailures.join("; ")) +
+            ")",
+        );
         continue;
       }
       const latest = batch.bars.at(-1);
@@ -2079,7 +3599,9 @@ export async function refreshFinanceEodBarsAndMarks(params: {
   const marksFiled: { instrument: string; price: number; at: string; appended: boolean }[] = [];
   const unpricedHoldings: string[] = [];
   try {
-    const book = await readFinancePositionLedger(directory);
+    const book = params.accountScope
+      ? await readFinanceAccountPositionLedger(directory, params.accountScope)
+      : await readFinancePositionLedger(directory);
     for (const position of book.ledger.positions) {
       if (position.quantity === 0) {
         continue;
@@ -2109,10 +3631,31 @@ export async function refreshFinanceEodBarsAndMarks(params: {
           appended: result.appended,
         });
       } catch (error) {
-        dataIssues.push(
-          `${position.instrument}: mark write failed: ` +
-            (error instanceof Error ? error.message : String(error)),
-        );
+        const message = error instanceof Error ? error.message : String(error);
+        // The ledger is append-only and the first close filed for an instant wins. A second
+        // EOD source disagreeing by cents on the same 21:00 close is not a data defect: the
+        // instant is already marked, so record it as filed-by-another-writer, not an issue.
+        const existingPrice = Number(/existingPrice=([0-9.]+)/u.exec(message)?.[1]);
+        const relativeGap =
+          Number.isFinite(existingPrice) && existingPrice > 0
+            ? Math.abs(bar.close - existingPrice) / existingPrice
+            : Number.NaN;
+        // Vendor-basis noise was measured at <= 0.42% (bar-ledger note). Anything wider is a
+        // split, an adjustment mismatch or a bad tick, and must stay a reported issue.
+        if (
+          message.includes("already recorded with different content") &&
+          Number.isFinite(relativeGap) &&
+          relativeGap <= 0.01
+        ) {
+          marksFiled.push({
+            instrument: position.instrument,
+            price: bar.close,
+            at,
+            appended: false,
+          });
+        } else {
+          dataIssues.push(`${position.instrument}: mark write failed: ` + message);
+        }
       }
     }
   } catch (error) {

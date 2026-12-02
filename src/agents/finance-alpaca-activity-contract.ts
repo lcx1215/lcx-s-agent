@@ -182,3 +182,106 @@ export function createFinanceCashMergerCollector(asOf?: string) {
   };
   return { observe, finish };
 }
+
+/* -------------------------------------------------------------------------- */
+/* Non-trade cash activities                                                  */
+/* -------------------------------------------------------------------------- */
+
+export type AlpacaCashActivityKind = "dividend" | "interest" | "fee" | "transfer";
+
+/**
+ * One rule for "which broker activity is a cash movement, and how much".
+ *
+ * Two readers need this answer and must not disagree: the reconciliation accumulator (which
+ * has to explain the broker's cash) and the position projection (which has to attribute
+ * dividends, financing and commissions to a book). A second copy of these literals would drift
+ * the moment Alpaca adds a type, and the drift would be silent — one reader would count a flow
+ * the other never saw. `dividend`/`interest`/`fee`/`transfer` is the whole vocabulary; every
+ * other activity (fills, splits, option lifecycle, mergers) moves something other than cash
+ * and is reported as `not_a_cash_activity` rather than guessed at.
+ */
+export function classifyAlpacaCashActivity(type: unknown): AlpacaCashActivityKind | undefined {
+  if (type === "DIV") {
+    return "dividend";
+  }
+  if (type === "INT") {
+    return "interest";
+  }
+  if (type === "FEE" || type === "CFEE") {
+    return "fee";
+  }
+  // Journal and cash-disbursement entries: deposits, withdrawals, fee reversals.
+  if (type === "TRANS" || type === "JNLC" || type === "CSD" || type === "CSW") {
+    return "transfer";
+  }
+  return undefined;
+}
+
+export type AlpacaCashActivity = Readonly<{
+  activityId: string;
+  kind: AlpacaCashActivityKind;
+  /** Signed as the broker reported it: positive credits cash, negative debits it. */
+  amount: number;
+  instrument?: string;
+  /** ISO instant the flow happened, from the broker's own fields. */
+  occurredAt: string;
+}>;
+
+export type AlpacaCashActivityRead =
+  | { ok: true; activity: AlpacaCashActivity }
+  | { ok: false; reason: string };
+
+/**
+ * Read one activity row as a cash movement.
+ *
+ * The refusals are named rather than silent: a dividend that cannot be placed in time, or one
+ * carrying a quantity, is a row this system will not model, and the caller has to be able to
+ * say which row and why instead of reporting a smaller total with no explanation.
+ */
+export function readAlpacaCashActivity(row: Record<string, unknown>): AlpacaCashActivityRead {
+  const kind = classifyAlpacaCashActivity(row.activity_type);
+  if (kind === undefined) {
+    return { ok: false, reason: "not_a_cash_activity" };
+  }
+  if (typeof row.id !== "string" || !row.id.trim()) {
+    return { ok: false, reason: "missing_activity_id" };
+  }
+  if (row.status !== "executed") {
+    return { ok: false, reason: "not_executed" };
+  }
+  if (row.currency !== undefined && row.currency !== "USD") {
+    return { ok: false, reason: "non_usd_currency" };
+  }
+  const quantity = row.qty === undefined ? 0 : Number(row.qty);
+  if (!Number.isFinite(quantity) || quantity !== 0) {
+    // A quantity-bearing cash row is a fee charged in shares; modelling it as a cash flow
+    // would move cash the broker never moved.
+    return { ok: false, reason: "quantity_bearing" };
+  }
+  const amount = Number(row.net_amount);
+  if (!Number.isFinite(amount)) {
+    return { ok: false, reason: "invalid_amount" };
+  }
+  const rawAt = row.transaction_time ?? row.created_at ?? row.date;
+  if (typeof rawAt !== "string" || rawAt.trim() === "") {
+    return { ok: false, reason: "missing_timestamp" };
+  }
+  // A day-only timestamp has no intraday position; anchoring it at the start of that day keeps
+  // a flow from being attributed to a snapshot that predates the day it happened.
+  const occurredAt = rawAt.length === 10 ? `${rawAt}T00:00:00.000Z` : rawAt;
+  if (!Number.isFinite(Date.parse(occurredAt))) {
+    return { ok: false, reason: "invalid_timestamp" };
+  }
+  const instrument =
+    typeof row.symbol === "string" && row.symbol.trim() !== "" ? row.symbol : undefined;
+  return {
+    ok: true,
+    activity: {
+      activityId: row.id,
+      kind,
+      amount,
+      occurredAt,
+      ...(instrument === undefined ? {} : { instrument }),
+    },
+  };
+}

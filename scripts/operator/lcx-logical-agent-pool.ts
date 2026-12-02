@@ -1,3 +1,9 @@
+/**
+ * Logical agent pool.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import type { LogicalAgentModelRouting } from "../../src/agents/logical-agent-model-router.ts";
 import { createCanonicalStateRootLogicalAgentCheckpointStore } from "../../src/agents/logical-agent-pool-checkpoint-store.ts";
 import {

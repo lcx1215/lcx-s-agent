@@ -1,3 +1,9 @@
+/**
+ * Visible answer quality fuzzer.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { pathToFileURL } from "node:url";
 import { buildPipelineResult } from "./lcx-commercial-answer-pipeline.ts";
 

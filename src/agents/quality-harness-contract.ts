@@ -244,6 +244,9 @@ export type QualityHarnessGate = Readonly<{
     | "no_forbidden_side_effects";
   passed: boolean;
   reason: string;
+  // 准则（2026-11-08）：这里**没有** `blocking` 开关，是有意的。审核门与防伪造门共用
+  // `adversarial_review` / `final_precheck`，按 gate 降级会放行伪造闭合。减薄只能在
+  // finding 层区分 `closureFailure` 后再做，详见 `quality-harness-quality.ts` 的聚合处。
 }>;
 
 export type QualityHarnessStageReceipt = Readonly<{
@@ -711,8 +714,71 @@ function buildModelRequest(
   });
 }
 
+// Models routinely wrap JSON in a ```json (or bare ```) fence, or prefix it with
+// prose like "Here is the result:". A bare JSON.parse then throws and the role is
+// rejected with output_contract — and because contractRepairFeedback re-parses the
+// same output, the specific scope/field feedback is also lost. Extract the outermost
+// balanced JSON object (braces inside strings ignored) so a well-formed object
+// survives these cosmetic wrappers. This is the single most common cause of
+// recurring output_contract failures across research quality roles (2026-11-03).
+export function extractJsonObject(raw: string): string | null {
+  const trimmed = raw.trim();
+  const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/iu.exec(trimmed);
+  const candidate = fence ? fence[1] : trimmed;
+  const start = candidate.indexOf("{");
+  if (start < 0) {
+    return null;
+  }
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = start; i < candidate.length; i++) {
+    const ch = candidate[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) {
+      continue;
+    }
+    if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        return candidate.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Parse a model-authored JSON text. Tolerates the cosmetic wrappers models emit
+ * everywhere — a ```json code fence, a prose prefix, and a trailing comma before a
+ * closing brace or bracket. All three are shape artefacts, never content changes, and
+ * every model-output parser should share this instead of re-deriving it.
+ */
+export function parseModelJsonText(raw: string): unknown {
+  const source = extractJsonObject(raw) ?? raw;
+  try {
+    return JSON.parse(source);
+  } catch {
+    // Only reached when the first parse fails, so well-formed JSON is never touched.
+    return JSON.parse(source.replace(/,(\s*[}\]])/gu, "$1"));
+  }
+}
+
 function parseModelJson(value: unknown): Record<string, unknown> {
-  const parsed = typeof value === "string" ? JSON.parse(value) : value;
+  const parsed = typeof value === "string" ? parseModelJsonText(value) : value;
   if (!isQualityRecord(parsed)) {
     throw new Error("quality harness model output must be a JSON object");
   }

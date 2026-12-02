@@ -1,3 +1,9 @@
+/**
+ * Central agent.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -37,6 +43,7 @@ import type {
   CentralRunReceipt,
 } from "../../src/agents/central-harness/types.js";
 import { buildFinanceAutomaticLifecycleFeedback } from "../../src/agents/finance-automatic-lifecycle-feedback.js";
+import { resolveFinanceStateDir } from "../../src/agents/finance-state-dir.js";
 import { loadConfig } from "../../src/config/io.js";
 import { readFileWithinRoot } from "../../src/infra/fs-safe.js";
 import {
@@ -78,6 +85,8 @@ function parseArgs(args: string[]): Record<string, string | boolean | number> {
     dryRun: false,
     planOnly: false,
     maxCycles: 5,
+    resident: false,
+    residentIntervalMinutes: 60,
   };
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -110,9 +119,17 @@ function parseArgs(args: string[]): Record<string, string | boolean | number> {
       out.planOnly = true;
     } else if (arg === "--json") {
       out.json = true;
+    } else if (arg === "--resident") {
+      out.resident = true;
+    } else if (arg === "--resident-interval-minutes") {
+      const value = Number(args[++i]);
+      if (!Number.isFinite(value) || value <= 0 || value > 1440) {
+        throw new ParseError("resident-interval-minutes must be in (0, 1440]");
+      }
+      out.residentIntervalMinutes = value;
     } else if (arg === "--help" || arg === "-h") {
       throw new ParseError(
-        "Usage: node --import tsx scripts/operator/lcx-central-agent.ts [--duration-minutes N] [--max-cycles N] [--plan-only] [--dry-run] [--json] [--objective TEXT] [--focus general|finance] [--governance-input PATH]",
+        "Usage: node --import tsx scripts/operator/lcx-central-agent.ts [--duration-minutes N] [--max-cycles N] [--plan-only] [--dry-run] [--json] [--resident] [--resident-interval-minutes N] [--objective TEXT] [--focus general|finance] [--governance-input PATH]",
       );
     } else {
       throw new ParseError(`unknown argument: ${arg}`);
@@ -338,6 +355,21 @@ export async function buildPerception(
     onUnavailable("learningWorkflow"),
     options.stateDirectory,
   );
+  // The book-vs-rules alignment lives in the finance state dir, not the central state
+  // dir: inject it here so the brain sees intent-vs-book without having to invoke the
+  // owner, and a missing surface stays a named gap rather than a silent absence.
+  const bookAlignment = await readLatest<Record<string, unknown>>(
+    "book-alignment-latest.json",
+    {},
+    onUnavailable("bookAlignment"),
+    resolveFinanceStateDir().directory,
+  );
+  const reconciliationGap = await readLatest<Record<string, unknown>>(
+    "reconciliation-gap-latest.json",
+    {},
+    onUnavailable("reconciliationGap"),
+    resolveFinanceStateDir().directory,
+  );
   const observedAt = new Date().toISOString();
   const financeAutomaticLifecycle =
     task?.focus === "general" ? undefined : await buildFinanceAutomaticLifecycleFeedback();
@@ -360,6 +392,8 @@ export async function buildPerception(
     controlRoom: {
       // Prioritize finance's actionable state within the bounded control-room section.
       ...(financeAutomaticLifecycle ? { financeAutomaticLifecycle } : {}),
+      ...(Object.keys(bookAlignment).length > 0 ? { bookAlignment } : {}),
+      ...(Object.keys(reconciliationGap).length > 0 ? { reconciliationGap } : {}),
       ...controlRoomProjection,
       runtimeFreshness: {
         ...projectRuntimeFreshness({ controlRoom, governance, learningWorkflow }, observedAt),
@@ -1266,14 +1300,64 @@ async function main(): Promise<void> {
   }
 }
 
+function handleFatal(error: unknown): void {
+  if (error instanceof ParseError) {
+    process.stdout.write(`${error.message}\n`);
+    process.exitCode = 2;
+  } else {
+    process.stderr.write(`central agent failed: ${String(error)}\n`);
+    process.exitCode = 1;
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await main().catch((error) => {
-    if (error instanceof ParseError) {
-      process.stdout.write(`${error.message}\n`);
-      process.exitCode = 2;
-    } else {
-      process.stderr.write(`central agent failed: ${String(error)}\n`);
-      process.exitCode = 1;
-    }
-  });
+  const argv = process.argv.slice(2);
+  const wantsResident = argv.includes("--resident");
+  if (!wantsResident) {
+    await main().catch(handleFatal);
+  } else {
+    // Resident mode: run one bounded session, sleep the configured interval, repeat.
+    // `KeepAlive` is only the crash-safety net; the cadence is owned here so it is
+    // deterministic regardless of launchd. Exit cleanly on SIGTERM/SIGINT so a
+    // `launchctl kickstart -k` / unload stops the process without a SIGKILL.
+    const intervalArg = argv.indexOf("--resident-interval-minutes");
+    const intervalMinutes =
+      intervalArg >= 0 && argv[intervalArg + 1] ? Number(argv[intervalArg + 1]) : 60;
+    const sleepMs = Math.max(1, Math.min(1440, intervalMinutes)) * 60_000;
+    let stopped = false;
+    let sleepTimer: NodeJS.Timeout | undefined;
+    let sleepResolve: (() => void) | undefined;
+    const sleep = (ms: number): Promise<void> =>
+      new Promise((resolve) => {
+        sleepResolve = resolve;
+        sleepTimer = setTimeout(() => {
+          sleepTimer = undefined;
+          sleepResolve = undefined;
+          resolve();
+        }, ms);
+      });
+    const stop = (): void => {
+      stopped = true;
+      if (sleepTimer) {
+        clearTimeout(sleepTimer);
+        sleepTimer = undefined;
+      }
+      if (sleepResolve) {
+        const resolve = sleepResolve;
+        sleepResolve = undefined;
+        resolve();
+      }
+    };
+    process.on("SIGTERM", stop);
+    process.on("SIGINT", stop);
+    // One session up front, then loop with sleep between. `main` writes the latest
+    // pointer every session, so readers always see the most recent resident run.
+    do {
+      await main().catch(handleFatal);
+      if (stopped) {
+        break;
+      }
+      await sleep(sleepMs);
+    } while (!stopped);
+  }
 }

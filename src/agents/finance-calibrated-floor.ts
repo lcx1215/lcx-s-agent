@@ -11,11 +11,16 @@
  * is null rather than an invented fallback.
  */
 
+import { TERMINAL_Z, effectiveOutcomeRecord, wilsonBound } from "./finance-confidence-bounds.js";
+
 export type DirectionalOutcomeSample = Readonly<{
   /** What the system claimed, 0..1. */
   conviction: number;
   /** 1 if the forecast direction was right, 0 if not. */
   outcome: 0 | 1;
+  /** When the call was made; lets the floor count overlapping, correlated calls honestly. */
+  asOf?: string;
+  outcomeBasis?: "excess_vs_benchmark" | "absolute";
 }>;
 
 /** @deprecated Use DirectionalOutcomeSample to distinguish forecasts from trade P&L. */
@@ -28,7 +33,14 @@ export type DirectionalCalibrationFloor = Readonly<{
   /** What the floor rests on, or why there isn't one. */
   basis: string;
   /** Per-bucket evidence, so the number can be argued with. */
-  buckets: readonly { from: number; to: number; n: number; hitRate: number }[];
+  buckets: readonly {
+    from: number;
+    to: number;
+    n: number;
+    hitRate: number;
+    /** One-sided 95% Wilson lower bound; a bucket qualifies only on this, not its point rate. */
+    hitRateLower: number;
+  }[];
 }>;
 
 /** @deprecated Use DirectionalCalibrationFloor for forecast accuracy only. */
@@ -79,17 +91,35 @@ export function deriveDirectionalCalibrationFloor(
     buckets.set(index, bucket);
   }
 
+  // Overlapping 7-day windows on correlated ETFs: n raw calls are worth far fewer independent
+  // ones. Every bucket is deflated by the record's measured ratio before its bound is taken.
+  const dated = usable.flatMap((sample) =>
+    typeof sample.asOf === "string"
+      ? [
+          {
+            asOf: sample.asOf,
+            outcome: sample.outcome,
+            ...(sample.outcomeBasis === undefined ? {} : { outcomeBasis: sample.outcomeBasis }),
+          },
+        ]
+      : [],
+  );
+  const record = dated.length === usable.length ? effectiveOutcomeRecord(dated) : undefined;
+  const deflate = record !== undefined && record.raw > 0 ? record.effective / record.raw : 1;
   const rows = [...buckets.entries()]
     .map(([index, bucket]) => ({
       from: Number((index * bucketWidth).toFixed(4)),
       to: Number(((index + 1) * bucketWidth).toFixed(4)),
       n: bucket.n,
       hitRate: bucket.wins / bucket.n,
+      hitRateLower: wilsonBound(bucket.wins * deflate, bucket.n * deflate, TERMINAL_Z)?.lower ?? 0,
     }))
     .toSorted((left, right) => left.from - right.from);
 
+  // A floor is permissive: it lets every call above it through. Five calls at 60% have a
+  // one-sided 95% lower bound near 27%, so a point rate proves nothing; qualify on the bound.
   const qualifying = rows.filter(
-    (row) => row.n >= minBucketSamples && row.hitRate >= minimumHitRate,
+    (row) => row.n >= minBucketSamples && row.hitRateLower >= minimumHitRate,
   );
 
   if (qualifying.length === 0) {
@@ -102,7 +132,7 @@ export function deriveDirectionalCalibrationFloor(
         rows.length +
         " bucket(s), but none met the directional hit-rate baseline (" +
         minimumHitRate +
-        ") on at least " +
+        ") at its one-sided 95% lower bound on at least " +
         minBucketSamples +
         " observations; no calibration floor can be justified",
       buckets: rows,
@@ -113,6 +143,7 @@ export function deriveDirectionalCalibrationFloor(
   const lowest = Math.min(...qualifying.map((row) => row.from));
   const atOrAbove = rows.filter((row) => row.from >= lowest && row.n >= minBucketSamples);
   const allHold = atOrAbove.every((row) => row.hitRate >= minimumHitRate);
+  // Monotonicity uses point rates on purpose: a higher bucket only has to not contradict.
 
   if (!allHold) {
     return {
@@ -129,7 +160,7 @@ export function deriveDirectionalCalibrationFloor(
     floor: Number(lowest.toFixed(4)),
     samplesUsed: usable.length,
     basis:
-      "lowest conviction bucket meeting the directional hit-rate baseline (" +
+      "lowest conviction bucket whose one-sided 95% lower bound meets the directional hit-rate baseline (" +
       minimumHitRate +
       ") on >= " +
       minBucketSamples +

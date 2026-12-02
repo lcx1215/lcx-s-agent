@@ -839,6 +839,10 @@ async function buildLifecycleObservation(
         ? runtimeIntradayPolicyStatus
         : runtimePolicyStatus;
     const runtimeVenue = "venue" in schedulerRuntime ? schedulerRuntime.venue : undefined;
+    // moomoo is a live-capable venue with the same authorization contract as Alpaca.
+    // Treating every non-Alpaca broker as unknown made a healthy moomoo scheduler report
+    // "needs inspection" forever, drowning the signal this check exists to raise.
+    const runtimeVenueHasPolicyContract = runtimeVenue === "alpaca" || runtimeVenue === "moomoo";
     const schedulerRuntimeNeedsInspection =
       ("reconciliation" in schedulerRuntime &&
         schedulerRuntime.reconciliation?.needsInspection === true) ||
@@ -847,7 +851,7 @@ async function buildLifecycleObservation(
           runtimePlacementEnabled !== true ||
           (runtimeVenue === "paper"
             ? false
-            : runtimeVenue !== "alpaca" ||
+            : !runtimeVenueHasPolicyContract ||
               (runtimeEffectivePolicyStatus !== "current" &&
                 runtimeEffectivePolicyStatus !== "until_revoked"))
         : schedulerHasHistory);

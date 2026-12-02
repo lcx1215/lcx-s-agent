@@ -1,3 +1,9 @@
+/**
+ * External-agent upgrade radar: tracks upstream agent changes worth adopting.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";

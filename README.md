@@ -110,7 +110,7 @@ Before any heavy training, eval, or guard loop, check for active processes:
 
 ```bash
 ps -axo pid,ppid,stat,etime,command | rg \
-  'minimax-brain-training-guard|minimax-quota-brain-saturator|minimax-brain-teacher-batch|local-brain-distill-eval|mlx_lm (generate|lora)'
+  'local-brain-distill-eval|local-brain-distill-train-slice|mlx_lm (generate|lora)|lcx_text_worker'
 ```
 
 Promotion is strict: only a clean selected adapter with passing eval, no failed

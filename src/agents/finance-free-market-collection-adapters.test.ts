@@ -100,4 +100,44 @@ describe("China-reachable US equity EOD completeness", () => {
       expect.objectContaining({ date: "2026-09-08", close: 101 }),
     );
   });
+
+  it("requests a window long enough for the declared bar limit", async () => {
+    const urls: string[] = [];
+    const adapter = createChinaReachableUsEodHistoryCollectionAdapter({
+      fetchImpl: async (url) => {
+        urls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({ data: { klines: ["2026-09-08,100,101,102,99,1000"] } }),
+        };
+      },
+    });
+
+    await adapter.collect(
+      {
+        instrument: "SPY",
+        assetClass: "us_equity",
+        collection: "eod_history",
+        limit: 1200,
+        asOf: "2026-09-09T00:00:00.000Z",
+      },
+      new AbortController().signal,
+    );
+
+    const historyUrls = urls
+      .map((url) => new URL(url))
+      .filter((url) => url.searchParams.get("beg") !== url.searchParams.get("end"));
+    expect(historyUrls).toHaveLength(1);
+    const beg = historyUrls[0]?.searchParams.get("beg") ?? "";
+    const end = historyUrls[0]?.searchParams.get("end") ?? "";
+    const spanDays =
+      (Date.parse(`${end.slice(0, 4)}-${end.slice(4, 6)}-${end.slice(6, 8)}T00:00:00.000Z`) -
+        Date.parse(`${beg.slice(0, 4)}-${beg.slice(4, 6)}-${beg.slice(6, 8)}T00:00:00.000Z`)) /
+      86_400_000;
+    // 1,200 bars need roughly five years of sessions; a fixed 365-day window
+    // silently returned one year and made the eligibility screen reject the symbol.
+    expect(spanDays).toBeGreaterThanOrEqual(1_700);
+  });
 });

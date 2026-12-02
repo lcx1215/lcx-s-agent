@@ -27,7 +27,7 @@
 
 import fs from "node:fs/promises";
 import path from "node:path";
-import { resolveWorkspaceRoot } from "./workspace-dir.js";
+import { resolveFinanceStateDir } from "./finance-state-dir.js";
 
 /**
  * Only knobs with a reader belong here.
@@ -49,7 +49,7 @@ export const OVERRIDE_KNOBS = Object.keys(OVERRIDE_BOUNDS) as OverrideKnob[];
 export const DEFAULT_OVERRIDE_TTL_MS = 10 * 60 * 1000;
 export const MAX_OVERRIDE_TTL_MS = 60 * 60 * 1000;
 
-const OVERRIDE_REL = "state/finance/override-scope.json";
+const OVERRIDE_FILENAME = "override-scope.json";
 
 export type OverrideEntry = Readonly<{
   knob: OverrideKnob;
@@ -72,9 +72,9 @@ function isKnob(value: unknown): value is OverrideKnob {
   return typeof value === "string" && (OVERRIDE_KNOBS as string[]).includes(value);
 }
 
+/** Same root as the ledgers: an override must apply to the book the operator configured. */
 async function overrideFile(workspaceDir?: string): Promise<string> {
-  const root = resolveWorkspaceRoot(workspaceDir);
-  return path.isAbsolute(OVERRIDE_REL) ? OVERRIDE_REL : path.join(root, OVERRIDE_REL);
+  return path.join(resolveFinanceStateDir({ workspaceDir }).directory, OVERRIDE_FILENAME);
 }
 
 async function readAll(workspaceDir?: string): Promise<OverrideEntry[]> {

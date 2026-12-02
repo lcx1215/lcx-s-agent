@@ -97,6 +97,13 @@ export const FinanceThesisApplicabilitySchema = z
   .object({
     horizon: z.enum(["intraday", "swing", "long_term"]),
     validUntil: Iso,
+    /**
+     * Machine-readable stance (2026-11-24) so a thesis can be arbitrated against the trend
+     * instead of only quoted. Optional: older theses carry none and are context only.
+     */
+    direction: z.enum(["long", "short"]).optional(),
+    /** The price that disproves the thesis: below it for a long, above it for a short. */
+    invalidationPrice: z.number().positive().finite().optional(),
   })
   .strict();
 export type FinanceThesisApplicability = z.infer<typeof FinanceThesisApplicabilitySchema>;

@@ -196,6 +196,19 @@ describe("finance-bar-ledger", () => {
     expect(ledger.bars[0]?.sampleCount).toBeNull();
   });
 
+  it("excludes bars observed after asOf even when ISO millisecond formats differ", async () => {
+    // "...00.500Z" is later than "...00Z", but lexicographic order says the opposite.
+    // A string compare would admit a future bar (sub-second look-ahead).
+    const directory = await storeDirectory();
+    const observedAt = "2026-09-02T12:00:00.500Z";
+    const asOf = "2026-09-02T12:00:00Z";
+    const appended = await appendFinanceBars(directory, ohlcvInput({ observedAt }));
+    expect(appended.appended).toBe(true);
+
+    const ledger = await readFinanceBarLedger(directory, { asOf });
+    expect(ledger.bars).toHaveLength(0);
+  });
+
   it("avoids warm chain scans and preserves the latest legacy replay holder", async () => {
     const directory = await storeDirectory();
     const first = await appendFinanceBars(directory, ohlcvInput());
@@ -333,6 +346,44 @@ describe("finance-bar-ledger", () => {
     const ledger = await readFinanceBarLedger(directory);
     expect(ledger.bars).toHaveLength(2);
     expect(ledger.divergentDates).toEqual(["AAA@2026-09-01"]);
+  });
+
+  it("does not call a sub-percent vendor-basis difference a source conflict", async () => {
+    const directory = await storeDirectory();
+    await appendFinanceBars(
+      directory,
+      ohlcvInput({ bars: [ohlcv("2026-09-01", 100, 104, 98, 102)] }),
+    );
+    await appendFinanceBars(
+      directory,
+      ohlcvInput({
+        provenance: { origin: "source-b" },
+        bars: [ohlcv("2026-09-01", 100, 104, 98, 102.04)],
+      }),
+    );
+    const ledger = await readFinanceBarLedger(directory);
+    expect(ledger.bars).toHaveLength(2);
+    // The live book's cross-feed noise measured at most 0.417%; 0.04% is the same close.
+    expect(ledger.divergentDates).toEqual([]);
+
+    const exact = await readFinanceBarLedger(directory, { divergenceTolerance: 0 });
+    expect(exact.divergentDates).toEqual(["AAA@2026-09-01"]);
+  });
+
+  it("keeps a material revision divergent under the default tolerance", async () => {
+    const directory = await storeDirectory();
+    await appendFinanceBars(
+      directory,
+      ohlcvInput({ bars: [ohlcv("2026-09-01", 100, 104, 98, 102)] }),
+    );
+    await appendFinanceBars(
+      directory,
+      ohlcvInput({
+        provenance: { origin: "source-b" },
+        bars: [ohlcv("2026-09-01", 100, 104, 98, 103)],
+      }),
+    );
+    expect((await readFinanceBarLedger(directory)).divergentDates).toEqual(["AAA@2026-09-01"]);
   });
 
   it("rejects prices that cannot be true together", async () => {
@@ -850,7 +901,7 @@ describe("finance-bar-ledger", () => {
       requested: source,
       matchedRecordCount: 1,
       excludedRecordCount: 1,
-      allSourcesDivergentDates: ["AAA@2026-09-01"],
+      allSourcesDivergentDateCount: 1,
       boundary: "exact_retained_provenance_not_verified_coverage_or_adjustment",
     });
     expect(await readFinanceBarLedger(directory)).toEqual(all);
@@ -873,7 +924,7 @@ describe("finance-bar-ledger", () => {
     );
     const before = await readFinanceBarLedger(directory, { source, asOf: "2026-09-01T00:00:00Z" });
     expect(before.bars).toHaveLength(1);
-    expect(before.sourceSelection?.allSourcesDivergentDates).toEqual([]);
+    expect(before.sourceSelection?.allSourcesDivergentDateCount).toBe(0);
     const revised = await readFinanceBarLedger(directory, { source });
     expect(revised.bars).toHaveLength(2);
     expect(revised.divergentDates).toEqual(["AAA@2026-09-01"]);

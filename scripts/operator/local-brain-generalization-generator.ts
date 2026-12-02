@@ -1,3 +1,9 @@
+/**
+ * Local brain generalization generator.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 // Local-brain generalization harness (philosophy: make "learn the rule" cheaper
 // than "memorize the 213 fixed cases").
 //

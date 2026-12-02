@@ -1034,6 +1034,13 @@ export function summarizeFinancePriceHistory(
       : !Number.isFinite(dateMs) || dateMs > futureTimestampLimitMs;
     const sourceTimestampMs = Date.parse(row.sourceTimestamp);
     // Feed and adjustment basis are part of identity; do not stitch different definitions.
+    // BOUNDARY (2026-11-16): these rows are collection items (`FinanceMarketCollectionItem`),
+    // not stored bar records. `row.data.adjusted` is hardcoded `true` by the collection
+    // adapters regardless of the upstream feed's real basis, so this key currently cannot
+    // distinguish adjustment definitions: the "do not stitch different definitions" guard
+    // is nominal here. Writing `false` would be just as false a declaration. Do not read
+    // this field as proof that the series are same-basis; real isolation requires the
+    // adapters to carry the upstream adjustment basis instead of a fixed boolean.
     const key = JSON.stringify([
       row.providerName,
       row.data.feed ?? "unspecified",
@@ -1494,9 +1501,13 @@ export function buildFinanceHistoricalResearchFeedback(params: {
     Object.values(STAGE_BY_AGENT_ID).map((stage) => `${stage} verdict=pass`),
   );
   const structuralFindingReason = (value: string) => {
-    const finding = /^([a-z][a-z0-9_]*) finding [a-f0-9]{64}: (closure_missing_or_invalid)$/u.exec(
-      value,
-    );
+    // 2026-11-08: closure failures were split into a procedural value and two security
+    // values. All three are structural duplicates of the same role, so keep collapsing them
+    // to one diagnostic line each.
+    const finding =
+      /^([a-z][a-z0-9_]*) finding [a-f0-9]{64}: (closure_missing_or_invalid|review_attestation_invalid|closure_version_mismatch)$/u.exec(
+        value,
+      );
     return finding && Object.hasOwn(STAGE_BY_AGENT_ID, finding[1]) ? finding[2] : undefined;
   };
   const seenFeedback = new Set<string>();

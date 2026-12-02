@@ -79,6 +79,12 @@ async function readScored(file: string): Promise<ScoredSample[]> {
               conviction,
               outcome: row.outcome,
               movePct: Number.isFinite(movePct) ? movePct : 0,
+              ...(row.outcomeBasis === "excess_vs_benchmark" || row.outcomeBasis === "absolute"
+                ? { outcomeBasis: row.outcomeBasis }
+                : {}),
+              ...(Number.isFinite(Number(row.excessMovePct))
+                ? { excessMovePct: Number(row.excessMovePct) }
+                : {}),
             },
           ];
         } catch {
@@ -115,10 +121,11 @@ export function createFinanceReflectionReadTool(): AnyAgentTool {
       const scored = await readScored(scoredFile);
 
       const scoped = buildReflection(scored, {
+        subject: "signal_sampler",
         ...(instrument ? { instrument } : {}),
         instanceLimit,
       });
-      const pool = buildReflection(scored, { instanceLimit });
+      const pool = buildReflection(scored, { instanceLimit, subject: "signal_sampler" });
 
       return jsonResult({
         ok: true,

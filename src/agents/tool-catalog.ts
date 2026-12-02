@@ -502,6 +502,15 @@ const CORE_TOOL_DEFINITIONS: CoreToolDefinition[] = [
     includeInOpenClawGroup: true,
   },
   {
+    id: "finance_portfolio_candidate",
+    label: "finance_portfolio_candidate",
+    description:
+      "Emit an arbitrary portfolio candidate for a budgeted strategy sleeve: freely choose instruments, weights and stances and cite the evidence reasoned from. Persisted to the append-only candidate ledger; budget, evidence and risk gates are enforced when the daily cycle composes the portfolio. Never places an order or edits policy, credentials, budget or provider config",
+    sectionId: "memory",
+    profiles: ["coding"],
+    includeInOpenClawGroup: true,
+  },
+  {
     id: "finance_market_regime_read",
     label: "finance_market_regime_read",
     description:

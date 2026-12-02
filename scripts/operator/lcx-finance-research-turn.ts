@@ -1,3 +1,9 @@
+/**
+ * Finance research turn.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 /**
@@ -117,6 +123,22 @@ function readScored(path: string): ScoredSample[] {
         return [];
       }
     });
+}
+
+/**
+ * Whether a controller declared an executing (placement-capable) mode. Venue-agnostic: the legacy
+ * Alpaca paper mode and the injected-executor paper mode both qualify; shadow does not. This is
+ * the predicate for the pre-placement recovery gate, so an injected Moomoo executor cannot place
+ * without the same history reconciliation Alpaca is subject to.
+ */
+export function isExecutingControl(control: FinanceResearchExecutionControl | undefined): boolean {
+  if (control === undefined) {
+    return false;
+  }
+  if (control.mode === "alpaca_paper") {
+    return true;
+  }
+  return control.mode === "paper" && control.placementExecutor !== undefined;
 }
 
 export async function runFinanceResearchTurn(
@@ -462,7 +484,7 @@ export async function runFinanceResearchTurn(
     return;
   }
 
-  if (deps.control?.mode === "alpaca_paper") {
+  if (isExecutingControl(deps.control) && deps.control?.recovery) {
     const recovery = await recoverFinanceResearchHistory(deps.control);
     if (!recovery.ok) {
       return {
@@ -559,7 +581,7 @@ export async function runFinanceResearchTurn(
     historicalBook =
       "Stored execution history unavailable: " +
       (error instanceof Error ? error.message : String(error));
-    if (deps.control?.mode === "alpaca_paper") {
+    if (isExecutingControl(deps.control)) {
       return { status: "blocked" as const, refusals: [historicalBook] };
     }
   }

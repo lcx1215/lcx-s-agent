@@ -19,9 +19,9 @@
 
 import fs from "node:fs/promises";
 import path from "node:path";
-import { resolveWorkspaceRoot } from "./workspace-dir.js";
+import { resolveFinanceStateDir } from "./finance-state-dir.js";
 
-const PLACED_REL = "state/finance/placed-orders.jsonl";
+const PLACED_FILENAME = "placed-orders.jsonl";
 
 export type PlacedRecord = Readonly<{
   instrument: string;
@@ -32,28 +32,55 @@ export type PlacedRecord = Readonly<{
   route: string;
 }>;
 
+/**
+ * Resolved from the finance plane, not from the workspace default.
+ *
+ * This file used to be `<workspace>/state/finance/placed-orders.jsonl`, which is the same
+ * path only while `LCX_FINANCE_STATE_DIR` is unset. The scheduler exports that variable
+ * for every child, so a configured run recorded receipts under the configured root while
+ * this guard read the workspace root — found nothing, and authorised a second order for
+ * the same instrument and day. A guard that reads the wrong book is worse than no guard.
+ */
 async function placedFile(workspaceDir?: string): Promise<string> {
-  const root = resolveWorkspaceRoot(workspaceDir);
-  return path.isAbsolute(PLACED_REL) ? PLACED_REL : path.join(root, PLACED_REL);
+  return path.join(resolveFinanceStateDir({ workspaceDir }).directory, PLACED_FILENAME);
 }
 
+/**
+ * Read the day guard's own record. It fails closed on purpose.
+ *
+ * A missing file is a fact ("nothing placed yet") and returns empty. Any other failure —
+ * permissions, I/O, a corrupt line — means the guard cannot prove that nothing was
+ * placed, and an empty list would read as permission to place a second order. The old
+ * version swallowed every error into `[]`, so a transient read fault silently disabled
+ * the duplicate-order guard for that call.
+ */
 export async function readPlaced(workspaceDir?: string): Promise<PlacedRecord[]> {
+  let raw: string;
   try {
-    const raw = await fs.readFile(await placedFile(workspaceDir), "utf8");
-    return raw
-      .split("\n")
-      .filter((line) => line.trim().length > 0)
-      .flatMap((line) => {
-        try {
-          const row = JSON.parse(line) as PlacedRecord;
-          return typeof row?.instrument === "string" ? [row] : [];
-        } catch {
-          return [];
-        }
-      });
-  } catch {
-    return [];
+    raw = await fs.readFile(await placedFile(workspaceDir), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return [];
+    }
+    throw error;
   }
+  return raw
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line, index) => {
+      let row: PlacedRecord;
+      try {
+        row = JSON.parse(line) as PlacedRecord;
+      } catch {
+        throw new Error(
+          `placed-order record ${index + 1} is not valid JSON; refusing to read the day guard as empty`,
+        );
+      }
+      if (typeof row?.instrument !== "string" || typeof row.day !== "string") {
+        throw new Error(`placed-order record ${index + 1} is not a usable record`);
+      }
+      return row;
+    });
 }
 
 export async function placedToday(

@@ -90,7 +90,7 @@ it("carries exact bar-source comparison through the registered reader into the n
         requested: source,
         matchedRecordCount: 1,
         excludedRecordCount: 1,
-        allSourcesDivergentDates: ["WBD@2026-09-25"],
+        allSourcesDivergentDateCount: 1,
       },
       divergentDates: [],
     });
@@ -103,16 +103,17 @@ it("carries exact bar-source comparison through the registered reader into the n
       expect(outcome.sourceSelection).toEqual(first.steps[0].outcome?.sourceSelection);
       expect(outcome.headRef).toBe(first.steps[0].outcome?.headRef);
       expect(carried.args?.source).toEqual(source);
-      const selection = outcome.sourceSelection as { allSourcesDivergentDates: string[] };
+      const selection = outcome.sourceSelection as { allSourcesDivergentDateCount?: number };
       return {
         kind: "proposed" as const,
         provider: "offline-fixture",
         modelId: "scripted-consumer",
         plan: {
           actions: [],
-          note: selection.allSourcesDivergentDates.length
-            ? "require source-equivalence evidence before judging"
-            : "no retained cross-source conflict",
+          note:
+            (selection.allSourcesDivergentDateCount ?? 0)
+              ? "require source-equivalence evidence before judging"
+              : "no retained cross-source conflict",
         },
       };
     });
@@ -407,4 +408,32 @@ it("carries canonical calibration proposal contents into the next central decisi
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+it("registers the durable wake capability with a host-owned, bounded request gate", () => {
+  const wake = createCentralToolRegistry({ workspaceDir: "/unused-wake-fixture" }).get(
+    "finance_wake",
+  );
+  expect(wake).toBeDefined();
+  if (!wake) {
+    return;
+  }
+  // The model may schedule a follow-up; it may not choose the book.
+  expect(wake.approve({ directory: "/tmp/elsewhere", reason: "r" }).ok).toBe(false);
+  // A wake carries no execution authority, so it must not accept trading args.
+  expect(wake.approve({ reason: "r", place: true }).ok).toBe(false);
+  expect(wake.approve({ reason: "" }).ok).toBe(false);
+  expect(wake.approve({ reason: "r", mode: "live" }).ok).toBe(false);
+  // The harness keeps the full scheduling surface; the cycle's own gate decides
+  // whether day/night may actually place an order.
+  expect(wake.approve({ reason: "r", mode: "day" }).ok).toBe(true);
+  expect(wake.approve({ reason: "r", mode: "night" }).ok).toBe(true);
+  expect(wake.approve({ reason: "r", mode: "maintenance" }).ok).toBe(true);
+  expect(
+    wake.approve({
+      reason: "r",
+      dueAt: new Date(Date.now() + 8 * 24 * 60 * 60 * 1_000).toISOString(),
+    }).ok,
+  ).toBe(false);
+  expect(wake.approve({ reason: "observe the book after settlement" }).ok).toBe(true);
 });

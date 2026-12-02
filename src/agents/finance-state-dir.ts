@@ -145,6 +145,20 @@ export function financeStrategyRuleLedgerPath(directory: string): string {
   });
 }
 
+export const FINANCE_PORTFOLIO_CANDIDATE_LEDGER_GENERATION = 1;
+export const FINANCE_PORTFOLIO_CANDIDATE_LEDGER_FILENAME =
+  `portfolio-candidate-ledger_${FINANCE_PORTFOLIO_CANDIDATE_LEDGER_GENERATION}.sqlite` as const;
+
+/** Absolute path of the append-only portfolio-candidate ledger database inside `directory`. */
+export function financePortfolioCandidateLedgerPath(directory: string): string {
+  return generationLedgerPath({
+    directory,
+    filename: FINANCE_PORTFOLIO_CANDIDATE_LEDGER_FILENAME,
+    generation: FINANCE_PORTFOLIO_CANDIDATE_LEDGER_GENERATION,
+    legacyFilenames: ["portfolio-candidate-ledger.sqlite"],
+  });
+}
+
 export const FINANCE_BAR_LEDGER_GENERATION = 1;
 export const FINANCE_BAR_LEDGER_FILENAME =
   `bar-ledger_${FINANCE_BAR_LEDGER_GENERATION}.sqlite` as const;

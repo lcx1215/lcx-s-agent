@@ -627,3 +627,113 @@ describe("cash merger reaches original account book and result consumer", () => 
     },
   );
 });
+
+describe("non-trade cash in the history pass", () => {
+  const append = (directory: string, query: string, payload: readonly Record<string, unknown>[]) =>
+    appendFinanceBrokerHistory(directory, {
+      kind: "broker_history",
+      accountId: "selected",
+      venue: "alpaca:paper",
+      query,
+      cursor: "",
+      payload: [...payload],
+    });
+
+  it("decodes dividends, interest, transfers and debited fees in the same pass", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "broker-cash-flows-"));
+    directories.push(directory);
+    await append(directory, "activities:cash", [
+      {
+        id: "div-1",
+        activity_type: "DIV",
+        status: "executed",
+        currency: "USD",
+        symbol: "SPY",
+        net_amount: "12.5",
+        date: "2025-01-05",
+      },
+      {
+        id: "int-1",
+        activity_type: "INT",
+        status: "executed",
+        currency: "USD",
+        net_amount: "-3.25",
+        date: "2025-01-06",
+      },
+      {
+        id: "jrnl-1",
+        activity_type: "JNLC",
+        status: "executed",
+        currency: "USD",
+        net_amount: "1000",
+        date: "2025-01-01",
+      },
+      {
+        id: "fee-1",
+        activity_type: "FEE",
+        status: "executed",
+        currency: "USD",
+        net_amount: "-1.5",
+        date: "2025-01-07",
+      },
+      // A fill is not a cash flow: the receipt stream already carries its cash leg.
+      {
+        id: "fill-1",
+        activity_type: "FILL",
+        type: "fill",
+        order_id: "order-1",
+        symbol: "SPY",
+        side: "buy",
+        qty: "1",
+        price: "100",
+        transaction_time: "2025-01-02T15:00:00Z",
+      },
+    ]);
+
+    const result = await reconcileFinanceBrokerHistory(directory, "selected");
+    expect(result.cashFlows).toEqual([
+      expect.objectContaining({ activityId: "div-1", kind: "dividend", amount: 12.5 }),
+      expect.objectContaining({ activityId: "int-1", kind: "interest", amount: -3.25 }),
+      expect.objectContaining({ activityId: "jrnl-1", kind: "transfer", amount: 1000 }),
+      expect.objectContaining({ activityId: "fee-1", kind: "fee", amount: -1.5 }),
+    ]);
+  });
+
+  it("refuses to book a fee credit or a non-USD fee as a cash flow", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "broker-cash-refused-"));
+    directories.push(directory);
+    await append(directory, "activities:cash", [
+      // A positive net_amount is a correction, not a charge; booking it would turn a refund
+      // into a cost. `parseFee` keeps it in `fees`; the projection must not see it.
+      {
+        id: "fee-credit",
+        activity_type: "FEE",
+        status: "executed",
+        currency: "USD",
+        net_amount: "2",
+        date: "2025-01-07",
+      },
+      {
+        id: "fee-eur",
+        activity_type: "FEE",
+        status: "executed",
+        currency: "EUR",
+        net_amount: "-4",
+        date: "2025-01-07",
+      },
+      // A dividend dated in the future of no window is still a flow; an unreadable one is not.
+      {
+        id: "div-unreadable",
+        activity_type: "DIV",
+        status: "executed",
+        currency: "USD",
+        date: "2025-01-05",
+      },
+    ]);
+
+    const result = await reconcileFinanceBrokerHistory(directory, "selected");
+    expect(result.cashFlows).toEqual([]);
+    expect(result.warnings.join(" ")).toContain("fee credit is not modelled");
+    expect(result.warnings.join(" ")).toContain("DIV cash activity excluded: invalid_amount");
+  });
+});

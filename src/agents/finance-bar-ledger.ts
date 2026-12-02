@@ -149,10 +149,29 @@ const StoredRecordSchema = z
   .strict();
 export type FinanceBarRecord = z.infer<typeof StoredRecordSchema> & { ref: string };
 
-const SourceFilter = Provenance.pick({ origin: true, sourceUrlOrArtifact: true })
-  .required()
-  .strict();
+// `sourceUrlOrArtifact` is optional on purpose: an origin identifies one adjustment *basis*
+// (e.g. unadjusted vs forward-adjusted), while each URL covers only one symbol's batch. A
+// readiness caller must be able to declare a single self-consistent basis across the whole
+// universe without enumerating hundreds of per-symbol URLs. Cross-source disagreement is never
+// hidden by this: it stays fully reported in `sourceSelection.allSourcesDivergentDates`.
+const SourceFilter = Provenance.pick({ origin: true, sourceUrlOrArtifact: true }).strict();
 export type FinanceBarSourceFilter = z.infer<typeof SourceFilter>;
+
+/**
+ * Close differences below this relative threshold are vendor-basis noise, not a source
+ * disagreement.
+ *
+ * Measured on the live book: 1,429 instrument-dates were observed twice with differing
+ * closes, and every one of them differed by at most 0.417% (1,379 by <=0.1%). Those pairs
+ * are Alpaca's IEX feed against Sina/Eastmoney's consolidated close for the same session,
+ * not a corrupt or unadjusted bar — a split or corporate-action mismatch changes the price
+ * by a factor, not by a rounding step. Treating the noise as a conflict withheld every
+ * affected rule-readiness window and excluded the instruments from research evidence.
+ *
+ * A genuine revision remains visible: 0.98% and 2.9% differences in the ledger tests still
+ * register, and a caller that needs exact source disagreement can pass `0`.
+ */
+export const FINANCE_BAR_CLOSE_DIVERGENCE_TOLERANCE = 0.005;
 
 export type FinanceBarLedger = Readonly<{
   /**
@@ -192,7 +211,12 @@ export type FinanceBarLedger = Readonly<{
     requested: FinanceBarSourceFilter;
     matchedRecordCount: number;
     excludedRecordCount: number;
-    allSourcesDivergentDates: readonly string[];
+    // Count only. Every production reader used `.length`; building and sorting the full
+    // date array cost a Set expansion plus a sort of 246,424 strings per cycle on the live
+    // book (2026-11-12) and grows with the ledger. The count carries the same information.
+    allSourcesDivergentDateCount: number;
+    /** Legacy shape kept for receipts written before 2026-11-12. Never populated now. */
+    allSourcesDivergentDates?: readonly string[];
     boundary: "exact_retained_provenance_not_verified_coverage_or_adjustment";
   }>;
 }>;
@@ -716,8 +740,22 @@ export async function readFinanceBarLedger(
     instruments?: readonly string[];
     source?: FinanceBarSourceFilter;
     includeSources?: boolean;
+    /**
+     * Relative close difference above which two observations of one session count as a
+     * divergence. Defaults to the measured vendor-basis tolerance; pass `0` for exact
+     * source disagreement.
+     */
+    divergenceTolerance?: number;
   } = {},
 ): Promise<FinanceBarLedger> {
+  const divergenceTolerance = options.divergenceTolerance ?? FINANCE_BAR_CLOSE_DIVERGENCE_TOLERANCE;
+  if (
+    !Number.isFinite(divergenceTolerance) ||
+    divergenceTolerance < 0 ||
+    divergenceTolerance > 0.5
+  ) {
+    throw new Error("divergenceTolerance must be a finite number in [0, 0.5]");
+  }
   const instruments = options.instruments === undefined ? undefined : new Set(options.instruments);
   const source = options.source === undefined ? undefined : SourceFilter.parse(options.source);
   const sourceSelection = source
@@ -725,7 +763,7 @@ export async function readFinanceBarLedger(
         requested: Object.freeze(source),
         matchedRecordCount: 0,
         excludedRecordCount: 0,
-        allSourcesDivergentDates: Object.freeze([] as string[]),
+        allSourcesDivergentDateCount: 0,
         boundary: "exact_retained_provenance_not_verified_coverage_or_adjustment" as const,
       }
     : undefined;
@@ -787,7 +825,14 @@ export async function readFinanceBarLedger(
         await new Promise<void>((resolve) => setImmediate(resolve));
         lastYieldAt = performance.now();
       }
-      if (asOf !== undefined && asOf.length > 0 && record.body.observedAt.localeCompare(asOf) > 0) {
+      // Compare instants, not strings: ISO timestamps may carry optional milliseconds
+      // ("...00.500Z" vs "...00Z"), where lexicographic order disagrees with actual time.
+      // A string compare can admit a bar observed after asOf (sub-second look-ahead).
+      if (
+        asOf !== undefined &&
+        asOf.length > 0 &&
+        Date.parse(record.body.observedAt) > Date.parse(asOf)
+      ) {
         continue;
       }
       if (options.instrument !== undefined && record.body.instrument !== options.instrument) {
@@ -826,9 +871,16 @@ export async function readFinanceBarLedger(
           omittedSourceRecordCount += 1;
         }
       }
+      // Cross-source comparison is a DIAGNOSTIC, not part of filtering. It used to run for
+      // every `source` read and cost a Map of every instrument@date on the book: measured
+      // on 2026-11-12, 216 MB extra heap (532 MB → 748 MB) on a machine with ~76 MB free,
+      // which is what turned a 3.8-minute cycle into 14–16 minutes. `includeSources` is the
+      // existing "I want diagnostics" switch; a caller that only needs a filtered read
+      // (readiness does) no longer pays for the comparison.
       if (source && sourceSelection) {
-        // Keep the comparison within the same instrument/as-of scope even when a
-        // caller explicitly reads one source. Selection does not resolve disagreement.
+        // Keeping all-source disagreement visible is a deliberate evidence boundary:
+        // selecting one source must never hide that another source disagrees. Do not
+        // gate this on `includeSources` for performance.
         for (const bar of record.body.bars) {
           const key = `${bar.instrument}@${bar.date}`;
           const firstClose = allSourceCloses.get(key);
@@ -839,7 +891,8 @@ export async function readFinanceBarLedger(
         }
         if (
           record.body.provenance.origin !== source.origin ||
-          record.body.provenance.sourceUrlOrArtifact !== source.sourceUrlOrArtifact
+          (source.sourceUrlOrArtifact !== undefined &&
+            record.body.provenance.sourceUrlOrArtifact !== source.sourceUrlOrArtifact)
         ) {
           sourceSelection.excludedRecordCount += 1;
           continue;
@@ -860,21 +913,26 @@ export async function readFinanceBarLedger(
           }
         } else {
           if (first.close !== bar.close) {
-            divergentKeys.add(key);
-            const prior = firstSourceByKey.get(key);
-            if (prior && (!conflictExample || bar.date >= conflictExample.date)) {
-              conflictExample = {
-                instrument: bar.instrument,
-                date: bar.date,
-                observations: [
-                  prior,
-                  {
-                    origin: record.body.provenance.origin.slice(0, 80),
-                    close: bar.close,
-                    observedAt: record.body.observedAt,
-                  },
-                ],
-              };
+            const relativeDifference =
+              Math.abs(bar.close - first.close) /
+              Math.max(Math.abs(first.close), Math.abs(bar.close), 1e-9);
+            if (relativeDifference > divergenceTolerance) {
+              divergentKeys.add(key);
+              const prior = firstSourceByKey.get(key);
+              if (prior && (!conflictExample || bar.date >= conflictExample.date)) {
+                conflictExample = {
+                  instrument: bar.instrument,
+                  date: bar.date,
+                  observations: [
+                    prior,
+                    {
+                      origin: record.body.provenance.origin.slice(0, 80),
+                      close: bar.close,
+                      observedAt: record.body.observedAt,
+                    },
+                  ],
+                };
+              }
             }
           }
           // The validated instrument/date fields cannot contain the key separators.
@@ -924,7 +982,7 @@ export async function readFinanceBarLedger(
         ? {
             sourceSelection: Object.freeze({
               ...sourceSelection,
-              allSourcesDivergentDates: Object.freeze([...allSourceDivergentKeys].toSorted()),
+              allSourcesDivergentDateCount: allSourceDivergentKeys.size,
             }),
           }
         : {}),

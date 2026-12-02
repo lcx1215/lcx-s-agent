@@ -1,5 +1,11 @@
 #!/usr/bin/env node
 /**
+ * Finance reconcile positions.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
+/**
  * Reconcile the position ledger to the broker after a manual liquidation the system never saw.
  *
  * Dry-run by default. It reads the broker's current positions and the account-scoped receipt
@@ -116,8 +122,11 @@ if (!apply) {
 for (const item of deltas) {
   const result = await appendFinancePositionAdjustment(directory, {
     schemaVersion: "lcx_finance_position_adjustment_v1",
-    // Stable per target state, so re-running against the same broker state cannot double-apply.
-    adjustmentId: `manual-broker-reconciliation:${accountId}:${item.instrument}:to:${item.brokerQuantity}`,
+    // Unique per source->target transition, not just per target: `:to:0` alone collides when a
+    // later position is flattened to 0 from a different starting quantity, and the append-only
+    // ledger then refuses the second write. After a successful apply the source becomes the
+    // target, so a re-run has no delta and cannot double-apply.
+    adjustmentId: `manual-broker-reconciliation:${accountId}:${item.instrument}:from:${item.ledgerQuantity}:to:${item.brokerQuantity}`,
     accountId,
     venue,
     instrument: item.instrument,

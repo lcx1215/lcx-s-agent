@@ -365,7 +365,14 @@ async function run(options: ProbeOptions = {}) {
             nativeQualityFeedbackReads.push({ pointer: reference.pointer, value });
             return value;
           })
-          .find((finding) => finding.includes("closure_missing_or_invalid"));
+          // 2026-11-08: closure failures were split. A missing/incomplete closure is
+          // procedural; a closure pinning another version or an unattested reviewer is
+          // security. Either may appear here depending on the scripted packet.
+          .find((finding) =>
+            /(?:closure_missing_or_invalid|closure_version_mismatch|review_attestation_invalid)/u.test(
+              finding,
+            ),
+          );
         const learningGap = feedback.failures
           .find((failure) => failure.moduleId === "finance_learning_memory")
           ?.missingEvidence.find((gap) => gap === "retrievable_finance_capability_card");
@@ -836,11 +843,14 @@ describe("same-attempt original finance modules to queued reply", () => {
         expect(producer.receipt.gates.find((gate) => gate.id === "source")?.passed).toBe(true);
         expect(producer.receipt.gates.find((gate) => gate.id === "quality")?.passed).toBe(false);
         const originalFeedback = producer.receipt.quality?.attempts.at(-1)?.feedback ?? [];
-        expect(
-          originalFeedback.some((finding) => finding.includes("closure_missing_or_invalid")),
-        ).toBe(true);
+        // 2026-11-08: a version-mismatched closure is now its own security value; a missing
+        // closure stays procedural. Accept either here — the point is that a closure failure
+        // is still surfaced and still stops the reply.
+        const closureFailure =
+          /(?:closure_missing_or_invalid|closure_version_mismatch|review_attestation_invalid)/u;
+        expect(originalFeedback.some((finding) => closureFailure.test(finding))).toBe(true);
         expect(sample.nextDecision?.action).toBe("stop_research_reply");
-        expect(sample.nextDecision?.reason).toContain("closure_missing_or_invalid");
+        expect(sample.nextDecision?.reason).toMatch(closureFailure);
         expect(sample.modelNextInput).toMatchObject({
           nativeQualityFeedbackReads: [
             {

@@ -1,3 +1,9 @@
+/**
+ * Flow consolidation declarations.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 // Shared ownership declarations. Keep this module free of runtime imports so
 // focused change-impact queries do not load the Agent and finance runtime.
 import type {

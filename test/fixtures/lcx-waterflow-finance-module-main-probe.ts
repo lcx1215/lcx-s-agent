@@ -50,7 +50,7 @@ type CompactSummary = {
     sha256: string;
     asOf: string;
     accountId: string;
-    venue: "paper" | "alpaca";
+    venue: "paper" | "alpaca" | "moomoo";
   };
   gates: readonly { id: string; passed: boolean }[];
 };
@@ -558,6 +558,9 @@ export async function probeOriginalFinanceModuleMain(
           liveFetch: true,
           allowProviderCalls: false,
           qualityEnabled: true,
+          // This probe exists to exercise the full review DAG and its quality feedback;
+          // the operator's direct-answer default would skip it.
+          directAnswer: false,
           modelInvoker: async (request, signal) => {
             const payload = request as QualityHarnessModelRequest;
             committeeRequests.push(structuredClone(payload));

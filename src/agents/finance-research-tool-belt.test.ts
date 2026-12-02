@@ -1,15 +1,20 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { appendFinanceBars } from "./finance-bar-ledger.js";
 import { buildFinanceResearchToolBelt } from "./finance-research-tool-belt.js";
 
 describe("finance research tool belt", () => {
   const belt = buildFinanceResearchToolBelt({ now: () => 0 });
 
-  it("exposes twelve read-only / deterministic-compute research tools", () => {
+  it("exposes seventeen read-only / deterministic-compute research tools", () => {
     const names = belt.tools.map((tool) => tool.function.name).toSorted();
     expect(names).toEqual([
       "finance_analyst_target",
       "finance_answer_grounding",
       "finance_calibration_brier",
+      "finance_calibration_read",
       "finance_chart_analysis",
       "finance_headline_sentiment",
       "finance_insider_flow",
@@ -17,8 +22,12 @@ describe("finance research tool belt", () => {
       "finance_macro_trend",
       "finance_news",
       "finance_news_sentiment_cohort",
+      "finance_price_history",
       "finance_realtime_refresh",
       "finance_signal_fusion",
+      "finance_strategy_rule_ledger_read",
+      "finance_thesis_ledger_read",
+      "quant_lab",
     ]);
     for (const tool of belt.tools) {
       expect(tool.type).toBe("function");
@@ -127,6 +136,91 @@ describe("finance research tool belt", () => {
       arguments: JSON.stringify({ items: [{ ageDays: 1, score: 0.9 }] }),
     })) as { signal: null };
     expect(silent.signal).toBeNull();
+  });
+
+  it("reads a bounded recorded price history for deterministic statistics", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-research-bars-"));
+    try {
+      await appendFinanceBars(directory, {
+        instrument: "SPY",
+        derivation: "ohlcv",
+        provenance: { origin: "fixture", sourceUrlOrArtifact: "fixture://prices" },
+        observedAt: "2026-09-20T20:00:00.000Z",
+        bars: Array.from({ length: 30 }, (_, index) => ({
+          date: `2026-08-${String(index + 1).padStart(2, "0")}`,
+          open: 100 + index,
+          high: 100 + index,
+          low: 100 + index,
+          close: 100 + index,
+        })),
+      });
+      const scoped = buildFinanceResearchToolBelt({
+        now: () => Date.parse("2026-09-21T00:00:00.000Z"),
+        directory,
+      });
+      const history = (await scoped.executeTool({
+        name: "finance_price_history",
+        arguments: JSON.stringify({ instrument: "SPY", limit: 20 }),
+      })) as {
+        status: string;
+        barCount: number;
+        closes: number[];
+        simpleReturns: number[];
+        firstDate: string;
+        lastDate: string;
+      };
+      expect(history).toMatchObject({
+        status: "ok",
+        barCount: 20,
+        firstDate: "2026-08-11",
+        lastDate: "2026-08-30",
+      });
+      expect(history.closes).toHaveLength(20);
+      expect(history.simpleReturns).toHaveLength(19);
+      expect(history.closes.at(-1)).toBe(129);
+      const withBars = (await scoped.executeTool({
+        name: "finance_price_history",
+        arguments: JSON.stringify({ instrument: "SPY", limit: 20, includeBars: true }),
+      })) as { bars: Array<Record<string, number | string>> };
+      expect(withBars.bars).toHaveLength(20);
+      expect(withBars.bars[0]).toEqual({
+        date: "2026-08-11",
+        open: 110,
+        high: 110,
+        low: 110,
+        close: 110,
+      });
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("injects the research directory into a reused calibration read owner", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-research-read-"));
+    try {
+      const scoped = buildFinanceResearchToolBelt({ now: () => 0, directory });
+      const calibration = (await scoped.executeTool({
+        name: "finance_calibration_read",
+        arguments: "{}",
+      })) as { inspectedFrom: { financeStateDirectory: string }; counts: { total: number } };
+      expect(calibration.inspectedFrom.financeStateDirectory).toBe(directory);
+      expect(calibration.counts.total).toBe(0);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("runs a real regression through quant_lab", async () => {
+    const result = (await belt.executeTool({
+      name: "quant_lab",
+      arguments: JSON.stringify({
+        action: "regression_diagnostics",
+        series: [1, 2, 3, 4, 5],
+        benchmark: [2, 4, 6, 8, 10],
+      }),
+    })) as { slope: number; rSquared: number };
+    expect(result.slope).toBeCloseTo(2);
+    expect(result.rSquared).toBeCloseTo(1);
   });
 
   it("rejects a missing instrument for chart analysis", async () => {

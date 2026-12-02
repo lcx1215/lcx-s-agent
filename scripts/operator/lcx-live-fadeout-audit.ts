@@ -1,3 +1,9 @@
+/**
+ * Live-fadeout audit: finds paths that quietly stopped running.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";

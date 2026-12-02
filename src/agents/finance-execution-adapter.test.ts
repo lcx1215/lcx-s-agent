@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createPaperExecutionAdapter,
   buildFinanceExecutionReceipt,
@@ -12,6 +12,12 @@ import {
   placeFinanceOrder,
 } from "./finance-execution-adapter.js";
 import { syntheticSafetyContext } from "./finance-execution-safety.test-support.js";
+
+// T3: this suite exercises the live-execution safety pipeline with venue (test-double)
+// adapters, so the test environment is declared "armed". The gate's unarmed refusal is
+// covered explicitly in the "live execution arm switch (T3)" block at the bottom, which
+// temporarily clears the variable.
+process.env.LCX_FINANCE_LIVE_EXECUTION = "1";
 
 type PlacementRequest = Parameters<typeof placeFinanceOrder>[0];
 
@@ -610,5 +616,46 @@ describe("declared final execution contracts cannot disable the gate", () => {
     Reflect.set(field === "automation" ? input.budget : input.intent, field, "unrecognized");
     expect((await placeFinanceOrder(input)).status).toBe("refused");
     expect(invoke).not.toHaveBeenCalled();
+  });
+});
+
+describe("live execution arm switch (T3)", () => {
+  const priorArmed = process.env.LCX_FINANCE_LIVE_EXECUTION;
+
+  afterEach(() => {
+    if (priorArmed === undefined) {
+      delete process.env.LCX_FINANCE_LIVE_EXECUTION;
+    } else {
+      process.env.LCX_FINANCE_LIVE_EXECUTION = priorArmed;
+    }
+  });
+
+  function liveRequest(venue: string): PlacementRequest {
+    const { adapter } = spyAdapter();
+    return request({
+      adapters: [{ ...adapter, venue }],
+      executionAdapterId: adapter.id,
+    });
+  }
+
+  it("refuses a real-money venue adapter when the deployment is not armed", async () => {
+    delete process.env.LCX_FINANCE_LIVE_EXECUTION;
+    const result = await placeFinanceOrder(liveRequest("moomoo:live"));
+    expect(result.status).toBe("refused");
+    expect(result.refusalReasons).toContain("live_execution_disabled_arm_first");
+  });
+
+  it("allows a real-money venue adapter once LCX_FINANCE_LIVE_EXECUTION=1 is set", async () => {
+    process.env.LCX_FINANCE_LIVE_EXECUTION = "1";
+    const result = await placeFinanceOrder(liveRequest("moomoo:live"));
+    expect(result.refusalReasons).not.toContain("live_execution_disabled_arm_first");
+  });
+
+  it("never gates paper venues even when unarmed", async () => {
+    delete process.env.LCX_FINANCE_LIVE_EXECUTION;
+    for (const venue of ["paper", "alpaca:paper", "moomoo:paper"]) {
+      const result = await placeFinanceOrder(liveRequest(venue));
+      expect(result.refusalReasons).not.toContain("live_execution_disabled_arm_first");
+    }
   });
 });

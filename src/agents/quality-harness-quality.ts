@@ -250,10 +250,16 @@ const COMPLETE_NUMBER_UNIT_PATTERN = new RegExp(`^(?:${NUMBER_UNIT_PATTERN.sourc
 function extractDataNumbers(text: string): string[] {
   // A complete standalone UUID is an identity, not a financial quantity. Keep
   // malformed/embedded tokens and unit-bearing values under the numeric gate.
-  const withoutIdentifiers = text.replace(
-    /(?<![\p{L}\p{N}_$€£¥])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\p{L}\p{N}_]|\.\d|\s*(?:%|USD|EUR|GBP|CNY|JPY|HKD|dollars?|euros?|pounds?|yen|yuan|美元|欧元|英镑|人民币|日元|港元|港币|元))/giu,
-    " ",
-  );
+  const withoutIdentifiers = text
+    .replace(
+      /(?<![\p{L}\p{N}_$€£¥])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\p{L}\p{N}_]|\.\d|\s*(?:%|USD|EUR|GBP|CNY|JPY|HKD|dollars?|euros?|pounds?|yen|yuan|美元|欧元|英镑|人民币|日元|港元|港币|元))/giu,
+      " ",
+    )
+    // A version tag (strategy `trend_risk_normalised_v1`, rule `v2.1`) is an identity,
+    // not a measured value. Without this the numeric gate extracted `1`/`2`/`3` from
+    // these tokens and demanded a citation for the version number, failing every
+    // finance answer that named a versioned strategy or rule (see finance_answer_safety).
+    .replace(/[vV]\d+(?:\.\d+)?\b/gu, " ");
   const withoutDateLiterals = withoutEnglishDateLiterals(withoutIdentifiers)
     .replace(new RegExp(ISO_DATE_PATTERN.source, "giu"), " ")
     .replace(new RegExp(CHINESE_DATE_PATTERN.source, "gu"), " ");
@@ -271,19 +277,24 @@ function extractDataNumbers(text: string): string[] {
       " ",
     )
     // A lookback length is a method label, not a measured quantity: "21-day momentum",
-    // "over 63 days", "200-day average". The time-unit word directly after the number is
-    // the structural signal, so this holds for any metric, not just the named ones above.
+    // "over 63 days", "200-day average", "21-period". The time-unit word directly after the
+    // number is the structural signal, so this holds for any metric, not just the named
+    // ones above. A leading "N-M" range ("next 1-3 months") is the same kind of horizon
+    // label, not a measured value, so it is stripped whole rather than leaving "1-" behind.
     // Measured 2026-10-24: "21-day" and "63 days" were reported as ungrounded current-data
     // numbers (the hyphen was even absorbed into the token as "21-"), which failed a
     // contract-compliant answer that stated no market value beyond its cited claims.
+    // Measured 2026-11-05: "21-period" and "1-3 months" (answer horizon) were still
+    // reported as ungrounded ("21-", "1-") because neither "period" nor the N-M range
+    // form was in the strip list -- the actual value (e.g. "-5.917%") was cited.
     .replace(
-      /\b\d{1,3}[- ](?:trading[- ])?(?:days?|sessions?|weeks?|months?|years?|bars?)\b/giu,
+      /\b\d{1,3}(?:[- ]\d{1,3})?[- ](?:trading[- ])?(?:days?|sessions?|weeks?|months?|years?|bars?|periods?)\b/giu,
       " ",
     );
   return (
     withoutNameNumbers.match(
       new RegExp(
-        `(?<!\\d)(?:[$€£¥+-]\\s*)*\\d[\\d,]*(?:\\.\\d+)?(?:\\s*(?:${NUMBER_UNIT_PATTERN.source}))?(?:[$€£¥+-]+(?![$€£¥+\\-\\d]))?`,
+        `(?<![\\d])(?:[$€£¥+-]\\s*)*\\d[\\d,]*(?:\\.\\d+)?(?:\\s*(?:${NUMBER_UNIT_PATTERN.source}))?(?:[$€£¥+-]+(?![$€£¥+\\-\\d]))?`,
         "giu",
       ),
     ) ?? []
@@ -760,12 +771,17 @@ export function evaluateQuality(
   const reconciledReview = (role: string, stage: QualityHarnessStage) => {
     const original = reviewPassed(findQualityStageResult(result, role), stage);
     const roleFindings = findings.filter((finding) => finding.role === role);
-    return !original.passed &&
-      roleFindings.length > 0 &&
-      roleFindings.every((finding) => finding.status === "resolved")
+    // 2026-11-08: a finding whose closure block was missing or incomplete is recorded as
+    // `failureKind: "procedural"`. It stays in `findings` and in `feedback`, but it must not
+    // fail the whole run — that catch-all was the recurring `closure_missing_or_invalid`
+    // wall. Forged or unattested closures (`security`) still block here.
+    const cleared = roleFindings.every(
+      (finding) => finding.status === "resolved" || finding.failureKind === "procedural",
+    );
+    return !original.passed && roleFindings.length > 0 && cleared
       ? {
           passed: true,
-          reason: `${stage} findings independently resolved against final artifact`,
+          reason: `${stage} findings resolved or only procedurally unclosed`,
           feedback: [],
         }
       : original;
@@ -943,6 +959,14 @@ export function evaluateQuality(
     ...gates.filter((gate) => !gate.passed).map((gate) => gate.reason),
   ]);
   return Object.freeze({
+    // 准则（2026-11-08）：不要按 gate 粒度把「审核门」降级为诊断。实测对照表明
+    // `adversarial_review` / `final_precheck` 同时承载两类判定：
+    //   1) 意见未闭合（程序性，理论上可降级）；
+    //   2) 伪造/越权闭合（unknown-anchor、bad-quote、self-review、unattested、
+    //      unknown-evidence），必须继续阻断。
+    // 只改 `passed` 聚合会把 (2) 一起放行 —— `quality-harness-findings.test.ts` 的
+    // `fails closed for *` 用例就是这条边界的护栏。要真正减薄，必须先在 finding 层
+    // 区分 closureFailure，再单独降级 (1)；在那之前保持全门阻断。
     passed: gates.every((gate) => gate.passed),
     ...(artifact ? { artifact } : {}),
     gates: Object.freeze(gates),

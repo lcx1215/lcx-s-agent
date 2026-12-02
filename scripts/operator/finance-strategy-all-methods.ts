@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+/**
+ * Strategy all methods.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 
 /**
  * Build one auditable receipt for the complete 12-method strategy surface.

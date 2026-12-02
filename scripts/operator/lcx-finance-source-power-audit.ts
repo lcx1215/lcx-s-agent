@@ -1,5 +1,11 @@
 #!/usr/bin/env node
 /**
+ * Finance source power audit.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
+/**
  * Which finance data sources are actually powered, and which are only *wired*.
  *
  * The defect this exists for: a source can be implemented, imported and called, and still contribute

@@ -1,3 +1,9 @@
+/**
+ * API live smoke.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import type { ApiCallReceipt } from "../../src/agents/api-call-contract.ts";
 import {
   fetchYahooQuote,

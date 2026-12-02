@@ -1,3 +1,4 @@
+import { readFinanceBarLedger } from "./finance-bar-ledger.js";
 import {
   runChartAnalysisForInstrument,
   runLedgerReadForInstrument,
@@ -11,6 +12,11 @@ import { runFinanceMarketCollectionRefresh } from "./finance-market-collection-r
 import { newsSentimentSignal, scoreHeadline } from "./finance-news-sentiment-signal.js";
 import { runFinanceRealtimeRefresh } from "./finance-realtime-source-registry.js";
 import { fuseSignals } from "./finance-signal-fusion.js";
+import type { AnyAgentTool } from "./tools/common.js";
+import { createFinanceCalibrationReadTool } from "./tools/finance-calibration-read-tool.js";
+import { createFinanceStrategyRuleLedgerReadTool } from "./tools/finance-strategy-rule-ledger-read-tool.js";
+import { createFinanceThesisLedgerReadTool } from "./tools/finance-thesis-ledger-read-tool.js";
+import { createQuantLabTool, QuantLabSchema } from "./tools/quant-lab-tool.js";
 
 /**
  * Declarative, read-only / deterministic-compute tools the finance research model may call in
@@ -53,6 +59,28 @@ export function readInstrumentArg(args: Readonly<Record<string, unknown>>): stri
 }
 
 const INSTRUMENT_REQUIRED = { error: "instrument is required" } as const;
+
+/**
+ * Reuse an existing read-only finance owner as a research tool. The owner keeps its own
+ * validation, provenance and boundaries; this adapter only injects the research state
+ * directory when the caller did not name one.
+ */
+function researchReadTool(tool: AnyAgentTool): FinanceResearchTool {
+  return {
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters as unknown as Record<string, unknown>,
+    boundary: "read_only_existing_finance_owner_research_evidence",
+    execute: async (args, ctx) => {
+      const params =
+        typeof args.directory === "string" && args.directory.trim()
+          ? args
+          : { ...args, directory: ctx.directory };
+      const result = await tool.execute(`finance-research-${tool.name}`, params, ctx.signal);
+      return (result as { details?: unknown }).details ?? result;
+    },
+  };
+}
 
 /**
  * The registry. Add a Tier-0/1 capability here and the belt exposes it automatically. Each
@@ -200,6 +228,109 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
           boundary:
             "recorded_intraday_outcomes_historical_account_scoped_not_current_quote_or_net_profit",
         };
+      },
+    },
+    researchReadTool(createFinanceStrategyRuleLedgerReadTool()),
+    researchReadTool(createFinanceThesisLedgerReadTool()),
+    researchReadTool(createFinanceCalibrationReadTool()),
+    {
+      name: "finance_price_history",
+      description:
+        "Read a bounded recorded daily history for one instrument from the append-only bar ledger, with dates, simple returns and optionally full OHLCV bars. Use the returned series with quant_lab for regression, correlation, ADF, lead-lag, event studies, range or volatility work. Research evidence only, not a current quote.",
+      parameters: {
+        type: "object",
+        properties: {
+          instrument: { type: "string", description: "Ticker, e.g. AAPL" },
+          limit: {
+            type: "integer",
+            minimum: 20,
+            maximum: 500,
+            description: "Most recent recorded bars to return (default 252, capped at 500)",
+          },
+          includeBars: {
+            type: "boolean",
+            description:
+              "Include full OHLCV bars (date, open, high, low, close, volume). Off by default: dates/closes stay compact.",
+          },
+        },
+        required: ["instrument"],
+        additionalProperties: false,
+      },
+      boundary: "recorded_daily_bars_research_only_not_execution_quote",
+      execute: async (args, ctx) => {
+        const instrument = readInstrumentArg(args);
+        if (!instrument) {
+          return INSTRUMENT_REQUIRED;
+        }
+        const requested = typeof args.limit === "number" ? args.limit : 252;
+        const limit = Number.isFinite(requested)
+          ? Math.min(500, Math.max(20, Math.trunc(requested)))
+          : 252;
+        const includeBars = args.includeBars === true;
+        const ledger = await readFinanceBarLedger(ctx.directory, {
+          asOf: ctx.asOf,
+          instrument,
+        });
+        // Divergent observations of one date stay separate in the ledger. The series uses
+        // the latest recorded observation per date and reports the conflict count, so a
+        // regression cannot silently double-count a session.
+        const byDate = new Map<
+          string,
+          { date: string; open: number; high: number; low: number; close: number; volume?: number }
+        >();
+        for (const bar of ledger.bars) {
+          byDate.set(bar.date, {
+            date: bar.date,
+            open: bar.open,
+            high: bar.high,
+            low: bar.low,
+            close: bar.close,
+            ...(bar.volume === undefined ? {} : { volume: bar.volume }),
+          });
+        }
+        const rows = [...byDate.values()]
+          .toSorted((left, right) => left.date.localeCompare(right.date))
+          .slice(-limit);
+        if (rows.length < 2) {
+          return {
+            status: "unavailable",
+            reason: "insufficient_recorded_bars",
+            instrument,
+            barCount: rows.length,
+            boundary: "recorded_daily_bars_research_only_not_execution_quote",
+          };
+        }
+        const closes = rows.map((row) => row.close);
+        return {
+          status: "ok",
+          instrument,
+          barCount: rows.length,
+          requestedLimit: limit,
+          firstDate: rows[0].date,
+          lastDate: rows.at(-1)!.date,
+          dates: rows.map((row) => row.date),
+          closes,
+          simpleReturns: closes.slice(1).map((close, index) => close / closes[index] - 1),
+          ...(includeBars ? { bars: rows } : {}),
+          divergentDateCount: ledger.divergentDates.length,
+          seriesSelection: "latest_recorded_observation_per_date",
+          boundary: "recorded_daily_bars_research_only_not_execution_quote",
+        };
+      },
+    },
+    {
+      name: "quant_lab",
+      description:
+        "Deterministic quantitative toolkit over caller-supplied series: regression_diagnostics, correlation_test, adf_test, acf/pacf, lead_lag_correlation, granger_causality, event_study, pair_spread_diagnostics, regime detection and portfolio construction. Pair with finance_price_history for recorded series. Research evidence only; no execution authority.",
+      parameters: QuantLabSchema as unknown as Record<string, unknown>,
+      boundary: "deterministic_quant_compute_research_only_not_execution_quote",
+      execute: async (args, ctx) => {
+        const quant = (await createQuantLabTool().execute(
+          "finance-research-quant-lab",
+          args,
+          ctx.signal,
+        )) as { details?: unknown };
+        return quant.details ?? quant;
       },
     },
     {

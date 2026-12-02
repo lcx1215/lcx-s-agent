@@ -1,3 +1,9 @@
+/**
+ * Change-impact plan: maps a change to the lanes and owners it touches.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
@@ -108,6 +114,7 @@ const PATH_RULES: PathRule[] = [
       /^docs\/experiments\/research\/finance-model-workflow\.md$/u,
       /^scripts\/operator\/finance-strategy-(?:method-benchmark|all-methods)\.ts$/u,
       /^docs\/experiments\/research\/finance-strategy-(?:method-benchmark|all-methods|stress-matrix)-[\d-]+\.md$/u,
+      /^ops\/prompts\/finance-research-ask\.md$/u,
     ],
     requiredChecks: ["finance-caseflow-regression", "head-tail-consistency"],
     commands: [
@@ -283,6 +290,50 @@ const PATH_RULES: PathRule[] = [
     ],
   },
   {
+    // The moomoo venue integration: the Python OpenAPI bridge, the branded
+    // research skills, the adapter/controller modules and the live-readiness
+    // gate. They share one contract - the bridge's JSON protocol and the paper
+    // versus live arm - so a change to any one needs the bridge tests and a
+    // readiness probe, not only a diff check.
+    id: "moomoo_venue_integration",
+    lane: "finance_research_capability",
+    patterns: [
+      /^python\/moomoo_bridge\.py$/u,
+      /^docs\/moomoo-api\//u,
+      /^skills\/moomoo-[a-z0-9-]+\//u,
+      /^src\/agents\/finance-moomoo-(?:bridge|cycle-controller|execution-adapter|history-sync|orders|readiness|run)(?:\.test)?\.ts$/u,
+      /^src\/agents\/finance-venue(?:-execution-router)?(?:\.test)?\.ts$/u,
+      /^scripts\/operator\/lcx-moomoo-readiness-check\.ts$/u,
+    ],
+    requiredChecks: ["git-diff-check"],
+    commands: [
+      "pnpm vitest run src/agents/finance-moomoo-bridge.test.ts src/agents/finance-moomoo-cycle-controller.test.ts src/agents/finance-moomoo-execution-adapter.test.ts src/agents/finance-moomoo-history-sync.test.ts src/agents/finance-moomoo-readiness.test.ts src/agents/finance-moomoo-run.test.ts src/agents/finance-venue.test.ts src/agents/finance-venue-execution-router.test.ts",
+      "node --import tsx scripts/operator/lcx-moomoo-readiness-check.ts --venue moomoo:paper --json",
+      "git diff --check",
+    ],
+    safetyNotes: [
+      "The bridge talks to the local OpenD gateway and reports broker quantities; it does not invent a fill. The readiness probe is read-only. Live trading still requires the explicit live arm, and this lane grants no credential, funding or order authority.",
+    ],
+    risk: "elevated",
+  },
+  {
+    // Closed classification for the finance modules and operator scripts added by
+    // this integration pass. Deliberately an exact alternation rather than a
+    // wildcard: a similarly named unknown finance path must stay unmatched so the
+    // stray gate refuses it instead of silently inheriting a known owner.
+    id: "finance_plane_current_support",
+    lane: "finance_research_capability",
+    patterns: [
+      /^src\/agents\/finance-(?:account-trading-book|candidate-research-emit|cash-reconciliation|claim-ledger|context-pack|execution-capacity|failure-policy|futu-data-source|instrument-classifier|instrument-contract|intraday-monitor|intraday-signal|market-regime-brief|order-day-guard|outcome-feedback|portfolio-candidate-ledger|research-candidate-filter|result-recording|resumption-brief|rule-outcome-retirement|scheduler-ledger|scoped-override|strategy-rule-performance|thinking-cycle|trade-feedback|trade-journal|world-research)\.ts$/u,
+      /^scripts\/operator\/lcx-finance-(?:alpaca-maintenance|book-alignment|candidate-research|capability-collect|history-sync|ledger-reconcile|market-regime-brief|per-instrument-pnl|reconcile-positions|reconciliation-gap|research-checkpoint-run|resident-status|source-heartbeat|source-power-audit|strategy-rule-performance)\.ts$/u,
+    ],
+    requiredChecks: ["git-diff-check"],
+    commands: ["git diff --check"],
+    safetyNotes: [
+      "Classification is not execution authority. A file claimed here still needs the narrower lane's behavior tests when that lane also matches.",
+    ],
+  },
+  {
     id: "finance_benchmark_receipts",
     lane: "finance_research_capability",
     patterns: [/^\.artifacts\/finance-strategy\/[^/]+\.json$/u],
@@ -383,6 +434,7 @@ const PATH_RULES: PathRule[] = [
       /^docs\/tools\/finance-learning-pipeline-runbook\.md$/u,
       /^docs\/help\/testing\.md$/u,
       /^docs\/tools\/(?:lcx-system-doctor|local-brain-distillation|local-brain-open-evals)\.md$/u,
+      /^docs\/concepts\/quality-harness\.md$/u,
     ],
     requiredChecks: ["doctrine-consistency", "head-tail-consistency"],
     commands: [
@@ -1068,6 +1120,14 @@ const PATH_RULES: PathRule[] = [
     patterns: [
       /^scripts\/(?:cron_usage_report|debug-claude-usage|firecrawl-compare|generate-secretref-credential-matrix|label-open-issues|readability-basic-compare|sync-moonshot-docs|test-shell-completion|zai-fallback-repro)\.ts$/u,
       /^scripts\/operator\/(?:geospatial-source-live-smoke|ios-node-e2e|test-device-pair-telegram)\.ts$/u,
+      // Hand-run smoke/replay harnesses are not scheduled and do not run in CI;
+      // they still need an owner lane instead of appearing as stray changes.
+      /^scripts\/operator\/[a-z0-9-]+-(?:live-)?smoke\.ts$/u,
+      /^scripts\/operator\/gateway-(?:smoke|ws-client)\.ts$/u,
+      /^scripts\/operator\/smoke-json-output\.ts$/u,
+      /^scripts\/operator\/paper-loop-analysis-cycle\.ts$/u,
+      /^scripts\/operator\/lcx-research-data-tool\.ts$/u,
+      /^scripts\/operator\/finance-gamma-scalping-replay\.ts$/u,
     ],
     requiredChecks: [],
     commands: ["git diff --check"],

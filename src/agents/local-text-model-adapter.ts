@@ -28,6 +28,7 @@ import type {
 } from "./quality-harness-contract.js";
 import {
   FINANCE_WORKFLOW_MAX_MODEL_INPUT_BYTES,
+  parseModelJsonText,
   QUALITY_HARNESS_EVIDENCE_BATCH_LIMIT,
   QUALITY_HARNESS_MAX_EVIDENCE_BATCHES,
   QUALITY_HARNESS_MAX_EVIDENCE_SECTION_CHARS,
@@ -193,7 +194,7 @@ export function parseLocalModelJson(raw: string): Record<string, unknown> {
         depth -= 1;
         if (depth === 0) {
           try {
-            const parsed = JSON.parse(trimmed.slice(start, index + 1)) as unknown;
+            const parsed = parseModelJsonText(trimmed.slice(start, index + 1));
             if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
               const candidate = parsed as Record<string, unknown>;
               if (typeof candidate.kind === "string") {
@@ -533,7 +534,7 @@ function qualityStageContract(stage: QualityHarnessModelRequest["stage"]): strin
     return 'kind="plan"; requirements=string[]; missingEvidence=string[]. Requirements must name the actual task and evidence to check. Do not expand the task to unavailable future events or unrelated deliverables. Missing evidence means a fact required for a proposed claim; disclosed limits can instead restrict the claim.';
   }
   if (stage === "draft" || stage === "format") {
-    return `kind="artifact"; artifact={answer:string,claims:[{id:string,text:string,status:"supported"|"uncertain",evidenceIds:string[],epistemicClass?:"${FINANCE_RESEARCH_CLAIM_EPISTEMIC_CLASSES.join('"|"')}",basis?:string,evidenceRelations?:[{evidenceId:string,relation:"${FINANCE_RESEARCH_EVIDENCE_RELATIONS.join('"|"')}"}],uncertainty?:string}],supportingAnalysis?:object}. For status="uncertain", uncertainty is REQUIRED and must explain the specific limit; it is optional only for supported claims. Include supportingAnalysis only for supplied producer, thesis, allocation or analysis contracts. Write a concise real answer in the task language, compare values from the SAME period and explain limits. Separate supported numeric observations from uncertain interpretations into as many concise claims as needed. Epistemic class describes where a claim comes from, not whether it is true or reliable; provide basis for calculations, estimates, inferences, and hypotheses. Use source_observation only when the cited evidence states that value itself; a value you computed from evidence (return, drawdown, ratio, spread, difference) is derived_measure and REQUIRES basis. When evidenceRelations is present, classify every cited evidence ID exactly once and preserve contrary evidence. A supported multi-instrument claim must cite each named instrument's supplied evidence item; an unrelated valid ID is not support. Never call statistics contemporaneous when their windows differ. Never return placeholders, extra keys or recursive objects.`;
+    return `kind="artifact"; artifact={answer:string,claims:[{id:string,text:string,status:"supported"|"uncertain",evidenceIds:string[],epistemicClass?:"${FINANCE_RESEARCH_CLAIM_EPISTEMIC_CLASSES.join('"|"')}",basis?:string,evidenceRelations?:[{evidenceId:string,relation:"${FINANCE_RESEARCH_EVIDENCE_RELATIONS.join('"|"')}"}],uncertainty?:string}],supportingAnalysis?:object}. For status="uncertain", uncertainty is REQUIRED and must explain the specific limit; it is optional only for supported claims. Include supportingAnalysis only for supplied producer, thesis, allocation or analysis contracts. Write a concise real answer in the task language, compare values from the SAME period and explain limits. Separate supported numeric observations from uncertain interpretations into as many concise claims as needed. Epistemic class describes where a claim comes from, not whether it is true or reliable; provide basis for calculations, estimates, inferences, and hypotheses. Use source_observation only when the cited evidence states that value itself; a value you computed from evidence (return, drawdown, ratio, spread, difference) is derived_measure and REQUIRES basis. Example: a window return or price change you calculated (e.g. +49.381%) is derived_measure with basis naming the window and its first/last inputs; labelling that computed value source_observation fails the answer-safety gate. When evidenceRelations is present, classify every cited evidence ID exactly once and preserve contrary evidence. A supported multi-instrument claim must cite each named instrument's supplied evidence item; an unrelated valid ID is not support. Never call statistics contemporaneous when their windows differ. Never return placeholders, extra keys or recursive objects.`;
   }
   return 'kind="review"; review={verdict:"pass"|"revise"|"reject",criticalFindings:string[],evidenceGaps:string[],notes:string[]}. criticalFindings contains actual errors or unsafe claims, not ordinary market risks or extracted facts. evidenceGaps contains evidence required by a proposed claim, not a wish list of future data. Put disclosed limitations, extracted facts and market risks in notes with evidence IDs. Do not merely announce a pass. If an error or required gap exists, use revise or reject; never hide it to obtain pass.';
 }
@@ -605,7 +606,14 @@ export function buildQualityHarnessModelPromptWithCoverage(
     .slice(0, 8)
     .map((item) => clipPromptText(item, 300));
   const { section: evidenceSection, included: includedEvidence } = fitQualityEvidence(evidence);
-  const allowedEvidenceIds = qualityHarnessAllowedEvidenceIds(request, includedEvidence);
+  // A batch review must note exactly this packet's evidence IDs and no others. The
+  // generic allowed set also carried dependency-referenced IDs from the global
+  // selection, so the prompt invited citations the scope contract then rejected as
+  // "outside this packet" — the model followed the prompt and still failed. Keep the
+  // allowed list identical to the packet in batch mode.
+  const allowedEvidenceIds = request.evidenceBatchMode
+    ? request.evidence.map((item) => item.id)
+    : qualityHarnessAllowedEvidenceIds(request, includedEvidence);
   const constraints = request.sharedContext.userConstraints;
   const producerContract =
     request.stage === "draft" &&
@@ -679,7 +687,7 @@ export function buildQualityHarnessModelPromptWithCoverage(
     ...(thesisContractText
       ? [
           `thesis_proposal_contract=${thesisContractText}`,
-          'For draft/format only, optionally include artifact.supportingAnalysis.financeThesisProposals as an array of {claimId,instrument,invalidationConditions:string[],rationale?:string,applicability?:{horizon:"intraday"|"swing"|"long_term",validUntil:ISO timestamp},expectationGap?:{origin:"model_hypothesis",edgeKind:"fundamentals"|"valuation"|"interpretation"|"timing"|"flow"|"risk_rebalance"|"unknown",marketExpectation:string|null,variantView:string|null,catalyst:string|null,invalidation:string|null,costRiskAssessment:string|null}}. Each proposal must reference a supported claim with epistemicClass, basis for derived claims, and evidenceRelations covering all cited evidence IDs with at least one supports relation. Use only declared instruments, nonempty invalidationConditions, and no extra proposal keys. Expectation-gap text fields are at most 180 characters; unknowns are null. Applicability must be evidence-supported and expire after asOf; never infer intraday applicability from long-term evidence. Evidence IDs are derived from the claim, not repeated in a proposal. Omit proposals when evidence does not support one. Formatting must preserve valid proposals and their referenced claim IDs or remove proposals whose support was removed. These are unadopted research candidates, not execution authority.',
+          'For draft/format only, optionally include artifact.supportingAnalysis.financeThesisProposals as an array of {claimId,instrument,invalidationConditions:string[],rationale?:string,applicability?:{horizon:"intraday"|"swing"|"long_term",validUntil:ISO timestamp,direction?:"long"|"short",invalidationPrice?:number},expectationGap?:{origin:"model_hypothesis",edgeKind:"fundamentals"|"valuation"|"interpretation"|"timing"|"flow"|"risk_rebalance"|"unknown",marketExpectation:string|null,variantView:string|null,catalyst:string|null,invalidation:string|null,costRiskAssessment:string|null}}. Each proposal must reference a supported claim with epistemicClass, basis for derived claims, and evidenceRelations covering all cited evidence IDs with at least one supports relation. Use only declared instruments, nonempty invalidationConditions, and no extra proposal keys. Expectation-gap text fields are at most 180 characters; unknowns are null. Applicability must be evidence-supported and expire after asOf; never infer intraday applicability from long-term evidence. Evidence IDs are derived from the claim, not repeated in a proposal. Omit proposals when evidence does not support one. Formatting must preserve valid proposals and their referenced claim IDs or remove proposals whose support was removed. These are unadopted research candidates, not execution authority.',
         ]
       : []),
     `stage=${request.stage}; agent=${request.agentId}`,
@@ -1140,8 +1148,16 @@ export function createLocalQualityHarnessAdapter(
     buildQualityPromptWithCoverage: (payload) =>
       buildQualityHarnessModelPromptWithCoverage(payload as QualityHarnessModelRequest),
   });
-  // No local model has qualified for production research/review authority.
-  // Keep the compatibility entry explicit, but reject before loading weights.
+  // ── 边界准则（2026-11-08）─────────────────────────────────────────────────
+  // 本地 Qwen 不具备研究/审核权限：这是**显式抛错的占位**，不是可用能力。
+  // - 生产接线已删除：CLI 的 `--adapter/--model/--python/--allow-model-network` 与
+  //   `buildFinanceResearchCommitteeRouting` 均已移除；研究只能走 configured workflow
+  //   models（`--live --workflow-models --write`）。
+  // - 仍被 `lcx-logical-agent-pool-live-smoke.ts` 与两个测试当作「无权限 adapter」夹具，
+  //   用来验证路由会拒绝 `roleScope` 为空的适配器 —— 删掉会丢失这条安全覆盖。
+  // - 将来若要接本地模型做研究/审核，必须同时满足：质量评测通过、`roleScope` 非空、
+  //   且 `realModelInferenceObserved` 能区分本地推理与真实 provider（见 runner
+  //   `callSummary` 的准则），否则会制造「假绿」。
   return Object.freeze({
     ...adapter,
     roleScope: Object.freeze([]),

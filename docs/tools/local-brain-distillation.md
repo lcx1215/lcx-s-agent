@@ -9,9 +9,11 @@ ops/local-brain/README.md
 ```
 
 That runbook is the current operational source of truth for active training
-commands, adapter selection, MiniMax teacher-sidecar settings, load limits, and
-log paths. Treat this page as the conceptual map. If a command or adapter path
-here disagrees with `ops/local-brain/README.md` or
+commands, adapter selection, load limits, and log paths. The MiniMax teacher
+lane was retired on 2026-11-01; any `minimax-brain-*` or `minimax-quota-*`
+command on this page is historical and must not be scheduled. Current local work
+uses the Qwen local specialist. Treat this page as the conceptual map. If a
+command or adapter path here disagrees with `ops/local-brain/README.md` or
 `scripts/operator/lcx-system-doctor.ts --json`, follow the runbook and current CLI
 evidence.
 

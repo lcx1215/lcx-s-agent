@@ -4,7 +4,7 @@
  * The shape follows the industry pattern (OpenAI's Trace/Graders/Datasets/Eval-Runs,
  * Anthropic's multi-grader agent evals) with three grader families:
  *
- *  - deterministic (`reflection`, `quota_resume`, `failure_reader`, `state_check`,
+ *  - deterministic (`reflection`, `failure_reader`, `state_check`,
  *    `tool_calls`): pure functions over a trace, a state object or a captured stdout;
  *  - model-judged (`llm_rubric`): criteria are sent to an injected judge and the verdict
  *    is parsed back. The judge is injected rather than built in, because a rubric that
@@ -19,10 +19,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { assessAgentRun, type AgentRunTrace } from "../../src/agents/agent-self-reflection.js";
-import {
-  financeResearchQuotaResumeDue,
-  readFinanceResearchFailure,
-} from "./lcx-finance-scheduler.js";
+import { readFinanceResearchFailure } from "./lcx-finance-scheduler.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const EVAL_DIR = path.join(REPO_ROOT, "evals", "agent");
@@ -93,13 +90,7 @@ export type AgentEvalExpectation = Readonly<{
 export type AgentEvalCase = Readonly<{
   id: string;
   category: string;
-  grader:
-    | "reflection"
-    | "quota_resume"
-    | "failure_reader"
-    | "state_check"
-    | "tool_calls"
-    | "llm_rubric";
+  grader: "reflection" | "failure_reader" | "state_check" | "tool_calls" | "llm_rubric";
   input?: unknown;
   rubric?: RubricCase;
   expect: AgentEvalExpectation;
@@ -384,18 +375,6 @@ export async function gradeAgentEvalCase(
   if (testCase.grader === "tool_calls") {
     return gradeToolCalls(testCase);
   }
-  if (testCase.grader === "quota_resume") {
-    const input = testCase.input as { state: unknown; at: string };
-    const due = financeResearchQuotaResumeDue(
-      input.state as Parameters<typeof financeResearchQuotaResumeDue>[0],
-      new Date(input.at),
-    );
-    const reasons =
-      expect.due === undefined || due === expect.due
-        ? []
-        : [`expected due=${expect.due}, got ${due}`];
-    return reasons.length === 0 ? { status: "passed", reasons } : { status: "failed", reasons };
-  }
   if (testCase.grader === "failure_reader") {
     const input = testCase.input as { stdout: unknown };
     const parsed = readFinanceResearchFailure(input.stdout);
@@ -495,7 +474,6 @@ export async function gradeAgentEvalCase(
 
 const KNOWN_GRADERS = [
   "reflection",
-  "quota_resume",
   "failure_reader",
   "state_check",
   "tool_calls",

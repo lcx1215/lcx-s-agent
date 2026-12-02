@@ -292,6 +292,57 @@ export function validateFinanceWorkflowOutput(
   }
 }
 
+/**
+ * Fixed, safe repair reasons for every class of stage-parser failure.
+ *
+ * Matching runs against the parser's own fixed message fragments, never against
+ * model-authored text, so a reason can be sent back to the next attempt without
+ * leaking an evidence ID, a claim ID or a value. Ordered from the most specific
+ * rule to the most general; a new parser check should add one rule here rather than
+ * letting its failure fall through to the generic "structure invalid" reason.
+ */
+const CONTRACT_REPAIR_REASONS: readonly (readonly [string, string])[] = [
+  ["must explain uncertainty", "uncertain claims require a nonempty uncertainty explanation"],
+  ["must cite evidence", "supported claims require supplied evidence IDs"],
+  ["duplicate artifact claim id", "claim IDs must be unique"],
+  ["epistemicClass", "epistemicClass must use the declared enum"],
+  ["evidenceRelations", "evidenceRelations must classify each cited ID exactly once"],
+  [
+    "contains a schema placeholder",
+    "artifact.answer must contain real analysis, not a placeholder",
+  ],
+  ["claims must contain at least one claim", "artifact.claims must contain at least one claim"],
+  ["status is invalid", "each claim status must be supported or uncertain"],
+  // Must precede the generic `claims[` rule: a claim's own evidenceIds error also
+  // contains that fragment.
+  ["evidenceIds", "claim evidenceIds must be an array of supplied evidence IDs"],
+  ["claims[", "each claim must be an object with id, text, status and evidenceIds"],
+  ["supportingAnalysis", "artifact.supportingAnalysis must be an object"],
+  ["expected kind=artifact", 'return one object with kind="artifact" and artifact{answer,claims}'],
+  [
+    "expected kind=review",
+    'return one object with kind="review" and review{verdict,criticalFindings,evidenceGaps,notes}',
+  ],
+  ["expected kind=plan", 'return one object with kind="plan", requirements and missingEvidence'],
+  ["verdict is invalid", "review.verdict must be pass, revise or reject"],
+  ["review.notes", "review.notes must be an array of strings"],
+  ["review.criticalFindings", "review.criticalFindings must be an array of strings"],
+  ["review.evidenceGaps", "review.evidenceGaps must be an array of strings"],
+  [
+    "findingClosure",
+    "review.findingClosure must copy both packet hashes and cover every findingId exactly once",
+  ],
+  [
+    "finding resolution",
+    "each finding resolution must name a packet findingId, a status and its evidence IDs",
+  ],
+  ["must be a JSON object", "return one JSON object, not prose or an array"],
+  ["must be a non-empty string", "required text fields must be non-empty strings"],
+  ["must be an array of strings", "list fields must be arrays of strings"],
+  ["exceeds", "a field exceeds its length bound; shorten it"],
+  ["structured-cloneable", "sharedContext must be structured-cloneable"],
+];
+
 function contractRepairFeedback(
   role: LogicalAgentId,
   output: unknown,
@@ -365,17 +416,9 @@ function contractRepairFeedback(
     // Parser errors may interpolate model-authored IDs. Emit fixed reasons instead
     // of promoting those strings into the next model's repair instructions.
     const message = error instanceof Error ? error.message : "";
-    const reason = message.includes("must explain uncertainty")
-      ? "uncertain claims require a nonempty uncertainty explanation"
-      : message.includes("must cite evidence")
-        ? "supported claims require supplied evidence IDs"
-        : message.includes("duplicate artifact claim id")
-          ? "claim IDs must be unique"
-          : message.includes("epistemicClass")
-            ? "epistemicClass must use the declared enum"
-            : message.includes("evidenceRelations")
-              ? "evidenceRelations must classify each cited ID exactly once"
-              : "stage structure, required fields or field types are invalid";
+    const reason =
+      CONTRACT_REPAIR_REASONS.find(([matcher]) => message.includes(matcher))?.[1] ??
+      "the output does not match the declared stage contract";
     return `Previous attempt rejected by JSON schema: ${reason}. Follow the field contract; preserve missing evidence.`;
   }
 }

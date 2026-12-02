@@ -604,7 +604,24 @@ export class LogicalAgentModelRouter {
         reason ??=
           error instanceof ModelAdapterError || error instanceof ChildMemoryBudgetError
             ? error.code
-            : "adapter_error";
+            : error instanceof Error && error.message === "model_call_budget_exhausted"
+              ? // Budget exhaustion is a declared, fixed code. Without this mapping it
+                // arrived as the opaque `adapter_error`, which also sits outside the
+                // no-fallback list — so every exhausted run burned another fallback
+                // attempt and reported the same budget wall as an adapter fault.
+                "call_budget_exhausted"
+              : error instanceof Error &&
+                  error.message === "model_checkpoint_cancelled_before_dispatch"
+                ? "cancelled"
+                : "adapter_error";
+        // The failure record only carries an enum, so a contract rejection and a transport fault
+        // both arrived downstream as one opaque code and could not be told apart. Keep the cause on
+        // stderr until the record grows a detail field: one line, no behaviour change.
+        process.stderr.write(
+          `[model-router] ${identity.taskId} ${outcome} reason=${reason}: ${
+            error instanceof Error ? error.message : String(error)
+          }\n`,
+        );
         const retryContract =
           reason === "output_contract" && policy.retryOutputContractOnce && !contractRepairUsed;
         const retryTruncatedAffinity =

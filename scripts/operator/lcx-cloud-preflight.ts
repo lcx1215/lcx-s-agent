@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+/**
+ * Cloud preflight.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";

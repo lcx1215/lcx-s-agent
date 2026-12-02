@@ -91,7 +91,10 @@ type Controller = Required<
     FinanceDailyCycleParams,
     "accountId" | "accountBookProvider" | "executionQuoteProvider" | "createSafetyContext"
   >
-> & { prepareExecutionQuote?: Controller["executionQuoteProvider"] };
+> & {
+  venue?: string;
+  prepareExecutionQuote?: Controller["executionQuoteProvider"];
+};
 
 // Race only preparation reads, never a venue dispatch or its durable receipt.
 // Providers that ignore cancellation may finish later; their result cannot resume execution.
@@ -318,7 +321,9 @@ async function managedDynamicExitProofIssue(
   if (
     contract.paperUniverseScope !== "fresh_us_equity_selection_v1" ||
     decision.input.action !== expectedExitAction ||
-    !["opening_range_stop", "reward_target", "pre_close"].includes(decision.input.reason) ||
+    !["opening_range_stop", "reward_target", "pre_close", "opening_range_flip_exit"].includes(
+      decision.input.reason,
+    ) ||
     proof.accountId !== accountId ||
     proof.positionQuantity === 0
   ) {
@@ -439,7 +444,9 @@ async function strategyBindingIssue(
     (decision.input.action === "buy" && decision.input.positionEffect === "close");
   const retiredExit =
     protectiveExitDecision &&
-    ["opening_range_stop", "reward_target", "pre_close"].includes(decision.input.reason) &&
+    ["opening_range_stop", "reward_target", "pre_close", "opening_range_flip_exit"].includes(
+      decision.input.reason,
+    ) &&
     ledger.rules.some(
       (rule) => rule.ruleId === decision.input.strategyRule && rule.state === "retired",
     );
@@ -701,10 +708,11 @@ export async function executeFinanceIntradayDecision(params: {
   if (prior) {
     return Object.freeze({ status: "already_terminal" as const, outcome: prior });
   }
+  const venue = params.controller.venue ?? "alpaca:paper";
   const appendOutcome = (outcome: FinanceIntradayOutcomeInput) =>
     appendFinanceIntradayOutcome(params.directory, {
       ...outcome,
-      executionScope: { accountId: params.controller.accountId, venue: "alpaca:paper" },
+      executionScope: { accountId: params.controller.accountId, venue },
     });
   const input = params.decision.input;
   // A supplied caller owns the total budget. Only the legacy default is a total deadline.
@@ -767,7 +775,7 @@ export async function executeFinanceIntradayDecision(params: {
       (receipt) =>
         receipt.intentId === `intent:${input.signalId}` &&
         receipt.adapterKind === "venue" &&
-        receipt.venue === "alpaca:paper" &&
+        receipt.venue === venue &&
         receipt.accountId === params.controller.accountId,
     );
     if (recoveredReceipt) {
@@ -788,7 +796,7 @@ export async function executeFinanceIntradayDecision(params: {
       readFinanceExecutionSafetyClaims({
         stateDir: params.directory,
         accountId: params.controller.accountId,
-        venue: "alpaca:paper",
+        venue,
         signal,
       }),
     );
@@ -900,7 +908,9 @@ export async function executeFinanceIntradayDecision(params: {
     const protectiveExit =
       shortCover ||
       (input.action === "sell" &&
-        ["opening_range_stop", "reward_target", "pre_close"].includes(input.reason));
+        ["opening_range_stop", "reward_target", "pre_close", "opening_range_flip_exit"].includes(
+          input.reason,
+        ));
     let capitalBudget: FinanceStrategyCapitalBudget | undefined;
     let portfolioPlanRef: string | undefined;
     let capitalBudgetFailure = "plan_read";
@@ -1138,6 +1148,32 @@ export async function executeFinanceIntradayDecision(params: {
           }
         : {}),
       runAuthorizationId: `intraday-paper:${input.sessionDate}:${input.signalId}`,
+      ...(capitalBudget === undefined
+        ? {}
+        : {
+            researchLineage: {
+              portfolioPlan: {
+                asOf: capitalBudget.asOf,
+                validUntil: capitalBudget.validUntil,
+                accountId: params.controller.accountId,
+                venue: "alpaca",
+                ...(capitalBudget.allocationPolicy === undefined
+                  ? {}
+                  : { allocationPolicy: capitalBudget.allocationPolicy }),
+              },
+              targetWeight: capitalBudget.budgetFraction,
+              contributions: [
+                {
+                  strategyId: capitalBudget.strategyId,
+                  evidenceReceiptId: capitalBudget.planRef,
+                  stance: input.action === "buy" ? ("accumulate" as const) : ("reduce" as const),
+                  sleeveWeight: capitalBudget.budgetFraction,
+                  accountWeight: capitalBudget.budgetFraction,
+                  ...(input.datasetHeadRef ? { evidenceIds: [input.datasetHeadRef] } : {}),
+                },
+              ],
+            },
+          }),
       budget: {
         automation: "unattended",
         allowedInstruments: [input.instrument],
@@ -1321,7 +1357,7 @@ export async function executeFinanceIntradayDecision(params: {
       }
       const reviewRequest: FinanceIntradayTradeDecisionReviewRequest = {
         schemaVersion: FINANCE_INTRADAY_TRADE_DECISION_REVIEW_SCHEMA,
-        venue: "alpaca:paper",
+        venue,
         accountId: params.controller.accountId,
         ...(strategyFeedback ? { strategyFeedback } : {}),
         ...(brokerExitFeedback ? { brokerExitFeedback } : {}),

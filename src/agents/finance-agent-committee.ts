@@ -2,7 +2,6 @@ import type { FinanceAsOfMode } from "./finance-data-gateway.js";
 import type { FinanceDecisionMode } from "./finance-decision-policy.js";
 import { modelRoutingTaskTimeoutMs } from "./logical-agent-model-router.js";
 import {
-  buildDefaultLogicalAgentPlan,
   LogicalAgentPool,
   runLogicalAgentPlan,
   type LogicalAgentExecutor,
@@ -11,6 +10,7 @@ import {
   type LogicalAgentPlanResult,
   type LogicalAgentRequest,
   type LogicalAgentSharedContext,
+  type LogicalAgentTask,
 } from "./logical-agent-pool.js";
 
 export const FINANCE_COMMITTEE_CONTEXT_SCHEMA = "lcx_finance_committee_context_v1" as const;
@@ -148,10 +148,9 @@ export function buildFinanceCommitteeContext(
   });
 }
 
-export function buildFinanceCommitteePlan(
-  input: FinanceCommitteeInput,
-): ReturnType<typeof buildDefaultLogicalAgentPlan> {
-  const context = buildFinanceCommitteeContext(input);
+/** Two-lane producer plan (the ten-stage review DAG is retired). Takes the already-built
+ * context so `runFinanceCommittee` never clones the evidence packet twice per run. */
+function producerPlanFromContext(context: FinanceCommitteeSharedContext): LogicalAgentTask[] {
   const request: LogicalAgentRequest = {
     ask: context.ask,
     evidence: context.evidence.map(
@@ -162,7 +161,19 @@ export function buildFinanceCommitteePlan(
       financeCommitteeContext: context.schemaVersion,
     },
   };
-  return buildDefaultLogicalAgentPlan(request);
+  return [
+    { id: "data_cleaning", agentId: "data_cleaning", input: request },
+    {
+      id: "research_draft",
+      agentId: "research_draft",
+      input: request,
+      dependsOn: ["data_cleaning"],
+    },
+  ];
+}
+
+export function buildFinanceCommitteePlan(input: FinanceCommitteeInput): LogicalAgentTask[] {
+  return producerPlanFromContext(buildFinanceCommitteeContext(input));
 }
 
 export function evaluateFinanceCommitteeCoverage<TResult>(
@@ -192,7 +203,6 @@ export function evaluateFinanceCommitteeCoverage<TResult>(
 }
 
 export async function runFinanceCommittee<TResult>(params: {
-  purpose?: "full_review" | "producer_preparation";
   maxConcurrency?: 1 | 2;
   allowProviderCalls?: boolean;
   signal?: AbortSignal;
@@ -205,22 +215,12 @@ export async function runFinanceCommittee<TResult>(params: {
   modelInvoker?: LogicalAgentModelInvoker;
   runId?: string;
 }): Promise<{
-  purpose: "full_review" | "producer_preparation";
+  purpose: "producer_preparation";
   execution: LogicalAgentPlanResult<TResult>;
   context: FinanceCommitteeSharedContext;
   coverage: FinanceCommitteeCoverage;
 }> {
   const context = buildFinanceCommitteeContext(params.input);
-  const request: LogicalAgentRequest = {
-    ask: context.ask,
-    evidence: context.evidence.map(
-      (item) => `[${item.id}] ${item.text} (source=${item.source}; timestamp=${item.timestamp})`,
-    ),
-    metadata: {
-      financeDecisionMode: context.decisionMode,
-      financeCommitteeContext: context.schemaVersion,
-    },
-  };
   const pool =
     params.pool ??
     new LogicalAgentPool<LogicalAgentRequest, TResult>({
@@ -233,19 +233,10 @@ export async function runFinanceCommittee<TResult>(params: {
       ...(params.modelRouting === undefined ? {} : { modelRouting: params.modelRouting }),
       ...(params.modelInvoker === undefined ? {} : { modelInvoker: params.modelInvoker }),
     });
-  const purpose = params.purpose ?? "full_review";
-  const fullPlan = buildDefaultLogicalAgentPlan(request);
-  const finalTaskId = purpose === "producer_preparation" ? "research_draft" : "final_precheck";
-  // Producer preparation is a provisional schema-building step, not a second
-  // review committee. The runner enables it only with full post-module quality.
-  const tasks =
-    purpose === "producer_preparation"
-      ? fullPlan
-          .filter((task) => task.id === "data_cleaning" || task.id === "research_draft")
-          .map((task) =>
-            task.id === "research_draft" ? { ...task, dependsOn: ["data_cleaning"] } : task,
-          )
-      : fullPlan;
+  // `purpose` has exactly one legal value since the ten-stage review was retired; keeping it
+  // as a constant makes "a forgotten argument silently spends the whole model budget" unrepresentable.
+  const tasks = producerPlanFromContext(context);
+  const finalTaskId = "research_draft";
   const execution = await runLogicalAgentPlan({
     signal: params.signal,
     tasks,
@@ -256,7 +247,7 @@ export async function runFinanceCommittee<TResult>(params: {
     sharedContext: context,
   });
   return Object.freeze({
-    purpose,
+    purpose: "producer_preparation" as const,
     execution,
     context,
     coverage: evaluateFinanceCommitteeCoverage(execution),

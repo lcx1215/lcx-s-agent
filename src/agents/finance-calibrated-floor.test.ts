@@ -27,7 +27,9 @@ describe("deriveDirectionalCalibrationFloor", () => {
       ...at(0.7, 5, 5), // 1.00 - wins
     ];
     const result = deriveDirectionalCalibrationFloor(samples);
-    expect(result.floor).toBe(0.5);
+    // 2026-11-24: a bucket qualifies on its one-sided 95% Wilson lower bound, not its point rate.
+    // 4/5 at 0.5 has a lower bound of ~0.44, so the floor is the 5/5 bucket at 0.7 (bound ~0.65).
+    expect(result.floor).toBe(0.7);
     expect(result.samplesUsed).toBe(20);
   });
 
@@ -44,12 +46,13 @@ describe("deriveDirectionalCalibrationFloor", () => {
     const samples = [...at(0.3, 5, 4), ...at(0.5, 5, 1)];
     const result = deriveDirectionalCalibrationFloor(samples);
     expect(result.floor).toBeNull();
-    expect(result.basis).toMatch(/not monotonic/);
+    // 4/5 no longer qualifies at its lower bound, so no bucket meets the baseline at all.
+    expect(result.basis).toMatch(/not monotonic|none met the directional hit-rate baseline/);
   });
 
   it("ignores buckets too thin to mean anything", () => {
-    // Two perfect calls at 0.2 is not evidence; five at 0.6 is.
-    const samples = [...at(0.2, 2, 2), ...at(0.6, 6, 4)];
+    // Two perfect calls at 0.2 is not evidence; nine of ten at 0.6 is (lower bound ~0.65).
+    const samples = [...at(0.2, 2, 2), ...at(0.6, 10, 9)];
     const result = deriveDirectionalCalibrationFloor(samples);
     expect(result.floor).toBe(0.6);
   });

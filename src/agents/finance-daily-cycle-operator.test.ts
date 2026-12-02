@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import type { MoomooBridge } from "./finance-moomoo-bridge.js";
 
 const nightDirectories: string[] = [];
 function readableEmptyNightSource() {
@@ -25,7 +26,9 @@ const mocks = vi.hoisted(() => ({
   eodRefresh: vi.fn(),
   universe: vi.fn(),
   positionLedger: vi.fn(),
+  moomooReady: vi.fn(),
 }));
+vi.mock("./finance-moomoo-readiness.js", () => ({ assertMoomooRunReady: mocks.moomooReady }));
 vi.mock("./finance-alpaca-history-sync.js", () => ({
   syncConfiguredAlpacaPaperHistory: vi.fn(() => {
     throw new Error("unexpected history provider");
@@ -118,6 +121,7 @@ const args = [
 const account = { equity: 2000, status: "ACTIVE", tradingBlocked: false };
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.moomooReady.mockResolvedValue({ ok: true });
   mocks.universe.mockReturnValue({
     schemaVersion: "lcx_finance_universe_selection_v1",
     asOf: "2026-09-24T20:00:00.000Z",
@@ -146,7 +150,11 @@ beforeEach(() => {
     },
     rejected: [],
   });
-  mocks.cycle.mockResolvedValue({ ok: true });
+  mocks.cycle.mockResolvedValue({
+    ok: true,
+    researchCandidateCount: 0,
+    researchCandidateWarnings: [],
+  });
   mocks.positionLedger.mockResolvedValue({
     ledger: {
       positions: [
@@ -547,7 +555,11 @@ describe("account gate before unattended placement", () => {
       error: expect.stringContaining("lacks determinable evidence or fails the declared duration"),
       readiness: { rules: [{ ready: null }] },
     });
-    expect(mocks.cycle).not.toHaveBeenCalled();
+    // Evidence that cannot be judged refuses ORDERS, not the whole run. The cycle still files
+    // targets/drift/decisions for the next readback, but must be handed no placement authority.
+    // The refusal classification above stays intact so the scheduler records blocked_by_readiness.
+    expect(mocks.cycle).toHaveBeenCalledWith(expect.objectContaining({ place: false }));
+    expect(result).toMatchObject({ placementEnabled: false });
   });
   it("keeps research runs independent of account access", async () => {
     mocks.ruleReadiness.mockResolvedValueOnce({
@@ -806,6 +818,8 @@ describe("human-readable daily summary", () => {
         ...Array.from({ length: 8 }, (_, index) => `ETF${index + 1}: provider quote unavailable`),
       ],
       dataIssues: [],
+      researchCandidateCount: 0,
+      researchCandidateWarnings: [],
     });
     const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
     let output = "";
@@ -838,6 +852,8 @@ describe("human-readable daily summary", () => {
       placed: [],
       refusals: [],
       dataIssues: [],
+      researchCandidateCount: 0,
+      researchCandidateWarnings: [],
     });
     const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
     let output = "";
@@ -1284,5 +1300,279 @@ describe("night scored write custody", () => {
         ) + "\n",
       );
     }
+  });
+});
+
+describe("moomoo venue wiring", () => {
+  const moomooArgs = (extra: string[]) => [
+    "--json",
+    "--dir",
+    "/synthetic/finance",
+    "--venue",
+    "moomoo",
+    "--moomoo-mode",
+    "paper",
+    ...extra,
+  ];
+
+  it("reads moomoo venue equity instead of the default", async () => {
+    const policyDir = fs.mkdtempSync(path.join(os.tmpdir(), "moomoo-policy-"));
+    nightDirectories.push(policyDir);
+    const policyPath = path.join(policyDir, "policy.json");
+    fs.writeFileSync(
+      policyPath,
+      JSON.stringify({
+        schemaVersion: "lcx_moomoo_cycle_policy_v1",
+        accountId: "A1",
+        planId: "moomoo-operator-test",
+        revision: "1",
+        peakEquity: 100_000,
+        peakScope: "moomoo-operator-test",
+        unhedged: true,
+        maxPortfolioDrawdownFraction: 0.2,
+        maxGrossExposure: 300_000,
+        authorizationMode: "until_revoked",
+      }),
+    );
+    const bridge: MoomooBridge & { close: Mock<() => void> } = {
+      placeOrder: vi.fn(async () => ({
+        orderId: "o-1",
+        status: "filled",
+        filledQuantity: 1,
+        fillPrice: 100,
+        filledAt: new Date().toISOString(),
+      })),
+      getAccount: vi.fn(async () => ({
+        accountId: "A1",
+        cash: 100_000,
+        equity: 100_000,
+        currency: "USD",
+        status: "ACTIVE",
+        tradingBlocked: false,
+        buyingPower: 100_000,
+      })),
+      getPositions: vi.fn(async () => []),
+      getDeals: vi.fn(async () => []),
+      getQuote: vi.fn(async () => ({
+        instrument: "US.AAPL",
+        price: 100,
+        observedAt: new Date().toISOString(),
+        currency: "USD",
+      })),
+      getOpenOrders: vi.fn(async () => []),
+      close: vi.fn(),
+    };
+    const result = await runFinanceDailyCycleOperator(
+      moomooArgs([
+        "--place",
+        "--equity-from-venue",
+        "--execution-policy",
+        policyPath,
+        "--execution-max-age-ms",
+        "60000",
+      ]),
+      { createMoomooBridge: () => bridge },
+    );
+    expect(mocks.cycle).toHaveBeenCalled();
+    expect(mocks.cycle.mock.calls[0]?.[0]).toMatchObject({
+      equity: 100_000,
+      venue: "moomoo",
+    });
+    expect(result.equity).toBe(100_000);
+    expect(result.equitySource).toBe("venue");
+    expect(bridge.close.mock.calls.length).toBeGreaterThan(0);
+  });
+
+  it("keeps marking the book when the moomoo bridge is unreachable", async () => {
+    // 2026-11-10: a dead OpenD bridge used to fail the whole maintenance pass, so a
+    // research day went red and holdings went unmarked exactly when trading was down.
+    const policyDir = fs.mkdtempSync(path.join(os.tmpdir(), "moomoo-policy-"));
+    nightDirectories.push(policyDir);
+    const policyPath = path.join(policyDir, "policy.json");
+    fs.writeFileSync(
+      policyPath,
+      JSON.stringify({
+        schemaVersion: "lcx_moomoo_cycle_policy_v1",
+        accountId: "A1",
+        planId: "moomoo-operator-test",
+        revision: "1",
+        peakEquity: 100_000,
+        peakScope: "moomoo-operator-test",
+        unhedged: true,
+        maxPortfolioDrawdownFraction: 0.2,
+        maxGrossExposure: 300_000,
+        authorizationMode: "until_revoked",
+      }),
+    );
+    const down = async () => {
+      throw new Error("opend unreachable");
+    };
+    const bridge: MoomooBridge = {
+      placeOrder: vi.fn(down),
+      getAccount: vi.fn(down),
+      getPositions: vi.fn(down),
+      getDeals: vi.fn(down),
+      getQuote: vi.fn(down),
+      getOpenOrders: vi.fn(down),
+      close: vi.fn(),
+    };
+    const result = await runFinanceDailyCycleOperator(
+      [
+        "--json",
+        "--dir",
+        policyDir,
+        "--mode",
+        "day",
+        "--venue",
+        "moomoo",
+        "--moomoo-mode",
+        "paper",
+        "--sync-moomoo-history",
+        "--maintenance-only",
+        "--execution-policy",
+        policyPath,
+      ],
+      { createMoomooBridge: () => bridge },
+    );
+    expect(result.ok).toBe(true);
+    expect(result.venueUnavailable).toMatchObject({ status: "unavailable" });
+    expect(JSON.stringify(result.dataIssues)).toContain("moomoo venue unavailable");
+  });
+
+  it("keeps a failing live arm switch as a placement refusal, not a cycle stop", async () => {
+    mocks.moomooReady.mockResolvedValue({
+      ok: false,
+      refusal: "moomoo run refused: readiness checks failed\n- live_arm_switch: missing",
+    });
+    const policyDir = fs.mkdtempSync(path.join(os.tmpdir(), "moomoo-policy-"));
+    nightDirectories.push(policyDir);
+    const policyPath = path.join(policyDir, "policy.json");
+    fs.writeFileSync(
+      policyPath,
+      JSON.stringify({
+        schemaVersion: "lcx_moomoo_cycle_policy_v1",
+        accountId: "A1",
+        planId: "moomoo-operator-test",
+        revision: "1",
+        peakEquity: 100_000,
+        peakScope: "moomoo-operator-test",
+        unhedged: true,
+        maxPortfolioDrawdownFraction: 0.2,
+        maxGrossExposure: 300_000,
+        authorizationMode: "until_revoked",
+      }),
+    );
+    const bridge: MoomooBridge = {
+      placeOrder: vi.fn(),
+      getAccount: vi.fn(async () => ({
+        accountId: "A1",
+        cash: 100_000,
+        equity: 100_000,
+        currency: "USD",
+        status: "ACTIVE",
+        tradingBlocked: false,
+        buyingPower: 100_000,
+      })),
+      getPositions: vi.fn(async () => []),
+      getDeals: vi.fn(async () => []),
+      getQuote: vi.fn(),
+      getOpenOrders: vi.fn(async () => []),
+      close: vi.fn(),
+    };
+    const result = await runFinanceDailyCycleOperator(
+      [
+        "--json",
+        "--dir",
+        "/synthetic/finance",
+        "--venue",
+        "moomoo",
+        "--moomoo-mode",
+        "live",
+        "--place",
+        "--equity",
+        "100000",
+        "--execution-policy",
+        policyPath,
+      ],
+      { createMoomooBridge: () => bridge },
+    );
+    expect(result.venueUnusable).toContain("readiness checks failed");
+    expect(result.placementEnabled).toBe(false);
+    expect(result.executionCompleted).toBe(true);
+    expect(mocks.moomooReady).toHaveBeenCalledWith("moomoo:live");
+    expect(mocks.cycle).toHaveBeenCalled();
+  });
+
+  it("does not re-probe a paper venue before the account read", async () => {
+    const policyDir = fs.mkdtempSync(path.join(os.tmpdir(), "moomoo-policy-"));
+    nightDirectories.push(policyDir);
+    const policyPath = path.join(policyDir, "policy.json");
+    fs.writeFileSync(
+      policyPath,
+      JSON.stringify({
+        schemaVersion: "lcx_moomoo_cycle_policy_v1",
+        accountId: "A1",
+        planId: "moomoo-operator-test",
+        revision: "1",
+        peakEquity: 100_000,
+        peakScope: "moomoo-operator-test",
+        unhedged: true,
+        maxPortfolioDrawdownFraction: 0.2,
+        maxGrossExposure: 300_000,
+        authorizationMode: "until_revoked",
+      }),
+    );
+    const bridge: MoomooBridge = {
+      placeOrder: vi.fn(),
+      getAccount: vi.fn(async () => ({
+        accountId: "A1",
+        cash: 100_000,
+        equity: 100_000,
+        currency: "USD",
+        status: "ACTIVE",
+        tradingBlocked: false,
+        buyingPower: 100_000,
+      })),
+      getPositions: vi.fn(async () => []),
+      getDeals: vi.fn(async () => []),
+      getQuote: vi.fn(),
+      getOpenOrders: vi.fn(async () => []),
+      close: vi.fn(),
+    };
+    const result = await runFinanceDailyCycleOperator(
+      moomooArgs([
+        "--place",
+        "--equity-from-venue",
+        "--execution-policy",
+        policyPath,
+        "--execution-max-age-ms",
+        "60000",
+      ]),
+      { createMoomooBridge: () => bridge },
+    );
+    expect(mocks.moomooReady).not.toHaveBeenCalled();
+    expect(result.venueUnusable).toBeUndefined();
+    expect(result.placementEnabled).toBe(true);
+    expect(mocks.cycle).toHaveBeenCalled();
+  });
+
+  it("previews a moomoo plan without running the readiness gate", async () => {
+    const result = await runFinanceDailyCycleOperator(moomooArgs([]));
+    expect(result.ok).toBe(true);
+    expect(mocks.moomooReady).not.toHaveBeenCalled();
+    expect(mocks.cycle).toHaveBeenCalled();
+  });
+
+  it("refuses contradictory mode spellings instead of taking the last one", async () => {
+    await expect(
+      runFinanceDailyCycleOperator([
+        "--dir",
+        "/synthetic/finance",
+        "--venue",
+        "moomoo:paper",
+        "--moomoo-mode",
+        "live",
+      ]),
+    ).rejects.toThrow(/conflicts with --moomoo-mode live/);
   });
 });

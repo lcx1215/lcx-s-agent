@@ -35,7 +35,9 @@ export function createFinanceTradeResultRecallCapability(options: {
     execute: async ({ candidate, asOf, accountId, venue }, signal) => {
       signal.throwIfAborted();
       const cutoff = typeof asOf === "string" ? Date.parse(asOf) : NaN;
-      if (!Number.isFinite(cutoff) || !accountId || venue !== "alpaca:paper") {
+      // The artifact is verified below against the packet's own account and venue, so the
+      // recall is not an Alpaca-only capability; a moomoo review can read its own history.
+      if (!Number.isFinite(cutoff) || !accountId || !venue) {
         return unavailable("finance_recall_host_scope_missing");
       }
       const search = async (query: string, summaryPrefix?: string) =>

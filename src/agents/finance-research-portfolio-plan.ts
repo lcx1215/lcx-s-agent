@@ -10,7 +10,7 @@ import {
 export const financeResearchPortfolioContextSchema = z
   .object({
     accountId: z.string().min(1),
-    venue: z.enum(["paper", "alpaca"]),
+    venue: z.enum(["paper", "alpaca", "moomoo"]),
     validityMinutes: z.number().positive(),
     // The loaded scheduler opts into standing capital limits. Unversioned callers
     // retain their timed contract; historical plans are never upgraded.
@@ -75,7 +75,7 @@ export const financeScheduledResearchHandoffSchema = z
       .object({
         runId: z.string().trim().min(1),
         accountId: z.string().min(1),
-        venue: z.enum(["paper", "alpaca"]),
+        venue: z.enum(["paper", "alpaca", "moomoo"]),
         asOf: z.string().datetime({ offset: true }),
       })
       .strict(),
@@ -124,7 +124,7 @@ export const financeResearchControllerRuleUseSchema = z
     accountScope: z
       .object({
         accountId: z.string().min(1),
-        venue: z.enum(["paper", "alpaca"]),
+        venue: z.enum(["paper", "alpaca", "moomoo"]),
         asOf: z.string(),
       })
       .strict(),

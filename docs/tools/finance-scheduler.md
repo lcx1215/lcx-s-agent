@@ -96,18 +96,36 @@ does not prove the natural model adopted it or that trading performance improved
 
 ## Lifecycle and execution boundaries
 
-- `--cycle-timeout-ms N` bounds each cycle; the default is 900000 (15 minutes).
+- `--cycle-timeout-ms N` bounds each cycle; the default is 1500000 (25 minutes).
   Timeout or SIGINT/SIGTERM terminates the owned child process tree, escalating
   after a grace period. The scheduler waits for child closure before releasing
   ownership. Process output retained in each receipt is capped at 1,048,576
   JavaScript UTF-16 code units per stream, with an explicit truncation flag.
+- `--no-night-research-review` skips the extra night research review model lane; night
+  settlement, tuning and reflection still run. The resident deployment passes this flag:
+  the day lane already researches with the same ask, and the second nightly model call
+  was the main consumer of the cycle timeout. `--night-research-review` restores it.
+- `--no-night-tuning` skips the nightly tuning proposal lifecycle. The loop is idle (scored
+  samples stay below its declared bucket minimum) and no consumer auto-applies its
+  proposals; settlement and reflection still run. `--night-tuning` restores it.
+- `--no-research-resume` stops same-day retries of a premarket research child that ended on
+  a provider-class stop. A stopped provider rarely heals within the day and each retry is a
+  fresh failing model call; the next scheduled day still attempts research normally.
+  `--research-resume` restores the bounded backoff.
+- `--no-premarket-research` skips the extra premarket research child. The day preflight
+  already runs a full research pass with the same ask and a fresher book; the premarket
+  child was a second complete model run per trading day. `--premarket-research` restores it.
+- `--no-night-universe-refresh` skips the nightly universe selector. The loop's
+  staleness-driven refresh already keeps the snapshot fresh (20-hour window), so the night
+  copy was a duplicate full selector run. `--night-universe-refresh` restores it.
+- `--no-world-research` skips the idle-window world research child. It is a separate
+  model-driven scan; day research still collects target-level news and can re-derive the
+  theme. `--world-research` restores it. Disabled lanes are reported `skipped` by the
+  thinking cycle, never as a missed hand-off.
 - `--once` exits nonzero on failure, cancellation or timeout. The loop records a
-  cycle failure and continues to other due slots. A day preflight failure may retry
-  once after 10 minutes, only between 15:30 and 16:00 ET, when the persisted record
-  explicitly proves execution was never dispatched. The controller writes attempt
-  1/2 before dispatch; old untagged, running and uncertain records cannot retry.
-  Execution failures never automatically replay. SIGINT and SIGTERM exit with 130
-  and 143 respectively.
+  cycle failure and continues to other due slots. Execution failures never automatically
+  replay. Premarket research retries only while `--research-resume` is enabled; the
+  resident deployment disables them. SIGINT and SIGTERM exit with 130 and 143 respectively.
 - One scheduler writer may own a book at a time, including manual `--once` runs.
   `--status` is read-only. A live legacy PID also prevents a new writer.
   New owners record a host boot UUID from macOS `kern.bootsessionuuid` or Linux
@@ -145,6 +163,12 @@ freshness, order caps, shared execution gate, deduplication and reconciliation
 remain required. Monitoring without `--place` stays read-only. The old
 `--intraday-place` argument is accepted only for compatibility, requires
 `--place`, and grants no additional authority; new invocations should omit it.
+
+The resident intraday controller is still Alpaca Paper-owned. A scheduler running
+`--venue moomoo:paper` (or any non-Alpaca broker) refuses to create it instead of
+placing an Alpaca order from a moomoo cycle. Moomoo intraday needs its own
+controller before those flags can be used; the daily cycle already selects the
+moomoo controller independently.
 
 The versioned dynamic ORB Paper contract opts into
 `paperUniverseScope: "fresh_us_equity_selection_v1"`. In the default
@@ -714,7 +738,10 @@ snapshots retain their account, venue, reference, observation time and protectio
 coverage; snapshots beyond the cutoff do not expose positions, and stale snapshots
 remain labelled stale.
 Night source collection uses the same 160-call batch cap as day research; provider
-quotas and the 48-call, 14-minute model limits remain unchanged.
+quotas remain unchanged. Model spend is no longer a fixed 48-call workflow: the
+default research path is a two-stage producer committee (~2 model calls) that returns
+the draft directly, and the 48-call / 14-minute ceiling applies only to the opt-in
+`--full-review` review DAG.
 
 Research drafts may optionally request at most two local ledger
 reads in `artifact.supportingAnalysis.financeLedgerReadRequests`. The existing
@@ -739,17 +766,19 @@ retain their own process results. Failure does not authorize an order replay.
 The research runner's shared quality-review entry can review an already captured
 packet without source collection or module execution. Historical validation must
 retain its original as-of and isolate any plan or thesis outputs from live state.
-Multi-asset finance review may use up to six complete evidence batches within the
-existing 48-call workflow ceiling. Other quality callers default to four; the
-64-item selection, individual prompt limits and complete-coverage checks remain.
+Multi-asset finance review may use up to six complete evidence batches in a single
+review pass within the existing 48-call workflow ceiling. The 64-item selection,
+individual prompt limits and complete-coverage checks remain. Since 2026-11-07 the
+review is single-pass: the repair re-run was removed, so a failed gate is terminal
+and the feedback is recorded in the receipt instead of being retried.
 Five- or six-batch drafting retains complete review handoffs within the same 44k character
 ceiling as final review. With `--write`, quality stages also save complete outputs
 and call attestations in the existing canonical logical-agent checkpoint store;
 recording them does not enable automatic resume or accept a failed review.
-Same-run repair restores validated original author call receipts to the next
-attempt's routing context. Original call IDs and attestations remain unchanged;
-author affinity and independent-review model separation still apply. Restoration
-does not permit cross-run or skipped-attempt reuse.
+Same-run repair was removed on 2026-11-07: a review now runs once, so there is no
+next attempt to restore author call receipts into. Original call IDs and attestations
+remain unchanged, and author affinity / independent-review model separation still
+apply within the single pass. Cross-run reuse remains forbidden.
 The primary extraction stage sees only its assigned raw packet, so evidence routed
 to another batch is not a local absence. Source conflicts and genuine missing
 fields still require review, and final precheck reconciles the complete packet.

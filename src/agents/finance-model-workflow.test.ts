@@ -570,6 +570,30 @@ it("reports exact final closure defects without accepting missing or invented re
   );
 });
 
+it("maps every parser failure class to a specific repair reason", () => {
+  const workflow = createFinanceModelWorkflow(cfg, {
+    adapterFactory: (_cfg, options) => ({
+      id: options!.modelRef!,
+      provider: "test",
+      modelId: options!.modelRef!,
+      mode: "deterministic",
+      capabilities: ["quality_harness"],
+      requiredTools: [],
+      requiredSideEffects: [],
+      invoke: async () => ({ kind: "artifact", artifact: { answer: "", claims: [] } }),
+    }),
+  });
+  const contract = workflow.routing.roles!.research_draft!.outputContract!;
+  const input = { ...request, agentId: "research_draft", stage: "draft" };
+  const malformed = { kind: "artifact", artifact: { answer: "", claims: [] } };
+  expect(contract.validate(malformed, input)).toBe(false);
+  // Previously this class fell through to the generic "structure invalid" reason,
+  // which told the next attempt nothing it could act on.
+  expect(contract.describeFailure!(malformed, input)).toContain(
+    "required text fields must be non-empty strings",
+  );
+});
+
 it("repairs a malformed draft once in the same model instead of restarting orchestration", async () => {
   const calls: string[] = [];
   const payloads: Array<{ repairFeedback?: string[] }> = [];

@@ -460,7 +460,8 @@ describe("original research batch entry uses the declared finance book", () => {
     expect(night.accepted).toBe(false);
     expect(night.actualNightOutput).toMatchObject({
       ok: false,
-      issues: ["SPY: no complete OHLC row from configured EOD sources"],
+      // The provider's reason is appended after the stable prefix.
+      issues: [expect.stringMatching(/^SPY: no complete OHLC row from configured EOD sources/u)],
     });
     expect(night.record.tuningLifecycle).toBeUndefined();
     expect(transport.seriesReads).toBe(0);

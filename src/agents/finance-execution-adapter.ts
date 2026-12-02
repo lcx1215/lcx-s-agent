@@ -40,6 +40,9 @@ import {
   refineFinanceAllocationLifetime,
 } from "./finance-portfolio-composition.js";
 import type { UsEquityPriceNormalizationProvenance } from "./finance-us-equity-price-normalization.js";
+import { isLiveVenue } from "./finance-venue.js";
+
+export { isLiveVenue };
 
 export const FINANCE_EXECUTION_RECEIPT_SCHEMA = "lcx_finance_execution_receipt_v1" as const;
 
@@ -51,6 +54,12 @@ export const FINANCE_DECISION_REFERENCE_SOURCES = [
   "intraday_signal",
   "research_receipt",
   "account_position_maintenance",
+  /**
+   * A decision the agent reached outside the named pipelines. The list had no value for
+   * this case, so an agent-originated order could only be filed under a source it did not
+   * come from, or drop its lineage entirely. A wrong label is worse than an honest one.
+   */
+  "agent_discretion",
 ] as const;
 
 /** A durable pointer back to the decision evidence that originated an order. */
@@ -67,7 +76,7 @@ export const financeExecutionResearchLineageSchema = z
         asOf: z.string().datetime(),
         ...financeAllocationLifetimeFields,
         accountId: z.string().min(1),
-        venue: z.enum(["paper", "alpaca"]),
+        venue: z.enum(["paper", "alpaca", "moomoo"]),
         provenance: z
           .object({
             kind: z.literal("finance_research_allocation"),
@@ -259,11 +268,17 @@ export type FinanceExecutionProtection = Readonly<{
   orderId: string;
   clientOrderId: string;
   side: "sell";
-  orderType: "stop_limit";
+  orderType: "stop" | "stop_limit";
   quantity: number;
-  timeInForce: "gtc";
+  /**
+   * `gtc` is the overnight default. `day` is what a venue that refuses multi-day validity
+   * (moomoo simulation) actually accepted; the next cycle re-arms it rather than pretending
+   * the position is protected overnight.
+   */
+  timeInForce: "gtc" | "day";
   stopPrice: number;
-  limitPrice: number;
+  /** Required for a stop-limit; a stop-market order has no limit price. */
+  limitPrice?: number;
   status: string;
   venueRef: string;
 }>;
@@ -396,6 +411,13 @@ export function missingUnattendedCaps(budget: FinanceRiskBudget): readonly Finan
 }
 
 /**
+ * `isLiveVenue` is defined once in `finance-venue.ts` and re-exported here so the
+ * execution gate and every other venue-aware layer share one classification. A
+ * paper venue (`paper`, `alpaca:paper`, `moomoo:paper`, …) is never gated by the
+ * live-execution arm switch; only real-money venues are.
+ */
+
+/**
  * Refusals are named codes and the list is ordered, so a caller can assert on the first
  * cause instead of parsing prose. Nothing is executed until every check has passed.
  */
@@ -437,6 +459,15 @@ function collectRefusalReasons(request: FinanceOrderPlacementRequest): string[] 
     reasons.push("declared_execution_adapter_required");
   }
 
+  // T3 — environment-level arming gate for real-money venues. No live (real-money) venue may
+  // execute unless the deployment has explicitly set LCX_FINANCE_LIVE_EXECUTION=1. Paper trading
+  // is untouched, so the existing alpaca:paper simulation path keeps working. This is the single
+  // hard switch that must exist before any live venue (e.g. moomoo:live) can be registered.
+  const liveExecutionArmed = process.env.LCX_FINANCE_LIVE_EXECUTION === "1";
+  if (adapter !== undefined && isLiveVenue(adapter.venue) && !liveExecutionArmed) {
+    reasons.push("live_execution_disabled_arm_first");
+  }
+
   if (intent.intentId.trim().length === 0) {
     reasons.push("execution_intent_id_required");
   }
@@ -469,6 +500,18 @@ function collectRefusalReasons(request: FinanceOrderPlacementRequest): string[] 
   }
   if (normalizeInstrument(intent.instrument).length === 0) {
     reasons.push("execution_intent_instrument_required");
+  }
+
+  // Narrow, precise guard: a listed OCC option has no execution adapter wired anywhere in the
+  // system, so no adapter (including a paper adapter declaring `["*"]`) may place it. This is the
+  // one instrument class that is unconditionally unplaceable. Broader class checks are deliberately
+  // avoided here: the paper adapter declares `["*"]` and the paper path intentionally places
+  // crypto/forex symbols (BTC/USD, EUR/USD), so refusing by instrument class would break legitimate
+  // paper orders. The research-candidate path is guarded separately by
+  // `filterResearchCandidatesForVenue`, which the daily cycle re-runs internally (defense-in-depth)
+  // before compose.
+  if (/^[A-Z]{1,6}\d{6}[CP]\d{8}$/.test(normalizeInstrument(intent.instrument))) {
+    reasons.push("execution_instrument_occ_option_unsupported");
   }
   if (!isPositiveFinite(intent.quantity)) {
     reasons.push("execution_intent_quantity_must_be_positive");

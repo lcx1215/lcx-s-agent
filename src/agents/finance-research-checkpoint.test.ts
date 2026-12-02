@@ -2,11 +2,19 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { governApiFetch } from "./api-call-contract.js";
 import {
   runFinanceResearchBatch,
   type FinanceResearchBatchOptions,
 } from "./finance-research-batch-runner.js";
 import * as checkpoints from "./finance-run-checkpoints.js";
+
+/**
+ * One governed HTTP request per collect. The runner refunds the part of a job's worst-case
+ * reservation that was never dispatched (finance-research-batch-runner, 2026-11-04), so a fake
+ * adapter that dispatches nothing reserved nothing and never exhausted the budget it was testing.
+ */
+const fixtureHttp = governApiFetch(async () => new Response("{}", { status: 200 }));
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -48,6 +56,7 @@ async function fixture() {
         supports: () => true,
         collect: async (request) => {
           calls.push(request.instrument);
+          await fixtureHttp("https://fixture.test/news");
           return [
             {
               itemId: request.instrument,
@@ -119,12 +128,13 @@ describe("finance batch restart", () => {
     const defaults = { ...options, maxHttpCallsPerSource: undefined };
     const first = await runFinanceResearchBatch(defaults);
     const resumed = await runFinanceResearchBatch(defaults);
-    expect(calls).toEqual(["SPY"]);
+    // Each job holds two calls while it runs and gives back the one it did not use, so a budget
+    // of 3 admits SPY (2 held -> 1 used) and QQQ (1 + 2 = 3 held -> 2 used); IWM would need 4.
+    expect(calls).toEqual(["SPY", "QQQ"]);
     expect(resumed.jobs[0]).toEqual(first.jobs[0]);
     expect(first.budget.reservedCallBudget).toBe(2);
-    expect(resumed.checkpoint?.reusedJobIds).toEqual([first.jobs[0].jobId]);
+    expect(resumed.checkpoint?.reusedJobIds).toEqual([first.jobs[0].jobId, first.jobs[1].jobId]);
     expect(resumed.budget.reservedCallBudget).toBe(2);
-    expect(resumed.jobs[1].missingEvidence).toContain("api_call_budget_exhausted");
     expect(resumed.jobs[2].missingEvidence).toContain("api_call_budget_exhausted");
   });
   it("does not recover exhausted budget by restarting", async () => {

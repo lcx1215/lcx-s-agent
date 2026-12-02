@@ -1,3 +1,9 @@
+/**
+ * SkillOpt lite: candidate skill edits, candidate phase only, no write.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";

@@ -6,6 +6,7 @@ import {
   isFinanceUsEquityDailyBarComplete,
   isFinanceCycleSlotDue,
   latestCompletedWeekdaySessionDate,
+  universeSnapshotSessionIsCurrent,
   type FinanceCycleSlot,
 } from "./finance-cycle-schedule.js";
 
@@ -88,10 +89,10 @@ describe("isFinanceCycleSlotDue", () => {
   };
 
   it("starts day research at cash open without waiting for the afternoon", () => {
-    expect(isFinanceCycleSlotDue(DAY_SLOT, { ...mondayAfternoon, minutes: 9 * 60 + 29 }, {})).toBe(
+    expect(isFinanceCycleSlotDue(DAY_SLOT, { ...mondayAfternoon, minutes: 9 * 60 + 59 }, {})).toBe(
       false,
     );
-    expect(isFinanceCycleSlotDue(DAY_SLOT, { ...mondayAfternoon, minutes: 9 * 60 + 30 }, {})).toBe(
+    expect(isFinanceCycleSlotDue(DAY_SLOT, { ...mondayAfternoon, minutes: 10 * 60 }, {})).toBe(
       true,
     );
   });
@@ -141,5 +142,37 @@ describe("isFinanceCycleSlotDue", () => {
       fires += 1;
     }
     expect(fires).toBe(1);
+  });
+});
+
+describe("universeSnapshotSessionIsCurrent", () => {
+  const nowAfterClose = "2026-11-19T21:00:00.000Z";
+  const nowIntraday = "2026-11-19T15:00:00.000Z";
+
+  it("accepts a snapshot whose session matches the latest completed session after close", () => {
+    expect(universeSnapshotSessionIsCurrent("2026-11-19", nowAfterClose)).toBe(true);
+  });
+
+  it("treats an intraday snapshot of the prior session as current until the next close", () => {
+    // At 10:00 ET the previous weekday session (11-18) is the latest completed one.
+    expect(universeSnapshotSessionIsCurrent("2026-11-18", nowIntraday)).toBe(true);
+    expect(universeSnapshotSessionIsCurrent("2026-11-19", nowIntraday)).toBe(false);
+  });
+
+  it("flags a snapshot whose session has fallen behind", () => {
+    expect(universeSnapshotSessionIsCurrent("2026-11-17", nowAfterClose)).toBe(false);
+  });
+
+  it("rejects missing or malformed session dates", () => {
+    expect(universeSnapshotSessionIsCurrent(undefined, nowAfterClose)).toBe(false);
+    expect(universeSnapshotSessionIsCurrent("garbage", nowAfterClose)).toBe(false);
+    expect(universeSnapshotSessionIsCurrent("2026-11-19T00:00:00Z", nowAfterClose)).toBe(false);
+  });
+
+  it("keeps a Friday snapshot current across the weekend", () => {
+    const fridayClose = "2026-11-20T21:00:00.000Z";
+    const saturday = "2026-11-21T15:00:00.000Z";
+    expect(universeSnapshotSessionIsCurrent("2026-11-20", saturday)).toBe(true);
+    expect(universeSnapshotSessionIsCurrent("2026-11-20", fridayClose)).toBe(true);
   });
 });

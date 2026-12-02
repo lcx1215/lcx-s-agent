@@ -711,6 +711,49 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
   if (position) {
     contract = owningContract!;
     signal = evaluateFor(contract);
+    // Plan 2 — close-long-then-open-short hedge. While a LONG is held and the long's own rule
+    // has not yet produced an exit, also watch the SHORT rule. If it fires an opening-range
+    // breakdown (a sell that opens a short), preemptively close the long here so a later flat
+    // tick can open the short through the existing entry path. The eventual short open still
+    // satisfies the flat-book position gate, so no atomic cross/flip is introduced and no safety
+    // gate is weakened. The emitted decision is a normal long exit (sell to close, no
+    // positionEffect) bound to the owning long contract — the same shape a stop exit produces.
+    // The flip is intentionally suppressed under the managed-dynamic-exit contract, whose
+    // opted-in Paper exit proof only validates stop/target/pre_close reasons.
+    if (
+      !managedDynamicExit &&
+      position.quantity > 0 &&
+      signal.action === "hold" &&
+      applicableContracts.some((candidate) => candidate.direction === "short")
+    ) {
+      const shortContract = applicableContracts.find(
+        (candidate) => candidate.direction === "short",
+      )!;
+      // Evaluate the short rule WITHOUT the held long position: passing the long as `position`
+      // would misread it as a short to cover and emit a bogus buy-to-cover (see
+      // evaluateFinanceIntradaySignal's `if (params.position)` short branch). We only want the
+      // short's own opening-range breakdown open signal.
+      const shortSignal = evaluateFinanceIntradaySignal({
+        bars: sessionBars,
+        openingRangeBars: shortContract.openingRangeBars,
+        rewardRisk: shortContract.rewardRisk,
+        direction: shortContract.direction,
+        ...(shortContract.preCloseExitEnabled ? { marketOpenAt: marketSession.openAt } : {}),
+        preCloseExit: positionPreCloseDue && preCloseBarAvailable,
+      });
+      const shortOpen = shortSignal.action === "sell" && shortSignal.positionEffect === "open";
+      if (shortOpen && shortSignal.reason === "opening_range_breakdown") {
+        signal = {
+          ...shortSignal,
+          action: "sell",
+          positionEffect: undefined,
+          reason: "opening_range_flip_exit",
+          stopPrice: undefined,
+          targetPrice: undefined,
+          signalId: financeIntradayBoundSignalId(shortSignal.signalId, contract),
+        };
+      }
+    }
   } else {
     // Flat: every applicable rule may propose an entry, but the tick records at most one.
     // Two simultaneous entries would race the same book, so the conflict blocks instead.

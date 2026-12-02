@@ -1,0 +1,14 @@
+{
+  "name": "lcx-trading-console",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Public read-only trading console with authenticated snapshot ingest and SSE streaming.",
+  "engines": {
+    "node": ">=20 <21"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test server/test/auth.test.js server/test/validate.test.js server/test/frontend.test.js server/test/server.test.js"
+  }
+}

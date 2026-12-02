@@ -24,6 +24,8 @@ async function fixture(
     mode?: string;
     contextMissing?: boolean;
     evidenceText?: string;
+    /** Simulate a run that delivered the research draft without the review DAG. */
+    directAnswer?: boolean;
   } = {},
 ) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "lcx-finance-evidence-unit-"));
@@ -63,6 +65,19 @@ async function fixture(
   });
   const native = {
     boundary: "finance_research_run_research_only",
+    ...(options.directAnswer
+      ? {
+          directAnswer: {
+            boundary: "unreviewed_llm_research_only_no_execution_authority",
+            answer: "BTCUSDT price is 100 USD.",
+            source: "committee_research_draft",
+            review: "skipped",
+            artifact: {
+              claims: [{ status: "supported", evidenceIds: ["observed-price"] }],
+            },
+          },
+        }
+      : {}),
     quality: {
       status: options.quality === false ? "failed" : "verified",
       finalArtifact: options.contextMissing
@@ -254,6 +269,56 @@ describe("same-invocation financial evidence host readback", () => {
       );
     },
   );
+  it("accepts a delivered direct answer without re-imposing the review gates", async () => {
+    // A direct-answer run skips the review DAG on purpose, so its source/quality gates are
+    // not "verified". Re-checking them here was the fifth read of the same judgement and
+    // discarded an answer the receipt had already delivered. Hash pinning, boundary,
+    // snapshot contract and grounding below still apply.
+    const f = await fixture({ directAnswer: true, quality: false, source: false });
+    f.tracker.observe(f.event);
+    const result = await f.tracker.check(f.answer(), "review BTC");
+    expect(result.status).toBe("verified");
+    expect(result.text).toBe("BTCUSDT price is 100 USD.");
+  });
+
+  it("feeds a direct answer's own claims to the decision policy in candidate modes", async () => {
+    // The policy still runs and still refuses fabricated trade instructions; it must
+    // receive the delivered artifact rather than an empty "context missing" gap.
+    const f = await fixture({
+      directAnswer: true,
+      quality: false,
+      source: false,
+      mode: "strategy_candidate",
+    });
+    f.tracker.observe(f.event);
+    const result = await f.tracker.check(f.answer(), "review BTC");
+    expect(result.status).toBe("verified");
+    expect(result.auditInputGaps).toBeUndefined();
+    expect(result.auditInput?.candidateContext?.claims).toEqual([
+      { status: "supported", evidenceIds: ["observed-price"] },
+    ]);
+  });
+
+  it("still rejects a direct answer that fails hash pinning or grounding", async () => {
+    const conflict = await fixture({ directAnswer: true, quality: false, source: false });
+    conflict.tracker.observe(conflict.event);
+    expect(
+      (
+        await conflict.tracker.check(
+          conflict.answer(100, { receiptSha256: "a".repeat(64) }),
+          "review BTC",
+        )
+      ).reasons,
+    ).toContain("finance_receipt_reference_hash_conflict");
+
+    // Grounding is a fabrication check, not a review gate: an unobserved figure still fails.
+    const ungrounded = await fixture({ directAnswer: true, quality: false, source: false });
+    ungrounded.tracker.observe(ungrounded.event);
+    expect((await ungrounded.tracker.check(ungrounded.answer(999), "review BTC")).status).toBe(
+      "blocked",
+    );
+  });
+
   it("rejects a cited hash conflict", async () => {
     const f = await fixture();
     f.tracker.observe(f.event);

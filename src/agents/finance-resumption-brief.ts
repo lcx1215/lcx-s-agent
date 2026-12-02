@@ -29,6 +29,7 @@ import { readFinanceDailyDecisionHistory } from "./finance-daily-decision-histor
 import { readFinanceIntradayDecisions } from "./finance-intraday-control-ledger.js";
 import {
   readFinanceLatestBrokerReconciliations,
+  projectFinancePositions,
   readFinancePositionLedger,
 } from "./finance-position-ledger.js";
 import { readFinanceSchedulerDatabaseRuns } from "./finance-scheduler-ledger.js";
@@ -44,6 +45,41 @@ export const FINANCE_RESUMPTION_BRIEF_SCHEMA_VERSION = "lcx_finance_resumption_b
 export const FINANCE_RESUMPTION_BRIEF_MAX_GAP_MS = 6 * 60 * 60 * 1000;
 
 const LATEST_POINTER = "resumption-brief-latest.json";
+
+/**
+ * Keep the most recent brief pairs. The scheduler can write one per cycle, so an
+ * unbounded directory accumulates hundreds of near-identical files and makes a
+ * manual read of the state dir slower without adding evidence beyond the recent
+ * history. The latest pointer is never pruned.
+ */
+const RESUMPTION_BRIEF_RETENTION = 40;
+
+/**
+ * Bound the detail kept in the JSON brief. Measured 2026-11-09: one real brief held 4,510
+ * intraday decisions (455 KB) and 41 such files occupied 27 MB, while the Markdown view
+ * renders only the first 12 and no reader ever opens the full JSON array. Keep the newest
+ * bounded detail and expose the true total as an explicit count — "how many happened" is a
+ * fact that must not disappear with the truncation.
+ */
+const RESUMPTION_BRIEF_MAX_INTRADAY_DECISIONS = 200;
+
+function pruneFinanceResumptionBriefs(directory: string): void {
+  const stamps = fs
+    .readdirSync(directory)
+    .map((name) => name.match(/^resumption-brief-(\d+)(?:\.json|\.md)$/)?.[1])
+    .filter((stamp): stamp is string => stamp !== undefined)
+    .map(Number);
+  const keep = new Set(
+    [...new Set(stamps)].toSorted((a, b) => b - a).slice(0, RESUMPTION_BRIEF_RETENTION),
+  );
+  for (const name of fs.readdirSync(directory)) {
+    const match = name.match(/^resumption-brief-(\d+)(?:\.json|\.md)$/);
+    if (!match || keep.has(Number(match[1]))) {
+      continue;
+    }
+    fs.rmSync(path.join(directory, name), { force: true });
+  }
+}
 
 export type FinanceResumptionTrigger = "startup" | "gap" | "forced";
 
@@ -99,6 +135,8 @@ export type FinanceResumptionEvents = Readonly<{
     instrument?: string;
     decision?: string;
   }[];
+  /** Older intraday detail omitted by the 200-entry bound. Absent on legacy briefs. */
+  omittedIntradayDecisions?: number;
   note?: string;
 }>;
 
@@ -217,12 +255,25 @@ async function summarizeHoldings(
   signal: AbortSignal,
   staleness: string[],
   openQuestions: string[],
+  scope: { accountId?: string; venue?: string } = {},
 ): Promise<{ holdings: FinanceResumptionHoldings; accountId?: string }> {
   try {
     const read = await readFinancePositionLedger(directory, { signal });
-    // The read already projects the exact stream it verified; re-projecting here
-    // would create a second copy of the projection rule that can drift.
-    const projected = read.ledger;
+    // The resumption brief answers "what do I hold" for the active book. Without an
+    // explicit scope it keeps the legacy all-account view; with one it never mixes
+    // an Alpaca holding into a moomoo brief (or the reverse).
+    const receipts =
+      scope.accountId === undefined && scope.venue === undefined
+        ? read.receipts
+        : read.receipts.filter(
+            (receipt) =>
+              (scope.accountId === undefined || receipt.accountId === scope.accountId) &&
+              (scope.venue === undefined || receipt.venue === scope.venue),
+          );
+    const projected =
+      receipts === read.receipts
+        ? read.ledger
+        : projectFinancePositions({ receipts, marks: read.marks });
     // A resumption brief answers "what do I hold", so flat (quantity 0) ledger
     // rows are history, not holdings; what-happened covers recent activity.
     const positions = projected.positions
@@ -234,7 +285,7 @@ async function summarizeHoldings(
         ...(typeof position.markPrice === "number" ? { markPrice: position.markPrice } : {}),
         ...(typeof position.markPriceAt === "string" ? { markPriceAt: position.markPriceAt } : {}),
       }));
-    const broker = await summarizeBrokerReconciliation(directory, signal, staleness);
+    const broker = await summarizeBrokerReconciliation(directory, signal, staleness, scope);
     if (projected.instrumentsWithoutMark.length > 0) {
       staleness.push("holdings_without_mark");
     }
@@ -271,9 +322,15 @@ async function summarizeBrokerReconciliation(
   directory: string,
   signal: AbortSignal,
   staleness: string[],
+  scope: { accountId?: string; venue?: string } = {},
 ): Promise<FinanceResumptionHoldings["brokerReconciliation"] | undefined> {
   try {
-    const latest = await readFinanceLatestBrokerReconciliations(directory, { signal });
+    const latest = await readFinanceLatestBrokerReconciliations(directory, {
+      signal,
+      ...(scope.accountId !== undefined && scope.venue !== undefined
+        ? { scope: { accountId: scope.accountId, venue: scope.venue } }
+        : {}),
+    });
     if (latest.records.length === 0) {
       staleness.push("broker_reconciliation_missing");
       return { unavailable: true, reason: "no broker reconciliation on record" };
@@ -425,8 +482,18 @@ async function summarizeEvents(
   if (note) {
     staleness.push("no_events_during_absence");
   }
+  const totalIntradayDecisions = intradayDecisions.length;
+  const retainedIntradayDecisions = intradayDecisions.slice(
+    0,
+    RESUMPTION_BRIEF_MAX_INTRADAY_DECISIONS,
+  );
   return {
-    intradayDecisions: Object.freeze(intradayDecisions),
+    intradayDecisions: Object.freeze(retainedIntradayDecisions),
+    ...(totalIntradayDecisions > retainedIntradayDecisions.length
+      ? {
+          omittedIntradayDecisions: totalIntradayDecisions - retainedIntradayDecisions.length,
+        }
+      : {}),
     dailyRuns: Object.freeze(dailyRuns),
     dailyDecisions: Object.freeze(dailyDecisions),
     ...(note ? { note } : {}),
@@ -442,6 +509,9 @@ export async function buildFinanceResumptionBrief(params: {
   signal: AbortSignal;
   trigger: FinanceResumptionTrigger;
   asOf?: string;
+  /** Scope the "what do I hold" answer to the active account/venue; omitted keeps legacy all-account. */
+  accountId?: string;
+  venue?: string;
 }): Promise<FinanceResumptionBrief> {
   const generatedAt = params.asOf?.trim() || new Date().toISOString();
   const staleness: string[] = [];
@@ -474,6 +544,10 @@ export async function buildFinanceResumptionBrief(params: {
     params.signal,
     staleness,
     openQuestions,
+    {
+      ...(params.accountId === undefined ? {} : { accountId: params.accountId }),
+      ...(params.venue === undefined ? {} : { venue: params.venue }),
+    },
   );
   const marketState = summarizeMarketState(holdings, staleness);
   const events = await summarizeEvents(
@@ -564,8 +638,11 @@ export function renderResumptionBriefMarkdown(brief: FinanceResumptionBrief): st
   }
   lines.push("");
   lines.push("## What happened while away");
-  if (brief.eventsDuringAbsence.intradayDecisions.length > 0) {
-    lines.push(`- Intraday decisions: ${brief.eventsDuringAbsence.intradayDecisions.length}`);
+  const intradayTotal =
+    brief.eventsDuringAbsence.intradayDecisions.length +
+    (brief.eventsDuringAbsence.omittedIntradayDecisions ?? 0);
+  if (intradayTotal > 0) {
+    lines.push(`- Intraday decisions: ${intradayTotal}`);
     for (const decision of brief.eventsDuringAbsence.intradayDecisions.slice(0, 12)) {
       lines.push(
         `  - ${decision.instrument} ${decision.sessionDate}${decision.action ? ` ${decision.action}` : ""}`,
@@ -632,6 +709,13 @@ export function writeFinanceResumptionBrief(
   const latestTmp = `${latestPath}.tmp`;
   fs.writeFileSync(latestTmp, `${JSON.stringify(pointer, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(latestTmp, latestPath);
+
+  try {
+    pruneFinanceResumptionBriefs(directory);
+  } catch {
+    // Retention is best-effort: a successful brief write must not be reported as
+    // failed because an older file could not be removed.
+  }
 
   return { jsonPath, markdownPath, latestPath };
 }

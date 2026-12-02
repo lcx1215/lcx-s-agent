@@ -32,6 +32,8 @@ import {
   FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V2,
   FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V3,
   FINANCE_INTRADAY_OPENING_RANGE_RULE,
+  FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE,
+  FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_FORM,
 } from "./finance-intraday-paper.js";
 import {
   readFinanceDynamicIntradayExitTargets,
@@ -423,6 +425,255 @@ async function seedUncertainPartialSell(
   });
   return { directory, baseOptions, sellDecision: exit.decision };
 }
+
+it("closes a held long on an opening-range breakdown via its own stop (hedge close-long half is inherent)", async () => {
+  // Audit for the "close-long-then-open-short" question: a long's breakout entry parks its stop
+  // at the opening-range low, which is the SAME level a short breakdown requires the close to
+  // cross. So a breakdown bar closes the long through its own stop before any explicit flip
+  // orchestration would engage. This proves the close-long half of the hedge already works.
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-flip-audit-"));
+  temporary.push(directory);
+  const contract = await activeContract(directory);
+  const binding = {
+    declarationRef: contract.declarationRef,
+    activationRef: contract.activationRef,
+    declaredInstruments: [...contract.instruments],
+    parameters: {
+      openingRangeBars: contract.openingRangeBars,
+      rewardRisk: contract.rewardRisk,
+      intervalSeconds: contract.intervalSeconds,
+      feed: contract.feed,
+    },
+    scope: "strategy_universe" as const,
+  };
+  await appendFinanceIntradayDecision(directory, {
+    signalId: "intraday-long-entry",
+    instrument: "SPY",
+    sessionDate: "2026-09-18",
+    action: "buy",
+    reason: "opening_range_breakout",
+    referencePrice: 101,
+    referencePriceAt: "2026-09-18T15:30:00.000Z",
+    stopPrice: 100,
+    targetPrice: 110,
+    datasetHeadRef: "a".repeat(64),
+    strategyRule: contract.ruleId,
+    strategyBinding: binding,
+  });
+  await appendFinanceExecutionReceipt(
+    directory,
+    buildFinanceExecutionReceipt({
+      intent: {
+        intentId: "intent:intraday-long-entry",
+        instrument: "SPY",
+        side: "buy",
+        orderType: "market",
+        quantity: 1,
+        referencePrice: 101,
+        referencePriceAt: "2026-09-18T15:30:00.000Z",
+        runAuthorizationId: "flip-audit",
+        rationale: "fixture entry",
+      },
+      adapter: { id: "alpaca-venue", venue: "alpaca:paper", kind: "venue" },
+      fill: {
+        filledQuantity: 1,
+        fillPrice: 101,
+        filledAt: "2026-09-18T15:30:01.000Z",
+        venueRef: "alpaca:paper:entry",
+        terminalOrderIdentity: { orderId: "entry", terminal: true },
+      },
+      recordedAt: "2026-09-18T15:30:01.000Z",
+      accountId: "paper-account",
+    }),
+  );
+  const start = Date.parse("2026-09-18T13:30:00Z");
+  // Opening range ~[100, 100.5]; holding bars sit above the 100 stop; the final bar breaks
+  // down below the opening-range low (close 99, low 99), which is exactly where a short
+  // breakdown would also fire.
+  const closes = [100, 100.5, 100, 100, 100, 100, 100.5, 100.5, 99];
+  const bars = closes.map((close, index) => {
+    const open = index === 0 ? close : closes[index - 1];
+    const isBreakdown = index === closes.length - 1;
+    return {
+      startAt: new Date(start + index * 300_000).toISOString(),
+      open,
+      high: Math.max(open, close),
+      low: isBreakdown ? 99 : Math.min(open, close),
+      close,
+      volume: 100,
+    };
+  });
+  await appendFinanceIntradayBars(directory, {
+    instrument: "SPY",
+    intervalSeconds: 300,
+    observedAt: new Date(start + closes.length * 300_000).toISOString(),
+    provenance: { origin: "monitor fixture", feed: "iex" },
+    bars,
+  });
+  const result = await monitorTickWithFixtureCalendar({
+    directory,
+    accountId: "paper-account",
+    instrument: "SPY",
+    intervalSeconds: 300,
+    feed: "iex",
+    openingRangeBars: 6,
+    rewardRisk: 2,
+    strategyContract: contract,
+    scope: { kind: "strategy_universe" },
+    now: new Date(start + closes.length * 300_000),
+    sync: vi.fn(async () => ({}) as never),
+  });
+  expect(result.status).toBe("decision_recorded");
+  if (!("decision" in result)) {
+    throw new Error("expected a recorded decision");
+  }
+  const decision = result.decision.input;
+  expect(decision.action).toBe("sell");
+  expect(decision.positionEffect).toBeUndefined();
+  // Closed by the long's own opening-range stop, not by any flip orchestration.
+  expect(decision.reason).toBe("opening_range_stop");
+});
+
+async function activeShortContract(directory: string) {
+  await declareFinanceStrategyRule(directory, {
+    kind: "declared",
+    ruleId: FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE,
+    form: FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_FORM,
+    formVersion: FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION,
+    instruments: ["SPY"],
+    emits: FINANCE_INTRADAY_OPENING_RANGE_EMITS,
+    schedule: { kind: "intraday", timezone: "America/New_York" },
+    body: {
+      universe: ["SPY"],
+      frozenRule: { openingRangeBars: 6, rewardRisk: 2 },
+      data: { intervalSeconds: 300, feed: "iex" },
+      measuredResult: { status: "paper_contract_only", executionAuthority: "none" },
+    },
+    observedAt: "2026-09-17T00:00:00Z",
+  });
+  await activateFinanceStrategyRule(directory, {
+    kind: "activated",
+    ruleId: FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE,
+    reason: "generic Paper activation must not override machine eligibility",
+    observedAt: "2026-09-17T00:01:00Z",
+  });
+  const read = await readFinanceStrategyRuleLedger(directory);
+  const rule = read.ledger.rules.find(
+    (candidate) => candidate.ruleId === FINANCE_INTRADAY_OPENING_RANGE_BREAKDOWN_RULE,
+  );
+  if (!rule) {
+    throw new Error("expected active breakdown rule");
+  }
+  return resolveFinanceIntradayActiveRuleContract(rule);
+}
+
+it("explicit close-long-then-open-short flips the long when the short breakdown fires before the long's own stop", async () => {
+  // Hedge-fund-grade rotation: when a SHORT rule fires an opening-range breakdown while a LONG
+  // is held, and the long's own stop/target have NOT yet triggered, the monitor emits an
+  // explicit flip-close (opening_range_flip_exit) so a later flat tick can open the short.
+  // Here the long's stop is parked wide (95) so it does not coincide with the breakdown at ~99.
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-flip-explicit-"));
+  temporary.push(directory);
+  const longContract = await activeContract(directory);
+  const shortContract = await activeShortContract(directory);
+  const longBinding = {
+    declarationRef: longContract.declarationRef,
+    activationRef: longContract.activationRef,
+    declaredInstruments: [...longContract.instruments],
+    parameters: {
+      openingRangeBars: longContract.openingRangeBars,
+      rewardRisk: longContract.rewardRisk,
+      intervalSeconds: longContract.intervalSeconds,
+      feed: longContract.feed,
+    },
+    scope: "strategy_universe" as const,
+  };
+  await appendFinanceIntradayDecision(directory, {
+    signalId: "intraday-long-entry-wide",
+    instrument: "SPY",
+    sessionDate: "2026-09-18",
+    action: "buy",
+    reason: "opening_range_breakout",
+    referencePrice: 101,
+    referencePriceAt: "2026-09-18T15:30:00.000Z",
+    stopPrice: 95,
+    targetPrice: 110,
+    datasetHeadRef: "a".repeat(64),
+    strategyRule: longContract.ruleId,
+    strategyBinding: longBinding,
+  });
+  await appendFinanceExecutionReceipt(
+    directory,
+    buildFinanceExecutionReceipt({
+      intent: {
+        intentId: "intent:intraday-long-entry-wide",
+        instrument: "SPY",
+        side: "buy",
+        orderType: "market",
+        quantity: 1,
+        referencePrice: 101,
+        referencePriceAt: "2026-09-18T15:30:00.000Z",
+        runAuthorizationId: "flip-explicit",
+        rationale: "fixture entry",
+      },
+      adapter: { id: "alpaca-venue", venue: "alpaca:paper", kind: "venue" },
+      fill: {
+        filledQuantity: 1,
+        fillPrice: 101,
+        filledAt: "2026-09-18T15:30:01.000Z",
+        venueRef: "alpaca:paper:entry",
+        terminalOrderIdentity: { orderId: "entry", terminal: true },
+      },
+      recordedAt: "2026-09-18T15:30:01.000Z",
+      accountId: "paper-account",
+    }),
+  );
+  const start = Date.parse("2026-09-18T13:30:00Z");
+  // Opening range ~[100, 100.5]; holding bars sit above the 95 stop; the final bar breaks down
+  // (close 99, low 99) below the opening-range low (100) without touching the 95 long stop.
+  const closes = [100, 100.5, 100, 100, 100, 100, 100.5, 100.5, 99];
+  const bars = closes.map((close, index) => {
+    const open = index === 0 ? close : closes[index - 1];
+    const isBreakdown = index === closes.length - 1;
+    return {
+      startAt: new Date(start + index * 300_000).toISOString(),
+      open,
+      high: Math.max(open, close),
+      low: isBreakdown ? 99 : Math.min(open, close),
+      close,
+      volume: 100,
+    };
+  });
+  await appendFinanceIntradayBars(directory, {
+    instrument: "SPY",
+    intervalSeconds: 300,
+    observedAt: new Date(start + closes.length * 300_000).toISOString(),
+    provenance: { origin: "monitor fixture", feed: "iex" },
+    bars,
+  });
+  const result = await monitorTickWithFixtureCalendar({
+    directory,
+    accountId: "paper-account",
+    instrument: "SPY",
+    intervalSeconds: 300,
+    feed: "iex",
+    openingRangeBars: 6,
+    rewardRisk: 2,
+    strategyContracts: [longContract, shortContract],
+    scope: { kind: "strategy_universe" },
+    now: new Date(start + closes.length * 300_000),
+    sync: vi.fn(async () => ({}) as never),
+  });
+  expect(result.status).toBe("decision_recorded");
+  if (!("decision" in result)) {
+    throw new Error("expected a recorded decision");
+  }
+  const decision = result.decision.input;
+  expect(decision.action).toBe("sell");
+  expect(decision.positionEffect).toBeUndefined();
+  // Explicit flip orchestration closes the long (not the long's own stop) so the short can open.
+  expect(decision.reason).toBe("opening_range_flip_exit");
+});
 
 describe("resident intraday monitor tick", () => {
   it("requires a versioned v3 declaration before dynamic-universe Paper scope is accepted", async () => {

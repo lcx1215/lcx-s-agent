@@ -25,6 +25,7 @@ import { FINANCE_SCHEDULER_LOCK } from "../src/agents/finance-scheduler-lock.js"
 import { runFinanceCycleProcess } from "../src/agents/finance-scheduler-process.js";
 import {
   readFinanceSchedulerState,
+  reconcileStaleSchedulerRunningState,
   writeFinanceSchedulerState,
 } from "../src/agents/finance-scheduler-state.js";
 import {
@@ -32,6 +33,11 @@ import {
   FINANCE_RESEARCH_SAMPLES_FILENAME,
   financeResearchSamplesPath,
 } from "../src/agents/finance-state-dir.js";
+import { financeCycleVenueScope, venueBroker } from "../src/agents/finance-venue.js";
+import {
+  bindOriginalImports,
+  originalClosureText,
+} from "./fixtures/lcx-waterflow-finance-scheduler-plan-probe.js";
 
 const transport = vi.hoisted(() => ({
   run: undefined as ((argv: string[], child: ChildProcess) => Promise<void>) | undefined,
@@ -147,6 +153,11 @@ async function probe(
     // of a test.
     "isObjectRecord",
     "readFinanceResearchFailure",
+    "readFinanceResearchFailureFromReceipt",
+    "classifyResearchFailureText",
+    "readNightResearchScope",
+    "inspectNightResearchAcceptance",
+    "readDeliveredDirectAnswer",
   ]);
   if (source.includes("function unavailableNightSampleSettlement(")) {
     names.add("unavailableNightSampleSettlement");
@@ -171,17 +182,17 @@ async function probe(
     reason: "private_fixture_no_universe_evidence",
   }));
   const filename = financeResearchSamplesPath(directory);
-  // Original ledger writer records synthetic private inventory. A crypto symbol is
-  // outside the equity EOD refresh's scope; no source adapter/provider is needed.
+  // Original ledger writer records synthetic private inventory. An equity symbol keeps the
+  // night research scope non-empty; the injected EOD owner below makes no source call.
   await appendFinanceExecutionReceipt(directory, {
     schemaVersion: FINANCE_EXECUTION_RECEIPT_SCHEMA,
-    receiptId: "private-crypto-fill",
-    intentId: "private-crypto-intent",
+    receiptId: "private-equity-fill",
+    intentId: "private-equity-intent",
     runAuthorizationId: "private-offline-paper",
     adapterId: "private-offline-transport",
     adapterKind: "paper",
-    venue: "paper",
-    instrument: "BTC/USD",
+    venue: "alpaca:paper",
+    instrument: "SPY",
     side: "buy",
     orderType: "market",
     quantity: 1,
@@ -229,15 +240,20 @@ async function probe(
       child.emit("close", 0, null);
       return;
     }
-    const payload = await runFinanceDailyCycleOperator([
-      "--json",
-      "--dir",
-      directory,
-      "--mode",
-      "night",
-      "--as-of",
-      asOf,
-    ]);
+    // The night child's own model-free sampler is a second producer with its own tests; here it
+    // would reach the network and outlive the 2 s process deadline this probe is about.
+    process.env.LCX_SKIP_NIGHT_RESEARCH_BATCH = "1";
+    const payload = await runFinanceDailyCycleOperator(
+      ["--json", "--dir", directory, "--mode", "night", "--as-of", asOf],
+      {
+        refreshEodBars: async () => ({
+          barsFiled: [],
+          marksFiled: [],
+          unpricedHoldings: [],
+          dataIssues: [],
+        }),
+      },
+    );
     expect(payload.failureKind).toBe("night_sample_source_gate");
     const mutated = structuredClone(payload);
     if (fault === "other_failure") {
@@ -285,6 +301,10 @@ async function probe(
       command: "once",
       timeoutMs: fault === "timeout" ? 5 : 2_000,
       extraArgs: [],
+      // The scheduler gates each night follow-up on an explicit option (production default: on).
+      // Tuning stays off here: runNightTuning is a blocked owner in this probe.
+      nightResearchReviewEnabled: true,
+      nightUniverseRefreshEnabled: true,
       researchPlan: {
         contextPath: path.join(directory, "unused-day-context.json"),
         ask: "Review original portfolio risk and news; no execution authority",
@@ -296,8 +316,17 @@ async function probe(
     },
   };
   const sandbox = vm.createContext({
+    financeCycleVenueScope,
+    venueBroker,
+    // Auxiliary post-run digests are not part of the night-review seam. Stub them so the
+    // hand-built sandbox exercises the decision path, not their imported owners.
+    readSchedulerPolicyAccountId: () => undefined,
+    digestStrategyRulePerformance: async () => undefined,
+    digestMarketRegimeBrief: async () => undefined,
+    runFinanceRuleOutcomeRetirement: async () => ({ retired: [], failed: [] }),
     fs,
     path,
+    Buffer,
     randomUUID,
     Date,
     process: {
@@ -313,7 +342,17 @@ async function probe(
     FINANCE_SCHEDULER_LOCK,
     FINANCE_RESEARCH_PORTFOLIO_PLAN_FILENAME,
     FINANCE_RESEARCH_SAMPLES_FILENAME,
+    FINANCE_RESEARCH_CHILD_BUDGET_ARGS: Object.freeze([
+      "--max-api-calls",
+      "512",
+      "--max-model-calls",
+      "256",
+      "--run-timeout-ms",
+      "1800000",
+    ] as const),
+    FINANCE_SCHEDULER_STDOUT_MAX_BYTES: 2 * 1024 * 1024,
     readFinanceSchedulerState,
+    reconcileStaleSchedulerRunningState,
     writeFinanceSchedulerState,
     financeEtClock,
     financeResearchPortfolioAbstentionSchema,
@@ -331,9 +370,14 @@ async function probe(
     refreshFinanceUniverseSelection: independentUniverseRefresh,
     runNightTuning: blockedOwner,
   });
-  const code = ts.transpileModule(`${declarations.join("\n")}\nglobalThis.nativeFire=fire;`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-  }).outputText;
+  await bindOriginalImports(sandbox, [sourcePath]);
+  const closure = originalClosureText({ sourcePath, names: [...names] }, Object.keys(sandbox));
+  const code = ts.transpileModule(
+    `${declarations.join("\n")}\n${closure}\nglobalThis.nativeFire=fire;`,
+    {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    },
+  ).outputText;
   new vm.Script(code, { filename: sourcePath }).runInContext(sandbox);
   const fire = sandbox.nativeFire as (input: typeof context, mode: "night") => Promise<boolean>;
   expect(await fire(context, "night")).toBe(false);

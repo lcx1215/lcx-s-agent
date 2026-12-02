@@ -1,3 +1,9 @@
+/**
+ * Problem-cluster radar: surfaces recurring local problems as clusters.
+ *
+ * Read-only operator surface invoked by the central harness; it carries no execution
+ * authority and writes only its own observable surface.
+ */
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";

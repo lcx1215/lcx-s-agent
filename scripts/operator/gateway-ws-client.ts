@@ -1,3 +1,9 @@
+/**
+ * Gateway WS client.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
 

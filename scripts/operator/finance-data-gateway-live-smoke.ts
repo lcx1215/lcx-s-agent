@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+/**
+ * Data gateway live smoke.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 // Live counterpart to finance-data-gateway-smoke.ts.
 //
 // The fixture smoke proves the gateway's validation logic offline. This live

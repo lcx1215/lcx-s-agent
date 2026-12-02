@@ -528,6 +528,33 @@ it("returns a usable catalog and accepted plan so a caller can revise its compos
   });
 });
 
+it("carries a quant_math action from the tool entry point all the way into the plan", async () => {
+  // End-to-end from the REAL tool entry (the schema the model's args must pass), not a hand-built
+  // plan. Before the entry schema declared `action`, additionalProperties:false rejected it and a
+  // model-chosen inferential computation could never reach the module loop.
+  const root = await workspace();
+  const executeResearch = vi.fn<typeof runFinanceResearchRun>(runFinanceResearchRun);
+  const tool = createFinanceResearchRunTool({ workspaceDir: root, executeResearch });
+  const moduleSelection = {
+    moduleIds: ["quant_math"],
+    rationale: "check return normality",
+    composition: {
+      nodes: [{ id: "math", moduleId: "quant_math", dependsOn: [], action: "jarque_bera" }],
+      maxReplans: 0,
+    },
+  };
+  const result = await tool.execute("quant-action-entry", { ...input, moduleSelection });
+  const details = result.details as {
+    orchestration: { composition: { nodes: Array<{ moduleId: string; action?: string }> } };
+  };
+  expect(
+    details.orchestration.composition.nodes.find((n) => n.moduleId === "quant_math")?.action,
+  ).toBe("jarque_bera");
+  expect(executeResearch.mock.calls[0][0]).toMatchObject({
+    input: { moduleSelection },
+  });
+});
+
 it("rejects an unknown module or gate override before workflow dispatch", async () => {
   const executeResearch = vi.fn<typeof runFinanceResearchRun>();
   const tool = createFinanceResearchRunTool({ workspaceDir: await workspace(), executeResearch });
@@ -578,5 +605,28 @@ it("returns real source-failure feedback and targets for another decision withou
   expect(details.sourceRecovery.entries.length).toBeGreaterThan(0);
   expect(details.sourceRecovery.executionAuthority).toBe("none");
   expect(details.moduleToolsDispatched).toBe(false);
+});
+
+it("records the underlying exception in a failed receipt instead of only workflow_failed", async () => {
+  const root = await workspace();
+  const executeResearch = vi.fn<typeof runFinanceResearchRun>(async () => {
+    throw new Error("MODEL_AUTH_INSUFFICIENT_BALANCE: credit balance -0.67");
+  });
+  const tool = createFinanceResearchRunTool({
+    workspaceDir: root,
+    config: fixtureConfig,
+    executeResearch,
+  });
+  await expect(tool.execute("failure-cause", input)).rejects.toThrow(
+    "MODEL_AUTH_INSUFFICIENT_BALANCE",
+  );
+  // The catch writes the receipt before rethrowing; find it in the workspace.
+  const dir = path.join(root, "state", "finance-research-runs");
+  const files = await fs.readdir(dir, { recursive: true }).catch(() => [] as string[]);
+  const receiptFiles = files.filter((f) => String(f).endsWith(".json"));
+  expect(receiptFiles.length).toBeGreaterThan(0);
+  const receipt = JSON.parse(await fs.readFile(path.join(dir, receiptFiles[0]), "utf8"));
+  expect(receipt).toMatchObject({ status: "failed", reason: "workflow_failed" });
+  expect(receipt.error).toContain("MODEL_AUTH_INSUFFICIENT_BALANCE");
 });
 import { createHash } from "node:crypto";

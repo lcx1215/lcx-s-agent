@@ -168,6 +168,32 @@ describe("readFinanceLinkHealth bar source consistency", () => {
       detail: { conflictCount: 1 },
     });
   });
+
+  it("bounds the divergent-date sample so the cycle payload stays readable", async () => {
+    const dates = Array.from({ length: 25 }, (_, index) => {
+      const day = String(index + 1).padStart(2, "0");
+      return `2026-08-${day}`;
+    });
+    for (const [origin, close] of [
+      ["source-a", 100],
+      ["source-b", 99],
+    ] as const) {
+      await appendFinanceBars(dir, {
+        instrument: "SPY",
+        derivation: "ohlcv",
+        provenance: { origin, sourceUrlOrArtifact: `fixture://${origin}` },
+        observedAt: "2026-09-18T20:00:00.000Z",
+        bars: dates.map((date) => ({ date, open: close, high: close, low: close, close })),
+      });
+    }
+    const health = await readFinanceLinkHealth({ directory: dir, asOf: "2026-09-21", env: {} });
+    const supply = health.checks.find((check) => check.id === "bar_supply");
+    expect(supply?.detail).toMatchObject({
+      divergentDateCount: 25,
+      omittedDivergentDates: 5,
+    });
+    expect((supply!.detail as { divergentDates?: unknown[] }).divergentDates).toHaveLength(20);
+  });
 });
 
 describe("readFinanceLinkHealth sample universe overlap", () => {
@@ -591,4 +617,28 @@ it("requires the resident intraday policy to be current when the file is until-r
   const report = await checkFor("scheduler_execution_loop", at);
   expect(report.ok).toBe(false);
   expect(report.summary).toContain("intraday controller policy expired");
+});
+
+describe("readFinanceLinkHealth venue scope", () => {
+  it("does not read Alpaca credentials for a moomoo book", async () => {
+    const health = await readFinanceLinkHealth({
+      directory: dir,
+      asOf: AS_OF,
+      env: {},
+      venue: "moomoo",
+    });
+    expect(health.checks.find((check) => check.id === "venue_ledger_parity")).toMatchObject({
+      severity: "info",
+      ok: true,
+      detail: { checked: false, reason: "venue_not_alpaca", venue: "moomoo" },
+    });
+    expect(health.checks.find((check) => check.id === "orphan_holdings")).toMatchObject({
+      severity: "info",
+      ok: true,
+      detail: { scope: "venue_not_checked" },
+    });
+    expect(health.checks.some((check) => check.summary.includes("no Alpaca credentials"))).toBe(
+      false,
+    );
+  });
 });

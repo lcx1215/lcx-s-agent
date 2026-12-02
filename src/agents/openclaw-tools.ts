@@ -26,6 +26,7 @@ import { createFinanceBarLedgerTool } from "./tools/finance-bar-ledger-tool.js";
 import { createFinanceCalibrationReadTool } from "./tools/finance-calibration-read-tool.js";
 import { createFinanceChartAnalysisTool } from "./tools/finance-chart-analysis-tool.js";
 import { createFinanceClaimLedgerTool } from "./tools/finance-claim-ledger-tool.js";
+import { createFinanceContextPackTool } from "./tools/finance-context-pack-tool.js";
 import { createFinanceDataConnectorTool } from "./tools/finance-data-connector-inspect-tool.js";
 import { createFinanceDataGatewaySnapshotTool } from "./tools/finance-data-gateway-tool.js";
 import { createFinanceDoctrineTeacherFeedbackCandidateInputReconciliationStatusTool } from "./tools/finance-doctrine-teacher-feedback-candidate-input-reconciliation-status-tool.js";
@@ -49,6 +50,7 @@ import { createFinanceMarketCollectionRefreshTool } from "./tools/finance-market
 import { createFinanceMarketRegimeReadTool } from "./tools/finance-market-regime-read-tool.js";
 import { createFinanceOutcomeLedgerReadTool } from "./tools/finance-outcome-ledger-read-tool.js";
 import { createFinancePaperRankPlaceTool } from "./tools/finance-paper-rank-place-tool.js";
+import { createFinancePortfolioCandidateTool } from "./tools/finance-portfolio-candidate-tool.js";
 import { createFinancePositionLedgerReadTool } from "./tools/finance-position-ledger-read-tool.js";
 import { createFinancePromotionBulkReviewTool } from "./tools/finance-promotion-bulk-review-tool.js";
 import { createFinancePromotionCandidatesTool } from "./tools/finance-promotion-candidates-tool.js";
@@ -69,7 +71,9 @@ import { createFinanceSourceSweepReadTool } from "./tools/finance-source-sweep-r
 import { createFinanceStrategyRuleLedgerReadTool } from "./tools/finance-strategy-rule-ledger-read-tool.js";
 import { createFinanceStrategyRuleLifecycleTool } from "./tools/finance-strategy-rule-lifecycle-tool.js";
 import { createFinanceThesisLedgerReadTool } from "./tools/finance-thesis-ledger-read-tool.js";
+import { createFinanceTradeIntentTool } from "./tools/finance-trade-intent-tool.js";
 import { createFinanceTuningProposalTool } from "./tools/finance-tuning-proposal-tool.js";
+import { createFinanceWakeTool } from "./tools/finance-wake-tool.js";
 import { createGatewayTool } from "./tools/gateway-tool.js";
 import { createGeospatialSourceRefreshTool } from "./tools/geospatial-source-refresh-tool.js";
 import { createGitHubProjectCapabilityIntakeTool } from "./tools/github-project-capability-intake-tool.js";
@@ -276,7 +280,10 @@ export function createOpenClawTools(options?: {
     createFinanceCalibrationReadTool(),
     createFinanceReflectionReadTool(),
     createFinanceSourceSweepReadTool(),
+    createFinanceContextPackTool(),
+    createFinanceWakeTool(),
     createFinancePaperRankPlaceTool(),
+    createFinanceTradeIntentTool(),
     createFinanceResearchBatchTool(),
     createPlanUpdateTool(),
     createFinanceScopedOverrideTool(),
@@ -285,6 +292,7 @@ export function createOpenClawTools(options?: {
     createFinanceThesisLedgerReadTool({ workspaceDir }),
     createFinanceStrategyRuleLedgerReadTool(),
     createFinanceStrategyRuleLifecycleTool(),
+    createFinancePortfolioCandidateTool(),
     createFinanceMarketRegimeReadTool(),
     createLocalSpecialistTool({ workspaceDir }),
     createResearchDataAutopilotTool({ workspaceDir }),

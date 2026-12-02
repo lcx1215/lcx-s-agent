@@ -14,6 +14,7 @@ import {
   readFinanceSchedulerPolicyExpiry,
   readFinanceSchedulerPolicyAuthorization,
   inspectFinanceSchedulerProgress,
+  reconcileStaleSchedulerRunningState,
   writeFinanceSchedulerState,
   initializeFinanceSchedulerDatabase,
 } from "./finance-scheduler-state.js";
@@ -34,6 +35,28 @@ it("reads legacy attempt markers without inventing successful completions", () =
     lastSucceeded: {},
     lastStatus: {},
   });
+});
+
+it("recovers a stale running status only when its ET date has passed", () => {
+  const stale = {
+    lastFired: { day: "2026-11-12", night: "2026-11-12" },
+    lastSucceeded: {},
+    lastStatus: { day: "running", night: "running" },
+  };
+  expect(reconcileStaleSchedulerRunningState(stale, "2026-11-13")).toEqual([
+    { mode: "day", attemptedDate: "2026-11-12" },
+    { mode: "night", attemptedDate: "2026-11-12" },
+  ]);
+  expect(stale.lastStatus).toEqual({ day: "interrupted", night: "interrupted" });
+
+  // Same ET date: the previous child may have reached the venue; replay is unsafe.
+  const current = {
+    lastFired: { day: "2026-11-13" },
+    lastSucceeded: {},
+    lastStatus: { day: "running" },
+  };
+  expect(reconcileStaleSchedulerRunningState(current, "2026-11-13")).toEqual([]);
+  expect(current.lastStatus.day).toBe("running");
 });
 
 it.each([
@@ -223,6 +246,16 @@ it("distinguishes resident until-revoked policy from malformed and legacy expiry
 it("keeps fresh status reads read-only", () => {
   expect(readFinanceSchedulerState(directory).lastFired).toEqual({});
   expect(fs.readdirSync(directory)).toEqual([]);
+});
+
+it("persists a maintenance-only completed status without rejecting the state", () => {
+  writeFinanceSchedulerState(directory, {
+    lastFired: { day: "2026-11-02" },
+    lastSucceeded: {},
+    lastStatus: { day: "completed" },
+    lastRun: { runId: "maintenance", mode: "day", status: "completed", etDate: "2026-11-02" },
+  });
+  expect(readFinanceSchedulerState(directory).lastStatus.day).toBe("completed");
 });
 
 it("migrates legacy history once and reads the database despite a stale compatibility file", () => {

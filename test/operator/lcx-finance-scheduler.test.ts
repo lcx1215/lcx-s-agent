@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeResearchCapitalDecision } from "../../scripts/operator/lcx-finance-research-run.js";
 import {
   parseArgs as parseFinanceResearchCliArgs,
@@ -15,8 +15,6 @@ import {
   readFinanceScheduledResearchFeedback,
   reconcileResidentAlpacaAccount,
   financeResearchProcessEnv,
-  financeResearchPreflightRetryDue,
-  financeResearchQuotaResumeDue,
   readPremarketResearchAttempt,
   premarketResearchResumeDue,
   startPremarketResearch,
@@ -30,6 +28,9 @@ import {
   runFinanceRetiredIntradayExitTick,
   runFinanceScheduler,
   recoverFinanceUniverseIfNeeded,
+  researchChildFailedOnInfrastructure,
+  readDeliveredDirectAnswer,
+  inspectNightResearchAcceptance,
 } from "../../scripts/operator/lcx-finance-scheduler.js";
 import * as configuredAdapter from "../../src/agents/configured-finance-model-adapter.js";
 import { createFinanceAlpacaCycleController } from "../../src/agents/finance-alpaca-cycle-controller.js";
@@ -717,6 +718,9 @@ it.each(["explicit", "env"])(
         directory,
         "--cycle-timeout-ms",
         "5000",
+        // The provider heartbeat is opt-in (9 probes per tick, 2026-11-12); the detached child
+        // carries the parent's resolved choice explicitly.
+        "--no-source-heartbeat",
         "--venue",
         "paper",
         "--max-orders",
@@ -758,6 +762,12 @@ it.each([
   expect(() => parseFinanceSchedulerArgs(argv)).toThrow();
   expect(mocks.spawn).not.toHaveBeenCalled();
   expect(mocks.runCycle).not.toHaveBeenCalled();
+});
+
+it("accepts a moomoo venue and passes it through to the cycle", () => {
+  const options = parseFinanceSchedulerArgs(["--loop", "--venue", "moomoo:paper"]);
+  expect(options.extraArgs).toContain("--venue");
+  expect(options.extraArgs).toContain("moomoo:paper");
 });
 
 it.each(["failed", "timed_out", "cancelled", "spawn_error"] as const)(
@@ -938,7 +948,9 @@ it("releases an idle loop on SIGINT without starting a cycle", async () => {
   mocks.delay.mockImplementationOnce(async () => {
     emitSchedulerSignal("SIGINT");
   });
-  await expect(runFinanceScheduler(["--loop", "--dir", directory])).resolves.toBe(130);
+  await expect(
+    runFinanceScheduler(["--loop", "--dir", directory, "--source-heartbeat"]),
+  ).resolves.toBe(130);
   expect(mocks.runCycle).not.toHaveBeenCalled();
   expect(mocks.runSourceHeartbeat).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ directory, signal: expect.any(AbortSignal) }),
@@ -961,7 +973,7 @@ it("does not block the resident scheduler loop on a slow provider heartbeat", as
     emitSchedulerSignal("SIGTERM");
   });
 
-  const running = runFinanceScheduler(["--loop", "--dir", directory]);
+  const running = runFinanceScheduler(["--loop", "--dir", directory, "--source-heartbeat"]);
   // The startup heartbeat and catch-up brief run before the loop's first delay, so a
   // single setImmediate no longer proves the loop advanced. Waiting for the delay is a
   // stronger check anyway: if the slow heartbeat blocked the loop, this never resolves.
@@ -1060,8 +1072,11 @@ it("forwards explicit read-only history synchronization without enabling placeme
   expect(options.extraArgs).not.toContain("--place");
 });
 
-it("enables provider heartbeat by default and supports an explicit isolated-run opt-out", () => {
-  expect(parseFinanceSchedulerArgs(["--loop"]).sourceHeartbeatEnabled).toBe(true);
+it("keeps provider heartbeat off by default and supports an explicit diagnostic opt-in", () => {
+  expect(parseFinanceSchedulerArgs(["--loop"]).sourceHeartbeatEnabled).toBe(false);
+  expect(parseFinanceSchedulerArgs(["--loop", "--source-heartbeat"]).sourceHeartbeatEnabled).toBe(
+    true,
+  );
   expect(
     parseFinanceSchedulerArgs(["--loop", "--no-source-heartbeat"]).sourceHeartbeatEnabled,
   ).toBe(false);
@@ -2308,6 +2323,92 @@ it("distinguishes preview success from enabled trading and blocked execution", (
     outcome: "blocked_by_readiness",
     blockReason: "paper_readiness_not_met",
   });
+  expect(
+    describeFinanceCycleExecution(
+      JSON.stringify({
+        ok: false,
+        failureKind: "venue_unusable",
+        venueUnusable: "moomoo account is not active or equity is invalid",
+        placementEnabled: false,
+        placed: [],
+        drift: [{ action: "buy" }],
+        refusals: [],
+      }),
+      ["--place", "--venue", "moomoo"],
+      "day",
+    ),
+  ).toMatchObject({
+    venue: "moomoo",
+    placementEnabled: true,
+    outcome: "venue_unavailable",
+    blockReason: "venue_unavailable_execution_skipped",
+  });
+  // Measured 2026-11-10 ET day slot: the cycle exited 0 with 86 targets, but its 1 MiB of
+  // stdout was cut mid-JSON, so the run read back as `failed_or_unknown` and the day was
+  // recorded as a failure. Unreadable is not the same fact as "did not work" — the outcome
+  // must say which one it is, or `lastSucceeded` can never be trusted.
+  expect(
+    describeFinanceCycleExecution(
+      '{"ok":true,"targets":[',
+      ["--place", "--venue", "moomoo"],
+      "day",
+      {
+        outputTruncated: true,
+      },
+    ),
+  ).toMatchObject({
+    outcome: "output_truncated",
+    blockReason: "cycle_output_truncated_unreadable",
+  });
+  // The same truncated text without the flag stays `failed_or_unknown`: this is the old
+  // behaviour, kept so the flag is what carries the distinction rather than the parse error.
+  expect(describeFinanceCycleExecution('{"ok":true,"targets":[', ["--place"], "day").outcome).toBe(
+    "failed_or_unknown",
+  );
+  // `ok:false` from an auxiliary write failure is a completed cycle: executionCompleted is
+  // true, nothing blocked the run and there is no process error. It must not read as a crash.
+  expect(
+    describeFinanceCycleExecution(
+      JSON.stringify({
+        ok: false,
+        executionCompleted: true,
+        blocked: false,
+        placed: [],
+        drift: [{ action: "buy" }],
+        refusals: [],
+      }),
+      ["--place", "--venue", "moomoo"],
+      "day",
+    ).outcome,
+  ).toBe("not_executed");
+  expect(
+    describeFinanceCycleExecution(
+      JSON.stringify({
+        ok: false,
+        executionCompleted: true,
+        blocked: false,
+        placed: [],
+        drift: [],
+        refusals: [],
+      }),
+      ["--sync-moomoo-history"],
+      "day",
+    ).outcome,
+  ).toBe("preview_only");
+  expect(
+    describeFinanceCycleExecution(
+      JSON.stringify({
+        ok: false,
+        executionCompleted: true,
+        blocked: true,
+        placed: [],
+        drift: [{ action: "buy" }],
+        refusals: [],
+      }),
+      ["--place", "--venue", "moomoo"],
+      "day",
+    ).outcome,
+  ).toBe("failed_or_unknown");
   expect(describeFinanceCycleExecution("broken", [], "day").outcome).toBe("failed_or_unknown");
 });
 
@@ -2447,9 +2548,13 @@ it.each(["missing", "tampered"] as const)(
         "review active strategy budgets",
       ]),
     ).resolves.toBe(1);
-    expect(mocks.runCycle).toHaveBeenCalledOnce();
+    // Research ran and refused, so the day still gets its no-new-exposure maintenance
+    // pass: one research child plus one maintenance cycle, and never a placing one.
+    expect(mocks.runCycle).toHaveBeenCalledTimes(2);
+    expect(mocks.runCycle.mock.calls[1][0].argv).toContain("--maintenance-only");
+    expect(mocks.runCycle.mock.calls[1][0].argv).not.toContain("--place");
     expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-      execution: { outcome: "not_run", blockReason: "research_plan_not_accepted" },
+      execution: { outcome: "maintenance", blockReason: "research_plan_not_accepted" },
     });
     expect(mocks.executeIntradayDecision).not.toHaveBeenCalled();
   },
@@ -2521,18 +2626,38 @@ it("refreshes a grounded research plan before the unique day cycle", async () =>
     ]),
   );
   expect(mocks.runCycle.mock.calls[0][0].argv).not.toContain("--controller-research-scope");
-  expect(JSON.parse(fs.readFileSync(evidencePath, "utf8"))).toEqual([
+  // Wiring 2026-11-07: an omitted historical feedback is no longer dropped silently, and
+  // the same evidence item carries the thinking cycle's self-diagnosed gaps. Pin both, so
+  // "no prior feedback" stays distinguishable from "feedback was never read".
+  const controllerEvidence = JSON.parse(fs.readFileSync(evidencePath, "utf8"));
+  expect(controllerEvidence).toEqual([
     expect.objectContaining({
       id: "finance-controller:broker-account-summary",
       source: "finance-broker-profit-summary",
       text: expect.any(String),
     }),
+    expect.objectContaining({
+      id: expect.stringMatching(/^finance-research-feedback:/u),
+      source: "finance-historical-research-feedback",
+      text: expect.any(String),
+    }),
   ]);
-  expect(JSON.parse(JSON.parse(fs.readFileSync(evidencePath, "utf8"))[0].text)).toMatchObject({
+  expect(JSON.parse(controllerEvidence[0].text)).toMatchObject({
     accountScope: { accountId: "paper-account", venue: "alpaca:paper" },
     currentAccountFactsStatus: "unknown",
     missingFields: expect.arrayContaining(["positionSnapshots"]),
   });
+  const feedback = JSON.parse(controllerEvidence[1].text);
+  expect(feedback).toMatchObject({
+    boundary: "historical_research_diagnostic_only_no_authority",
+    status: "omitted",
+  });
+  expect(feedback.thinkingCycle).toMatchObject({
+    boundary: "thinking_cycle_diagnostic_only_no_authority",
+    gaps: expect.any(Array),
+    steps: expect.any(Array),
+  });
+  expect(feedback.thinkingCycle.steps.length).toBeGreaterThan(0);
   const frozenContext = fs.readFileSync(frozenContextPath, "utf8");
   expect(JSON.parse(frozenContext)).toMatchObject({ accountId: "paper-account", venue: "alpaca" });
   expect(JSON.parse(fs.readFileSync(context, "utf8"))).toMatchObject({
@@ -2616,7 +2741,10 @@ it("refuses the original planned research receipt before any execution child", a
       { id: "quality", passed: false, reason: "dry plan; quality harness not executed" },
     ]),
   );
-  expect(mocks.runCycle).toHaveBeenCalledOnce();
+  // Research refused, so the day gets its maintenance-only pass. The refusal guarantee is
+  // about the plan, not about the book: no child may execute the plan or place.
+  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
+  expect(mocks.runCycle.mock.calls[1][0].argv).toContain("--maintenance-only");
   // Universe refresh legitimately spawns its own child. The refusal guarantee is that
   // no execution child (the daily cycle) starts before the plan is refused.
   expect(
@@ -2627,16 +2755,15 @@ it("refuses the original planned research receipt before any execution child", a
   expect(fetchGuard).not.toHaveBeenCalled();
   expect(modelGuard).not.toHaveBeenCalled();
   expect(moduleGuard).not.toHaveBeenCalled();
-  const executionChildCalls = mocks.runCycle.mock.calls.filter(([call]) =>
-    (call as { argv: readonly string[] }).argv.some((arg) =>
-      arg.endsWith("/lcx-finance-daily-cycle.ts"),
-    ),
-  ).length;
-  expect(executionChildCalls).toBe(0);
+  const planExecutingChildCalls = mocks.runCycle.mock.calls.filter(([call]) => {
+    const argv = (call as { argv: readonly string[] }).argv;
+    return argv.includes("--portfolio-plan") || argv.includes("--place");
+  }).length;
+  expect(planExecutingChildCalls).toBe(0);
   const state = readFinanceSchedulerState(directory);
   expect(state.lastRun).toMatchObject({
     ok: false,
-    execution: { outcome: "not_run", blockReason: "research_plan_not_accepted" },
+    execution: { outcome: "maintenance", blockReason: "research_plan_not_accepted" },
     researchPlanRefresh: { ok: false, planPath: null, processResult: { stdout: producerBytes } },
   });
   expect(state.lastSucceeded.day).toBeUndefined();
@@ -2644,7 +2771,7 @@ it("refuses the original planned research receipt before any execution child", a
   const log = fs.readFileSync(path.join(directory, "daily-cycle-runs.jsonl"), "utf8");
   expect(JSON.parse(log.trim())).toMatchObject({
     ok: false,
-    execution: { outcome: "not_run", blockReason: "research_plan_not_accepted" },
+    execution: { outcome: "maintenance", blockReason: "research_plan_not_accepted" },
   });
   const evidenceDir = process.env.LCX_FINANCE_PLANNED_REFUSAL_PROOF_DIR;
   if (evidenceDir) {
@@ -2658,7 +2785,7 @@ it("refuses the original planned research receipt before any execution child", a
           producerSha256: createHash("sha256").update(producerBytes!).digest("hex"),
           schedulerState: state,
           childArguments: mocks.runCycle.mock.calls[0][0].argv,
-          executionChildCalls,
+          planExecutingChildCalls,
           providerCalls: fetchGuard.mock.calls.length,
           modelCalls: modelGuard.mock.calls.length,
           moduleCalls: moduleGuard.mock.calls.length,
@@ -2695,67 +2822,7 @@ it("fails day preflight before research when the account context is invalid", as
     execution: { outcome: "not_run", blockReason: "controller_evidence_invalid_scope" },
     researchPlanRefresh: { ok: false, controllerEvidenceStatus: "invalid_scope" },
   });
-  expect(
-    financeResearchPreflightRetryDue(
-      readFinanceSchedulerState(directory),
-      new Date("2026-09-29T19:40:00Z"),
-    ),
-  ).toBe(false);
 });
-
-it.each(["context_read", "progress_write"] as const)(
-  "records %s errors before dispatch as retryable local failures",
-  async (fault) => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-09-29T19:30:00Z"));
-    const context = path.join(directory, "portfolio-context.json");
-    writePortfolioContext(context);
-    const originalRead = fs.readFileSync;
-    const originalRename = fs.renameSync;
-    const spy =
-      fault === "context_read"
-        ? vi.spyOn(fs, "readFileSync").mockImplementation((file, options) => {
-            if (String(file) === context) {
-              throw new Error("transient EIO");
-            }
-            return originalRead(file, options);
-          })
-        : vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
-            if (path.basename(String(to)) === "progress.json") {
-              throw new Error("transient EIO");
-            }
-            return originalRename(from, to);
-          });
-    try {
-      await expect(
-        runFinanceScheduler([
-          "--once",
-          "day",
-          "--dir",
-          directory,
-          "--research-portfolio-context",
-          context,
-          "--research-ask",
-          "review active strategy budgets",
-        ]),
-      ).resolves.toBe(1);
-    } finally {
-      spy.mockRestore();
-    }
-    expect(mocks.runCycle).not.toHaveBeenCalled();
-    expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-      status: "failed",
-      execution: { outcome: "not_run", blockReason: "controller_evidence_read_failed" },
-      researchPlanRefresh: { controllerEvidenceStatus: "read_failed" },
-    });
-    expect(
-      financeResearchPreflightRetryDue(
-        readFinanceSchedulerState(directory),
-        new Date("2026-09-29T19:40:00Z"),
-      ),
-    ).toBe(true);
-  },
-);
 
 it("records invalid research proxy configuration before child dispatch", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -2783,52 +2850,72 @@ it("records invalid research proxy configuration before child dispatch", async (
   });
 });
 
-it("retries one transient local evidence write failure without replaying execution", async () => {
+it("marks a delivered direct-answer day as completed without an adopted plan or retry", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(new Date("2026-09-29T19:30:00Z"));
+  const firedAt = "2026-09-29T19:35:00.000Z";
+  vi.setSystemTime(new Date(firedAt));
   const context = path.join(directory, "portfolio-context.json");
   writePortfolioContext(context);
-  const originalWrite = fs.writeFileSync;
-  const spy = vi.spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
-    if (String(file).includes("day-research-portfolio-context-")) {
-      throw new Error("transient EIO");
-    }
-    return originalWrite(file, data, options);
+  mocks.runCycle
+    .mockImplementationOnce(async ({ argv }: { argv: readonly string[] }) => ({
+      ...success,
+      // Research child delivered an answer but no capital plan: status is unreviewed.
+      stdout: JSON.stringify({
+        schemaVersion: "lcx_finance_research_operator_v1",
+        boundary: "local_finance_research_run_only",
+        status: "needs_review",
+        answerDecision: "return_failed_reason",
+        plan: { asOf: researchAsOfFromArgs(argv) },
+        gates: REQUIRED_RESEARCH_GATES.map((id) => ({
+          id,
+          passed: false,
+          reason: "review_skipped_by_direct_answer",
+        })),
+        controllerHandoff: dispatchedControllerHandoff(argv),
+        directAnswer: {
+          boundary: "unreviewed_llm_research_only_no_execution_authority",
+          answer: "Conditioned on the supplied evidence, exposure stays unchanged.",
+          source: "committee_research_draft",
+          review: "skipped",
+        },
+      }),
+    }))
+    .mockResolvedValueOnce(success);
+
+  await expect(
+    runFinanceScheduler([
+      "--once",
+      "day",
+      "--dir",
+      directory,
+      "--research-portfolio-context",
+      context,
+      "--research-ask",
+      "review active strategy budgets",
+    ]),
+  ).resolves.toBe(0);
+
+  const state = readFinanceSchedulerState(directory);
+  // Delivered, not adopted: no capital plan is claimed, and `ok: true` on the refresh
+  // stops the bounded retry re-spending budget. The day still runs the deterministic
+  // rule cycle — a delivered-but-unreviewed answer is not a trading halt.
+  expect(state.lastRun).toMatchObject({
+    ok: true,
+    status: "succeeded",
+    execution: { outcome: "preview_only" },
+    researchPlanRefresh: {
+      ok: true,
+      planPath: null,
+      delivery: { adopted: false, review: "skipped" },
+    },
   });
-  const args = [
-    "--once",
-    "day",
-    "--dir",
-    directory,
-    "--research-portfolio-context",
-    context,
-    "--research-ask",
-    "review active strategy budgets",
-  ];
-  try {
-    await expect(runFinanceScheduler(args)).resolves.toBe(1);
-  } finally {
-    spy.mockRestore();
-  }
-  expect(mocks.runCycle).not.toHaveBeenCalled();
-  expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-    researchAttempt: 1,
-    execution: { outcome: "not_run", blockReason: "controller_evidence_read_failed" },
-    researchPlanRefresh: { ok: false, controllerEvidenceStatus: "read_failed" },
-  });
+  expect(state.lastSucceeded.day).toBe("2026-09-29");
   expect(
-    financeResearchPreflightRetryDue(
-      readFinanceSchedulerState(directory),
-      new Date("2026-09-29T19:40:00Z"),
-    ),
-  ).toBe(true);
-  vi.setSystemTime(new Date("2026-09-29T19:40:00Z"));
-  await expect(runFinanceScheduler(args)).resolves.toBe(1);
-  expect(mocks.runCycle).toHaveBeenCalledOnce();
-  expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-    researchAttempt: 2,
-    execution: { outcome: "not_run" },
-  });
+    mocks.runCycle.mock.calls.filter(([call]) => {
+      const argv = (call as { argv: readonly string[] }).argv;
+      return argv.includes("--portfolio-plan") || argv.includes("--place");
+    }),
+  ).toHaveLength(0);
 });
 
 it.each([
@@ -2895,10 +2982,19 @@ it.each([
       ]),
     ).resolves.toBe(1);
 
-    expect(mocks.runCycle).toHaveBeenCalledOnce();
+    // Research refused on its gates; the book still gets its maintenance pass, and no
+    // child may carry the rejected plan or a placement flag.
+    expect(mocks.runCycle).toHaveBeenCalledTimes(2);
+    expect(mocks.runCycle.mock.calls[1][0].argv).toContain("--maintenance-only");
+    expect(
+      mocks.runCycle.mock.calls.filter(([call]) => {
+        const argv = (call as { argv: readonly string[] }).argv;
+        return argv.includes("--portfolio-plan") || argv.includes("--place");
+      }),
+    ).toHaveLength(0);
     expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
       ok: false,
-      execution: { outcome: "not_run", blockReason: "research_plan_not_accepted" },
+      execution: { outcome: "maintenance", blockReason: "research_plan_not_accepted" },
       researchPlanRefresh: { ok: false, planPath: null },
     });
     expect(fs.readFileSync(planPath, "utf8")).toBe("existing-plan-must-not-be-executed");
@@ -2971,7 +3067,7 @@ it.each(["candidate", "needs_review"])(
         "--research-ask",
         "review active strategy budgets",
       ]),
-    ).resolves.toBe(reviewStatus === "candidate" ? 0 : 1);
+    ).resolves.toBe(0);
 
     expect(mocks.runCycle).toHaveBeenCalledTimes(3);
     expect(mocks.runCycle.mock.calls[0][0].env).toBeUndefined();
@@ -3024,17 +3120,185 @@ it.each(["candidate", "needs_review"])(
         .at(-1)!,
     );
     expect(universeReceipt).toMatchObject({ status: "selected", selectedCount: 2 });
-    expect(readFinanceSchedulerState(directory).lastSucceeded.night).toBe(
-      reviewStatus === "candidate" ? "2026-09-22" : undefined,
-    );
+    expect(readFinanceSchedulerState(directory).lastSucceeded.night).toBe("2026-09-22");
     expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-      ok: reviewStatus === "candidate",
+      ok: true,
       cycleExitCode: 0,
-      exitCode: reviewStatus === "candidate" ? 0 : 2,
-      nightReview: { exitCode: 0, ok: reviewStatus === "candidate" },
+      exitCode: 0,
+      status: "succeeded",
+      // A rejected night review is recorded as a degraded auxiliary lane; the
+      // settlement/universe/tuning night itself completed.
+      nightReview: {
+        exitCode: 0,
+        ok: reviewStatus === "candidate",
+        degraded: reviewStatus !== "candidate",
+      },
     });
   },
 );
+
+it("records a delivered direct answer as delivered-unreviewed, never as an adopted plan", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-22T22:00:00.000Z"));
+  await activateIntradayRule();
+  const context = path.join(directory, "portfolio-context.json");
+  writePortfolioContext(context);
+  mocks.runCycle
+    .mockResolvedValueOnce({
+      ...success,
+      stdout: JSON.stringify({
+        ok: true,
+        scoredFiled: { appended: 1, skipped: 0 },
+        reflection: { lesson: "review invalidation" },
+        pending: [],
+        declined: [],
+        issues: [],
+      }),
+    })
+    .mockImplementationOnce(async () => {
+      vi.setSystemTime(new Date("2026-09-22T22:05:00.000Z"));
+      return {
+        ...success,
+        stdout: JSON.stringify({
+          snapshotPersisted: true,
+          generatedAt: "2026-09-22T22:00:00.000Z",
+          selected: ["SPY"],
+        }),
+      };
+    })
+    .mockImplementationOnce(async ({ argv }: { argv: string[] }) => ({
+      ...success,
+      // Direct-answer runs skip the review DAG: status is not candidate and gates
+      // are not passed, yet a real research answer was delivered.
+      stdout: JSON.stringify(
+        compactFinanceResearchSummary({
+          schemaVersion: "lcx_finance_research_operator_v1",
+          boundary: "local_finance_research_run_only",
+          status: "needs_review",
+          answerDecision: "return_failed_reason",
+          plan: { asOf: researchAsOfFromArgs(argv) },
+          gates: REQUIRED_RESEARCH_GATES.map((id) => ({
+            id,
+            passed: false,
+            reason: "review_skipped_by_direct_answer",
+          })),
+          directAnswer: {
+            boundary: "unreviewed_llm_research_only_no_execution_authority",
+            answer: "Conditioned on the supplied evidence, exposure stays unchanged.",
+            source: "committee_research_draft",
+            review: "skipped",
+            gateDiagnostics: [],
+          },
+        }),
+      ),
+    }));
+  mocks.readUniverse.mockReturnValue({
+    generatedAt: "2026-09-22T22:00:00.000Z",
+    selected: ["SPY"],
+  } as never);
+
+  await expect(
+    runFinanceScheduler([
+      "--once",
+      "night",
+      "--dir",
+      directory,
+      "--research-portfolio-context",
+      context,
+      "--research-ask",
+      "review active evidence boundaries",
+    ]),
+  ).resolves.toBe(0);
+
+  const state = readFinanceSchedulerState(directory);
+  // Delivery is green, adoption is still explicitly not claimed.
+  expect(state.lastRun).toMatchObject({
+    ok: true,
+    nightReview: { ok: true, degraded: false },
+  });
+  expect(
+    (state.lastRun as { nightReview?: { acceptance?: { delivery?: string } } })?.nightReview
+      ?.acceptance?.delivery,
+  ).toBe("delivered_unreviewed");
+  // No research child may carry a capital plan or a placement flag.
+  expect(
+    mocks.runCycle.mock.calls.filter(([call]) => {
+      const argv = (call as { argv: readonly string[] }).argv;
+      return argv.includes("--portfolio-plan") || argv.includes("--place");
+    }),
+  ).toHaveLength(0);
+});
+
+describe("a recharged provider must pass night acceptance on either success path", () => {
+  const asOf = "2026-11-08T14:00:00.000Z";
+  const gateIds = ["source", "committee", "quality", "module_execution"] as const;
+  const base = {
+    schemaVersion: "lcx_finance_research_operator_v1",
+    boundary: "local_finance_research_run_only",
+    plan: { asOf },
+  } as const;
+  const cycle = (stdout: string): FinanceCycleProcessResult => ({
+    ok: true,
+    status: "succeeded",
+    exitCode: 0,
+    signal: null,
+    stdout,
+    stderr: "",
+    outputTruncated: false,
+  });
+
+  it("delivers the default direct answer with gate diagnostics intact", () => {
+    // Recharging only makes `research_draft` succeed. The gates are still un-adopted by
+    // design, so the acceptance must key off the delivered answer, not the gates.
+    const diagnostics = gateIds.map((id) => ({
+      id,
+      passed: false,
+      reason: "skipped:direct_answer_no_review_requested",
+    }));
+    const stdout = JSON.stringify(
+      compactFinanceResearchSummary({
+        ...base,
+        status: "needs_review",
+        answerDecision: "return_failed_reason",
+        gates: diagnostics,
+        directAnswer: {
+          boundary: "unreviewed_llm_research_only_no_execution_authority",
+          answer: "With the provider available, exposure stays unchanged.",
+          source: "committee_research_draft",
+          review: "skipped",
+          gateDiagnostics: diagnostics,
+        },
+      }),
+    );
+    const parsed = JSON.parse(stdout);
+    // Wiring 2026-11-08: compact used to drop this field while the full summary kept it.
+    expect(parsed.directAnswer.gateDiagnostics).toHaveLength(gateIds.length);
+    expect(readDeliveredDirectAnswer(parsed)?.answer).toContain("exposure stays unchanged");
+    expect(inspectNightResearchAcceptance(cycle(stdout), asOf)).toMatchObject({
+      ok: true,
+      failedReasons: [],
+      delivery: "delivered_unreviewed",
+    });
+  });
+
+  it("accepts a fully reviewed candidate when --full-review is requested", () => {
+    const stdout = JSON.stringify(
+      compactFinanceResearchSummary({
+        ...base,
+        status: "candidate",
+        answerDecision: "candidate_for_review",
+        gates: gateIds.map((id) => ({ id, passed: true, reason: "verified" })),
+      }),
+    );
+    // A reviewed candidate must never be mistaken for a skipped-review direct answer.
+    expect(readDeliveredDirectAnswer(JSON.parse(stdout))).toBeUndefined();
+    expect(inspectNightResearchAcceptance(cycle(stdout), asOf)).toMatchObject({
+      ok: true,
+      failedReasons: [],
+      delivery: "adopted",
+    });
+  });
+});
 
 it.each(["source_failed", "quality_failed", "missing_gates"] as const)(
   "rejects contradictory night candidate research gates: %s",
@@ -3114,12 +3378,14 @@ it.each(["source_failed", "quality_failed", "missing_gates"] as const)(
         ) + "\n",
       );
     }
-    expect(result).toBe(1);
-    expect(native.lastSucceeded.night).toBeUndefined();
+    expect(result).toBe(0);
+    expect(native.lastSucceeded.night).toBe("2026-09-22");
     expect(native.lastRun).toMatchObject({
-      ok: false,
-      status: "failed",
-      nightReview: { ok: false },
+      ok: true,
+      status: "succeeded",
+      // The review gates contradicted the process receipt: the review lane is
+      // recorded as degraded, while the settled night remains completed.
+      nightReview: { ok: false, degraded: true },
     });
     expect(mocks.runCycle).toHaveBeenCalledTimes(3);
     const expected =
@@ -3150,7 +3416,11 @@ it("does not enter the day cycle when research plan refresh is unverified", asyn
       "review active strategy budgets",
     ]),
   ).resolves.toBe(1);
-  expect(mocks.runCycle).toHaveBeenCalledOnce();
+  // One research child; the maintenance pass that follows a refusal is not a second
+  // research attempt and must not be counted as one.
+  expect(
+    mocks.runCycle.mock.calls.filter(([call]) => !call.argv.includes("--maintenance-only")),
+  ).toHaveLength(1);
   expect(readFinanceSchedulerState(directory).lastSucceeded.day).toBeUndefined();
 });
 
@@ -3834,7 +4104,7 @@ it("exposes an interrupted previous-day attempt that blocks future scheduling", 
   expect(mocks.runCycle).not.toHaveBeenCalled();
 });
 
-it("does not leak daytime placement and equity requirements into night settlement", async () => {
+it("keeps the read-only venue-equity flag at night but never leaks daytime placement", async () => {
   await runFinanceScheduler([
     "--once",
     "night",
@@ -3848,7 +4118,9 @@ it("does not leak daytime placement and equity requirements into night settlemen
   ]);
   const argv = mocks.runCycle.mock.calls[0][0].argv;
   expect(argv).not.toContain("--place");
-  expect(argv).not.toContain("--equity-from-venue");
+  // Night settlement/tuning/reflection are priced against the real account, so the
+  // read-only equity flag stays; only placement is stripped.
+  expect(argv).toContain("--equity-from-venue");
   expect(argv).toContain("--sync-alpaca-history");
 });
 
@@ -4238,7 +4510,9 @@ it.each([false, true])(
       // SPY remains queued after the in-flight QQQ operation closes: do not start
       // another discretionary review after research has requested execution handoff.
       expect(mocks.runIntradayMonitorTick).toHaveBeenCalledTimes(2);
-      expect(mocks.runCycle).toHaveBeenCalledTimes(cancel ? 1 : 2);
+      expect(
+        mocks.runCycle.mock.calls.filter(([call]) => !call.argv.includes("--maintenance-only")),
+      ).toHaveLength(cancel ? 1 : 2);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       if (!schedulerSettled) {
@@ -4252,143 +4526,285 @@ it.each([false, true])(
   },
 );
 
-it("allows one delayed preflight retry only with a durable no-execution receipt", () => {
-  const state = {
-    lastFired: { day: "2026-09-29" },
-    lastSucceeded: {},
-    lastStatus: { day: "failed" },
-    lastRun: {
-      mode: "day",
-      etDate: "2026-09-29",
-      status: "failed",
-      ok: false,
-      researchAttempt: 1,
-      completedAt: "2026-09-29T19:35:00Z",
-      execution: { outcome: "not_run", blockReason: "research_plan_not_accepted" },
-      researchPlanRefresh: { ok: false },
+it("classifies a committee role provider stop and falls through to the rule lane", async () => {
+  // 2026-11-06: the research draft returned `provider_payment_required`, the receipt had
+  // no top-level `failure`, and the day was recorded as an unclassified failure with no
+  // trading judgement. The role error is the same evidence; the deterministic rule lane
+  // then produces the day's decision.
+  const stdout = JSON.stringify({
+    schemaVersion: "lcx_finance_research_operator_v1",
+    boundary: "local_finance_research_run_only",
+    status: "needs_review",
+    answerDecision: "return_failed_reason",
+    gates: [],
+    committee: {
+      model: {
+        status: "failed",
+        roleStatuses: [
+          { taskId: "data_cleaning", status: "completed" },
+          {
+            taskId: "research_draft",
+            status: "failed",
+            error: "model routing failed: provider_payment_required",
+          },
+        ],
+      },
     },
-  };
-  const at = new Date("2026-09-29T19:45:00Z");
-  expect(financeResearchPreflightRetryDue(state, at)).toBe(true);
-  expect(financeResearchPreflightRetryDue(state, new Date("2026-09-29T19:44:59Z"))).toBe(false);
-  expect(financeResearchPreflightRetryDue(state, new Date("2026-09-29T20:00:00Z"))).toBe(false);
-  expect(financeResearchPreflightRetryDue(state, new Date("2026-09-30T19:45:00Z"))).toBe(false);
-  for (const patch of [
-    { researchAttempt: 2 },
-    { researchAttempt: undefined },
-    { completedAt: "invalid" },
-    { completedAt: "2026-09-29T19:55:00Z" },
-    { status: "running" },
-    { mode: "night" },
-    { execution: { outcome: "unknown", blockReason: "research_plan_not_accepted" } },
-    { execution: { outcome: "not_run", blockReason: "execution_gate_blocked" } },
-    { researchPlanRefresh: { ok: true } },
-  ]) {
-    expect(
-      financeResearchPreflightRetryDue({ ...state, lastRun: { ...state.lastRun, ...patch } }, at),
-    ).toBe(false);
-  }
-  expect(
-    financeResearchPreflightRetryDue({ ...state, lastSucceeded: { day: "2026-09-29" } }, at),
-  ).toBe(false);
-  expect(financeResearchPreflightRetryDue({ ...state, lastStatus: { day: "running" } }, at)).toBe(
-    false,
-  );
-});
-
-it("persists the preflight retry count and never replays execution or a third attempt", async () => {
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(new Date("2026-09-29T19:30:00Z"));
-  const context = path.join(directory, "portfolio-context.json");
-  writePortfolioContext(context);
-  mocks.runCycle.mockResolvedValue({
-    ...success,
-    ok: false,
-    status: "failed",
-    exitCode: 2,
-    stdout: '{"status":"needs_review"}',
   });
-  const args = [
-    "--once",
-    "day",
-    "--dir",
-    directory,
-    "--research-portfolio-context",
-    context,
-    "--research-ask",
-    "review active strategies",
-  ];
-  await expect(runFinanceScheduler(args)).resolves.toBe(1);
-  expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-    researchAttempt: 1,
-    execution: { outcome: "not_run" },
+  expect(readFinanceResearchFailure(stdout)).toEqual({
+    failureClass: "provider_billing",
+    enteredStage: "committee",
   });
-  const firstResearchArgv = mocks.runCycle.mock.calls[0][0].argv as string[];
-  const firstEvidencePath =
-    firstResearchArgv[firstResearchArgv.indexOf("--controller-evidence") + 1];
-  const firstEvidence = fs.readFileSync(firstEvidencePath, "utf8");
-  await expect(runFinanceScheduler(args)).resolves.toBe(1);
-  expect(mocks.runCycle).toHaveBeenCalledTimes(1);
-  vi.setSystemTime(new Date("2026-09-29T19:40:00Z"));
-  await expect(runFinanceScheduler(args)).resolves.toBe(1);
-  expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-    researchAttempt: 2,
-    execution: { outcome: "not_run" },
-  });
-  const retryResearchArgv = mocks.runCycle.mock.calls[1][0].argv as string[];
-  const retryEvidencePath =
-    retryResearchArgv[retryResearchArgv.indexOf("--controller-evidence") + 1];
-  expect(retryEvidencePath).not.toBe(firstEvidencePath);
-  expect(fs.readFileSync(firstEvidencePath, "utf8")).toBe(firstEvidence);
-  vi.setSystemTime(new Date("2026-09-29T19:50:00Z"));
-  await expect(runFinanceScheduler(args)).resolves.toBe(1);
-  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
-  expect(
-    mocks.runCycle.mock.calls.every(([call]) =>
-      call.argv.some((arg: string) => arg.endsWith("lcx-finance-research-run.ts")),
-    ),
-  ).toBe(true);
-});
-
-it("automatically wakes the single preflight retry after backoff in the resident loop", async () => {
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(new Date("2026-09-29T19:30:00Z"));
-  const context = path.join(directory, "portfolio-context.json");
-  writePortfolioContext(context);
-  mocks.runCycle.mockResolvedValue({
-    ...success,
-    ok: false,
-    status: "failed",
-    exitCode: 2,
-    stdout: '{"status":"needs_review"}',
-  });
-  for (const time of ["19:35", "19:40", "19:50"]) {
-    mocks.delay.mockImplementationOnce(async () => {
-      vi.setSystemTime(new Date(`2026-09-29T${time}:00Z`));
+  expect(researchChildFailedOnInfrastructure(stdout)).toBe(true);
+  // Auth stops and role timeouts are the same shape as billing: no research verdict exists.
+  const roleStop = (error: string) =>
+    JSON.stringify({
+      status: "needs_review",
+      answerDecision: "return_failed_reason",
+      committee: {
+        model: {
+          status: "failed",
+          roleStatuses: [{ taskId: "research_draft", status: "failed", error }],
+        },
+      },
     });
-  }
-  mocks.delay.mockImplementationOnce(async () => {
-    emitSchedulerSignal("SIGTERM");
+  expect(researchChildFailedOnInfrastructure(roleStop("model routing failed: provider_auth"))).toBe(
+    true,
+  );
+  expect(researchChildFailedOnInfrastructure(roleStop("runtime_timeout after 300000ms"))).toBe(
+    true,
+  );
+  // A parseable receipt without a provider/process error is a research verdict.
+  expect(
+    researchChildFailedOnInfrastructure(
+      JSON.stringify({ status: "needs_review", gates: [{ id: "source", passed: false }] }),
+    ),
+  ).toBe(false);
+  expect(researchChildFailedOnInfrastructure("not json")).toBe(false);
+  expect(researchChildFailedOnInfrastructure("")).toBe(false);
+  // 2026-11-10: the compact summary drops `committee`, so a real provider stop reached only
+  // stderr. Without this channel the day was reported as an unclassified research verdict
+  // and the deterministic rule lane never took over — 51 consecutive maintenance days.
+  const compactWithoutCommittee = JSON.stringify({
+    status: "needs_review",
+    gates: [{ id: "committee", passed: false }],
   });
+  const providerStopStderr =
+    "[model-router] research_draft failed reason=provider_payment_required: model adapter provider_payment_required";
+  expect(researchChildFailedOnInfrastructure(compactWithoutCommittee)).toBe(false);
+  expect(researchChildFailedOnInfrastructure(compactWithoutCommittee, providerStopStderr)).toBe(
+    true,
+  );
+  expect(readFinanceResearchFailure(compactWithoutCommittee, providerStopStderr)).toEqual({
+    failureClass: "provider_billing",
+    enteredStage: "committee",
+  });
+
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-29T19:35:00.000Z"));
+  const context = path.join(directory, "portfolio-context.json");
+  writePortfolioContext(context);
+  mocks.runCycle
+    .mockResolvedValueOnce({ ...success, ok: false, status: "failed", exitCode: 1, stdout })
+    .mockResolvedValueOnce(success);
+
   await expect(
     runFinanceScheduler([
-      "--loop",
+      "--once",
+      "day",
       "--dir",
       directory,
       "--research-portfolio-context",
       context,
       "--research-ask",
-      "review active strategies",
+      "review active strategy budgets",
     ]),
-  ).resolves.toBe(143);
+  ).resolves.toBe(0);
+  // Two children: research, then the deterministic rule cycle. No third research pass.
   expect(mocks.runCycle).toHaveBeenCalledTimes(2);
-  for (const [call] of mocks.runCycle.mock.calls) {
-    expect(call.argv).toEqual(expect.arrayContaining(["--max-api-calls", "512"]));
-    expect(call.argv).not.toContain("--include-yahoo-public-sources");
-  }
+  expect(mocks.runCycle.mock.calls[1][0].argv).not.toContain("--maintenance-only");
+  expect(mocks.runCycle.mock.calls[1][0].argv).not.toContain("--portfolio-plan");
+  const state = readFinanceSchedulerState(directory);
+  expect(state.lastRun).toMatchObject({
+    ok: true,
+    researchFailure: { failureClass: "provider_billing" },
+  });
+});
+
+it("runs the deterministic rule lane after a recharged direct answer, without a capital plan", async () => {
+  // Recharging makes `research_draft` succeed for the first time in production. The run
+  // then delivers a direct answer but still has no reviewed capital plan, so the day must
+  // take the deterministic rule lane (not maintenance-only, not a portfolio-plan execution)
+  // and must never claim adoption. This combination had no coverage before 2026-11-08.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-29T19:35:00.000Z"));
+  const context = path.join(directory, "portfolio-context.json");
+  writePortfolioContext(context);
+  const stdout = JSON.stringify(
+    compactFinanceResearchSummary({
+      schemaVersion: "lcx_finance_research_operator_v1",
+      boundary: "local_finance_research_run_only",
+      status: "needs_review",
+      answerDecision: "return_failed_reason",
+      plan: { asOf: "2026-09-29T19:35:00.000Z" },
+      gates: ["source", "committee", "quality", "module_execution"].map((id) => ({
+        id: id as "source" | "committee" | "quality" | "module_execution",
+        passed: false,
+        reason: "skipped:direct_answer_no_review_requested",
+      })),
+      directAnswer: {
+        boundary: "unreviewed_llm_research_only_no_execution_authority",
+        answer: "Provider is available; exposure stays unchanged.",
+        source: "committee_research_draft",
+        review: "skipped",
+        gateDiagnostics: [],
+      },
+    }),
+  );
+  mocks.runCycle
+    .mockResolvedValueOnce({ ...success, ok: true, status: "succeeded", exitCode: 0, stdout })
+    .mockResolvedValueOnce(success);
+
+  await expect(
+    runFinanceScheduler([
+      "--once",
+      "day",
+      "--dir",
+      directory,
+      "--research-portfolio-context",
+      context,
+      "--research-ask",
+      "review active strategy budgets",
+    ]),
+  ).resolves.toBe(0);
+  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
+  const executionArgv = mocks.runCycle.mock.calls[1][0].argv as string[];
+  expect(executionArgv).not.toContain("--maintenance-only");
+  expect(executionArgv).not.toContain("--portfolio-plan");
+  const state = readFinanceSchedulerState(directory);
+  expect(state.lastRun).toMatchObject({
+    ok: true,
+    researchPlanRefresh: {
+      ok: true,
+      delivery: { adopted: false, review: "skipped" },
+    },
+  });
+});
+
+it("accepts a rule lane whose broker book is unusable without a second maintenance pass", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-29T19:35:00.000Z"));
+  const context = path.join(directory, "portfolio-context.json");
+  writePortfolioContext(context);
+  const researchStdout = JSON.stringify(
+    compactFinanceResearchSummary({
+      schemaVersion: "lcx_finance_research_operator_v1",
+      boundary: "local_finance_research_run_only",
+      status: "needs_review",
+      answerDecision: "return_failed_reason",
+      plan: { asOf: "2026-09-29T19:35:00.000Z" },
+      gates: ["source", "committee", "quality", "module_execution"].map((id) => ({
+        id: id as "source" | "committee" | "quality" | "module_execution",
+        passed: false,
+        reason: "skipped:direct_answer_no_review_requested",
+      })),
+      directAnswer: {
+        boundary: "unreviewed_llm_research_only_no_execution_authority",
+        answer: "Provider is available; exposure stays unchanged.",
+        source: "committee_research_draft",
+        review: "skipped",
+        gateDiagnostics: [],
+      },
+    }),
+  );
+  const venueRefusal = {
+    ok: false,
+    executionCompleted: true,
+    placementEnabled: false,
+    venueUnusable: "moomoo account is unfunded (equity=0); placement disabled, research continues",
+    failureKind: "venue_unusable",
+    equity: 0,
+    equitySource: "venue",
+    placed: [],
+    drift: [{ action: "buy" }],
+    refusals: [],
+  };
+  mocks.runCycle
+    .mockResolvedValueOnce({ ...success, stdout: researchStdout })
+    .mockResolvedValueOnce({ ...success, stdout: JSON.stringify(venueRefusal) });
+
+  await expect(
+    runFinanceScheduler([
+      "--once",
+      "day",
+      "--dir",
+      directory,
+      "--research-portfolio-context",
+      context,
+      "--research-ask",
+      "review active strategy budgets",
+    ]),
+  ).resolves.toBe(0);
+  // Research, then the rule cycle. The broker refusal is a completed judgement, so no
+  // third maintenance pass re-reads the same unusable account.
+  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
+  expect(mocks.runCycle.mock.calls[1][0].argv).not.toContain("--maintenance-only");
   expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-    researchAttempt: 2,
-    execution: { outcome: "not_run" },
+    ok: true,
+    status: "completed",
+    execution: {
+      outcome: "venue_unavailable",
+      blockReason: "venue_unavailable_execution_skipped",
+    },
+  });
+});
+
+it("accepts an adopted plan whose placing child lost the broker venue", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-29T19:35:00.000Z"));
+  const context = path.join(directory, "portfolio-context.json");
+  const plan = path.join(directory, "research-portfolio-plan-latest.json");
+  writePortfolioContext(context);
+  mocks.runCycle
+    .mockImplementationOnce(async ({ argv }: { argv: readonly string[] }) => ({
+      ...success,
+      stdout: JSON.stringify(acceptedResearchCandidate(plan, researchAsOfFromArgs(argv), argv)),
+    }))
+    .mockResolvedValueOnce({
+      ...success,
+      stdout: JSON.stringify({
+        ok: false,
+        executionCompleted: true,
+        placementEnabled: false,
+        venueUnusable: "moomoo history sync failed: bridge unreachable",
+        failureKind: "venue_unusable",
+        placed: [],
+        drift: [{ action: "buy" }],
+        refusals: [],
+      }),
+    });
+
+  await expect(
+    runFinanceScheduler([
+      "--once",
+      "day",
+      "--dir",
+      directory,
+      "--research-portfolio-context",
+      context,
+      "--research-ask",
+      "review active strategy budgets",
+    ]),
+  ).resolves.toBe(0);
+  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
+  expect(mocks.runCycle.mock.calls[1][0].argv).toContain("--portfolio-plan");
+  expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
+    ok: true,
+    status: "completed",
+    execution: {
+      outcome: "venue_unavailable",
+      blockReason: "venue_unavailable_execution_skipped",
+    },
   });
 });
 
@@ -4426,146 +4842,6 @@ it("reads the classified research failure out of the child stdout", () => {
     expect(readFinanceResearchFailure(bad)).toBeUndefined();
   }
   expect(readFinanceResearchFailure(undefined)).toBeUndefined();
-});
-
-it("resumes a day cycle that stopped on provider billing after a bounded backoff", () => {
-  const state = {
-    lastFired: { day: "2026-10-23" },
-    lastSucceeded: {},
-    lastStatus: { day: "failed" },
-    lastRun: {
-      mode: "day",
-      etDate: "2026-10-23",
-      status: "failed",
-      ok: false,
-      researchAttempt: 1,
-      completedAt: "2026-10-23T14:35:00Z",
-      execution: { outcome: "not_run", blockReason: "research_plan_not_accepted" },
-      researchFailure: { failureClass: "provider_billing", runId: "run-1" },
-    },
-  };
-  // 2026-10-23 15:05Z is 11:05 ET on a Friday: inside the day window.
-  const at = new Date("2026-10-23T15:05:00Z");
-  expect(financeResearchQuotaResumeDue(state, at)).toBe(true);
-  expect(financeResearchQuotaResumeDue(state, new Date("2026-10-23T15:04:59Z"))).toBe(false);
-  // The backoff doubles per attempt: 60 min after attempt 2, 240 min after attempt 4.
-  expect(
-    financeResearchQuotaResumeDue(
-      { ...state, lastRun: { ...state.lastRun, researchAttempt: 2 } },
-      new Date("2026-10-23T15:35:00Z"),
-    ),
-  ).toBe(true);
-  expect(
-    financeResearchQuotaResumeDue(
-      { ...state, lastRun: { ...state.lastRun, researchAttempt: 2 } },
-      new Date("2026-10-23T15:34:59Z"),
-    ),
-  ).toBe(false);
-  expect(
-    financeResearchQuotaResumeDue(
-      { ...state, lastRun: { ...state.lastRun, researchAttempt: 4 } },
-      new Date("2026-10-23T18:35:00Z"),
-    ),
-  ).toBe(true);
-  // The attempt ceiling stops a provider outage from looping all day.
-  expect(
-    financeResearchQuotaResumeDue(
-      { ...state, lastRun: { ...state.lastRun, researchAttempt: 5 } },
-      new Date("2026-10-23T19:35:00Z"),
-    ),
-  ).toBe(false);
-  for (const patch of [
-    { researchFailure: { failureClass: "model_response" } },
-    { researchFailure: { failureClass: "network" } },
-    { execution: { outcome: "settlement" } },
-    { execution: { outcome: "placed" } },
-    { status: "running" },
-    { ok: true },
-    { mode: "night" },
-    { etDate: "2026-10-22" },
-    { completedAt: "invalid" },
-    { researchFailure: undefined },
-  ]) {
-    expect(
-      financeResearchQuotaResumeDue({ ...state, lastRun: { ...state.lastRun, ...patch } }, at),
-    ).toBe(false);
-  }
-  // A succeeded day, a weekend, and outside the day window all refuse the resume.
-  expect(
-    financeResearchQuotaResumeDue({ ...state, lastSucceeded: { day: "2026-10-23" } }, at),
-  ).toBe(false);
-  expect(financeResearchQuotaResumeDue(state, new Date("2026-10-24T15:05:00Z"))).toBe(false);
-  expect(financeResearchQuotaResumeDue(state, new Date("2026-10-23T13:00:00Z"))).toBe(false);
-  expect(financeResearchQuotaResumeDue(state, new Date("2026-10-23T21:00:00Z"))).toBe(false);
-});
-
-it("pauses on provider billing and resumes the same day once the cooldown elapses", async () => {
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(new Date("2026-10-23T14:30:00Z"));
-  const context = path.join(directory, "portfolio-context.json");
-  writePortfolioContext(context);
-  const billingFailure = JSON.stringify({
-    schemaVersion: "lcx_finance_research_operator_v1",
-    status: "failed",
-    failure: {
-      reason: "research_run_failed",
-      failureClass: "provider_billing",
-      runId: "run-1",
-      checkpointPath: "/tmp/checkpoints.sqlite",
-      startedAt: "2026-10-23T14:30:00Z",
-    },
-    gates: [],
-  });
-  mocks.runCycle.mockResolvedValue({
-    ...success,
-    ok: false,
-    status: "failed",
-    exitCode: 2,
-    // invalid_scope keeps this failure outside the preflight-retry allowlist, so the
-    // resume below can only come from the quota gate.
-    controllerEvidenceStatus: "invalid_scope",
-    stdout: billingFailure,
-  });
-  const args = [
-    "--once",
-    "day",
-    "--dir",
-    directory,
-    "--research-portfolio-context",
-    context,
-    "--research-ask",
-    "review active strategies",
-  ];
-  await expect(runFinanceScheduler(args)).resolves.toBe(1);
-  expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-    researchAttempt: 1,
-    researchFailure: { failureClass: "provider_billing" },
-    execution: { outcome: "not_run" },
-  });
-  // Inside the 30-minute backoff the same ET date does not replay.
-  vi.setSystemTime(new Date("2026-10-23T14:45:00Z"));
-  await expect(runFinanceScheduler(args)).resolves.toBe(1);
-  expect(mocks.runCycle).toHaveBeenCalledTimes(1);
-  // After the backoff the same ET date resumes with the next attempt number.
-  vi.setSystemTime(new Date("2026-10-23T15:05:00Z"));
-  await expect(runFinanceScheduler(args)).resolves.toBe(1);
-  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
-  expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-    researchAttempt: 2,
-    researchFailure: { failureClass: "provider_billing" },
-    execution: { outcome: "not_run" },
-  });
-  // A resume that still stops on billing backs off again (60 min), never immediately.
-  vi.setSystemTime(new Date("2026-10-23T15:20:00Z"));
-  await expect(runFinanceScheduler(args)).resolves.toBe(1);
-  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
-  vi.setSystemTime(new Date("2026-10-23T16:10:00Z"));
-  await expect(runFinanceScheduler(args)).resolves.toBe(1);
-  expect(mocks.runCycle).toHaveBeenCalledTimes(3);
-  expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-    researchAttempt: 3,
-    execution: { outcome: "not_run" },
-  });
 });
 
 it.each([
@@ -4683,12 +4959,14 @@ it.each([
       "review active strategy budgets",
     ]),
   ).resolves.toBe(variant === "valid" ? 0 : 1);
-  expect(mocks.runCycle).toHaveBeenCalledTimes(1);
+  // One research child plus the day's maintenance pass; the stale plan is never executed.
+  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
+  expect(mocks.runCycle.mock.calls[1][0].argv).toContain("--maintenance-only");
   const state = readFinanceSchedulerState(directory);
   expect(state.lastRun).toMatchObject({
     ok: variant === "valid",
     execution: {
-      outcome: "not_run",
+      outcome: "maintenance",
       blockReason: variant === "valid" ? "research_no_allocation" : "research_plan_not_accepted",
     },
     researchPlanRefresh: {
@@ -4705,9 +4983,6 @@ it.each([
   } else if (!["nonzero", "tampered", "wrong_account", "expired"].includes(variant)) {
     expect(fs.readFileSync(oldPlan, "utf8")).toBe("old-plan-must-not-be-executed");
   }
-  expect(financeResearchPreflightRetryDue(state, new Date("2026-09-29T19:45:00.000Z"))).toBe(
-    variant !== "valid",
-  );
 });
 
 it.each(["", "__12345678-1234-4567-8123-123456789abc"])(
@@ -5440,7 +5715,9 @@ it.each(["absent", "present"] as const)(
         ask,
       ]),
     ).resolves.toBe(1);
-    expect(mocks.runCycle).toHaveBeenCalledTimes(1);
+    expect(
+      mocks.runCycle.mock.calls.filter(([call]) => !call.argv.includes("--maintenance-only")),
+    ).toHaveLength(1);
     expect(nextFile).toBeDefined();
     expect(fs.readFileSync(filename, "utf8")).toBe(bytes);
     expect(forbiddenNetworkCalls).toBe(0);
@@ -5838,7 +6115,8 @@ it.each(["matching", "changed", "foreign", "partial"])(
       });
     } else if (variant === "partial") {
       expect(record).toMatchObject({
-        ok: false,
+        ok: true,
+        status: "completed",
         nightSettlementFailure: {
           status: "invalid",
           reason: "night settlement scored source write metadata is invalid",
@@ -5905,7 +6183,8 @@ it.each(["matching", "legacy", "partial", "bad_hash", "count_conflict", "foreign
       });
     } else {
       expect(record).toMatchObject({
-        ok: false,
+        ok: true,
+        status: "completed",
         nightSettlementFailure: {
           status: "invalid",
           reason: "night settlement sample source read metadata is invalid",
@@ -6384,6 +6663,58 @@ it("reads a premarket attempt's outcome from the stdout it captured", () => {
   expect(readPremarketResearchAttempt(directory, "2026-10-27")).toBeNull();
 });
 
+it("reads a provider stop out of a needs_review receipt's committee role errors", () => {
+  // Real 2026-11-09..11 shape: the child emits a full `needs_review` receipt with no
+  // top-level `failure`; only the committee role error says the provider refused us.
+  // Reading it as `receipt` used to disable the quota resume for three days straight.
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-premarket-role-error-"));
+  const etDate = "2026-11-11";
+  const receipt = {
+    schemaVersion: "lcx_finance_research_operator_v1",
+    status: "needs_review",
+    usage: { committeeModelCallCount: 3, qualityAttempts: 0, llmAnswerDelivered: false },
+    committee: {
+      model: {
+        status: "failed",
+        roleStatuses: [
+          { taskId: "data_cleaning", status: "completed" },
+          {
+            taskId: "research_draft",
+            status: "failed",
+            error: "model routing failed: provider_payment_required",
+          },
+        ],
+      },
+    },
+    thesisLearning: { status: "not_eligible", results: [] },
+    strategyLearning: { status: "not_eligible", results: [] },
+  };
+  fs.writeFileSync(
+    path.join(directory, `premarket-research-${etDate}.json`),
+    `${JSON.stringify({ startedAt: `${etDate}T05:00:00.000Z`, pid: 11, etDate, attempts: 1 })}\n`,
+  );
+  fs.writeFileSync(
+    path.join(directory, `premarket-research-${etDate}.attempt-1.stdout.json`),
+    `${JSON.stringify(receipt)}\n`,
+  );
+  const attempt = readPremarketResearchAttempt(directory, etDate)!;
+  expect(attempt.outcome).toBe("failed");
+  expect(attempt.failureClass).toBe("provider_billing");
+  expect(premarketResearchResumeDue(attempt, new Date(Date.now() + 60 * 60_000))).toBe(true);
+
+  // A receipt that MAY have persisted a thesis stays a receipt: replay is not safe.
+  fs.writeFileSync(
+    path.join(directory, `premarket-research-${etDate}.attempt-1.stdout.json`),
+    `${JSON.stringify({
+      ...receipt,
+      thesisLearning: { status: "written", results: [{ thesisId: "t1" }] },
+    })}\n`,
+  );
+  const persisted = readPremarketResearchAttempt(directory, etDate)!;
+  expect(persisted.outcome).toBe("receipt");
+  expect(premarketResearchResumeDue(persisted, new Date(Date.now() + 60 * 60_000))).toBe(false);
+});
+
 it("resumes a premarket run only when the provider stopped it, after the backoff", () => {
   const base = {
     schemaVersion: "lcx_premarket_research_attempt_v1" as const,
@@ -6424,7 +6755,13 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-premarket-resume-"));
   mocks.spawn.mockImplementation(() => fakeDetachedChild(999_999_990));
   const root = { directory, source: "explicit" as const };
-  const options = { researchPlan: { ask: "what matters this week" } } as never;
+  const options = {
+    researchPlan: { ask: "what matters this week" },
+    premarketResearchEnabled: true,
+    // The resume path is gated the same way as every other scheduler follow-up
+    // (production default: on); without it the attempt never replays.
+    researchResumeEnabled: true,
+  } as never;
 
   startPremarketResearch(root, options);
   expect(mocks.spawn).toHaveBeenCalledTimes(1);
@@ -6468,4 +6805,21 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   expect(fs.existsSync(handedPath)).toBe(true);
   const handed = JSON.parse(fs.readFileSync(handedPath, "utf8"));
   expect(Array.isArray(handed.openQuestions)).toBe(true);
+  // Wiring 2026-11-07: the plan's self-diagnosed gaps also reach the child through the
+  // read-only controller-evidence channel (they used to be written and read by nobody).
+  const evidenceIndex = spawnedArgs.indexOf("--controller-evidence");
+  expect(evidenceIndex).toBeGreaterThan(-1);
+  const evidencePath = spawnedArgs[evidenceIndex + 1];
+  expect(fs.existsSync(evidencePath)).toBe(true);
+  const evidence = JSON.parse(fs.readFileSync(evidencePath, "utf8"));
+  expect(evidence).toHaveLength(1);
+  const diagnostic = JSON.parse(evidence[0].text);
+  expect(diagnostic).toMatchObject({
+    boundary: "thinking_cycle_diagnostic_only_no_authority",
+    gaps: expect.any(Array),
+    steps: expect.any(Array),
+  });
+  // normalizeControllerEvidence rejects timestamps newer than --as-of; both come from
+  // the same instant so the hand-off cannot be rejected at the child's boundary.
+  expect(spawnedArgs[spawnedArgs.indexOf("--as-of") + 1]).toBe(evidence[0].timestamp);
 });

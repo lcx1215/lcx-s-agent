@@ -1127,7 +1127,7 @@ it("preserves numerical inputs while compressing controller history for model co
       derivation: "ohlcv",
       provenance: { origin: "contrary-controller-history-fixture" },
       observedAt: "2026-09-04T21:00:00.000Z",
-      bars: [{ date: "2026-08-31", open: 465, high: 465, low: 465, close: 465 }],
+      bars: [{ date: "2026-08-31", open: 470, high: 470, low: 470, close: 470 }],
     });
     const conflicting = await buildFinanceActiveStrategyResearchEvidence({
       directory,
@@ -1940,6 +1940,66 @@ describe("shared broker account research evidence", () => {
       );
       expect(localPaper.positionSnapshots[0].venue).toBe("paper");
       expect(localPaper.positionSnapshots[0].brokerCash).toBe(999);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+  it("reads moomoo-shaped position rows in the controller account evidence", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "finance-moomoo-account-context-"));
+    try {
+      await appendFinanceBrokerHistory(directory, {
+        kind: "broker_history",
+        accountId: "2942168",
+        venue: "moomoo:paper",
+        query: "reconciliation:moomoo",
+        cursor: "",
+        payload: [
+          {
+            observedAt: "2026-09-22T21:59:00.000Z",
+            brokerCash: 862171.98,
+            equity: 999419.28,
+            // The bridge records `quantity` / `marketValue`, not the Alpaca `qty` /
+            // `market_value` spelling. Reading only the Alpaca shape left the research
+            // evidence with `positions: null` and `positions.invalid_entries`.
+            positions: [
+              {
+                symbol: "US.SPY",
+                quantity: 52,
+                avgPrice: 746.061,
+                marketValue: 38482.6,
+                side: "long",
+              },
+              {
+                symbol: "US.XLF",
+                quantity: 590,
+                avgPrice: 58.295,
+                marketValue: 34290.8,
+                side: "long",
+              },
+            ],
+            protection: { coverage: [] },
+          },
+        ],
+      });
+      const evidence = await buildFinanceBrokerAccountResearchEvidence({
+        directory,
+        asOf,
+        accountId: "2942168",
+        venue: "moomoo:paper",
+      });
+      const summary = JSON.parse(evidence.text);
+      expect(summary.positionSnapshots[0]).toMatchObject({
+        accountId: "2942168",
+        venue: "moomoo:paper",
+        brokerCash: 862171.98,
+        equity: 999419.28,
+        positions: [
+          { symbol: "US.SPY", quantity: 52, marketValue: 38482.6 },
+          { symbol: "US.XLF", quantity: 590, marketValue: 34290.8 },
+        ],
+      });
+      expect(summary.positionSnapshots[0].missingFields).not.toContain("positions");
+      expect(summary.positionSnapshots[0].missingFields).not.toContain("positions.invalid_entries");
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }

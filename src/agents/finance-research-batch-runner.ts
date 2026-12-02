@@ -224,6 +224,16 @@ function identity(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24);
 }
 
+/**
+ * A monthly series stamps `sourceTimestamp` with the *start* of the statistical period, and the
+ * value is published weeks later, so the newest available observation is routinely 45-75 days old
+ * at the moment it is fetched. Gating those records on a 31-day window marked every macro series
+ * stale on every run, which failed the source gate before the committee could ever see the data.
+ * The adapter declares this cadence as `official_lagged`; a bounded grace keeps a genuinely
+ * abandoned series (no release for over three months) failing.
+ */
+const OFFICIAL_LAGGED_FRESHNESS_MINUTES = 100 * 24 * 60;
+
 function assessReceipt(receipt: SourceReceipt, job: PlannedJob) {
   if ("snapshot" in receipt || job.kind === "realtime") {
     const snapshot = (receipt as FinanceRealtimeRefreshReceipt).snapshot;
@@ -249,11 +259,25 @@ function assessReceipt(receipt: SourceReceipt, job: PlannedJob) {
    * mode, where an implausible reading means clock skew worth refusing.
    */
   const observedAtLimitMs = historicalCutoff ? Number.POSITIVE_INFINITY : futureTimestampLimitMs;
-  for (const record of (receipt as FinanceMarketCollectionReceipt).records) {
+  const records = (receipt as FinanceMarketCollectionReceipt).records;
+  // A time series is fetched as a window of observations, so only its newest point answers
+  // "is this series current". Age-gating every point labelled the twelve-month CPI window as
+  // eleven missing-evidence entries — the history the job explicitly asked for — and starved the
+  // quality gate with them. Provenance validity still applies to every record.
+  const isTimeSeries =
+    job.request.collection === "macro_series" || job.request.collection === "eod_history";
+  const newestSourceMs = isTimeSeries
+    ? records.reduce((max, record) => {
+        const parsed = Date.parse(record.sourceTimestamp);
+        return Number.isFinite(parsed) && parsed > max ? parsed : max;
+      }, Number.NEGATIVE_INFINITY)
+    : Number.NaN;
+  for (const record of records) {
     const key = JSON.stringify([record.providerName, record.collection, record.itemId]);
     const sourceTimestampMs = Date.parse(record.sourceTimestamp);
     const observedAtMs = Date.parse(record.observedAt);
     const age = (Date.parse(job.request.asOf) - sourceTimestampMs) / 60_000;
+    const ageGated = !isTimeSeries || sourceTimestampMs === newestSourceMs;
     // Provenance is a validity question, and only these conditions answer it: the record
     // must be timestamped, must not be from after the requested cutoff (the look-ahead
     // guard), must name its source, and must not be an unknown-delay reading.
@@ -273,7 +297,13 @@ function assessReceipt(receipt: SourceReceipt, job: PlannedJob) {
       !record.sourceUrlOrArtifact?.trim();
     if (invalidProvenance) {
       freshnessWarnings.push(`stale_or_invalid_collection_provenance:${key}`);
-    } else if (age > job.freshnessMaxMinutes) {
+    } else if (
+      ageGated &&
+      age >
+        (record.delayStatus === "official_lagged"
+          ? Math.max(job.freshnessMaxMinutes, OFFICIAL_LAGGED_FRESHNESS_MINUTES)
+          : job.freshnessMaxMinutes)
+    ) {
       // Age-only, and only for news: reported with its own prefix so the job is marked
       // needs_review and its evidence is labelled unverified, while the run-level
       // missingEvidence can tell the two apart and not treat a headline's age as a
@@ -471,7 +501,7 @@ export async function runFinanceResearchBatch(
     throw new Error("maxSourceConcurrency must not exceed 8");
   }
   const sourceTimeoutMs = positive(options.sourceTimeoutMs ?? 15_000, "sourceTimeoutMs");
-  const totalTimeoutMs = positive(options.totalTimeoutMs ?? 120_000, "totalTimeoutMs");
+  const totalTimeoutMs = positive(options.totalTimeoutMs ?? 600_000, "totalTimeoutMs");
   const retryAttempts = positive(options.retry?.attempts ?? 1, "retry.attempts", true);
   const requestedJobs = options.targets.reduce(
     (count, target) =>
@@ -734,8 +764,10 @@ export async function runFinanceResearchBatch(
       reservedCallBudget = checkpoint?.reserved() ?? reservedCallBudget;
       active++;
       peakConcurrency = Math.max(peakConcurrency, active);
+      // Declared outside the try so the completion below can report what was actually
+      // dispatched; the reservation is a worst-case hold that must be given back.
+      let httpDispatched = 0;
       try {
-        let httpDispatched = 0;
         const transport = {
           maxSources: maxSourcesPerJob,
           maxSourceConcurrency,
@@ -834,7 +866,7 @@ export async function runFinanceResearchBatch(
         active--;
       }
       if (reservation?.status === "reserved") {
-        checkpoint!.complete(job.jobId, reservation.token, jobs[index]);
+        checkpoint!.complete(job.jobId, reservation.token, jobs[index], httpDispatched);
       }
     }
   };

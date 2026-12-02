@@ -406,7 +406,10 @@ export async function runQualityHarness(
   options: QualityHarnessOptions,
 ): Promise<QualityHarnessReceipt> {
   const request = normalizeQualityRequest(options.request);
-  const maxAttempts = options.maxAttempts ?? 2;
+  // Thinning 2026-11-07: a second repair attempt re-ran most stages (up to 13 more model
+  // calls) for a review DAG that is no longer on the default research path. One attempt is
+  // the honest default; callers that explicitly want repair can still pass 2.
+  const maxAttempts = options.maxAttempts ?? 1;
   if (maxAttempts !== 1 && maxAttempts !== 2) {
     throw new Error("quality harness maxAttempts must be 1 or 2");
   }

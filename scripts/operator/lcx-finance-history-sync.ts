@@ -1,3 +1,9 @@
+/**
+ * Finance history sync.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { reconcileFinanceBrokerHistory } from "../../src/agents/finance-alpaca-history-reconciliation.js";

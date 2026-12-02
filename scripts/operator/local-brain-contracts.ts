@@ -1,3 +1,9 @@
+/**
+ * Local brain contracts.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import {
   LCX_ONTOLOGY_CONTRACT_BOUNDARY_IDS,
   LCX_ONTOLOGY_CONTRACT_FIELD_IDS,

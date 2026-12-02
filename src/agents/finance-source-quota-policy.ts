@@ -96,15 +96,6 @@ export const FINANCE_SOURCE_QUOTA_POLICIES: readonly FinanceQuotaPolicy[] = [
     "observed_and_documented",
     "https://finnhub.io/docs/api",
   ),
-  // Futunn documents this as an IP-wide limit; all data routes share one budget.
-  policy(
-    "futunn",
-    ["webapi.futunn.com"],
-    [{ limit: 100, durationMs: minute }],
-    601,
-    "documented",
-    "https://open.futunn.com/api/overview/rate-limit",
-  ),
   {
     ...policy(
       "alpaca",

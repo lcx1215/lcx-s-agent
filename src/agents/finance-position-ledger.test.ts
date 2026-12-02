@@ -18,6 +18,7 @@ import {
   advanceFinancePositionProjection,
   appendFinanceExecutionReceipt,
   appendFinancePositionAdjustment,
+  appendFinancePositionMarkCorrection,
   closeFinancePositionLedger,
   appendFinancePositionMark,
   appendFinanceBrokerHistory,
@@ -33,8 +34,57 @@ import {
   readFinanceBrokerHistoryRecords,
   reduceFinanceBrokerHistoryRecords,
   readFinanceBrokerHistoryActivities,
+  checkCashReconciliation,
+  CASH_DELTA_TOLERANCE,
+  type FinancePositionMarkCorrection,
 } from "./finance-position-ledger.js";
 import { financePositionLedgerPath } from "./finance-state-dir.js";
+
+describe("checkCashReconciliation cash gate", () => {
+  it("accepts a cashDelta within the traded-cash bound", () => {
+    expect(
+      checkCashReconciliation({ tradedCash: 1000, cashDelta: 2000, evidenceRef: "x" }),
+    ).toEqual({ ok: true });
+  });
+
+  it("refuses a cashDelta beyond 2x the instrument's traded cash", () => {
+    const result = checkCashReconciliation({
+      tradedCash: 1000,
+      cashDelta: 1000 * CASH_DELTA_TOLERANCE + 0.01,
+      evidenceRef: "x",
+    });
+    expect(result.ok).toBe(false);
+  });
+
+  it("accepts a no-trade instrument when a broker cash-flow is cited", () => {
+    expect(
+      checkCashReconciliation({
+        tradedCash: 0,
+        cashDelta: 9855.41,
+        evidenceRef: "broker cash-flow statement 2026-10",
+      }),
+    ).toEqual({ ok: true });
+  });
+
+  it("refuses a no-trade instrument without a broker cash-flow evidence ref", () => {
+    const result = checkCashReconciliation({
+      tradedCash: 0,
+      cashDelta: 9855.41,
+      evidenceRef: "model estimate of residual drift",
+    });
+    expect(result.ok).toBe(false);
+  });
+
+  it("treats exactly 2x traded cash as the inclusive bound", () => {
+    expect(
+      checkCashReconciliation({
+        tradedCash: 500,
+        cashDelta: 500 * CASH_DELTA_TOLERANCE,
+        evidenceRef: "x",
+      }),
+    ).toEqual({ ok: true });
+  });
+});
 
 let sequence = 0;
 
@@ -127,10 +177,22 @@ describe("finance position ledger", () => {
     expect(ledger.unattributedMaintenanceReceiptIds).toEqual([maintenance.receiptId]);
     expect(ledger.maintenancePnlStatus).toBe("unknown_requires_broker_history");
   });
+  it("accepts a moomoo:live maintenance sell as an attributed venue fill", () => {
+    const maintenance = receipt({
+      side: "sell",
+      adapterKind: "venue",
+      venue: "moomoo:live",
+      accountId: "moomoo-account",
+      decisionRef: { source: "account_position_maintenance", id: "maintenance-1" },
+    });
+    const ledger = projectFinancePositions({ receipts: [maintenance] });
+    expect(ledger.venueFillCount).toBe(1);
+    expect(ledger.positions).toEqual([]);
+    expect(ledger.unattributedMaintenanceReceiptIds).toEqual([maintenance.receiptId]);
+  });
   it.each([
     { side: "buy" as const },
     { adapterKind: "paper" as const },
-    { venue: "alpaca:live" },
     { accountId: undefined },
     { accountId: " " },
   ])("refuses unsupported maintenance attribution: %j", (override) => {
@@ -304,6 +366,75 @@ describe("finance position ledger", () => {
     expect(ledger.paperFillCount).toBe(1);
     expect(ledger.venueFillCount).toBe(1);
     expect(ledger.receiptCount).toBe(2);
+  });
+
+  it("applies the contract multiplier to option PnL (100x) while equities stay 1x", () => {
+    const option = "AAPL  261218C00150000";
+
+    // Realized: buy 1 contract @ $5/share, sell @ $6/share => 1 * 100 * $1 = $100.
+    const optionRealized = projectFinancePositions({
+      receipts: [
+        receipt({
+          instrument: option,
+          side: "buy",
+          quantity: 1,
+          recordedAt: "2026-09-18T01:00:00Z",
+          fill: {
+            filledQuantity: 1,
+            fillPrice: 5,
+            filledAt: "2026-09-18T01:00:00Z",
+            venueRef: "paper",
+          },
+        }),
+        receipt({
+          instrument: option,
+          side: "sell",
+          quantity: 1,
+          recordedAt: "2026-09-18T02:00:00Z",
+          fill: {
+            filledQuantity: 1,
+            fillPrice: 6,
+            filledAt: "2026-09-18T02:00:00Z",
+            venueRef: "paper",
+          },
+        }),
+      ],
+    }).positions.find((p) => p.instrument === option)!;
+    expect(optionRealized.realizedPnl).toBe(100);
+
+    const equityRealized = projectFinancePositions({
+      receipts: [
+        fill("buy", 1, 5, "2026-09-18T01:00:00Z"),
+        fill("sell", 1, 6, "2026-09-18T02:00:00Z"),
+      ],
+    }).positions.find((p) => p.instrument === "AAPL")!;
+    expect(equityRealized.realizedPnl).toBe(1);
+
+    // Unrealized: open 1 contract @ $5/share, mark @ $7/share => 1 * 100 * $2 = $200.
+    const optionUnrealized = projectFinancePositions({
+      receipts: [
+        receipt({
+          instrument: option,
+          side: "buy",
+          quantity: 1,
+          recordedAt: "2026-09-18T01:00:00Z",
+          fill: {
+            filledQuantity: 1,
+            fillPrice: 5,
+            filledAt: "2026-09-18T01:00:00Z",
+            venueRef: "paper",
+          },
+        }),
+      ],
+      marks: [{ instrument: option, price: 7, at: "2026-09-18T02:00:00Z" }],
+    }).positions.find((p) => p.instrument === option)!;
+    expect(optionUnrealized.unrealizedPnl).toBe(200);
+
+    const equityUnrealized = projectFinancePositions({
+      receipts: [fill("buy", 1, 5, "2026-09-18T01:00:00Z")],
+      marks: [{ instrument: "AAPL", price: 7, at: "2026-09-18T02:00:00Z" }],
+    }).positions.find((p) => p.instrument === "AAPL")!;
+    expect(equityUnrealized.unrealizedPnl).toBe(2);
   });
 });
 
@@ -2481,7 +2612,13 @@ it("keeps latest reconciliation on one snapshot while yielding across an externa
 
 it("applies a reconciliation adjustment without inventing a fill or a short", async () => {
   const directory = await storeDirectory();
-  await appendFinanceExecutionReceipt(directory, receipt({ quantity: 10 }));
+  // The adjustment names the account whose broker snapshot produced it, so the receipt it
+  // reconciles must carry the same scope; an unscoped receipt belongs to no account and a
+  // scoped adjustment must not reach it.
+  await appendFinanceExecutionReceipt(
+    directory,
+    receipt({ quantity: 10, accountId: "account-1", venue: "alpaca:paper" }),
+  );
   expect(
     (await readFinancePositionLedger(directory)).ledger.positions.find(
       (position) => position.instrument === "AAPL",
@@ -2519,4 +2656,317 @@ it("applies a reconciliation adjustment without inventing a fill or a short", as
   await expect(readFinancePositionLedger(directory)).rejects.toThrow(
     "position adjustment would flip the position sign",
   );
+});
+
+it("keeps one account's reconciliation from flipping another account's same instrument", async () => {
+  const directory = await storeDirectory();
+  // The real shape that crashed the full projection: an alpaca EFA short and a moomoo EFA
+  // long merged into -617, so the alpaca +922 flatten went from negative to positive and
+  // threw. Scoped buckets must keep the two books apart while the global view still merges
+  // them by instrument.
+  await appendFinanceExecutionReceipt(
+    directory,
+    receipt({
+      receiptId: "alpaca-efa-short",
+      instrument: "EFA",
+      side: "sell",
+      quantity: 922,
+      accountId: "alpaca-account",
+      venue: "alpaca:paper",
+      recordedAt: "2026-10-01T14:00:00Z",
+    }),
+  );
+  await appendFinanceExecutionReceipt(
+    directory,
+    receipt({
+      receiptId: "moomoo-efa-long",
+      instrument: "EFA",
+      side: "buy",
+      quantity: 305,
+      accountId: "moomoo-account",
+      venue: "moomoo:paper",
+      recordedAt: "2026-11-16T18:53:03Z",
+    }),
+  );
+  await appendFinancePositionAdjustment(directory, {
+    schemaVersion: "lcx_finance_position_adjustment_v1",
+    adjustmentId: "alpaca-efa-flatten",
+    accountId: "alpaca-account",
+    venue: "alpaca:paper",
+    instrument: "EFA",
+    quantityDelta: 922,
+    reason: "manual_broker_reconciliation",
+    evidenceRef: "broker-snapshot:2026-11-16T22:30:54Z",
+    recordedAt: "2026-10-01T14:05:00Z",
+  });
+
+  const ledger = await readFinancePositionLedger(directory);
+  expect(ledger.ledger.positions.find((position) => position.instrument === "EFA")).toMatchObject({
+    quantity: 305,
+    averageCost: 100,
+  });
+
+  const alpaca = await readFinanceAccountPositionLedger(directory, {
+    accountId: "alpaca-account",
+    venue: "alpaca:paper",
+  });
+  expect(alpaca.ledger.positions.find((position) => position.instrument === "EFA")?.quantity).toBe(
+    0,
+  );
+  const moomoo = await readFinanceAccountPositionLedger(directory, {
+    accountId: "moomoo-account",
+    venue: "moomoo:paper",
+  });
+  expect(moomoo.ledger.positions.find((position) => position.instrument === "EFA")?.quantity).toBe(
+    305,
+  );
+});
+
+it("accepts a cash-only reconciliation (quantityDelta 0, nonzero cashDelta) and leaves quantity untouched", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "Cash-Only-"));
+  directories.push(directory);
+  await appendFinanceExecutionReceipt(
+    directory,
+    receipt({ instrument: "VTEB", quantity: 10, recordedAt: "2026-10-27T07:00:00Z" }),
+  );
+  const cashOnly = {
+    schemaVersion: "lcx_finance_position_adjustment_v1" as const,
+    adjustmentId: "cash-1",
+    accountId: "account-1",
+    venue: "alpaca:paper",
+    instrument: "VTEB",
+    quantityDelta: 0,
+    cashDelta: 9855.41,
+    reason: "manual_broker_reconciliation" as const,
+    evidenceRef: "broker-snapshot:2026-10-27T07:17:36Z",
+    recordedAt: "2026-10-27T08:00:00.000Z",
+  };
+  expect((await appendFinancePositionAdjustment(directory, cashOnly)).appended).toBe(true);
+  const after = await readFinancePositionLedger(directory);
+  // A cash-only correction must not move the quantity; the cashDelta is carried for the gap.
+  expect(after.ledger.positions.find((p) => p.instrument === "VTEB")?.quantity).toBe(10);
+  expect(after.adjustments.find((a) => a.adjustmentId === "cash-1")?.cashDelta).toBe(9855.41);
+});
+
+it("rejects an adjustment that changes neither quantity nor cash", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "Cash-Bad-"));
+  directories.push(directory);
+  const bad = {
+    schemaVersion: "lcx_finance_position_adjustment_v1" as const,
+    adjustmentId: "bad-1",
+    accountId: "account-1",
+    venue: "alpaca:paper",
+    instrument: "VTEB",
+    quantityDelta: 0,
+    reason: "manual_broker_reconciliation" as const,
+    evidenceRef: "broker-snapshot:2026-10-27T07:17:36Z",
+    recordedAt: "2026-10-27T08:00:00.000Z",
+  };
+  await expect(appendFinancePositionAdjustment(directory, bad)).rejects.toThrow();
+});
+
+describe("position cash flows", () => {
+  const longWithMark = () =>
+    projectFinancePositions({
+      receipts: [fill("buy", 10, 100, "2026-09-18T01:00:00Z")],
+      marks: [{ instrument: "AAPL", price: 110, at: "2026-09-18T02:00:00Z" }],
+    });
+
+  it("leaves the price-only shape untouched when no cash flows are supplied", () => {
+    const ledger = longWithMark();
+    expect(ledger.pnlBasis).toBe("gross_fill_price_only");
+    expect(ledger.cashFlowBasis).toBeUndefined();
+    expect(ledger.cashIncome).toBeUndefined();
+    expect(ledger.netPnlAfterCashFlows).toBeUndefined();
+    expect(ledger.positions[0]?.cashIncome).toBeUndefined();
+  });
+
+  it("attributes a dividend to the instrument that earned it", () => {
+    const ledger = projectFinancePositions({
+      receipts: [fill("buy", 10, 100, "2026-09-18T01:00:00Z")],
+      marks: [{ instrument: "AAPL", price: 110, at: "2026-09-18T02:00:00Z" }],
+      cashFlows: [
+        { kind: "dividend", amount: 25, instrument: "AAPL", activityId: "div-1" },
+        { kind: "dividend", amount: -5, instrument: "AAPL", activityId: "div-1-withholding" },
+      ],
+    });
+    expect(ledger.cashFlowBasis).toBe("broker_activities");
+    expect(ledger.positions[0]).toMatchObject({ cashIncome: 20 });
+    expect(ledger.cashIncome).toBe(20);
+    // 10 shares x (110 - 100) price PnL + 20 net dividend.
+    expect(ledger.netPnlAfterCashFlows).toBe(120);
+    // The price basis is still price-only; the income is reported beside it, not inside it.
+    expect(ledger.realizedPnl).toBe(0);
+    expect(ledger.unrealizedPnl).toBe(100);
+  });
+
+  it("treats a negative interest flow as a financing cost, not negative income", () => {
+    const ledger = projectFinancePositions({
+      receipts: [fill("buy", 10, 100, "2026-09-18T01:00:00Z")],
+      marks: [{ instrument: "AAPL", price: 110, at: "2026-09-18T02:00:00Z" }],
+      cashFlows: [{ kind: "interest", amount: -8, activityId: "margin-interest-1" }],
+    });
+    expect(ledger.cashIncome).toBe(0);
+    expect(ledger.financingCost).toBe(8);
+    expect(ledger.netPnlAfterCashFlows).toBe(92);
+  });
+
+  it("models an explicit borrow fee (kind: financing) as a financing cost — the defining short cost", () => {
+    // A short pays a borrow fee; it must land in financingCost, never leak into cashIncome,
+    // even when the same negative sign on an `interest` flow would also be a financing cost.
+    const ledger = projectFinancePositions({
+      receipts: [fill("buy", 10, 100, "2026-09-18T01:00:00Z")],
+      marks: [{ instrument: "AAPL", price: 110, at: "2026-09-18T02:00:00Z" }],
+      cashFlows: [
+        { kind: "financing", amount: -3.25, instrument: "AAPL", activityId: "borrow-1" },
+        { kind: "financing", amount: 0.5, instrument: "AAPL", activityId: "borrow-rebate-1" },
+      ],
+    });
+    expect(ledger.cashIncome).toBe(0);
+    expect(ledger.positions[0]).toMatchObject({ financingCost: 2.75 });
+    expect(ledger.financingCost).toBe(2.75);
+    // 100 price PnL - 2.75 borrow fee (the rebate offsets part of it).
+    expect(ledger.netPnlAfterCashFlows).toBe(97.25);
+  });
+
+  it("treats a commission as a trading cost and a transfer as capital, not performance", () => {
+    const ledger = projectFinancePositions({
+      receipts: [fill("buy", 10, 100, "2026-09-18T01:00:00Z")],
+      marks: [{ instrument: "AAPL", price: 110, at: "2026-09-18T02:00:00Z" }],
+      cashFlows: [
+        { kind: "fee", amount: -1.5, instrument: "AAPL", activityId: "fee-1" },
+        { kind: "transfer", amount: 5_000, activityId: "deposit-1" },
+      ],
+    });
+    expect(ledger.positions[0]).toMatchObject({ tradingCost: 1.5 });
+    expect(ledger.tradingCost).toBe(1.5);
+    expect(ledger.capitalTransfers).toBe(5_000);
+    expect(ledger.netPnlAfterCashFlows).toBe(98.5);
+  });
+
+  it("keeps the net total null when an open position has no mark", () => {
+    const ledger = projectFinancePositions({
+      receipts: [fill("buy", 10, 100, "2026-09-18T01:00:00Z")],
+      cashFlows: [{ kind: "dividend", amount: 25, instrument: "AAPL", activityId: "div-1" }],
+    });
+    expect(ledger.cashIncome).toBe(25);
+    expect(ledger.netPnlAfterCashFlows).toBeNull();
+    // The realized side needs no mark, so it stays a number instead of being withheld.
+    expect(ledger.realizedNetPnl).toBe(25);
+  });
+});
+
+describe("mark corrections", () => {
+  const MARK_AT = "2026-09-18T02:00:00Z";
+  const base = {
+    receipts: [fill("buy", 10, 100, "2026-09-18T01:00:00Z")],
+    marks: [{ instrument: "AAPL", price: 110, at: MARK_AT }],
+  };
+  const correction = (over: Partial<FinancePositionMarkCorrection> = {}) =>
+    ({
+      schemaVersion: "lcx_finance_mark_correction_v1" as const,
+      instrument: "AAPL",
+      at: MARK_AT,
+      supersedesPrice: 110,
+      price: 112,
+      source: "operator-review",
+      reason: "the recorded print was a stale quote from another source",
+      evidenceRef: "broker-close:2026-09-18",
+      recordedAt: "2026-09-18T03:00:00Z",
+      ...over,
+    }) satisfies FinancePositionMarkCorrection;
+
+  it("replaces the recorded price and reports what it replaced", () => {
+    const ledger = projectFinancePositions({
+      ...base,
+      markCorrections: [correction()],
+    });
+    expect(ledger.positions[0]).toMatchObject({ markPrice: 112, unrealizedPnl: 120 });
+    expect(ledger.markCorrections).toEqual([
+      expect.objectContaining({ supersedesPrice: 110, price: 112, instrument: "AAPL" }),
+    ]);
+  });
+
+  it("chains two corrections for the same instant", () => {
+    const ledger = projectFinancePositions({
+      ...base,
+      markCorrections: [
+        correction({ recordedAt: "2026-09-18T03:00:00Z" }),
+        correction({
+          supersedesPrice: 112,
+          price: 115,
+          recordedAt: "2026-09-18T04:00:00Z",
+          reason: "the vendor republished the close",
+        }),
+      ],
+    });
+    expect(ledger.positions[0]?.markPrice).toBe(115);
+    expect(ledger.markCorrections).toHaveLength(2);
+  });
+
+  it("refuses a correction whose superseded price is not the one in effect", () => {
+    const ledger = projectFinancePositions({
+      ...base,
+      markCorrections: [correction({ supersedesPrice: 111 })],
+    });
+    expect(ledger.positions[0]?.markPrice).toBe(110);
+    expect(ledger.rejectedMarkCorrections?.[0]).toContain("supersedes_mismatch");
+  });
+
+  it("refuses a correction with no mark at that instant instead of creating one", () => {
+    const ledger = projectFinancePositions({
+      receipts: base.receipts,
+      markCorrections: [correction()],
+    });
+    expect(ledger.positions[0]?.markPrice).toBeUndefined();
+    expect(ledger.rejectedMarkCorrections?.[0]).toContain("no_mark_at_that_instant");
+  });
+
+  it("stores a correction idempotently and keys it by the price it supersedes", async () => {
+    const directory = await storeDirectory();
+    await appendFinanceExecutionReceipt(directory, pastReceipt({ instrument: "AAPL" }));
+    await appendFinancePositionMark(directory, { instrument: "AAPL", price: 110, at: MARK_AT });
+
+    const first = await appendFinancePositionMarkCorrection(directory, correction());
+    expect(first.appended).toBe(true);
+    // Replaying the identical correction is a no-op, not a second application.
+    expect((await appendFinancePositionMarkCorrection(directory, correction())).appended).toBe(
+      false,
+    );
+    // A different correction for the same (instrument, at, supersedesPrice) is refused, so the
+    // reviewed one cannot be silently replaced.
+    await expect(
+      appendFinancePositionMarkCorrection(directory, correction({ price: 113 })),
+    ).rejects.toThrow(/different content/u);
+
+    // A second correction that supersedes the new price is a distinct state transition.
+    const chained = await appendFinancePositionMarkCorrection(
+      directory,
+      correction({
+        supersedesPrice: 112,
+        price: 115,
+        recordedAt: "2026-09-18T04:00:00Z",
+      }),
+    );
+    expect(chained.appended).toBe(true);
+
+    const read = await readFinancePositionLedger(directory);
+    expect(read.markCorrectionRecordCount).toBe(2);
+    expect(read.ledger.positions[0]?.markPrice).toBe(115);
+  });
+
+  it("keeps a correction out of a view dated before it was reviewed", async () => {
+    const directory = await storeDirectory();
+    await appendFinancePositionMark(directory, { instrument: "AAPL", price: 110, at: MARK_AT });
+    await appendFinanceExecutionReceipt(directory, pastReceipt({ instrument: "AAPL" }));
+    await appendFinancePositionMarkCorrection(
+      directory,
+      correction({ recordedAt: "2026-09-18T03:00:00Z" }),
+    );
+
+    const before = await readFinancePositionLedger(directory, { asOf: "2026-09-18T02:30:00Z" });
+    expect(before.ledger.positions[0]?.markPrice).toBe(110);
+    const after = await readFinancePositionLedger(directory, { asOf: "2026-09-18T03:30:00Z" });
+    expect(after.ledger.positions[0]?.markPrice).toBe(112);
+  });
 });

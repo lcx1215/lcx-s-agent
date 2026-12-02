@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { latestCompletedWeekdaySessionDate } from "./finance-cycle-schedule.js";
 import {
   buildFinanceResumptionBrief,
   FINANCE_RESUMPTION_BRIEF_SCHEMA_VERSION,
@@ -13,6 +14,17 @@ import {
 
 function makeTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "lcx-resumption-test-"));
+}
+
+/** Same owner the writer uses, so the probe never pins a calendar date that expires. */
+function sessionDateOf(iso: string): string {
+  return latestCompletedWeekdaySessionDate(iso);
+}
+
+function nextCalendarDate(date: string): string {
+  const next = new Date(`${date}T00:00:00.000Z`);
+  next.setUTCDate(next.getUTCDate() + 1);
+  return next.toISOString().slice(0, 10);
 }
 
 function freshBrief(
@@ -65,6 +77,22 @@ describe("finance-resumption-brief persistence", () => {
     expect(markdown).toContain("Resumption brief");
     expect(markdown).toContain("read-only observation");
   });
+
+  it("keeps only the most recent brief pairs", () => {
+    const base = Date.now();
+    for (let index = 0; index < 45; index += 1) {
+      const brief = {
+        ...freshBrief(directory, "forced"),
+        generatedAt: new Date(base - (45 - index) * 1000).toISOString(),
+      };
+      writeFinanceResumptionBrief(directory, brief);
+    }
+    const pairs = fs
+      .readdirSync(directory)
+      .filter((name) => /^resumption-brief-\d+\.(json|md)$/.test(name));
+    expect(pairs).toHaveLength(80);
+    expect(fs.existsSync(path.join(directory, "resumption-brief-latest.json"))).toBe(true);
+  });
 });
 
 describe("finance-resumption-brief due detection", () => {
@@ -77,15 +105,17 @@ describe("finance-resumption-brief due detection", () => {
   });
 
   it("is due when no brief exists", () => {
-    expect(
-      isResumptionBriefDue({ directory, now: new Date().toISOString(), sessionDate: "2026-10-23" }),
-    ).toBe(true);
+    const now = new Date().toISOString();
+    expect(isResumptionBriefDue({ directory, now, sessionDate: sessionDateOf(now) })).toBe(true);
   });
 
   it("is not due for a recent brief on the same session", () => {
-    const now = new Date().toISOString();
-    writeFinanceResumptionBrief(directory, freshBrief(directory, "forced"));
-    expect(isResumptionBriefDue({ directory, now, sessionDate: "2026-10-23" })).toBe(false);
+    const brief = freshBrief(directory, "forced");
+    const now = brief.generatedAt;
+    writeFinanceResumptionBrief(directory, brief);
+    expect(
+      isResumptionBriefDue({ directory, now, sessionDate: sessionDateOf(brief.generatedAt) }),
+    ).toBe(false);
   });
 
   it("is due when the last brief is older than the gap window", () => {
@@ -101,15 +131,20 @@ describe("finance-resumption-brief due detection", () => {
         basis: "unknown",
       },
     });
-    expect(
-      isResumptionBriefDue({ directory, now: new Date().toISOString(), sessionDate: "2026-10-23" }),
-    ).toBe(true);
+    const now = new Date().toISOString();
+    expect(isResumptionBriefDue({ directory, now, sessionDate: sessionDateOf(now) })).toBe(true);
   });
 
   it("is due when a new session date has started", () => {
-    writeFinanceResumptionBrief(directory, freshBrief(directory, "forced"));
+    const brief = freshBrief(directory, "forced");
+    const now = brief.generatedAt;
+    writeFinanceResumptionBrief(directory, brief);
     expect(
-      isResumptionBriefDue({ directory, now: new Date().toISOString(), sessionDate: "2026-10-24" }),
+      isResumptionBriefDue({
+        directory,
+        now,
+        sessionDate: nextCalendarDate(sessionDateOf(brief.generatedAt)),
+      }),
     ).toBe(true);
   });
 });

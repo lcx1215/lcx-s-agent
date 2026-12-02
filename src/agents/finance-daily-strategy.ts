@@ -1,3 +1,4 @@
+import { parseFinanceRiskBudget, parseFinanceSelection } from "./finance-risk-budget.js";
 import type { FinanceStrategyRule } from "./finance-strategy-rule-ledger.js";
 
 export const FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES = 253;
@@ -50,6 +51,19 @@ export function validateFinanceDailyStrategyDeclaration(
       `strategy ${rule.ruleId}: lookbackMonths must be an explicit integer from 1 to 120`,
     );
   }
+  // Optional sizing/selection. Absent means the historical behaviour (all instruments with a
+  // positive trend, inverse-volatility weights summing to the invested fraction), so an
+  // existing declaration keeps its exact meaning. Present means the rule states a drawdown
+  // budget or a ranking, and the executor must honour it rather than normalise to fully
+  // invested.
+  const frozenRecord =
+    frozen && typeof frozen === "object" ? (frozen as Record<string, unknown>) : {};
+  const selection = parseFinanceSelection(
+    frozenRecord.selection,
+    rule.ruleId,
+    rule.instruments.length,
+  );
+  const riskBudget = parseFinanceRiskBudget(frozenRecord.riskBudget, rule.ruleId);
   if (
     rule.schedule.kind !== "monthly" ||
     rule.schedule.at !== "last_trading_day" ||
@@ -65,6 +79,8 @@ export function validateFinanceDailyStrategyDeclaration(
     formVersion: rule.formVersion,
     lookbackMonths: lookback,
     instruments: [...rule.instruments],
+    ...(selection === undefined ? {} : { selection }),
+    ...(riskBudget === undefined ? {} : { riskBudget }),
   };
 }
 

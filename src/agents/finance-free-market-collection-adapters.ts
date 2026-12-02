@@ -508,10 +508,22 @@ function eastmoneyWindow(request: FinanceMarketCollectionRequest): {
 } {
   const asOfDay = new Date(`${new Date(request.asOf).toISOString().slice(0, 10)}T00:00:00.000Z`);
   const end = eastmoneyCompactDay(request.toDate, asOfDay);
-  const fallbackStart = new Date(
-    Date.parse(`${end.slice(0, 4)}-${end.slice(4, 6)}-${end.slice(6, 8)}T00:00:00.000Z`) -
-      365 * 24 * 60 * 60 * 1_000,
+  const endMs = Date.parse(
+    `${end.slice(0, 4)}-${end.slice(4, 6)}-${end.slice(6, 8)}T00:00:00.000Z`,
   );
+  // `limit` is how many bars the caller intends to keep, not how many calendar days to
+  // request. Fetching a fixed 365-day window made every long-history read silently return
+  // one year: the universe selector asks for `HISTORY_LIMIT = 1200` bars (the declared
+  // 750-bar minimum needs ~3 years), so its eligibility screen rejected every symbol the
+  // provider could serve and selected a one-name universe. A US session year holds ~252
+  // trading days, so 1.5 calendar days per requested bar leaves room for weekends,
+  // holidays and halts without over-fetching.
+  const requestedBars =
+    typeof request.limit === "number" && Number.isFinite(request.limit) && request.limit > 0
+      ? Math.ceil(request.limit)
+      : 20;
+  const calendarDays = Math.min(7_300, Math.max(365, Math.ceil((requestedBars * 3) / 2)));
+  const fallbackStart = new Date(endMs - calendarDays * 24 * 60 * 60 * 1_000);
   return { beg: eastmoneyCompactDay(request.fromDate, fallbackStart), end };
 }
 

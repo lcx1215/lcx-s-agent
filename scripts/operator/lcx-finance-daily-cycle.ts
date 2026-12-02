@@ -1,3 +1,9 @@
+/**
+ * Finance daily cycle.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { createHash } from "node:crypto";
 import { readFile as readPortfolioFile } from "node:fs/promises";
 import type { createFinanceAlpacaCycleController } from "../../src/agents/finance-alpaca-cycle-controller.js";
@@ -28,20 +34,188 @@ import { reconcileFinanceBrokerHistory } from "../../src/agents/finance-alpaca-h
 import { syncConfiguredAlpacaPaperHistory } from "../../src/agents/finance-alpaca-history-sync.js";
 import { fetchAlpacaAccountSnapshot } from "../../src/agents/finance-alpaca-run.js";
 import { financeReadFailureDiagnostic } from "../../src/agents/finance-alpaca-safety-transport.js";
+import { normalQuantile, probabilisticSharpe } from "../../src/agents/finance-confidence-bounds.js";
+import { financeEtClock } from "../../src/agents/finance-cycle-schedule.js";
 import {
   refreshFinanceEodBarsAndMarks,
   runFinanceDailyCycle,
+  type FinanceDailyCycleVenue,
 } from "../../src/agents/finance-daily-cycle.js";
 import { bindFinanceDailyStrategy } from "../../src/agents/finance-daily-strategy.js";
+import { summarizeFinanceFailures } from "../../src/agents/finance-failure-policy.js";
 import { FinanceHttpBodyAbortError } from "../../src/agents/finance-http-body.js";
-import { readFinanceLinkHealth } from "../../src/agents/finance-link-health.js";
+import { MoomooBridgeClient, type MoomooBridge } from "../../src/agents/finance-moomoo-bridge.js";
+import { createFinanceMoomooCycleController } from "../../src/agents/finance-moomoo-cycle-controller.js";
+import { syncMoomooHistory } from "../../src/agents/finance-moomoo-history-sync.js";
+import { assertMoomooRunReady } from "../../src/agents/finance-moomoo-readiness.js";
 import { backfillOutcomes } from "../../src/agents/finance-outcome-backfill.js";
+import {
+  financeOutcomeFeedbackPolicySchema,
+  type FinanceOutcomeFeedbackPolicy,
+} from "../../src/agents/finance-outcome-feedback.js";
+import { readFinancePortfolioCandidateLedger } from "../../src/agents/finance-portfolio-candidate-ledger.js";
 import {
   financePortfolioPlanSchema,
   validateFinancePortfolioPlan,
 } from "../../src/agents/finance-portfolio-composition.js";
 import { readFinancePositionLedger } from "../../src/agents/finance-position-ledger.js";
 import { buildReflection } from "../../src/agents/finance-reflection.js";
+import { runResearchBatch } from "../../src/agents/finance-research-batch.js";
+
+/**
+ * What a Live run must be able to show (2026-11-24 review against Bailey & Lopez de Prado, Harvey
+ * Liu & Zhu, and the staged-capital practice of multi-manager platforms). Two independent proofs,
+ * both on Paper, then a capital ramp on Live:
+ *  1. a rule: an active rule with >= 20 closes whose mean return per close is positive at a
+ *     Bonferroni-adjusted one-sided 95% bound across every rule on file (with 13 rules that is
+ *     z = 2.66 instead of 1.645: a strategy picked from many must clear a higher bar), with the rule's standard
+ *     error already inflated for closes that share one market path;
+ *  2. the book: >= 60 trading days of Paper equity whose probabilistic Sharpe ratio against zero
+ *     is >= 95% and whose length is at least the minimum track record for that Sharpe.
+ * Live then sizes from a fraction of its equity: 25% for its first 20 trading days, +25% per 20
+ * more, back to 25% after a 10% drawdown from the Live peak. Stricter only.
+ */
+const LIVE_MIN_PAPER_CLOSED_OUTCOMES = 20;
+const LIVE_MIN_PAPER_TRADING_DAYS = 60;
+const LIVE_RAMP_STEP_DAYS = 20;
+const LIVE_RAMP_RESET_DRAWDOWN = 0.1;
+const EQUITY_HISTORY_FILENAME = "venue-equity-history.jsonl";
+
+type EquityHistoryRow = {
+  date: string;
+  at: string;
+  venue: string;
+  accountId: string;
+  equity: number;
+};
+
+async function readEquityHistory(directory: string, venue: string): Promise<EquityHistoryRow[]> {
+  const { readFile } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const text = await readFile(join(directory, EQUITY_HISTORY_FILENAME), "utf8").catch(() => "");
+  const byDate = new Map<string, EquityHistoryRow>();
+  for (const line of text.split("\n")) {
+    try {
+      const row = JSON.parse(line) as EquityHistoryRow;
+      if (row.venue === venue && typeof row.date === "string" && row.equity > 0) {
+        byDate.set(row.date, row);
+      }
+    } catch {
+      // skipped
+    }
+  }
+  return [...byDate.values()].toSorted((left, right) => left.date.localeCompare(right.date));
+}
+
+/** One observed broker equity per venue and New York date: the series every track-record test reads. */
+async function appendEquityHistory(directory: string, row: EquityHistoryRow): Promise<void> {
+  const existing = await readEquityHistory(directory, row.venue);
+  if (existing.some((prior) => prior.date === row.date && prior.accountId === row.accountId)) {
+    return;
+  }
+  const { appendFile, mkdir } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  await mkdir(directory, { recursive: true });
+  await appendFile(join(directory, EQUITY_HISTORY_FILENAME), `${JSON.stringify(row)}\n`, "utf8");
+}
+
+function dailyReturns(rows: readonly EquityHistoryRow[]): number[] {
+  const out: number[] = [];
+  for (let index = 1; index < rows.length; index += 1) {
+    if (rows[index].accountId === rows[index - 1].accountId) {
+      out.push(rows[index].equity / rows[index - 1].equity - 1);
+    }
+  }
+  return out;
+}
+
+async function paperProofForLive(
+  directory: string,
+): Promise<{ ok: boolean; reason: string; rampFraction: number }> {
+  try {
+    const { readFile } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const parsed = JSON.parse(
+      await readFile(join(directory, "strategy-rule-performance-latest.json"), "utf8"),
+    ) as {
+      venue?: unknown;
+      rules?: {
+        ruleId?: unknown;
+        state?: unknown;
+        sampleSize?: unknown;
+        meanReturn?: unknown;
+        returnStandardError?: unknown;
+      }[];
+    };
+    if (typeof parsed.venue !== "string" || !parsed.venue.endsWith(":paper")) {
+      return { ok: false, reason: "no paper performance review on file", rampFraction: 0 };
+    }
+    const rules = parsed.rules ?? [];
+    const z = normalQuantile(1 - 0.05 / Math.max(1, rules.length));
+    const proven = rules.find(
+      (rule) =>
+        rule.state === "active" &&
+        typeof rule.sampleSize === "number" &&
+        rule.sampleSize >= LIVE_MIN_PAPER_CLOSED_OUTCOMES &&
+        typeof rule.meanReturn === "number" &&
+        typeof rule.returnStandardError === "number" &&
+        rule.meanReturn - z * rule.returnStandardError > 0,
+    );
+    if (proven === undefined) {
+      const best = Math.max(0, ...rules.map((rule) => Number(rule.sampleSize) || 0));
+      return {
+        ok: false,
+        reason: `best active rule has ${best} closed outcomes; need ${LIVE_MIN_PAPER_CLOSED_OUTCOMES} with a positive lower bound at z=${z.toFixed(2)} (${rules.length} rules tried)`,
+        rampFraction: 0,
+      };
+    }
+    const paper = await readEquityHistory(directory, parsed.venue);
+    const book = probabilisticSharpe(dailyReturns(paper));
+    if (
+      book === null ||
+      book.observations < LIVE_MIN_PAPER_TRADING_DAYS ||
+      book.probabilisticSharpe < 0.95 ||
+      book.observations < book.minimumTrackRecord
+    ) {
+      return {
+        ok: false,
+        reason:
+          book === null
+            ? `paper book has ${paper.length} equity days; need ${LIVE_MIN_PAPER_TRADING_DAYS}`
+            : `paper book: ${book.observations} days, PSR ${(book.probabilisticSharpe * 100).toFixed(1)}%, minimum track record ${Number.isFinite(book.minimumTrackRecord) ? Math.ceil(book.minimumTrackRecord) : "inf"} days; need >= ${LIVE_MIN_PAPER_TRADING_DAYS} days, PSR >= 95% and length >= minimum`,
+        rampFraction: 0,
+      };
+    }
+    const live = await readEquityHistory(directory, "moomoo:live");
+    let peak = 0;
+    let since = 0;
+    for (const row of live) {
+      peak = Math.max(peak, row.equity);
+      since = (peak - row.equity) / peak >= LIVE_RAMP_RESET_DRAWDOWN ? 0 : since + 1;
+    }
+    const rampFraction = Math.min(1, 0.25 * (1 + Math.floor(since / LIVE_RAMP_STEP_DAYS)));
+    return {
+      ok: true,
+      reason: `rule ${String(proven.ruleId)} and the paper book (${book.observations} days, PSR ${(book.probabilisticSharpe * 100).toFixed(1)}%) proven; live sizes from ${(rampFraction * 100).toFixed(0)}% of equity`,
+      rampFraction,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: error instanceof Error ? error.message : String(error),
+      rampFraction: 0,
+    };
+  }
+}
+
+/** Orders a Paper run may place; Paper only. See the parse step for why. */
+const PAPER_MIN_ORDERS_PER_RUN = 30;
+/**
+ * Paper uses the index hedge, not the trend-short sleeve (backtest 2007-2026, net of costs, on
+ * this universe): shorting down-trend single names lost -2.9%/yr on its own and cut the book's
+ * CAGR from 10.9% to 5.7%; the beta hedge kept CAGR at 10.3% and cut max drawdown from -31% to
+ * -19%. The sleeve stays available through `shortSleeveMax` for a strategy that earns it.
+ */
 import {
   readFinanceResearchEquityUniverseSnapshot,
   type FinanceResearchEquityUniverseSnapshot,
@@ -59,6 +233,10 @@ import {
 } from "../../src/agents/finance-state-dir.js";
 import { readFinanceStrategyRuleLedger } from "../../src/agents/finance-strategy-rule-ledger.js";
 import {
+  readFinanceStrategyRulePerformanceLatest,
+  type FinanceStrategyRulePerformance,
+} from "../../src/agents/finance-strategy-rule-performance.js";
+import {
   createFinanceTradeDecisionReviewer,
   type FinanceTradeDecisionReviewer,
 } from "../../src/agents/finance-trade-decision-review.js";
@@ -68,6 +246,7 @@ import {
 } from "../../src/agents/finance-trade-review-evidence.js";
 import { createFinanceWriteTransport } from "../../src/agents/finance-write-transport.js";
 import { loadConfig } from "../../src/config/config.js";
+import { runFinanceCandidateResearch } from "./lcx-finance-candidate-research.js";
 import { DEFAULT_WORKSPACE_DIR } from "./lcx-local-paths.js";
 
 // Named in `finance-state-dir.ts` alongside the rest of the plane: the cycle writes these and the
@@ -174,23 +353,8 @@ async function appendScoredOutcomes(
   };
 }
 
-/**
- * The plane's own wiring, asked inside the run that goes unattended.
- *
- * Kept from failing the cycle: a health check that aborts the run it is checking would turn an
- * observation into an outage. It reports its own failure instead, so "the check could not run"
- * never reads as "the wiring is fine".
- */
-async function safeLinkHealth(directory: string): Promise<unknown> {
-  try {
-    return await readFinanceLinkHealth({ directory });
-  } catch (error) {
-    return {
-      schemaVersion: "lcx_finance_link_health_v1",
-      ok: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
+function asFinanceDailyCycleVenue(value: string): FinanceDailyCycleVenue {
+  return value === "moomoo" ? "moomoo" : value === "paper" ? "paper" : "alpaca";
 }
 
 type Mode = "day" | "night";
@@ -205,9 +369,14 @@ type Options = Readonly<{
   coreWeightFraction: number;
   place: boolean;
   checkExecution: boolean;
-  venue: "paper" | "alpaca";
+  /** Refresh reconciliation/marks/protection without proposing or placing new exposure. */
+  maintenanceOnly: boolean;
+  venue: FinanceDailyCycleVenue;
+  /** Moomoo execution mode; only meaningful when venue is moomoo. */
+  moomooMode: "paper" | "live";
   equityFromVenue: boolean;
   syncAlpacaHistory: boolean;
+  syncMoomooHistory: boolean;
   portfolioPlanPath?: string;
   portfolioPlanSha256?: string;
   portfolioPlanParentRun?: string;
@@ -224,12 +393,17 @@ type Options = Readonly<{
   maxOrdersPerRun: number;
   executionQuoteFeed?: AlpacaExecutionQuoteFeed;
   executionMaxAgeMs?: number;
+  /** Optional research sleeves to emit candidates for via the generic candidate tool before compose. */
+  researchPairs?: string;
+  researchOptions?: string;
+  researchCryptos?: string;
+  researchAuthorization?: string;
 }>;
 
 const USAGE =
   "Usage: node --import tsx scripts/operator/lcx-finance-daily-cycle.ts [--json] " +
-  "[--mode day|night] [--dir PATH] [--as-of ISO] [--equity N] [--band N] [--place | --check-execution] " +
-  "[--portfolio-plan PATH] [--execution-policy PATH] [--venue paper|alpaca] [--equity-from-venue] [--sync-alpaca-history] [--core-weight N] [--execution-quote-feed iex|sip] [--execution-max-age-ms N] " +
+  "[--mode day|night] [--dir PATH] [--as-of ISO] [--equity N] [--band N] [--place | --check-execution | --maintenance-only] " +
+  "[--portfolio-plan PATH] [--execution-policy PATH] [--venue paper|alpaca|moomoo|moomoo:live|moomoo:paper] [--moomoo-mode paper|live] [--equity-from-venue] [--sync-alpaca-history] [--core-weight N] [--execution-quote-feed iex|sip] [--execution-max-age-ms N] " +
   "[--max-order-notional N] [--max-instrument-notional N] [--max-orders N]";
 
 function positiveNumber(raw: string | undefined, flag: string): number {
@@ -250,9 +424,12 @@ function parseArgs(argv: readonly string[]): Options {
     coreWeightFraction: 0,
     place: false,
     checkExecution: false,
-    venue: "paper" as "paper" | "alpaca",
+    maintenanceOnly: false,
+    venue: "paper" as FinanceDailyCycleVenue,
+    moomooMode: "live" as "paper" | "live",
     equityFromVenue: false,
     syncAlpacaHistory: false,
+    syncMoomooHistory: false,
     directory: undefined as string | undefined,
     portfolioPlanPath: undefined as string | undefined,
     portfolioPlanSha256: undefined as string | undefined,
@@ -266,11 +443,21 @@ function parseArgs(argv: readonly string[]): Options {
     maxOrdersPerRun: 8,
     executionQuoteFeed: undefined as AlpacaExecutionQuoteFeed | undefined,
     executionMaxAgeMs: undefined as number | undefined,
+    researchPairs: undefined as string | undefined,
+    researchOptions: undefined as string | undefined,
+    researchCryptos: undefined as string | undefined,
+    researchAuthorization: undefined as string | undefined,
   };
+  // `--venue moomoo:paper` and `--moomoo-mode paper` express the same choice. Track both
+  // spellings so a contradictory pair is rejected instead of silently taking the last one.
+  let venueSuffixMode: "paper" | "live" | undefined;
+  let moomooModeFlag: "paper" | "live" | undefined;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const next = argv[index + 1];
-    if (arg === "--check-execution") {
+    if (arg === "--maintenance-only") {
+      options.maintenanceOnly = true;
+    } else if (arg === "--check-execution") {
       options.checkExecution = true;
     } else if (arg === "--execution-policy") {
       if (!next || next.startsWith("--")) {
@@ -310,6 +497,8 @@ function parseArgs(argv: readonly string[]): Options {
       index += 1;
     } else if (arg === "--sync-alpaca-history") {
       options.syncAlpacaHistory = true;
+    } else if (arg === "--sync-moomoo-history") {
+      options.syncMoomooHistory = true;
     } else if (arg === "--json") {
       options.json = true;
     } else if (arg === "--mode") {
@@ -326,8 +515,11 @@ function parseArgs(argv: readonly string[]): Options {
       index += 1;
     } else if (arg === "--equity") {
       const parsed = Number(next);
-      if (!Number.isFinite(parsed) || parsed <= 0) {
-        throw new Error(`--equity must be a positive number\n${USAGE}`);
+      // Zero is a legal declaration: an unfunded account must still be runnable so research,
+      // drift and the agent decision lane keep working while no order can be sized. Only a
+      // negative or non-finite book means the number itself is wrong.
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(`--equity must be zero or a positive number\n${USAGE}`);
       }
       options.equity = parsed;
       index += 1;
@@ -348,10 +540,27 @@ function parseArgs(argv: readonly string[]): Options {
     } else if (arg === "--place") {
       options.place = true;
     } else if (arg === "--venue") {
-      if (next !== "paper" && next !== "alpaca") {
-        throw new Error(`--venue must be paper or alpaca\n${USAGE}`);
+      if (next === "paper" || next === "alpaca") {
+        options.venue = next;
+      } else if (next === "moomoo" || next === "moomoo:live" || next === "moomoo:paper") {
+        options.venue = "moomoo";
+        venueSuffixMode =
+          next === "moomoo" ? undefined : next === "moomoo:paper" ? "paper" : "live";
+        if (venueSuffixMode !== undefined) {
+          options.moomooMode = venueSuffixMode;
+        }
+      } else {
+        throw new Error(
+          `--venue must be paper, alpaca, moomoo, moomoo:live or moomoo:paper\n${USAGE}`,
+        );
       }
-      options.venue = next;
+      index += 1;
+    } else if (arg === "--moomoo-mode") {
+      if (next !== "paper" && next !== "live") {
+        throw new Error("--moomoo-mode must be paper or live");
+      }
+      options.moomooMode = next;
+      moomooModeFlag = next;
       index += 1;
     } else if (arg === "--equity-from-venue") {
       options.equityFromVenue = true;
@@ -373,13 +582,208 @@ function parseArgs(argv: readonly string[]): Options {
     } else if (arg === "--max-orders") {
       options.maxOrdersPerRun = Math.floor(positiveNumber(next, "--max-orders"));
       index += 1;
+    } else if (
+      arg === "--research-pair" ||
+      arg === "--research-option" ||
+      arg === "--research-crypto"
+    ) {
+      if (!next || next.startsWith("--")) {
+        throw new Error(`${arg} requires a comma-separated value`);
+      }
+      if (arg === "--research-pair") {
+        options.researchPairs = next;
+      } else if (arg === "--research-option") {
+        options.researchOptions = next;
+      } else {
+        options.researchCryptos = next;
+      }
+      index += 1;
+    } else if (arg === "--research-authorization") {
+      if (!next || next.startsWith("--")) {
+        throw new Error("--research-authorization requires a value");
+      }
+      options.researchAuthorization = next;
+      index += 1;
     } else if (arg === "--help" || arg === "-h") {
       throw new Error(USAGE);
     } else {
       throw new Error(`unknown argument: ${arg ?? ""}\n${USAGE}`);
     }
   }
+  // Paper is the proving ground and the owner asked for it to be run boldly (2026-11-24).
+  // The old default of 8 orders per run was sized for a 100k account; on the 1M moomoo paper
+  // book with ~60 positive-trend targets it left ~84% of equity idle in cash and took more than
+  // a week to reach the strategy's own target weights. Paper deploys the full drift in one or
+  // two cycles. Live keeps whatever was declared: Live needs its own authorization.
+  if (options.venue === "moomoo" && options.moomooMode === "paper") {
+    options.maxOrdersPerRun = Math.max(options.maxOrdersPerRun, PAPER_MIN_ORDERS_PER_RUN);
+  }
+  if (moomooModeFlag !== undefined) {
+    if (options.venue !== "moomoo") {
+      throw new Error("--moomoo-mode is only valid with --venue moomoo\n" + USAGE);
+    }
+    if (venueSuffixMode !== undefined && venueSuffixMode !== moomooModeFlag) {
+      throw new Error(
+        `--venue moomoo:${venueSuffixMode} conflicts with --moomoo-mode ${moomooModeFlag}; ` +
+          "declare the mode once\n" +
+          USAGE,
+      );
+    }
+  }
   return options;
+}
+
+/**
+ * The no-new-exposure pass used when research does not produce an accepted plan.
+ *
+ * It keeps the book observed: sync the venue's fills/positions, re-price open holdings,
+ * and re-arm protective stops through the same moomoo controller. It never compiles or
+ * places a new entry, so a research refusal cannot become an untracked trading cycle.
+ */
+async function runMaintenanceOnlyCycle(
+  options: Options,
+  directory: string,
+  deps: { createMoomooBridge?: (mode: "paper" | "live") => MoomooBridge } = {},
+): Promise<Record<string, unknown>> {
+  const base = Object.freeze({
+    directory,
+    mode: options.mode,
+    asOf: options.asOf,
+    venue: options.venue,
+    maintenanceOnly: true,
+  });
+  if (options.mode !== "day") {
+    return { ...base, ok: false, error: "maintenance-only requires day mode" };
+  }
+  if (options.place || options.checkExecution || options.portfolioPlanPath) {
+    return {
+      ...base,
+      ok: false,
+      error: "maintenance-only cannot combine --place, --check-execution or --portfolio-plan",
+    };
+  }
+  const dataIssues: string[] = [];
+  let positions: string[] = [];
+  try {
+    positions = await readOpenEquityPositionSymbols(directory, options.asOf);
+  } catch (error) {
+    dataIssues.push(
+      "open-position ledger unavailable: " +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  }
+  let historySync: Awaited<ReturnType<typeof syncMoomooHistory>> | undefined;
+  let accountBook: Record<string, unknown> | undefined;
+  let bridge: MoomooBridge | undefined;
+  // A venue we cannot reach is a fact about placement and venue-side protection, not a
+  // reason to stop marking the book from the canonical ledger. 2026-11-10: this pass used
+  // to fail outright when moomoo was down, which turned every research day red and left
+  // holdings unmarked while the world kept moving.
+  let venueUnavailable: string | undefined;
+  let moomooAccountScope: { accountId: string; venue: string } | undefined;
+  try {
+    if (options.venue === "moomoo" && options.syncMoomooHistory) {
+      if (!options.executionPolicyPath) {
+        return { ...base, ok: false, error: "moomoo maintenance requires --execution-policy" };
+      }
+      const policy = JSON.parse(
+        await readPortfolioFile(options.executionPolicyPath, "utf8"),
+      ) as Record<string, unknown>;
+      const accountId = typeof policy.accountId === "string" ? policy.accountId.trim() : "";
+      if (!accountId) {
+        return { ...base, ok: false, error: "moomoo maintenance policy has no accountId" };
+      }
+      moomooAccountScope = { accountId, venue: `moomoo:${options.moomooMode}` };
+      bridge = (deps.createMoomooBridge ?? ((mode) => new MoomooBridgeClient(mode)))(
+        options.moomooMode,
+      );
+      historySync = await syncMoomooHistory({
+        directory,
+        accountId,
+        venue: `moomoo:${options.moomooMode}`,
+        bridge,
+      });
+      if (!historySync.positionsReconciled) {
+        venueUnavailable = `moomoo history sync left positions unreconciled: ${JSON.stringify(
+          historySync.positionDifferences,
+        ).slice(0, 300)}`;
+        dataIssues.push(`moomoo venue book unverified; venue sync and protection recovery skipped`);
+      } else if (positions.length > 0) {
+        if (options.executionMaxAgeMs === undefined) {
+          return {
+            ...base,
+            ok: false,
+            error: "moomoo protection recovery requires --execution-max-age-ms",
+            historySync,
+          };
+        }
+        const controller = createFinanceMoomooCycleController({
+          directory,
+          policy,
+          instruments: positions,
+          mode: options.moomooMode,
+          maxAgeMs: options.executionMaxAgeMs,
+          bridge,
+        });
+        const book = await controller.accountBookProvider(AbortSignal.timeout(120000));
+        accountBook = {
+          status: "read",
+          accountId: book.accountId,
+          venue: book.venue,
+          observedAt: book.observedAt,
+          equity: book.equity,
+          positions: book.positions,
+        };
+      }
+    }
+  } catch (error) {
+    // Degrade, do not fail: the bar ledger still prices the book, and a dead bridge must
+    // not stop the research department or turn every day red. The gap stays explicit.
+    venueUnavailable =
+      `moomoo venue unavailable: ${error instanceof Error ? error.message : String(error)}`.slice(
+        0,
+        300,
+      );
+    dataIssues.push(
+      "moomoo venue unavailable; venue sync and protection recovery skipped: " +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  } finally {
+    bridge?.close();
+  }
+  let eodRefresh: Awaited<ReturnType<typeof refreshFinanceEodBarsAndMarks>> | undefined;
+  try {
+    eodRefresh = await refreshFinanceEodBarsAndMarks({
+      directory,
+      asOf: options.asOf,
+      instruments: positions,
+      ...(moomooAccountScope ? { accountScope: moomooAccountScope } : {}),
+    });
+  } catch (error) {
+    dataIssues.push(
+      "EOD refresh failed: " + (error instanceof Error ? error.message : String(error)),
+    );
+  }
+  return {
+    ...base,
+    // EOD/mark/auxiliary failures are recorded but do not make the maintenance pass a
+    // failed trading cycle. Only an unresolved money/position state blocks it above.
+    ok: !summarizeFinanceFailures(dataIssues).runBlocking,
+    positions,
+    ...(historySync ? { historySync } : {}),
+    ...(accountBook ? { accountBook } : {}),
+    ...(venueUnavailable === undefined
+      ? {}
+      : {
+          venueUnavailable: {
+            status: "unavailable" as const,
+            boundary: "book_freshness_unknown_no_execution_authority" as const,
+            reason: venueUnavailable,
+          },
+        }),
+    ...(eodRefresh ? { eodRefresh } : {}),
+    dataIssues,
+  };
 }
 
 export async function runFinanceDailyCycleOperator(
@@ -391,10 +795,21 @@ export async function runFinanceDailyCycleOperator(
     ) => FinanceTradeDecisionReviewer;
     syncHistory?: typeof syncConfiguredAlpacaPaperHistory;
     createController?: typeof createFinanceAlpacaCycleController;
+    createMoomooBridge?: (mode: "paper" | "live") => MoomooBridge;
+    /** Auxiliary EOD refresh owner, injectable so probes can keep settlement pure. */
+    refreshEodBars?: typeof refreshFinanceEodBarsAndMarks;
   } = {},
 ): Promise<Record<string, unknown>> {
+  const operatorStartedAt = Date.now();
   const options = parseArgs(argv);
   const directory = options.directory ?? resolveFinanceStateDir().directory;
+  if (options.maintenanceOnly) {
+    return runMaintenanceOnlyCycle(
+      options,
+      directory,
+      deps.createMoomooBridge ? { createMoomooBridge: deps.createMoomooBridge } : {},
+    );
+  }
   if (
     options.checkExecution &&
     (options.place ||
@@ -552,6 +967,7 @@ export async function runFinanceDailyCycleOperator(
     : undefined;
 
   let historySync: Awaited<ReturnType<typeof syncConfiguredAlpacaPaperHistory>> | undefined;
+  let moomooHistorySync: Awaited<ReturnType<typeof syncMoomooHistory>> | undefined;
   let historyReconciliation: Awaited<ReturnType<typeof reconcileFinanceBrokerHistory>> | undefined;
   if (options.syncAlpacaHistory) {
     const historyStartedAt = performance.now();
@@ -603,23 +1019,47 @@ export async function runFinanceDailyCycleOperator(
     }
   }
 
+  // A broker book we cannot trade against (unfunded, blocked, unreachable, unreconciled) is a
+  // fact about the HANDS, not a reason to stop the BRAIN. The maintenance path was fixed for
+  // this on 2026-11-10; the placing path still returned before the cycle, dropping every
+  // target, drift and journal entry. Record the reason, disable placement, keep computing.
+  let venueUnusable: string | undefined;
+  let moomooAccountScope: { accountId: string; venue: string } | undefined;
+  /** Share of Live equity a Live run may size from; set by the paper proof below. */
+  let liveRampFraction = 1;
+  const venueDataIssues: string[] = [];
+
+  // The live arm switch is an authorization boundary, so a live run still refuses here.
+  // A paper run has no such boundary: its account read and history sync below are the real
+  // test, and they degrade to `venueUnusable` instead of returning. Re-probing python, the
+  // SDK and OpenD before the same bridge call only duplicated work and stopped the brain.
+  if (options.venue === "moomoo" && options.place && options.moomooMode === "live") {
+    const readiness = await assertMoomooRunReady(`moomoo:${options.moomooMode}`);
+    if (!readiness.ok) {
+      venueUnusable = readiness.refusal ?? "moomoo run refused: readiness checks failed";
+    }
+    // Live needs proof from Paper (2026-11-24). Paper runs boldly; real money waits until the
+    // Paper book has earned it: an active rule with >= 20 broker-reconciled closed outcomes whose
+    // mean return per close is positive at the one-sided 95% bound. Stricter only; it never
+    // admits anything the existing gates refuse.
+    if (venueUnusable === undefined) {
+      const proof = await paperProofForLive(directory);
+      liveRampFraction = proof.rampFraction;
+      if (!proof.ok) {
+        venueUnusable = `live refused: paper track record not yet proven (${proof.reason})`;
+      }
+    }
+  }
+
   let equity = options.equity;
   let equitySource: "flag" | "default" | "venue" | "venue-failed" = argv.includes("--equity")
     ? "flag"
     : "default";
   if (
-    options.equityFromVenue ||
-    (options.mode === "day" && options.place && options.venue === "alpaca")
+    options.venue === "alpaca" &&
+    (options.equityFromVenue ||
+      (options.mode === "day" && options.place && options.venue === "alpaca"))
   ) {
-    if (options.venue !== "alpaca") {
-      return {
-        directory,
-        mode: options.mode,
-        asOf: options.asOf,
-        ok: false,
-        error: "--equity-from-venue requires --venue alpaca",
-      };
-    }
     const snapshot = await fetchAlpacaAccountSnapshot({ directory });
     if (!snapshot.ok) {
       return {
@@ -664,6 +1104,132 @@ export async function runFinanceDailyCycleOperator(
     }
   }
 
+  if (
+    options.venue === "moomoo" &&
+    (options.equityFromVenue || (options.mode === "day" && options.place))
+  ) {
+    const bridge = (deps.createMoomooBridge ?? ((mode) => new MoomooBridgeClient(mode)))(
+      options.moomooMode,
+    );
+    try {
+      const account = await bridge.getAccount(AbortSignal.timeout(30_000));
+      moomooAccountScope = {
+        accountId: account.accountId,
+        venue: `moomoo:${options.moomooMode}`,
+      };
+      if (!Number.isFinite(account.equity)) {
+        // Unreadable equity is a data problem, not "no money". Say which one it is so the
+        // operator never has to guess; both share the same no-placement/no-stop behaviour.
+        venueUnusable = "moomoo account equity is not a finite number";
+        equity = 0;
+        equitySource = "venue";
+      } else if (
+        account.equity <= 0 ||
+        account.status !== "ACTIVE" ||
+        account.tradingBlocked ||
+        account.currency !== "USD"
+      ) {
+        // An unfunded or blocked account must not place orders, but it must not stop the run.
+        // Zero the sizing room so no drift can produce a notional, and keep the cycle alive.
+        // A zero balance is a fact about the account, not corrupt data: name it as such.
+        venueUnusable =
+          account.equity <= 0
+            ? "moomoo account is unfunded (equity=0); placement disabled, research continues"
+            : "moomoo account is not active, trading is blocked, or currency is not USD";
+        equity = 0;
+        equitySource = "venue";
+      } else if (
+        options.equityFromVenue ||
+        (options.mode === "day" && options.place && !argv.includes("--equity"))
+      ) {
+        equity = account.equity;
+        equitySource = "venue";
+      } else if (options.mode === "day" && options.place && equity > account.equity) {
+        venueUnusable = "declared strategy equity exceeds verified moomoo account equity";
+        equity = 0;
+      }
+      // The series every track-record test reads: one broker equity per venue and NY date.
+      if (Number.isFinite(account.equity) && account.equity > 0) {
+        await appendEquityHistory(directory, {
+          date: financeEtClock(new Date(options.asOf)).date,
+          at: new Date().toISOString(),
+          venue: `moomoo:${options.moomooMode}`,
+          accountId: account.accountId,
+          equity: account.equity,
+        }).catch(() => undefined);
+      }
+    } catch (error) {
+      // Unreachable broker: same shape. Sizing is zero, placement is disabled below, and the
+      // canonical local ledger still drives marks/targets so the next run can read this day.
+      venueUnusable = `moomoo account verification failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+      equity = 0;
+      equitySource = "venue-failed";
+    } finally {
+      bridge.close();
+    }
+  }
+
+  if (options.venue === "moomoo" && options.syncMoomooHistory) {
+    if (!options.executionPolicyPath) {
+      return {
+        directory,
+        mode: options.mode,
+        asOf: options.asOf,
+        ok: false,
+        error: "--sync-moomoo-history requires --execution-policy",
+      };
+    }
+    const policy: unknown = JSON.parse(
+      await readPortfolioFile(options.executionPolicyPath, "utf8"),
+    );
+    const rawAccountId =
+      policy && typeof policy === "object" && "accountId" in policy
+        ? (policy as { accountId?: unknown }).accountId
+        : undefined;
+    const accountId = typeof rawAccountId === "string" ? rawAccountId.trim() : "";
+    if (!accountId) {
+      return {
+        directory,
+        mode: options.mode,
+        asOf: options.asOf,
+        ok: false,
+        error: "moomoo history sync requires a policy accountId",
+      };
+    }
+    moomooAccountScope = { accountId, venue: `moomoo:${options.moomooMode}` };
+    const bridge = (deps.createMoomooBridge ?? ((mode) => new MoomooBridgeClient(mode)))(
+      options.moomooMode,
+    );
+    try {
+      moomooHistorySync = await syncMoomooHistory({
+        directory,
+        accountId,
+        venue: `moomoo:${options.moomooMode}`,
+        bridge,
+      });
+    } catch (error) {
+      // A broker book we cannot reconcile is exactly the maintenance path's "venue unavailable"
+      // case: refuse to place, keep the brain running on the canonical local ledger.
+      venueUnusable = `moomoo history sync failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+      equity = 0;
+    } finally {
+      bridge.close();
+    }
+    if (moomooHistorySync && !moomooHistorySync.positionsReconciled) {
+      venueUnusable =
+        "moomoo history sync left positions unreconciled: " +
+        JSON.stringify(moomooHistorySync.positionDifferences);
+      equity = 0;
+    }
+  }
+  if (venueUnusable) {
+    venueDataIssues.push(venueUnusable);
+  }
+
   const base = {
     ...(portfolioPlanReadback ? { portfolioPlanReadback } : {}),
     directory,
@@ -673,6 +1239,7 @@ export async function runFinanceDailyCycleOperator(
     equitySource,
     ...(strategyUniverse ? { strategyUniverse } : {}),
     ...(historySync ? { historySync } : {}),
+    ...(moomooHistorySync ? { moomooHistorySync } : {}),
     ...(historyReconciliation ? { historyReconciliation } : {}),
   };
 
@@ -686,11 +1253,18 @@ export async function runFinanceDailyCycleOperator(
     let dayEodRefresh: Awaited<ReturnType<typeof refreshFinanceEodBarsAndMarks>> | undefined;
     const dayEodRefreshWarnings: string[] = [];
     let portfolioPlan = loadedPortfolioPlan;
+    // Read once at function scope so the night path leaves it `null` (no adjustment) while the day
+    // path hands the latest realised-outcome review to the cycle. Declared here, assigned below.
+    let rulePerformance: FinanceStrategyRulePerformance | null = null;
     if (portfolioPlan) {
       validateFinancePortfolioPlan(portfolioPlan, options.asOf, options.venue);
     }
     // Night settlement consumes recorded samples, not today's active strategy.
     if (options.mode === "day") {
+      // The realised-outcome performance review (written by the scheduler's daily digest) is what
+      // lets the loop learn: it downweights losing/unproven rules and withholds retire-eligible
+      // ones before the next allocation is composed. Read it once here and hand it to the cycle.
+      rulePerformance = await readFinanceStrategyRulePerformanceLatest(directory).catch(() => null);
       const read = await readFinanceStrategyRuleLedger(directory, {});
       const activeRules = read.ledger.rules.filter((rule) => rule.state === "active");
       // Route by the executor contract. Intraday signal rules are active too, but they are owned
@@ -796,6 +1370,7 @@ export async function runFinanceDailyCycleOperator(
             directory,
             asOf: options.asOf,
             instruments: refreshInstruments,
+            ...(moomooAccountScope ? { accountScope: moomooAccountScope } : {}),
           });
         } catch {
           dayEodRefreshWarnings.push(
@@ -833,21 +1408,24 @@ export async function runFinanceDailyCycleOperator(
         ) ??
           true)
       : false;
-    if (options.mode === "day" && options.place && paperReadinessBlocked) {
-      const hasBarConflict =
-        readiness?.rules.some((rule) => (rule.barConflicts?.length ?? 0) > 0) ?? false;
-      return {
-        ...base,
-        ok: false,
-        failureKind: "execution_readiness_gate",
-        error: hasBarConflict
-          ? "active strategy rule has conflicting daily bars; execution refused"
-          : "active strategy rule lacks determinable evidence or fails the declared duration; execution refused",
-        ...(strategyReadiness ? financeRuleReadinessSection(strategyReadiness) : {}),
-        ...(dayEodRefresh ? { eodRefresh: dayEodRefresh } : {}),
-        ...(dayEodRefreshWarnings.length > 0 ? { eodRefreshWarnings: dayEodRefreshWarnings } : {}),
-      };
-    }
+    // Readiness refuses ORDERS, not the run. This gate used to return here, so an unjudgeable
+    // evidence window also stopped targets, drift, the agent decision lane and their journal —
+    // a hand condition was shutting down the brain. Keep the refusal explicit in the payload
+    // (the scheduler still reads `execution_readiness_gate` as `blocked_by_readiness`) and drop
+    // only placement authority. No gate, cap, admission rule or conflict count is relaxed:
+    // every conflicting bar date stays in `readiness.rules[].barConflicts`.
+    const readinessRefusal =
+      options.mode === "day" && options.place && paperReadinessBlocked
+        ? {
+            failureKind: "execution_readiness_gate" as const,
+            error:
+              (readiness?.rules.some((rule) => (rule.barConflicts?.length ?? 0) > 0) ?? false)
+                ? "active strategy rule has conflicting daily bars; execution refused"
+                : "active strategy rule lacks determinable evidence or fails the declared duration; execution refused",
+          }
+        : undefined;
+    const placementEnabled =
+      options.place && readinessRefusal === undefined && venueUnusable === undefined;
 
     if (options.mode === "day") {
       // A declared override is resolved here, where the cap is actually read.
@@ -858,7 +1436,7 @@ export async function runFinanceDailyCycleOperator(
         fallback: options.maxOrdersPerRun,
       });
       const controller =
-        (options.place || options.checkExecution) &&
+        (placementEnabled || options.checkExecution) &&
         options.venue === "alpaca" &&
         options.executionPolicyPath
           ? (
@@ -867,7 +1445,7 @@ export async function runFinanceDailyCycleOperator(
                 .createFinanceAlpacaCycleController
             )({
               directory,
-              ...(options.place && !options.checkExecution
+              ...(placementEnabled && !options.checkExecution
                 ? {
                     protectedReductionRecoveryTransport: createFinanceWriteTransport({ directory }),
                   }
@@ -901,7 +1479,7 @@ export async function runFinanceDailyCycleOperator(
       let reviewer: FinanceTradeDecisionReviewer | undefined;
       let reviewerUnavailable = false;
       const tradeDecisionReviewer: FinanceTradeDecisionReviewer | undefined =
-        options.place && options.venue === "alpaca"
+        placementEnabled && options.venue === "alpaca"
           ? async (request, signal) => {
               if (!reviewer && !reviewerUnavailable) {
                 try {
@@ -956,11 +1534,130 @@ export async function runFinanceDailyCycleOperator(
               return reviewer(request, signal);
             }
           : undefined;
+      // Producer step: if research sleeves are configured, run the candidate research now so the
+      // day run composes freshly-emitted pair/options/cross-asset candidates. Rides the existing
+      // daily cron; optional and non-breaking when no --research-* flags are passed. Per-sleeve
+      // failures are recorded as refusals and do not abort the run.
+      const researchOutcome =
+        options.researchPairs || options.researchOptions || options.researchCryptos
+          ? await runFinanceCandidateResearch([
+              ...(options.researchAuthorization
+                ? ["--run-authorization", options.researchAuthorization]
+                : []),
+              ...(options.researchPairs ? ["--pair", options.researchPairs] : []),
+              ...(options.researchOptions ? ["--option", options.researchOptions] : []),
+              ...(options.researchCryptos ? ["--crypto", options.researchCryptos] : []),
+              "--directory",
+              directory,
+            ]).catch((error) => {
+              process.stderr.write(
+                `research candidate producer failed: ${
+                  error instanceof Error ? error.message : String(error)
+                }\n`,
+              );
+              return { results: [], summary: "producer failed" } as const;
+            })
+          : undefined;
+      // The model may emit arbitrary position candidates (pair/stat-arb, options, cross-asset,
+      // single-name, …) through the generic portfolio-candidate tool. They are composed into the
+      // same budget-controlled portfolio as the trend sleeve; the cycle refuses any candidate whose
+      // instrument the venue cannot place and withholds that sleeve's budget.
+      const candidateRead = await readFinancePortfolioCandidateLedger(directory, {
+        asOf: options.asOf,
+      });
+      // Hand the raw ledger rows to the cycle: it owns the single venue-support gate, and withholds
+      // the budget of a sleeve whose candidates it drops. Filtering here too would duplicate that
+      // decision and hide dropped sleeves from the budget-withholding path.
+      const researchCandidates = candidateRead.candidates;
+      let outcomeFeedbackPolicy: FinanceOutcomeFeedbackPolicy | undefined;
+      if (options.executionPolicyPath) {
+        try {
+          const parsedPolicy = JSON.parse(
+            await readPortfolioFile(options.executionPolicyPath, "utf8"),
+          ) as Record<string, unknown>;
+          if (parsedPolicy.outcomeFeedback !== undefined) {
+            const parsed = financeOutcomeFeedbackPolicySchema.safeParse(
+              parsedPolicy.outcomeFeedback,
+            );
+            if (!parsed.success) {
+              return {
+                ...base,
+                ok: false,
+                error: `outcome feedback policy invalid: ${parsed.error.message}`,
+              };
+            }
+            outcomeFeedbackPolicy = parsed.data;
+          }
+        } catch (error) {
+          return {
+            ...base,
+            ok: false,
+            error:
+              "execution policy unreadable: " +
+              (error instanceof Error ? error.message : String(error)),
+          };
+        }
+      }
+
+      // The moomoo readiness gate already ran above (before this call) and refused an unready run,
+      // so by here a moomoo venue has passed its prerequisites. The cycle still dispatches moomoo to
+      // the moomoo runner rather than paper; the runner re-checks readiness as defense-in-depth.
+      // `paper` is the local simulation venue: no execution controller is ever created for it,
+      // so `place: true` can only emit one `execution_safety_context_required` refusal per
+      // instrument. That output reads like a missing integration and cost a full debugging
+      // round on 2026-11-16; name the real cause once instead.
+      if (options.venue === "paper" && placementEnabled) {
+        return {
+          ...base,
+          ok: false,
+          error:
+            "paper venue cannot place: it has no execution controller; use --venue moomoo:paper or moomoo:live",
+        };
+      }
+      let moomooController: ReturnType<typeof createFinanceMoomooCycleController> | undefined;
+      if (options.venue === "moomoo" && placementEnabled) {
+        if (!options.executionPolicyPath) {
+          return {
+            ...base,
+            ok: false,
+            error: "moomoo placement requires --execution-policy",
+          };
+        }
+        if (options.executionMaxAgeMs === undefined) {
+          return {
+            ...base,
+            ok: false,
+            error: "moomoo placement requires --execution-max-age-ms",
+          };
+        }
+        // The controller admits quotes and orders only for the instruments it is given. Held
+        // names outside today's strategy universe (IEFA on 2026-11-24) must still be quotable and
+        // sellable, or an unmanaged holding can never be exited. Targets still come only from the
+        // universe; holdings only add exit authority here.
+        const heldSymbols = await readOpenEquityPositionSymbols(directory, options.asOf).catch(
+          () => [] as string[],
+        );
+        moomooController = createFinanceMoomooCycleController({
+          directory,
+          policy: JSON.parse(await readPortfolioFile(options.executionPolicyPath, "utf8")),
+          instruments: [...new Set([...instruments, ...heldSymbols.map((s) => s.toUpperCase())])],
+          mode: options.moomooMode,
+          maxAgeMs: options.executionMaxAgeMs,
+        });
+      }
+      const cycleStartedAt = Date.now();
       const report = await runFinanceDailyCycle({
         instruments,
         lookbackMonths: strategy?.lookbackMonths,
+        ...(outcomeFeedbackPolicy === undefined ? {} : { outcomeFeedbackPolicy }),
         ...(portfolioPlan ? { portfolioPlan, trendStrategies: strategies } : {}),
+        ...(researchCandidates.length > 0 ? { researchCandidates } : {}),
+        ...(rulePerformance ? { rulePerformance } : {}),
+        moomooMode: options.moomooMode,
         equity,
+        ...(options.venue === "moomoo" && options.moomooMode === "live" && liveRampFraction < 1
+          ? { exposureScale: liveRampFraction }
+          : {}),
         asOf: options.asOf,
         // Paper evaluates the declared trend target weights directly. Shared execution controls
         // continue to bound account exposure, order size, drawdown, funding, and reconciliation.
@@ -973,11 +1670,14 @@ export async function runFinanceDailyCycleOperator(
         // The live path derives its per-order ceiling from the account, not from a
         // frozen startup constant; the strategy's target and the account room decide size.
         capsFromEquity: true,
+        // Paper runs the signed (long/short) trend book; Live stays long-only until authorized.
+        ...(options.venue === "moomoo" && options.moomooMode === "paper"
+          ? { indexHedge: true }
+          : {}),
         runAuthorizationId: `daily-cycle:${options.asOf.slice(0, 10)}`,
         rebalanceBand: options.band,
-        place: options.place,
-        venue: options.venue,
-        ...(options.place &&
+        place: placementEnabled,
+        ...(placementEnabled &&
         options.venue === "alpaca" &&
         options.executionQuoteFeed &&
         options.executionMaxAgeMs !== undefined
@@ -988,12 +1688,53 @@ export async function runFinanceDailyCycleOperator(
             }
           : {}),
         ...(tradeDecisionReviewer ? { tradeDecisionReviewer } : {}),
+        // A moomoo cycle re-prices the moomoo book only; the legacy Alpaca ledger keeps its
+        // own marks and is never marked with bars this venue collected.
+        ...(moomooAccountScope ? { positionAccountScope: moomooAccountScope } : {}),
         ...controller,
+        ...(moomooController === undefined
+          ? {}
+          : {
+              accountId: moomooController.accountId,
+              accountBookProvider: moomooController.accountBookProvider,
+              executionQuoteProvider: moomooController.executionQuoteProvider,
+              createSafetyContext: moomooController.createSafetyContext,
+            }),
+        // Controller spreads carry their own venue; the cycle's broker enum must win.
+        venue: asFinanceDailyCycleVenue(options.venue),
         directory,
-      });
+      }).finally(() => moomooController?.close());
+      const cycleDurationMs = Date.now() - cycleStartedAt;
+      const failurePolicy = summarizeFinanceFailures(
+        Array.isArray(report.dataIssues) ? report.dataIssues : [],
+      );
       const payload = {
         ...base,
-        ok: report.ok,
+        equity,
+        // Observability pipeline only: no gate, cap, sizing or rule reads these. A day
+        // cycle that takes 14 minutes cannot be improved while the time is unattributed;
+        // this separates preflight (account/readiness/history) from the cycle itself.
+        phaseTimings: {
+          preflightMs: cycleStartedAt - operatorStartedAt,
+          cycleMs: cycleDurationMs,
+          totalMs: Date.now() - operatorStartedAt,
+        },
+        equitySource,
+        // Readiness refused placement: the cycle still ran (all fields below are real, filed
+        // outputs), but `ok` stays false and the refusal stays classified so the scheduler
+        // records `blocked_by_readiness` rather than a normal no-trade day.
+        ...readinessRefusal,
+        // An unfunded/blocked/unreachable broker is a completed judgement about new exposure,
+        // not a crashed cycle: name it, keep `ok` honest and let the scheduler read the reason.
+        ...(venueUnusable ? { venueUnusable, failureKind: "venue_unusable" } : {}),
+        ok: readinessRefusal || venueUnusable ? false : report.ok,
+        placementEnabled,
+        executionCompleted: true,
+        failurePolicy,
+        degraded: failurePolicy.degraded,
+        // The run label only. Per-order admission is the shared execution gate's job;
+        // this field says whether the day counts as a traded day, not whether an order ran.
+        blocked: failurePolicy.runBlocking,
         ruleIds,
         strategyExecution: portfolioPlan ? strategies : strategy,
         ...(deferredStrategyIds.length > 0 ? { deferredStrategyIds } : {}),
@@ -1011,10 +1752,50 @@ export async function runFinanceDailyCycleOperator(
           maxOrdersPerRun: ordersOverride.value,
         },
         targets: report.targets,
+        ...(report.researchCandidateCount > 0
+          ? { researchCandidateCount: report.researchCandidateCount }
+          : {}),
+        ...(report.researchCandidateWarnings.length > 0
+          ? { researchCandidateWarnings: report.researchCandidateWarnings }
+          : {}),
+        // Producer outcome surfaced so a run that invoked the candidate research can be read back:
+        // how many sleeves ran, what each produced or refused, and the overall summary. Empty when
+        // no --research-* flags were passed (researchOutcome is undefined).
+        ...(researchOutcome
+          ? {
+              researchProducer: {
+                summary: researchOutcome.summary,
+                sleeves: researchOutcome.results.map((result) => ({
+                  sleeve: result.sleeve,
+                  emitted: result.emitted,
+                  ...(result.reason ? { reason: result.reason } : {}),
+                })),
+              },
+            }
+          : {}),
         drift: report.drift,
-        dataIssues: report.dataIssues,
+        // Venue gaps are run diagnostics, not cycle failures: they must still be readable in
+        // the receipt without entering `failurePolicy` (which decides run blocking).
+        dataIssues: [...(report.dataIssues ?? []), ...venueDataIssues],
         placed: report.placed,
         refusals: report.refusals,
+        // Read-only projection of fields the cycle already computed. The day payload is an
+        // explicit allowlist, so these were silently dropped and "who made today's decision"
+        // was invisible in the real CLI output (verified 2026-11-09 on a preview run).
+        // Intentionally NOT a gate, cap or order input: nothing downstream may branch on them.
+        decisionSource: report.decisionSource,
+        agentDecisions: report.agentDecisions,
+        // 2026-11-24: who holds what and why (roster + per-family stats), the index hedge and
+        // the second-opinion / gap / thesis decisions. Read-only projections, never order inputs.
+        ...(report.signedBook === undefined ? {} : { signedBook: report.signedBook }),
+        ...(report.positionRoles === undefined ? {} : { positionRoles: report.positionRoles }),
+        // Measured cost of this run's orders (decision -> arrival -> fill, plus a live-like shadow).
+        ...(report.executionQuality === undefined
+          ? {}
+          : { executionQuality: report.executionQuality }),
+        ...(report.secondOpinionArbitration === undefined
+          ? {}
+          : { secondOpinionArbitration: report.secondOpinionArbitration }),
         // Surfaced, not just performed: `appended: false` means the history was already in the
         // book, which is the normal steady state. Without this line an operator cannot tell
         // "nothing was filed" from "the run never tried".
@@ -1025,10 +1806,6 @@ export async function runFinanceDailyCycleOperator(
         unpricedHoldings: report.unpricedHoldings,
         ...(dayEodRefresh ? { eodRefresh: dayEodRefresh } : {}),
         ...(dayEodRefreshWarnings.length > 0 ? { eodRefreshWarnings: dayEodRefreshWarnings } : {}),
-        // Whether the plane is still wired together, asked by the run that nobody watches. A
-        // position held outside every rule, or priced with a day the book has passed, does not
-        // show up in this cycle's own numbers — it shows up here or nowhere.
-        linkHealth: await safeLinkHealth(directory),
       };
       if (!options.json) {
         process.stdout.write(`${renderDay(payload, options.venue, options.place)}\n`);
@@ -1036,6 +1813,63 @@ export async function runFinanceDailyCycleOperator(
       return payload;
     }
 
+    // Feed settlement with fresh calls BEFORE samples are read below, so tonight's batch is
+    // part of this run's sample set. Until 2026-11-24 nothing in the daily loop wrote new
+    // samples, so every night re-scored the same three 2026-09-21 calls and calibration never
+    // moved. Model-free (chart structure over EOD bars, bar-ledger fallback), so it runs with
+    // DeepSeek down. Bounded (8 min) and idempotent per day.
+    let researchBatch: { recorded: number; skipped: number; error?: string } | undefined;
+    // One read of the held book per night run: the sampler and the EOD refresh below must see the
+    // same holdings (a second read could also disagree if a fill lands in between).
+    let nightHeld: Promise<string[]> | undefined;
+    const nightHeldSymbols = () =>
+      (nightHeld ??= readOpenEquityPositionSymbols(directory, options.asOf));
+    if (options.mode === "night" && process.env.LCX_SKIP_NIGHT_RESEARCH_BATCH !== "1") {
+      try {
+        const pool = new Set<string>();
+        try {
+          for (const instrument of await nightHeldSymbols()) {
+            pool.add(instrument.toUpperCase());
+          }
+        } catch {
+          // Positions unavailable: the rule book below still supplies instruments.
+        }
+        try {
+          const ledgerRead = await readFinanceStrategyRuleLedger(directory, { asOf: options.asOf });
+          for (const rule of ledgerRead.ledger.rules) {
+            if (rule.state !== "active") {
+              continue;
+            }
+            for (const instrument of rule.instruments) {
+              if (pool.size >= 20) {
+                break;
+              }
+              pool.add(instrument.toUpperCase());
+            }
+          }
+        } catch {
+          // Rule book unavailable: held positions alone are sampled.
+        }
+        if (pool.size > 0) {
+          const batch = await Promise.race([
+            runResearchBatch({ directory, instruments: [...pool], horizonDays: 7 }),
+            new Promise<never>((_, reject) =>
+              setTimeout(
+                () => reject(new Error("night research batch exceeded 8 minutes")),
+                480_000,
+              ).unref(),
+            ),
+          ]);
+          researchBatch = { recorded: batch.recorded.length, skipped: batch.skipped };
+        }
+      } catch (error) {
+        researchBatch = {
+          recorded: 0,
+          skipped: 0,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
     const { readFile } = await import("node:fs/promises");
     const { join } = await import("node:path");
     let samples: unknown[] = [];
@@ -1087,7 +1921,7 @@ export async function runFinanceDailyCycleOperator(
           }
         }
         try {
-          for (const instrument of await readOpenEquityPositionSymbols(directory, options.asOf)) {
+          for (const instrument of await nightHeldSymbols()) {
             instruments.add(instrument);
           }
         } catch {
@@ -1099,9 +1933,12 @@ export async function runFinanceDailyCycleOperator(
       } catch {
         eodRefreshWarnings.push("strategy rule ledger unavailable; EOD refresh skipped");
       }
+      // The deterministic market brief refreshes its core cross-asset series in the
+      // scheduler's post-run digest, not here: a night failure path must keep its own
+      // bounded timeout and must not depend on extra source fetches.
       if (activeInstruments?.length) {
         try {
-          eodRefresh = await refreshFinanceEodBarsAndMarks({
+          eodRefresh = await (deps.refreshEodBars ?? refreshFinanceEodBarsAndMarks)({
             directory,
             asOf: options.asOf,
             instruments: activeInstruments,
@@ -1134,14 +1971,23 @@ export async function runFinanceDailyCycleOperator(
       join(directory, SCORED_FILE),
       settled.scored as readonly Record<string, unknown>[],
     );
+
     const reflection =
-      settled.scored.length > 0 ? buildReflection(settled.scored, { instanceLimit: 5 }) : null;
+      settled.scored.length > 0
+        ? buildReflection(settled.scored, { instanceLimit: 5, subject: "signal_sampler" })
+        : null;
     const issues = [...settled.issues, ...(eodRefresh?.dataIssues ?? [])];
+    const failurePolicy = summarizeFinanceFailures(issues);
     const payload = {
       ...base,
       ok: issues.length === 0,
+      executionCompleted: true,
+      failurePolicy,
+      degraded: failurePolicy.degraded,
+      blocked: failurePolicy.runBlocking,
       ...(sampleStatus === "available" ? {} : { failureKind: "night_sample_source_gate" }),
       sampleSource: { path: samplePath, status: sampleStatus, ...sampleRead },
+      ...(researchBatch === undefined ? {} : { researchBatch }),
       ruleIds,
       // Stated because an empty `ruleIds` is otherwise indistinguishable from a rule book that
       // could not be read: settlement went ahead either way, and this says which it was.
@@ -1185,14 +2031,20 @@ export async function runFinanceDailyCycleOperator(
 
 function renderDay(
   payload: Record<string, unknown>,
-  venue: "paper" | "alpaca",
+  venue: FinanceDailyCycleVenue,
   placementRequested: boolean,
 ): string {
   const lines: string[] = [];
   lines.push("Finance daily cycle — day");
   lines.push(`  目录: ${String(payload.directory)}`);
   lines.push(`  规则: ${(payload.ruleIds as string[]).join(", ")}`);
-  lines.push(`  执行场所: ${venue === "alpaca" ? "Alpaca Paper" : "LCX Paper 模拟器"}`);
+  const venueLabel =
+    venue === "alpaca"
+      ? "Alpaca Paper"
+      : venue === "moomoo"
+        ? "moomoo (OpenAPI)"
+        : "LCX Paper 模拟器";
+  lines.push(`  执行场所: ${venueLabel}`);
   lines.push(`  --place: ${placementRequested ? "已提供" : "未提供"}`);
   const universe = payload.strategyUniverse as
     | {
@@ -1297,7 +2149,9 @@ if (isMain) {
   if (wantsJson) {
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
   }
-  if (payload["ok"] === false) {
+  if (payload["blocked"] === true || typeof payload["error"] === "string") {
+    // A degraded auxiliary read is recorded in `ok`/`failurePolicy`, not turned into a
+    // failed process. Only a blocked run or an explicit process error exits non-zero.
     process.exitCode = 1;
   }
 }

@@ -1,3 +1,9 @@
+/**
+ * Finance live execution.
+ *
+ * Operator script. Read the source for its side effects; the central harness only
+ * invokes the read-only owner subset declared in tool-registry.ts.
+ */
 import { createAlpacaExecutionAdapter } from "../../src/agents/finance-alpaca-execution-adapter.js";
 /**
  * Owner entry for `finance_live_execution_waterflow`.
@@ -9,7 +15,8 @@ import { createAlpacaExecutionAdapter } from "../../src/agents/finance-alpaca-ex
  *
  * The default is the paper adapter, which reads no credentials and makes no network call. An
  * explicit `--adapter alpaca` selects the declared Alpaca venue adapter at the same call site;
- * that path remains separately gated by its credential and venue authorities.
+ * `--adapter moomoo` selects the moomoo OpenAPI adapter, gated by `assertMoomooRunReady` before
+ * placement. Both venue paths remain separately gated by their credential and venue authorities.
  *
  * Usage:
  *   node --import tsx scripts/operator/lcx-finance-live-execution.ts --json \
@@ -46,6 +53,8 @@ import {
 } from "../../src/agents/finance-execution-adapter.ts";
 import type { FinanceExecutionSafetyContextFactory } from "../../src/agents/finance-execution-safety.js";
 import { evaluateFinanceMandate } from "../../src/agents/finance-mandate.js";
+import { createMoomooExecutionAdapter } from "../../src/agents/finance-moomoo-execution-adapter.js";
+import { assertMoomooRunReady } from "../../src/agents/finance-moomoo-readiness.js";
 import {
   appendFinanceExecutionReceipt,
   appendFinancePositionMark,
@@ -72,9 +81,11 @@ export type Options = {
   /** Append this run's receipt and marks to the durable book instead of only projecting in memory. */
   writeLedger: boolean;
   /** Which declared execution adapter to place through. `paper` stays the default. */
-  adapter?: "paper" | "alpaca";
+  adapter?: "paper" | "alpaca" | "moomoo";
   /** Alpaca only: `paper` (default) or `live`. Live needs a funded AK-prefixed key. */
   alpacaMode?: "paper" | "live";
+  /** Moomoo only: `live` (default, arm-switch gated) or `paper`. */
+  moomooMode?: "paper" | "live";
   /**
    * Asset class for the trading mandate gate. The gate only runs when this is
    * declared: without it the strategy class cannot be determined, and guessing a
@@ -143,6 +154,7 @@ export function parseArgs(args: readonly string[]): Options {
     writeLedger: false,
     adapter: "paper",
     alpacaMode: "paper",
+    moomooMode: "live",
     json: false,
   };
   for (let index = 0; index < args.length; index += 1) {
@@ -193,8 +205,8 @@ export function parseArgs(args: readonly string[]): Options {
     } else if (arg === "--write-ledger") {
       options.writeLedger = true;
     } else if (arg === "--adapter") {
-      if (next !== "paper" && next !== "alpaca") {
-        throw new Error("--adapter expects paper or alpaca");
+      if (next !== "paper" && next !== "alpaca" && next !== "moomoo") {
+        throw new Error("--adapter expects paper, alpaca or moomoo");
       }
       options.adapter = next;
       index += 1;
@@ -203,6 +215,12 @@ export function parseArgs(args: readonly string[]): Options {
         throw new Error("--alpaca-mode expects paper or live");
       }
       options.alpacaMode = next;
+      index += 1;
+    } else if (arg === "--moomoo-mode") {
+      if (next !== "paper" && next !== "live") {
+        throw new Error("--moomoo-mode expects paper or live");
+      }
+      options.moomooMode = next;
       index += 1;
     } else if (arg === "--asset-class") {
       options.assetClass = next;
@@ -265,7 +283,7 @@ export function parseArgs(args: readonly string[]): Options {
           "[--max-instrument-notional N] [--max-orders-per-run N] " +
           "[--automation attended|unattended] " +
           "[--averaging-down --planned-scale-in] " +
-          "[--adapter paper|alpaca] [--alpaca-mode paper|live] " +
+          "[--adapter paper|alpaca|moomoo] [--alpaca-mode paper|live] [--moomoo-mode paper|live] " +
           "[--write-ledger] [--ledger-dir PATH]\n" +
           "--asset-class and --drawdown-pct are required; missing drawdown is unknown, not zero. " +
           "Omitting --allow-instrument leaves the run open by instrument; repeating it narrows " +
@@ -297,7 +315,9 @@ export async function buildFinanceLiveExecutionPayload(
   }
   if (!control.createSafetyContext) {
     throw new Error(
-      "execution_safety_context_required: trusted controller facts unavailable; CLI flags cannot authorize execution",
+      // The sole trigger is an absent factory on the control object — a wiring fact about
+      // the caller, not a claim that controller facts are missing or untrustworthy.
+      "execution_safety_context_required: caller did not provide a controller safety-context factory; CLI flags cannot authorize execution",
     );
   }
   // The allowlist narrows only when the caller names instruments. With none named the run is
@@ -332,9 +352,22 @@ export async function buildFinanceLiveExecutionPayload(
           },
           fillPoll: { timeoutMs: 15_000, intervalMs: 500 },
         })
-      : createPaperExecutionAdapter({ instruments: allowedInstruments }),
+      : options.adapter === "moomoo"
+        ? createMoomooExecutionAdapter({
+            instruments: venueInstruments,
+            mode: options.moomooMode ?? "live",
+            ...(options.ledgerDirectory === undefined
+              ? {}
+              : { credentialStateDirectory: options.ledgerDirectory }),
+          })
+        : createPaperExecutionAdapter({ instruments: allowedInstruments }),
   ]);
-  const executionAdapterId = options.adapter === "alpaca" ? "alpaca-venue" : "paper";
+  const executionAdapterId =
+    options.adapter === "alpaca"
+      ? "alpaca-venue"
+      : options.adapter === "moomoo"
+        ? "moomoo-venue"
+        : "paper";
   const paperAdapterOnly = executionAdapterId === "paper";
 
   // Which ceilings an unattended run still owes, spelled out as cap names rather than refusal
@@ -366,6 +399,15 @@ export async function buildFinanceLiveExecutionPayload(
       throw new Error(
         `trading mandate ${mandate.verdict} for class ${String(mandate.strategyClass)}: ${mandate.reasons.join("; ")}`,
       );
+    }
+  }
+
+  // Moomoo readiness must pass before the broker is touched; a missing prerequisite is a named
+  // refusal here, not an opaque bridge error mid-flight and never a silent paper fallback.
+  if (options.adapter === "moomoo") {
+    const readiness = await assertMoomooRunReady(`moomoo:${options.moomooMode ?? "live"}`);
+    if (!readiness.ok) {
+      throw new Error(readiness.refusal ?? "moomoo run refused: readiness checks failed");
     }
   }
 
@@ -457,7 +499,9 @@ export async function buildFinanceLiveExecutionPayload(
   return {
     boundary: paperAdapterOnly
       ? "paper_execution_adapter_only_no_credentials_no_venue"
-      : "alpaca_venue_adapter_external_credentials_and_network_authority",
+      : options.adapter === "moomoo"
+        ? "moomoo_venue_adapter_external_credentials_opend_bridge"
+        : "alpaca_venue_adapter_external_credentials_and_network_authority",
     waterflow: "finance_live_execution_waterflow",
     nodes: {
       execution_intent: {
@@ -540,8 +584,8 @@ export async function buildFinanceLiveExecutionPayload(
     liveTouchedReason: paperAdapterOnly
       ? "only the paper adapter ran; no venue, credential, account or network path is used"
       : venueOrderPlaced
-        ? "the declared Alpaca venue adapter owned credential and network access for this run"
-        : "the Alpaca adapter was selected, but the order was refused before venue execution",
+        ? `the declared ${options.adapter === "moomoo" ? "moomoo" : "Alpaca"} venue adapter owned credential and network access for this run`
+        : `the ${options.adapter === "moomoo" ? "moomoo" : "Alpaca"} adapter was selected, but the order was refused before venue execution`,
     providerConfigTouched: false,
     protectedMemoryTouched: false,
   };
