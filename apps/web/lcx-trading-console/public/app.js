@@ -92,6 +92,20 @@
     lowest: '低波动', mid: '中波动', highest: '高波动'
   }[r] || (r || '—'));
 
+  const STANCE_LABELS = {
+    long: '多头', short: '空头', hedge: '对冲', watch: '观察',
+    exit: '退出中', unmanaged: '未纳入策略'
+  };
+  const roleLabel = (p) => {
+    if (!p || !p.role) {return p?.familyLabel ? p.familyLabel : '—';}
+    const stance = String(p.role).split('_').pop();
+    const stanceLabel = STANCE_LABELS[stance] || stance;
+    return p.familyLabel ? `${p.familyLabel}·${stanceLabel}` : stanceLabel;
+  };
+  const verdictLabel = (v) => ({
+    unproven_disagreement: '分歧未获采信', adopted: '已采纳', overruled: '被否决'
+  }[v] || (v || '—'));
+
   const formLabel = (f) => ({
     intraday_opening_range_breakdown: 'ORB 做空',
     intraday_opening_range_breakout: 'ORB 突破',
@@ -458,6 +472,7 @@
         return `<tr>
           <td><span class="sym">${esc(p.instrument)}</span></td>
           <td class="${p.side === 'short' ? 'neg' : 'pos'}">${p.side === 'short' ? '空' : '多'}</td>
+          <td><span class="sub">${esc(roleLabel(p))}</span></td>
           <td class="num">${fmtNum(p.quantity)}</td>
           <td class="num">${p.averageCost != null ? fmtMoney(p.averageCost) : '—'}</td>
           <td class="num">${p.markPrice != null ? fmtMoney(p.markPrice) : '—'}</td>
@@ -474,6 +489,7 @@
         return `<tr>
           <td><span class="sym">${esc(r.instrument)}</span></td>
           <td class="${long ? 'pos' : 'neg'}">${long ? '多' : '空'}</td>
+          <td class="dim">—</td>
           <td class="num">${fmtNum(Math.abs(r.netQty))}</td>
           <td class="num">—</td>
           <td class="num">—</td>
@@ -534,6 +550,43 @@
       ['市场 Beta', fam.betaToMarket != null ? Number(fam.betaToMarket).toFixed(3) : '—']
     ];
     $('#roles-list').innerHTML = roleStats.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('');
+
+    /* hedge */
+    const hedge = roles.hedge || null;
+    $('#hedge-asof').textContent = '更新于 ' + fmtDateTime(roles.asOf);
+    if (hedge) {
+      $('#hedge-headline').textContent = hedge.active ? '对冲已启用' : '对冲未触发';
+      const hedgeStats = [
+        ['对冲标的', hedge.instrument || '—'],
+        ['目标权重', hedge.targetWeight != null ? fmtPct(hedge.targetWeight, 2) : '—'],
+        ['净 Beta（对冲前）', hedge.netBetaBefore != null ? Number(hedge.netBetaBefore).toFixed(3) : '—'],
+        ['净 Beta（对冲后）', hedge.netBetaAfter != null ? Number(hedge.netBetaAfter).toFixed(3) : '—']
+      ];
+      $('#hedge-list').innerHTML = hedgeStats.map(([k, v]) =>
+        `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('');
+      $('#hedge-reason').textContent = hedge.reason || '';
+    } else {
+      $('#hedge-headline').textContent = '暂无对冲评估';
+      $('#hedge-list').innerHTML = '';
+      $('#hedge-reason').textContent = '最近一个周期未计算大盘对冲状态。';
+    }
+
+    /* second opinion */
+    const secondOpinion = roles.secondOpinion || [];
+    $('#second-opinion-asof').textContent = '更新于 ' + fmtDateTime(roles.asOf);
+    $('#second-opinion-list').innerHTML = secondOpinion.length
+      ? secondOpinion.map((row) => `
+        <li>
+          <div>
+            <div class="rule-name">${esc(row.instrument || '—')}</div>
+            <div class="rule-meta">${esc(row.reason || '—')}</div>
+          </div>
+          <div class="rule-right">
+            <span class="tag retired">${esc(verdictLabel(row.verdict))}</span>
+            <div class="rule-meta">方向 <b>${row.side === 'buy' ? '买' : row.side === 'sell' ? '卖' : '—'}</b></div>
+          </div>
+        </li>`).join('')
+      : '<li class="dim">最近一个周期没有记录到未获采信的分歧。</li>';
 
     /* runs */
     $('#runs-table tbody').innerHTML = (data.runs || []).slice().toReversed().map((r) => {

@@ -75,7 +75,7 @@
         <div class="table-wrap">
           <table id="positions-table">
             <thead>
-              <tr><th>标的</th><th>方向</th><th class="num">数量</th><th class="num">均价</th><th class="num">最新价</th><th class="num">市值</th><th class="num">未实现</th></tr>
+              <tr><th>标的</th><th>方向</th><th>角色</th><th class="num">数量</th><th class="num">均价</th><th class="num">最新价</th><th class="num">市值</th><th class="num">未实现</th></tr>
             </thead>
             <tbody></tbody>
           </table>
@@ -94,6 +94,27 @@
         </div>
         <div class="role-bar" id="role-bar" aria-label="目标仓位角色分布"></div>
         <dl class="stat-list compact" id="roles-list"></dl>
+      </aside>
+    </section>
+
+    <section class="split-grid">
+      <article class="panel">
+        <header class="panel-head">
+          <h2>大盘对冲</h2>
+          <span class="asof" id="hedge-asof">—</span>
+        </header>
+        <p class="status-headline" id="hedge-headline">—</p>
+        <dl class="stat-list compact" id="hedge-list"></dl>
+        <p class="panel-foot" id="hedge-reason"></p>
+      </article>
+
+      <aside class="panel">
+        <header class="panel-head">
+          <h2>第二意见</h2>
+          <span class="asof" id="second-opinion-asof">最近一个周期</span>
+        </header>
+        <ul class="rule-list" id="second-opinion-list"></ul>
+        <p class="panel-foot">系统在多方判断不一致时的处理结果；未被采纳的意见不会改变当前仓位。</p>
       </aside>
     </section>
 

@@ -58,7 +58,21 @@ export function fixture(overrides = {}) {
       signals: []
     },
     market: { asOf: now, rows: [] },
-    roles: { asOf: now, summary: {}, families: [] },
+    roles: {
+      asOf: now,
+      summary: {},
+      families: [],
+      hedge: {
+        active: false,
+        instrument: 'SPY',
+        targetWeight: 0,
+        netBetaBefore: 0.8,
+        netBetaAfter: 0.8,
+        reason: 'market trend up; book beta carried unhedged'
+      },
+      signedBook: { enabled: false, longGross: 0, shortGross: 0, reason: 'not requested' },
+      secondOpinion: []
+    },
     ...overrides
   };
 }

@@ -104,6 +104,12 @@ pnl, moneyLoop, runs, strategy, alpha, market, roles
   建议权重倍数；不含退役原因或内部推理。
 - `alpha`：核心观察池的趋势、12M 收益、年化波动、MA200 距离、regime；
   样本不足时 `status=observation`，页面明确标注“观察期”。
+- `roles`：除既有的花名册汇总（`summary`/`families`）外，新增三项系统能力的
+  公开投影——`hedge`（大盘对冲：是否启用、对冲标的、目标权重、对冲前后净
+  Beta、原因说明）、`signedBook`（做多/做空双向账本：是否启用、多空总敞
+  口、原因）、`secondOpinion`（第二意见仲裁：未获采信的分歧列表，含标的、
+  方向、裁定结果与原因）。均来自最近一次周期运行的计算结果，不含账户标
+  识、内部推理原文或券商名。
 - 校验器会拒绝未知顶层字段、禁止键名（如 `accountId`、`secret`、`runId`、
   `reasons`）和禁止字符串（本地路径、`localhost`、券商名、密钥前缀）。
 

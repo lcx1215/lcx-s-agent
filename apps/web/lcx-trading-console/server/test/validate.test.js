@@ -56,3 +56,28 @@ void test('rejects missing sections', () => {
   assert.equal(result.ok, false);
   assert.match(result.errors.join(','), /strategy/);
 });
+
+void test('accepts the hedge, signed-book and second-opinion roster fields', () => {
+  const data = fixture();
+  data.roles.hedge = {
+    active: true,
+    instrument: 'SPY',
+    targetWeight: 0.08,
+    netBetaBefore: 0.8,
+    netBetaAfter: 0.3,
+    reason: 'market trend down; hedge sized to beta'
+  };
+  data.roles.secondOpinion = [
+    { instrument: 'IWM', side: 'buy', verdict: 'unproven_disagreement', reason: 'second opinion not yet earning influence' }
+  ];
+  const result = validatePublicSnapshot(data);
+  assert.equal(result.ok, true, JSON.stringify(result.errors));
+});
+
+void test('still rejects a forbidden key nested inside the roster fields', () => {
+  const data = fixture();
+  data.roles.secondOpinion = [{ instrument: 'IWM', reasons: ['leaked internal note'] }];
+  const result = validatePublicSnapshot(data);
+  assert.equal(result.ok, false);
+  assert.match(result.errors.join(','), /forbidden_key/);
+});

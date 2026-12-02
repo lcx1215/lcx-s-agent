@@ -143,6 +143,7 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
   const perf = readJson(stateDir, "strategy-rule-performance-latest.json");
   const ledger = readLatestReconciliation(stateDir);
   const fills = readRecentFills(stateDir);
+  const roleByInstrument = new Map((roles.entries || []).map((entry) => [entry.instrument, entry]));
 
   const equityHistory = readJsonl(stateDir, "venue-equity-history.jsonl").map((d) => ({
     date: d.date,
@@ -252,6 +253,7 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
       const quantity = finite(p.quantity) ?? 0;
       const marketValue = finite(p.marketValue);
       const averageCost = finite(p.avgPrice);
+      const role = roleByInstrument.get(instrument) || null;
       return {
         instrument,
         side: p.side === "short" ? "short" : "long",
@@ -259,6 +261,8 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
         averageCost,
         marketValue,
         markPrice: marketValue != null && quantity !== 0 ? marketValue / quantity : null,
+        role: role?.role ?? null,
+        familyLabel: role?.familyLabel ?? null,
       };
     })
     .filter((p) => p.instrument && p.quantity !== 0);
@@ -297,6 +301,40 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
               : (reconciliationIssues[0] ?? null),
         asOf: iso(ledger.observedAt),
       };
+  const clampText = (value, max = 300) => (typeof value === "string" ? value.slice(0, max) : null);
+
+  const hedgeRaw = lastOut.positionRoles?.hedge ?? null;
+  const hedgePublic = hedgeRaw
+    ? {
+        active: Boolean(hedgeRaw.applied),
+        instrument: typeof hedgeRaw.instrument === "string" ? hedgeRaw.instrument : null,
+        targetWeight: finite(hedgeRaw.hedgeWeight),
+        netBetaBefore: finite(hedgeRaw.netBetaBefore),
+        netBetaAfter: finite(hedgeRaw.netBetaAfter),
+        reason: clampText(hedgeRaw.reason),
+      }
+    : null;
+
+  const signedBookRaw = lastOut.signedBook ?? null;
+  const signedBookPublic = signedBookRaw
+    ? {
+        enabled: Boolean(signedBookRaw.enabled),
+        longGross: finite(signedBookRaw.longGross),
+        shortGross: finite(signedBookRaw.shortGross),
+        reason: clampText(signedBookRaw.reason),
+      }
+    : null;
+
+  const secondOpinion = (
+    Array.isArray(lastOut.secondOpinionArbitration) ? lastOut.secondOpinionArbitration : []
+  )
+    .slice(0, 20)
+    .map((row) => ({
+      instrument: typeof row.instrument === "string" ? row.instrument : null,
+      side: typeof row.side === "string" ? row.side : null,
+      verdict: typeof row.verdict === "string" ? row.verdict : null,
+      reason: clampText(row.reason),
+    }));
 
   return {
     schemaVersion: "lcx_public_console_v1",
@@ -399,6 +437,9 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
       asOf: iso(roles.asOf),
       summary: roles.summary ?? null,
       families: roles.families ?? [],
+      hedge: hedgePublic,
+      signedBook: signedBookPublic,
+      secondOpinion,
     },
   };
 }
