@@ -507,8 +507,37 @@ async function controllerCloseHistories(
           record.divergentDates.length === 0 &&
           Array.isArray(projection.closes) &&
           projection.closes.length === projection.suppliedBarCount;
-        if (!sameSnapshot || !record) {
-          issues.push(`controller_history_snapshot_mismatch:${String(item.id.split(":").at(-1))}`);
+        if (!record || !projection) {
+          issues.push(
+            `controller_history_snapshot_mismatch:${String(item.id.split(":").at(-1))}:refetch_unavailable`,
+          );
+          continue;
+        }
+        if (!sameSnapshot) {
+          // DIAGNOSTIC (2026-12-02, investigating a silent quant_math skip found via
+          // test/operator/lcx-finance-scheduler.test.ts "passes original prior Quality failure..."):
+          // the bare tag above gave no way to tell which field actually differed between the
+          // supplied controller evidence and the fresh re-fetch at the same declared asOf, so a
+          // real mismatch and a harmless field-naming drift looked identical from the outside.
+          // This records the first differing field name only (never evidence values) so the
+          // existing fail-closed behavior (discard and continue) is unchanged.
+          const fields: [string, unknown, unknown][] = [
+            ["headRef", record.headRef, projection.headRef],
+            ["fromDate", record.fromDate, projection.fromDate],
+            ["toDate", record.toDate, projection.toDate],
+            ["windowBarCount", record.windowBarCount, projection.windowBarCount],
+            ["rawBarCount", record.rawBarCount, projection.rawBarCount],
+            [
+              "collapsedRepeatedCloses",
+              record.collapsedRepeatedCloses,
+              projection.collapsedRepeatedCloses,
+            ],
+          ];
+          const firstDiff =
+            fields.find(([, a, b]) => a !== b)?.[0] ?? "divergentDates_or_monthlyCloseObservations";
+          issues.push(
+            `controller_history_snapshot_mismatch:${String(item.id.split(":").at(-1))}:${firstDiff}`,
+          );
           continue;
         }
         resolvedItems.push({ ...item, text: JSON.stringify(projection) });

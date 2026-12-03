@@ -1002,7 +1002,7 @@ async function readFinanceActiveStrategyResearchEvidenceAndSource(params: {
   start.setUTCMonth(start.getUTCMonth() - months - 1);
   const fromDate = start.toISOString().slice(0, 10);
   const toDate = latestCompletedWeekdaySessionDate(params.asOf);
-  const book =
+  const sourceFilteredBook =
     instruments.length > 0
       ? await readFinanceBarLedger(params.directory, {
           instruments,
@@ -1010,6 +1010,22 @@ async function readFinanceActiveStrategyResearchEvidenceAndSource(params: {
           ...(params.barSource === undefined ? {} : { source: params.barSource }),
         })
       : undefined;
+  // GATE (2026-12-02, found via test/operator/lcx-finance-scheduler.test.ts "passes original
+  // prior Quality failure..."): `headRef` reflects the whole ledger chain and is identical
+  // whether or not a source filter excludes every record, so a caller-supplied `barSource`
+  // that matches nothing silently produces a consistent-looking but entirely empty history
+  // (zero bars, zero closes) instead of a visible error -- quant_math then rejects it as
+  // "insufficient history" with no hint that the real cause was an origin that doesn't exist
+  // in this book. `finance-rule-readiness-state.ts` already treats a zero-match filtered read
+  // as "fall back to the unfiltered ledger", not as "this book is calm/empty"; apply the same
+  // rule here so a renamed or unconfigured declared origin degrades to the real data instead
+  // of a false insufficient-history verdict.
+  const book =
+    sourceFilteredBook &&
+    params.barSource !== undefined &&
+    sourceFilteredBook.sourceSelection?.matchedRecordCount === 0
+      ? await readFinanceBarLedger(params.directory, { instruments, asOf: params.asOf })
+      : sourceFilteredBook;
   const histories = book
     ? instruments.map((instrument) => {
         const rawWindow = book.bars.filter(

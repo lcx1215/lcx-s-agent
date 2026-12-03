@@ -119,3 +119,13 @@ src/canvas-host/a2ui/test-link-*.txt
 # resolution, not by governance, so a probe that is still in use would otherwise
 # fail the change-impact scan for a reason that has nothing to do with ownership.
 /.lcx-probe/
+
+# Pre-edit safety copies the agent leaves next to a file before modifying it
+# (name pattern <original>.bak<N>-<date>-aws-quick, where N is blank or a counter
+# like 2/3/4 when the same file was copied again before an edit the same day).
+# They served their purpose once git history exists again; without this rule
+# `git add -A` silently commits them as permanent dead weight (found and cleaned
+# up 2026-12-02, see finance-system-map.md G17 -- the first glob only covered the
+# plain ".bak-" name and missed 8 numbered ".bak2-".."bak7-" copies).
+*.bak[0-9]*-*-aws-quick
+*.bak-*-aws-quick

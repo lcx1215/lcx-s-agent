@@ -473,8 +473,13 @@ it("allows a declared spot plan and durably consumes its intent once", async () 
       })
     ).refusalReasons,
   ).toContain("execution_safety_intent_already_claimed");
+  // The daily loss-halt gate also writes an `execution-safety-day-open-*.json` snapshot into
+  // this same directory; `fs.readdir` order is filesystem-dependent, not alphabetical, so
+  // `files[0]` picked that file on some runs instead of the journal. Select the journal by its
+  // `.jsonl` suffix explicitly, as the other fixture helper above (line 425) already does.
   const files = await fs.readdir(f.input.stateDir);
-  const journal = await fs.readFile(path.join(f.input.stateDir, files[0]), "utf8");
+  const journalName = files.find((name) => name.endsWith(".jsonl"))!;
+  const journal = await fs.readFile(path.join(f.input.stateDir, journalName), "utf8");
   expect(journal).toContain('"status":"confirmed"');
   expect(journal).toContain('"binding"');
   expect(journal).toContain('"fill"');

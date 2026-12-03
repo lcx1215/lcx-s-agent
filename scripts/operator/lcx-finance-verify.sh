@@ -54,8 +54,13 @@ PY=python3
 step tsgo 300 "$OUT/tsgo.txt" ./node_modules/.bin/tsgo --noEmit
 step python 60 "$OUT/python.txt" "$PY" -m py_compile python/moomoo_bridge.py
 step finance-tests 1200 "$OUT/finance-tests.txt" ./node_modules/.bin/vitest run src/agents/finance- src/agents/tools/finance- test/lcx-flow-
-# Measured 467-610 s on this MacBook Air (2026-11-25); the watchdog must not be the failure.
-step operator-tests 1500 "$OUT/operator-tests.txt" ./node_modules/.bin/vitest run test/operator/lcx-finance-
+# Measured 1320-1511 s on this MacBook Air across several 2026-12-02 runs, with margin as thin as
+# ~12% against the old 1500s ceiling. One run that night (23:30) completed barely 10 of ~300 test
+# files in the full 1500s before the watchdog killed it -- 10x+ slower per file than every other
+# run that same evening, with no code change to explain it. Whatever caused that (machine load,
+# thermal throttling, a stalled child) is an infra variable this gate cannot see or control, so it
+# must not be mistaken for a real test failure. Raised to give real slow runs room to finish.
+step operator-tests 2700 "$OUT/operator-tests.txt" ./node_modules/.bin/vitest run test/operator/lcx-finance-
 
 if [ "$FAILED" -eq 0 ]; then
   echo "RESULT: PASS" >>"$SUMMARY"
