@@ -56,6 +56,21 @@ describe("finance failure policy", () => {
     );
   });
 
+  it("does not report a split adjustment as a degraded run", () => {
+    // A split adjustment is a fact about the series, not a failed read. Before this,
+    // every cycle holding a split-adjusted instrument reported degraded=true, so the
+    // flag stopped distinguishing a real degradation from a routine price adjustment.
+    expect(
+      classifyFinanceFailure("CVS: split-adjusted for signal (1998-06-16 2:1, 2005-06-07 2:1)"),
+    ).toMatchObject({ runBlocking: false, degraded: false });
+    expect(
+      summarizeFinanceFailures([
+        "CVS: split-adjusted for signal (1998-06-16 2:1, 2005-06-07 2:1)",
+        "MCD: split-adjusted for signal (1994-06-27 2:1, 1999-03-08 2:1)",
+      ]),
+    ).toMatchObject({ degraded: false, degradedKinds: [] });
+  });
+
   it("never claims to gate orders", () => {
     // The classifier describes a finished run. Order admission lives in the execution
     // gate; a field implying otherwise is how a phantom safety layer gets believed in.

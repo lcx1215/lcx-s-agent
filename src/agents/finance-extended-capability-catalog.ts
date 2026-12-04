@@ -430,6 +430,29 @@ export function extendedFinanceCapabilities(options: Options): Capability[] {
             })),
     });
   }
+  // Alpha Vantage's market-wide earnings calendar is a free CSV bulk export (the per-symbol
+  // EARNINGS endpoint above is a different collection). It replaces the FMP event calendar
+  // removed on 2026-12-04. `decodeFinanceBulk` parses the quoted CSV.
+  result.push({
+    id: "alpha_vantage_earnings_calendar",
+    provider: "Alpha Vantage",
+    key: options.alphaVantageApiKey,
+    collection: "event_calendar",
+    auth: "apikey",
+    decode: decodeFinanceBulk,
+    url: () =>
+      endpoint("https://www.alphavantage.co/query", {
+        function: "EARNINGS_CALENDAR",
+        horizon: "3month",
+      }),
+    parse: (_body, raw) =>
+      rows(raw)
+        .map((data) => ({ data, time: iso(data.reportDate) }))
+        .filter((entry) => entry.time !== undefined),
+    sample: { instrument: "AAPL", assetClass: "us_equity", collection: "event_calendar" },
+    accepts: equity,
+    documentation: "https://www.alphavantage.co/documentation/#earnings-calendar",
+  });
   for (const [path, collection] of [
     ["stock/recommendation", "analyst_estimates"],
     ["stock/price-target", "analyst_estimates"],
@@ -472,6 +495,28 @@ export function extendedFinanceCapabilities(options: Options): Capability[] {
         })),
     });
   }
+  // Finnhub's market-wide earnings calendar (free tier, 60 calls/min) is the primary
+  // replacement for the FMP event calendar removed on 2026-12-04. Alpha Vantage's CSV
+  // calendar above stays as a fallback with a smaller daily quota.
+  result.push({
+    id: "finnhub_earnings_calendar",
+    provider: "Finnhub",
+    key: options.finnhubApiKey,
+    collection: "event_calendar",
+    auth: "X-Finnhub-Token",
+    url: (r) =>
+      endpoint("https://finnhub.io/api/v1/calendar/earnings", {
+        from: dates(r).from,
+        to: dates(r).to,
+      }),
+    parse: (body) =>
+      rows(body.earningsCalendar)
+        .map((data) => ({ data, time: iso(data.date) }))
+        .filter((entry) => entry.time !== undefined),
+    sample: { instrument: "AAPL", assetClass: "us_equity", collection: "event_calendar" },
+    accepts: equity,
+    documentation: "https://finnhub.io/docs/api/earnings-calendar",
+  });
   for (const path of ["time_series", "sma", "ema", "rsi", "macd", "bbands", "atr"] as const) {
     const collection = path === "time_series" ? "eod_history" : "technical_indicators";
     result.push({

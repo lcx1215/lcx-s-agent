@@ -10,9 +10,10 @@
 //
 // --confirm-live is this script's OWN friction, separate from and in addition to the real
 // gate: switching the file to moomoo:live does nothing by itself unless the resident process
-// was started with LCX_FINANCE_LIVE_EXECUTION=1, and even then paperProofForLive still has to
-// pass before any order sizes above zero. This flag only stops a mistyped "--venue moomoo:live"
-// from going through unnoticed; it is not a substitute for that authorization.
+// was started with LCX_FINANCE_LIVE_EXECUTION=1. paperProofForLive no longer requires a proven
+// paper track record (removed 2026-12-03 by explicit user direction) -- once armed, orders size
+// from a time-based capital ramp starting at 25%. This flag only stops a mistyped
+// "--venue moomoo:live" from going through unnoticed; it is not a substitute for that authorization.
 import path from "node:path";
 import { resolveFinanceStateDir } from "../../src/agents/finance-state-dir.js";
 import {

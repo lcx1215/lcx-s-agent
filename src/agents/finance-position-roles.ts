@@ -231,12 +231,181 @@ export function financeBeta(
   return varM > 0 ? cov / varM : null;
 }
 
+/** Pearson correlation of daily returns, aligned over the trailing `window` sessions. */
+export function financeCorrelation(
+  aCloses: readonly number[],
+  bCloses: readonly number[],
+  window = 120,
+): number | null {
+  const a = returns(aCloses);
+  const b = returns(bCloses);
+  const n = Math.min(a.length, b.length, window);
+  if (n < 40) {
+    return null;
+  }
+  const x = a.slice(-n);
+  const y = b.slice(-n);
+  const mx = x.reduce((s, v) => s + v, 0) / n;
+  const my = y.reduce((s, v) => s + v, 0) / n;
+  let cov = 0;
+  let varX = 0;
+  let varY = 0;
+  for (let i = 0; i < n; i += 1) {
+    cov += (x[i] - mx) * (y[i] - my);
+    varX += (x[i] - mx) ** 2;
+    varY += (y[i] - my) ** 2;
+  }
+  return varX > 0 && varY > 0 ? cov / Math.sqrt(varX * varY) : null;
+}
+
+export type FinanceCorrelatedRiskCluster = Readonly<{
+  instruments: readonly string[];
+  /** Signed sum of target weights in the cluster; can net below the instruments' gross. */
+  combinedWeight: number;
+  /** Sum of |weight| in the cluster: the risk mass being treated as one judgment. */
+  combinedAbsWeight: number;
+  /** The weakest pairwise correlation that still linked a member into this cluster. */
+  minPairwiseCorrelation: number;
+  pairwiseCorrelations: readonly Readonly<{ a: string; b: string; correlation: number }>[];
+}>;
+
+export type FinanceCorrelatedRiskReport = Readonly<{
+  /** Only clusters with 2+ members are reported; a lone name is not a concentration. */
+  clusters: readonly FinanceCorrelatedRiskCluster[];
+  threshold: number;
+  /** Sum of |weight| for instruments too short-lived to correlate against anything. */
+  unknownCorrelationWeight: number;
+  unknownCorrelationInstruments: readonly string[];
+}>;
+
+/**
+ * Surface, never silently resize: instruments whose returns move together above `threshold`
+ * are one judgment wearing two tickers, not two independent diversifying bets (2026-12-03,
+ * the EFA/IEFA case named when this was raised as a pending decision). Clustering is
+ * transitive — if A links to B and B links to C, all three report together even if A and C
+ * alone fall under the threshold — because the risk that matters is "how much of the book
+ * moves on one view", not pairwise bookkeeping. This only reports; it does not change any
+ * weight. Mirrors `planIndexHedge`'s `unknownBetaWeight` pattern: an instrument with too
+ * little history to correlate against anything is named and its weight totalled, never folded
+ * into a cluster by a guessed value.
+ */
+export function financeCorrelatedRiskClusters(params: {
+  weights: ReadonlyMap<string, number>;
+  closes: ReadonlyMap<string, readonly number[]>;
+  threshold?: number;
+}): FinanceCorrelatedRiskReport {
+  const threshold = params.threshold ?? 0.8;
+  const instruments = [...params.weights.entries()]
+    .filter(([, weight]) => weight !== 0)
+    .map(([instrument]) => instrument)
+    .toSorted();
+  const parent = new Map(instruments.map((instrument) => [instrument, instrument]));
+  const find = (instrument: string): string => {
+    let root = instrument;
+    while (parent.get(root) !== root) {
+      root = parent.get(root)!;
+    }
+    parent.set(instrument, root);
+    return root;
+  };
+  const union = (a: string, b: string): void => {
+    const rootA = find(a);
+    const rootB = find(b);
+    if (rootA !== rootB) {
+      parent.set(rootA, rootB);
+    }
+  };
+  const pairsByRoot = new Map<string, { a: string; b: string; correlation: number }[]>();
+  const unknownCorrelationInstruments = new Set<string>();
+  for (let i = 0; i < instruments.length; i += 1) {
+    const a = instruments[i];
+    const aCloses = params.closes.get(a);
+    for (let j = i + 1; j < instruments.length; j += 1) {
+      const b = instruments[j];
+      const bCloses = params.closes.get(b);
+      if (!aCloses || !bCloses) {
+        if (!aCloses) {
+          unknownCorrelationInstruments.add(a);
+        }
+        if (!bCloses) {
+          unknownCorrelationInstruments.add(b);
+        }
+        continue;
+      }
+      const correlation = financeCorrelation(aCloses, bCloses);
+      if (correlation === null) {
+        // Not enough overlapping history to judge this pair either way; name both sides
+        // rather than assuming they are, or are not, the same bet.
+        unknownCorrelationInstruments.add(a);
+        unknownCorrelationInstruments.add(b);
+        continue;
+      }
+      if (Math.abs(correlation) >= threshold) {
+        union(a, b);
+        const root = find(a);
+        const list = pairsByRoot.get(root) ?? [];
+        list.push({ a, b, correlation });
+        pairsByRoot.set(root, list);
+      }
+    }
+  }
+  const groups = new Map<string, string[]>();
+  for (const instrument of instruments) {
+    const root = find(instrument);
+    const list = groups.get(root) ?? [];
+    list.push(instrument);
+    groups.set(root, list);
+  }
+  const clusters: FinanceCorrelatedRiskCluster[] = [];
+  for (const [root, members] of groups) {
+    if (members.length < 2) {
+      continue;
+    }
+    const sortedMembers = members.toSorted();
+    const combinedWeight = sortedMembers.reduce(
+      (sum, instrument) => sum + (params.weights.get(instrument) ?? 0),
+      0,
+    );
+    const combinedAbsWeight = sortedMembers.reduce(
+      (sum, instrument) => sum + Math.abs(params.weights.get(instrument) ?? 0),
+      0,
+    );
+    const pairs = (pairsByRoot.get(root) ?? []).toSorted(
+      (x, y) => Math.abs(x.correlation) - Math.abs(y.correlation),
+    );
+    clusters.push({
+      instruments: sortedMembers,
+      combinedWeight: Number(combinedWeight.toFixed(6)),
+      combinedAbsWeight: Number(combinedAbsWeight.toFixed(6)),
+      minPairwiseCorrelation: pairs.length > 0 ? Number(pairs[0].correlation.toFixed(4)) : 0,
+      pairwiseCorrelations: Object.freeze(
+        pairs.map((pair) => ({ ...pair, correlation: Number(pair.correlation.toFixed(4)) })),
+      ),
+    });
+  }
+  const unknownList = [...unknownCorrelationInstruments].toSorted();
+  return Object.freeze({
+    clusters: Object.freeze(clusters.toSorted((a, b) => b.combinedAbsWeight - a.combinedAbsWeight)),
+    threshold,
+    unknownCorrelationWeight: Number(
+      unknownList
+        .reduce((sum, inst) => sum + Math.abs(params.weights.get(inst) ?? 0), 0)
+        .toFixed(6),
+    ),
+    unknownCorrelationInstruments: Object.freeze(unknownList),
+  });
+}
+
 export type FinanceIndexHedgePlan = Readonly<{
   instrument: string;
   applied: boolean;
   hedgeWeight: number;
   netBetaBefore: number | null;
   netBetaAfter: number | null;
+  /** Sum of |weight| for instruments whose beta could not be measured (too little overlapping history). */
+  unknownBetaWeight: number;
+  /** Instruments folded into netBeta at an assumed beta of 1 for that reason. */
+  unknownBetaInstruments: readonly string[];
   reason: string;
 }>;
 
@@ -262,16 +431,32 @@ export function planIndexHedge(params: {
       hedgeWeight: 0,
       netBetaBefore: null,
       netBetaAfter: null,
+      unknownBetaWeight: 0,
+      unknownBetaInstruments: [],
       reason: `no ${params.instrument} history; cannot size a hedge`,
     };
   }
   let netBeta = 0;
+  const unknownBetaInstruments: string[] = [];
+  let unknownBetaWeight = 0;
   for (const [instrument, weight] of params.weights) {
     if (instrument === params.instrument || weight === 0) {
       continue;
     }
     const series = params.closes.get(instrument);
-    netBeta += weight * (series ? (financeBeta(series, market) ?? 1) : 1);
+    const measuredBeta = series ? financeBeta(series, market) : null;
+    if (measuredBeta === null) {
+      // GATE (2026-12-03): no principled reason an unmeasurable instrument has exactly the
+      // market's own beta of 1 -- that silently fabricates the one input this hedge exists to
+      // protect against being wrong about. Keep the existing default (it errs toward over- not
+      // under-hedging, the safer direction for a downside-only mechanism) but make the
+      // fabrication visible: before this, a book where several instruments had too little
+      // history to measure (new listings, thin series) would size a real SPY short off assumed
+      // numbers with no record that they were assumed.
+      unknownBetaInstruments.push(instrument);
+      unknownBetaWeight += Math.abs(weight);
+    }
+    netBeta += weight * (measuredBeta ?? 1);
   }
   if (params.marketTrend === "up") {
     return {
@@ -280,20 +465,28 @@ export function planIndexHedge(params: {
       hedgeWeight: 0,
       netBetaBefore: netBeta,
       netBetaAfter: netBeta,
+      unknownBetaWeight,
+      unknownBetaInstruments: Object.freeze(unknownBetaInstruments),
       reason: `market trend up; book beta ${netBeta.toFixed(2)} carried unhedged`,
     };
   }
   const hedgeWeight = -Math.min(maxHedge, Math.max(0, netBeta - targetNetBeta));
+  const unknownNote =
+    unknownBetaWeight > 0
+      ? ` (${unknownBetaInstruments.length} instrument(s), ${(unknownBetaWeight * 100).toFixed(1)}% weight, had too little history to measure beta and were assumed beta=1)`
+      : "";
   return {
     instrument: params.instrument,
     applied: hedgeWeight < 0,
     hedgeWeight,
     netBetaBefore: netBeta,
     netBetaAfter: netBeta + hedgeWeight,
+    unknownBetaWeight,
+    unknownBetaInstruments: Object.freeze(unknownBetaInstruments),
     reason:
       hedgeWeight < 0
-        ? `market trend down; book beta ${netBeta.toFixed(2)} hedged toward ${targetNetBeta} with ${(hedgeWeight * 100).toFixed(1)}% ${params.instrument}`
-        : `market trend down but book beta ${netBeta.toFixed(2)} is already at or below ${targetNetBeta}`,
+        ? `market trend down; book beta ${netBeta.toFixed(2)} hedged toward ${targetNetBeta} with ${(hedgeWeight * 100).toFixed(1)}% ${params.instrument}${unknownNote}`
+        : `market trend down but book beta ${netBeta.toFixed(2)} is already at or below ${targetNetBeta}${unknownNote}`,
   };
 }
 

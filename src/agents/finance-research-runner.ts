@@ -1849,6 +1849,22 @@ function buildPlan(
 }
 
 /**
+ * The core research universe is a fixed set of broad-market/sector ETFs. An ETF has no
+ * company financial statements, profile, SEC filings or valuation multiples, so asking a
+ * company-fundamentals module to fetch them produces a guaranteed `source_error` (2026-12-03:
+ * eight ETF targets each burned 8 FMP 402 calls plus Alpha Vantage budget on statements that
+ * cannot exist). Keep the ETF in the universe; skip only the company-only collections.
+ */
+const CORE_ETF_SYMBOLS = new Set(["SPY", "QQQ", "IWM", "EFA", "EEM", "TLT", "GLD", "DBC"]);
+const COMPANY_ONLY_COLLECTIONS = new Set([
+  "financial_statements",
+  "company_profile",
+  "sec_filings",
+  "valuation",
+  "earnings",
+]);
+
+/**
  * Module execution may require collections that a default research plan does not fetch. Keep
  * this opt-in so planning and legacy research retain their existing request budget; explicit
  * module execution expands only the caller's existing targets and never invents a provider.
@@ -1888,10 +1904,12 @@ export function augmentTargetsForFinanceModuleExecution(
       if (target.assetClass !== "us_equity") {
         return target;
       }
+      const companyBearing = !CORE_ETF_SYMBOLS.has(target.instrument.trim().toUpperCase());
       const existing = new Set<string>(
         (target.collections ?? []).map((collection) => collection.collection),
       );
       const additions = [...requestedCollections]
+        .filter((collection) => companyBearing || !COMPANY_ONLY_COLLECTIONS.has(collection))
         .filter((collection) => !existing.has(collection))
         .map((collection) => ({
           collection,

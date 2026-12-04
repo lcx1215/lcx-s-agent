@@ -1101,8 +1101,6 @@ describe("finance market collection registry", () => {
       "gdelt_public_news",
       "gdelt_public_news_titles",
       "google_news_rss",
-      "fmp_news_press_releases",
-      "fmp_news_stock",
     ]);
     expect(
       inspectFinanceMarketCollectionRegistry(
@@ -1116,16 +1114,13 @@ describe("finance market collection registry", () => {
       "gdelt_public_news_titles",
       "google_news_rss",
       "yahoo_finance_rss",
-      "fmp_news_press_releases",
-      "fmp_news_stock",
     ]);
     expect(JSON.stringify(inspection)).not.toContain("secret");
-    const fmpInspection = inspectFinanceMarketCollectionRegistry(
+    const profileInspection = inspectFinanceMarketCollectionRegistry(
       { ...EQUITY_REQUEST, collection: "company_profile" },
       createFinanceMarketCollectionRegistry(options),
     );
-    expect(fmpInspection.candidateAdapters.map((adapter) => adapter.id)).toEqual([
-      "fmp_free_basic_company_profile",
+    expect(profileInspection.candidateAdapters.map((adapter) => adapter.id)).toEqual([
       "finnhub_metric",
       "finnhub_profile2",
     ]);

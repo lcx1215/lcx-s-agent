@@ -8,10 +8,11 @@
 //
 // What this module does NOT do, by design: it never grants Live authority. The execution-safety
 // gate still refuses Live unless LCX_FINANCE_LIVE_EXECUTION=1 was set when the resident process
-// started (an env var baked in at launch, unarmable at runtime), and `paperProofForLive` in
-// scripts/operator/lcx-finance-daily-cycle.ts still requires a proven paper rule and a 60-day
-// paper track record before Live sizes above zero. Flipping this switch to "moomoo:live" on an
-// unarmed process changes nothing: the next cycle still runs on moomoo:paper, because the arm
+// started (an env var baked in at launch, unarmable at runtime). `paperProofForLive` in
+// scripts/operator/lcx-finance-daily-cycle.ts no longer requires a proven paper rule or a 60-day
+// paper track record (removed 2026-12-03 by explicit user direction); it now only computes a
+// time-based capital ramp. Flipping this switch to "moomoo:live" on an unarmed process still
+// changes nothing: the next cycle still runs on moomoo:paper, because the arm
 // check happens downstream of this file and is independent of it. This switch only removes the
 // NEED TO RESTART THE RESIDENT PROCESS to move between venues once a process is already armed,
 // or to move a venue between paper and live monitoring-only states; it is not, and must never

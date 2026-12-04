@@ -100,7 +100,7 @@ const PATH_RULES: PathRule[] = [
       /^src\/agents\/finance-module-producer-input(?:\.test)?\.ts$/u,
       /^src\/agents\/finance-deribit-collection(?:\.test)?\.ts$/u,
       /^src\/agents\/tools\/finance-market-collection-refresh-tool(?:\.test)?\.ts$/u,
-      /^src\/agents\/finance-(?:caseflow(?:-followups)?|forecast-calibration|history-coverage|research-assessment|source-recovery|model-workflow|model-specialist|agent-committee|news-entity|research-evidence|strategy-method-kit|strategy-method-catalog|research-runner|research-batch(?:-runner)?|run-checkpoints|model-checkpoints|outcome-ledger|outcome-backfill|additional-source-adapters|module-composition|module-execution|research-portfolio-plan|free-market-collection-adapters|registered-capability-adapters|market-collection-registry|realtime-source-registry|source-health|data-connectors|connector-evidence|mcp-client|rest-client|answer-grounding-gate|reply-evidence|decision-policy)\.ts$/u,
+      /^src\/agents\/finance-(?:caseflow(?:-followups)?|forecast-calibration|history-coverage|research-assessment|source-recovery|model-workflow|model-specialist|agent-committee|news-entity|research-evidence|strategy-method-kit|strategy-method-catalog|research-runner|research-batch(?:-runner)?|run-checkpoints|model-checkpoints|outcome-ledger|outcome-backfill|additional-source-adapters|module-composition|module-execution|research-portfolio-plan|free-market-collection-adapters|registered-capability-adapters|extended-capability-catalog|market-collection-registry|realtime-source-registry|source-health|data-connectors|connector-evidence|mcp-client|rest-client|answer-grounding-gate|reply-evidence|decision-policy)\.ts$/u,
       /^src\/agents\/tools\/finance-data-connector-inspect-tool\.ts$/u,
       // The read side of the stored research runs. Without it here, the only lane that would
       // claim it is the generic tool-registration rule, which never runs its behaviour test.
@@ -115,6 +115,14 @@ const PATH_RULES: PathRule[] = [
       /^scripts\/operator\/finance-strategy-(?:method-benchmark|all-methods)\.ts$/u,
       /^docs\/experiments\/research\/finance-strategy-(?:method-benchmark|all-methods|stress-matrix)-[\d-]+\.md$/u,
       /^ops\/prompts\/finance-research-ask\.md$/u,
+      // The backtest engine and the activation gate it feeds (2026-12-03 consolidation).
+      // Without these here the new files fall through the stray gate as unmatched changes.
+      /^src\/agents\/finance-backtest-engine(?:\.test)?\.ts$/u,
+      /^src\/agents\/finance-strategy-implementation(?:\.test)?\.ts$/u,
+      /^scripts\/operator\/lcx-finance-trend-concentration-backtest\.ts$/u,
+      // The acceptance harness itself: a change here decides which finance checks run at all,
+      // so it belongs to the finance lane rather than falling through the stray gate.
+      /^scripts\/operator\/lcx-finance-verify\.sh$/u,
     ],
     requiredChecks: ["finance-caseflow-regression", "head-tail-consistency"],
     commands: [
@@ -124,6 +132,7 @@ const PATH_RULES: PathRule[] = [
       "pnpm vitest run src/agents/finance-data-connectors.test.ts src/agents/finance-mcp-client.test.ts src/agents/finance-rest-client.test.ts src/agents/finance-connector-evidence.test.ts src/agents/tools/finance-data-connector-inspect-tool.test.ts src/agents/tools/finance-research-runs-read-tool.test.ts src/agents/finance-answer-grounding-gate.test.ts src/agents/finance-reply-evidence.test.ts src/agents/finance-answer-composer.test.ts src/agents/quant-math-advanced.test.ts src/agents/quant-math-inference.test.ts src/agents/quant-math-foundations.test.ts src/agents/openclaw-tools.quant-lab-registration.test.ts test/finance-decision-pipeline.test.ts test/operator/lcx-finance-connector-probe.test.ts test/lcx-commercial-answer-pipeline-grounding.test.ts test/lcx-quant-lab-scenarios.test.ts test/lcx-quant-lab-paper-portfolios.test.ts",
       "pnpm vitest run src/agents/finance-caseflow.test.ts src/agents/finance-research-runner.test.ts src/agents/finance-research-batch-runner.test.ts src/agents/finance-outcome-ledger.test.ts src/agents/finance-caseflow-followups.test.ts src/agents/finance-history-coverage.test.ts src/agents/finance-forecast-calibration.test.ts src/agents/finance-research-assessment.test.ts",
       "pnpm vitest run src/agents/finance-brain-orchestration.test.ts src/agents/tools/finance-research-run-tool.test.ts src/agents/finance-model-checkpoints.test.ts",
+      "pnpm vitest run src/agents/finance-backtest-engine.test.ts src/agents/finance-strategy-implementation.test.ts",
       "node --import tsx scripts/operator/lcx-head-tail-consistency.ts --json",
     ],
     headTailRequired: true,
@@ -230,7 +239,8 @@ const PATH_RULES: PathRule[] = [
       /^docs\/tools\/finance-scheduler\.md$/u,
       /^src\/agents\/finance-paper-run\.ts$/u,
       /^src\/agents\/finance-intent-compiler(?:\.test)?\.ts$/u,
-      /^src\/agents\/finance-intraday-(?:execution|control-ledger|paper)(?:\.test)?\.ts$/u,
+      /^src\/agents\/finance-intraday-(?:execution|control-ledger|paper|position)(?:\.test)?\.ts$/u,
+      /^src\/agents\/finance-position-roles(?:\.test)?\.ts$/u,
       /^src\/agents\/finance-trade-(?:decision-review|review-evidence|result-recall)(?:\.test)?\.ts$/u,
       /^src\/agents\/finance-expectation-gap(?:\.test)?\.ts$/u,
       /^src\/agents\/finance-night-review-context(?:\.test)?\.ts$/u,
@@ -249,6 +259,7 @@ const PATH_RULES: PathRule[] = [
     commands: [
       "pnpm vitest run src/agents/finance-alpaca-history-reconciliation.test.ts src/agents/finance-alpaca-safety-transport.test.ts src/agents/finance-broker-profit-feedback.test.ts src/agents/finance-intraday-ledger.test.ts src/agents/finance-owned-protection-exits.test.ts src/agents/finance-tuning-lifecycle.test.ts",
       "pnpm vitest run src/agents/finance-intraday-execution.test.ts src/agents/finance-alpaca-cycle-controller.test.ts",
+      "pnpm vitest run src/agents/finance-intraday-position.test.ts src/agents/finance-position-roles.test.ts",
       "pnpm vitest run src/agents/finance-intraday-paper.test.ts src/agents/finance-trade-economics.test.ts test/operator/lcx-finance-trade-economics-eval.test.ts",
       "pnpm vitest run src/agents/finance-intent-compiler.test.ts src/agents/finance-alpaca-run.test.ts",
       "pnpm vitest run src/agents/finance-trade-decision-review.test.ts src/agents/finance-trade-review-evidence.test.ts src/agents/finance-trade-result-recall.test.ts",
@@ -279,6 +290,7 @@ const PATH_RULES: PathRule[] = [
       /^src\/agents\/finance-credential-env\.ts$/u,
       /^scripts\/operator\/lcx-finance-source-limit-probe\.ts$/u,
       /^scripts\/operator\/lcx-finance-research-score\.ts$/u,
+      /^scripts\/operator\/lcx-finance-data-source-diagnostic\.ts$/u,
     ],
     requiredChecks: [],
     commands: [
@@ -298,17 +310,20 @@ const PATH_RULES: PathRule[] = [
     id: "moomoo_venue_integration",
     lane: "finance_research_capability",
     patterns: [
-      /^python\/moomoo_bridge\.py$/u,
+      /^python\/(?:moomoo_bridge\.py|test_moomoo_bridge_[a-z_]+\.py)$/u,
       /^docs\/moomoo-api\//u,
       /^skills\/moomoo-[a-z0-9-]+\//u,
       /^src\/agents\/finance-moomoo-(?:bridge|cycle-controller|execution-adapter|history-sync|orders|readiness|run)(?:\.test)?\.ts$/u,
       /^src\/agents\/finance-venue(?:-execution-router)?(?:\.test)?\.ts$/u,
+      /^src\/agents\/finance-venue-switch(?:\.test)?\.ts$/u,
+      /^scripts\/operator\/lcx-finance-switch-venue\.ts$/u,
       /^scripts\/operator\/lcx-moomoo-readiness-check\.ts$/u,
     ],
     requiredChecks: ["git-diff-check"],
     commands: [
-      "pnpm vitest run src/agents/finance-moomoo-bridge.test.ts src/agents/finance-moomoo-cycle-controller.test.ts src/agents/finance-moomoo-execution-adapter.test.ts src/agents/finance-moomoo-history-sync.test.ts src/agents/finance-moomoo-readiness.test.ts src/agents/finance-moomoo-run.test.ts src/agents/finance-venue.test.ts src/agents/finance-venue-execution-router.test.ts",
+      "pnpm vitest run src/agents/finance-moomoo-bridge.test.ts src/agents/finance-moomoo-cycle-controller.test.ts src/agents/finance-moomoo-execution-adapter.test.ts src/agents/finance-moomoo-history-sync.test.ts src/agents/finance-moomoo-readiness.test.ts src/agents/finance-moomoo-run.test.ts src/agents/finance-venue.test.ts src/agents/finance-venue-execution-router.test.ts src/agents/finance-venue-switch.test.ts",
       "node --import tsx scripts/operator/lcx-moomoo-readiness-check.ts --venue moomoo:paper --json",
+      "python/.local/moomoo-venv/bin/python python/test_moomoo_bridge_order_proof.py",
       "git diff --check",
     ],
     safetyNotes: [
@@ -748,6 +763,7 @@ const PATH_RULES: PathRule[] = [
       /^scripts\/operator\/lcx-owner-brief\.ts$/u,
       /^scripts\/operator\/lcx-owner-control-map\.ts$/u,
       /^scripts\/operator\/lcx-real-cost-ledger\.ts$/u,
+      /^scripts\/operator\/lcx-console-health\.mjs$/u,
       /^test\/lcx-local-failure-trace\.test\.ts$/u,
       /^test\/lcx-monotonic-data-ledger\.test\.ts$/u,
       /^test\/lcx-owner-brief\.test\.ts$/u,

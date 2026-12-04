@@ -406,6 +406,12 @@ describe("factory topology describes original source without inventing consumers
     ],
     [
       "src/agents/finance-daily-cycle.ts",
+      "financeCorrelatedRiskClusters",
+      "correlatedRiskSurfacedNeverSilentlyResized",
+      "daily_cycle_to_correlated_risk_report",
+    ],
+    [
+      "src/agents/finance-daily-cycle.ts",
       "persistFinancePositionRoles",
       "everyInstrumentHasARecordedRole",
       "daily_cycle_to_position_role_roster",
@@ -460,9 +466,15 @@ describe("factory topology describes original source without inventing consumers
     ],
     [
       "scripts/operator/lcx-finance-daily-cycle.ts",
-      "probabilisticSharpe",
-      "liveRequiresPaperTrackRecord",
+      "appendEquityHistory",
+      "liveSizesFromRecordedEquityRamp",
       "paper_equity_history_to_live_track_record_gate",
+    ],
+    [
+      "src/agents/finance-strategy-implementation.ts",
+      "readLatestFinanceBacktestRecordForRule",
+      "strategyActivationBoundToBacktestEvidence",
+      "strategy_activation_to_backtest_evidence_gate",
     ],
   ])(
     "refuses false source completion when %s loses actual %s calls",

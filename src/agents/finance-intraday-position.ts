@@ -15,17 +15,22 @@ const INTRADAY_INTENT_PREFIX = "intent:intraday-";
 
 /**
  * Keep the intraday overlay's inventory separate from core/daily positions that share the
- * same Alpaca paper account. An execution receipt is the ownership boundary: the strategy
+ * same broker account. An execution receipt is the ownership boundary: the strategy
  * may close only quantities opened by its own durable signal intents.
+ *
+ * `venue` defaults to `"alpaca:paper"` to preserve every existing caller's behavior
+ * unchanged; a moomoo-venue controller (2026-12-04, Milestone B) passes its own venue so
+ * moomoo-dispatched intraday receipts are not invisible to ownership tracking.
  */
 export function receiptsForIntradayStrategy(
   receipts: readonly FinanceExecutionReceipt[],
   accountId?: string,
+  venue: string = "alpaca:paper",
 ): readonly FinanceExecutionReceipt[] {
   return receipts.filter(
     (receipt) =>
       receipt.adapterKind === "venue" &&
-      receipt.venue === "alpaca:paper" &&
+      receipt.venue === venue &&
       receipt.intentId.startsWith(INTRADAY_INTENT_PREFIX) &&
       (accountId === undefined || receipt.accountId === accountId),
   );
@@ -156,18 +161,28 @@ export async function readFinanceIntradayOwnedPositions(params: {
   accountId?: string;
   instrument?: string;
   receipts: readonly FinanceExecutionReceipt[];
+  /**
+   * Defaults to `"alpaca:paper"` (unchanged existing behavior). Broker-native protective-stop
+   * facts (`readFinanceOwnedProtectionExitFacts`) are an Alpaca-only mechanism -- moomoo paper
+   * never places a native stop order (confirmed 2026-11-25: moomoo paper rejects STOP orders),
+   * so a non-Alpaca venue reads zero protection exits rather than asking that Alpaca-only path
+   * to validate a venue it was never built to recognize.
+   */
+  venue?: string;
 }) {
-  const receipts = receiptsForIntradayStrategy(params.receipts, params.accountId).filter(
+  const venue = params.venue ?? "alpaca:paper";
+  const receipts = receiptsForIntradayStrategy(params.receipts, params.accountId, venue).filter(
     (receipt) => params.instrument === undefined || receipt.instrument === params.instrument,
   );
-  const protectionExits = params.accountId
-    ? await readFinanceOwnedProtectionExitFacts({
-        directory: params.directory,
-        accountId: params.accountId,
-        venue: "alpaca:paper",
-        receipts,
-      })
-    : [];
+  const protectionExits =
+    params.accountId && venue === "alpaca:paper"
+      ? await readFinanceOwnedProtectionExitFacts({
+          directory: params.directory,
+          accountId: params.accountId,
+          venue,
+          receipts,
+        })
+      : [];
   return projectFinanceIntradayOwnedPositions(receipts, protectionExits);
 }
 

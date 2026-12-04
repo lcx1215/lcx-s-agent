@@ -47,6 +47,7 @@ import {
   summarizeFinanceIntradayRule,
 } from "./finance-intraday-paper.js";
 import { readFinanceIntradayOwnedPositions } from "./finance-intraday-position.js";
+import { compileFinanceMoomooOrderIntent } from "./finance-moomoo-run.js";
 import {
   appendFinanceBrokerHistory,
   appendFinanceExecutionReceipt,
@@ -2536,6 +2537,177 @@ describe("intraday decision execution bridge", () => {
       });
       expect(runOrderMock).toHaveBeenCalledTimes(1);
       expect(tradeDecisionReviewer).not.toHaveBeenCalled();
+    },
+  );
+
+  it(
+    "dispatches an owned protective exit through the moomoo compiler and runner when the " +
+      "controller venue is moomoo, not the Alpaca default (Milestone B, 2026-12-04)",
+    async () => {
+      const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-moomoo-venue-"));
+      temporary.push(directory);
+      const strategyBinding = await activeRuleBinding(directory);
+      await writeResearchCapitalDecision(
+        path.join(directory, "research-portfolio-plan-latest.json"),
+        {
+          asOf: "2026-09-18T14:59:00.000Z",
+          context: {
+            accountId: "paper-account",
+            venue: "moomoo",
+            validityMinutes: 60,
+            conflictPolicy: "block",
+            activeStrategyIds: [FINANCE_INTRADAY_OPENING_RANGE_RULE],
+          },
+          researchReceiptId: "quality:no-new-risk",
+          abstention: { reason: "withhold new exposure", evidenceIds: ["economic-feedback"] },
+        },
+      );
+      await openFinanceThesis(directory, {
+        thesisId: "spy-long-horizon",
+        instrument: "SPY",
+        claim: "Broad earnings growth remains supportive.",
+        evidence: [{ id: "source-1", source: "fixture-source", reference: "fixture://source" }],
+        invalidationConditions: ["Earnings trend reverses."],
+        observedAt: "2026-09-18T14:00:00.000Z",
+      });
+      const decision = (
+        await appendFinanceIntradayDecision(directory, {
+          signalId: "intraday-moomoo-sell-1",
+          instrument: "SPY",
+          sessionDate: "2026-09-18",
+          action: "sell",
+          reason: "reward_target",
+          referencePrice: 108,
+          referencePriceAt: "2026-09-18T15:00:00.000Z",
+          datasetHeadRef: "a".repeat(64),
+          strategyRule: "opening_range_breakout_long_next_bar_v1",
+          strategyBinding,
+        })
+      ).record;
+      const coreReceipt = buildFinanceExecutionReceipt({
+        intent: {
+          intentId: "intent:daily-cycle-core",
+          instrument: "SPY",
+          side: "buy",
+          orderType: "market",
+          quantity: 50,
+          referencePrice: 100,
+          referencePriceAt: "2026-09-18T14:00:00.000Z",
+          runAuthorizationId: "daily-cycle:2026-09-18",
+          rationale: "core fixture",
+        },
+        adapter: { id: "moomoo-venue", venue: "moomoo:paper", kind: "venue" },
+        fill: {
+          filledQuantity: 50,
+          fillPrice: 100,
+          filledAt: "2026-09-18T14:00:01.000Z",
+          venueRef: "moomoo:paper:core-order",
+          terminalOrderIdentity: { orderId: "core-order", terminal: true },
+        },
+        recordedAt: "2026-09-18T14:00:01.000Z",
+        accountId: "paper-account",
+      });
+      const intradayReceipt = buildFinanceExecutionReceipt({
+        intent: {
+          intentId: "intent:intraday-moomoo-owned-entry",
+          instrument: "SPY",
+          side: "buy",
+          orderType: "market",
+          quantity: 17.5,
+          referencePrice: 107,
+          referencePriceAt: "2026-09-18T14:30:00.000Z",
+          runAuthorizationId: "intraday-paper:2026-09-18:intraday-moomoo-owned-entry",
+          rationale: "intraday fixture",
+        },
+        adapter: { id: "moomoo-venue", venue: "moomoo:paper", kind: "venue" },
+        fill: {
+          filledQuantity: 17.5,
+          fillPrice: 107,
+          filledAt: "2026-09-18T14:30:01.000Z",
+          venueRef: "moomoo:paper:intraday-order",
+          terminalOrderIdentity: { orderId: "intraday-order", terminal: true },
+        },
+        recordedAt: "2026-09-18T14:30:01.000Z",
+        accountId: "paper-account",
+      });
+      await appendFinanceExecutionReceipt(directory, coreReceipt);
+      await appendFinanceExecutionReceipt(directory, intradayReceipt);
+      // This spy stands in for `runFinanceMoomooOrder`: a moomoo-venue controller must never
+      // fall through to the Alpaca default just because no `runOrder` override was supplied by
+      // a real caller. Supplying one here only replaces the venue's own bridge dispatch, not
+      // the controller's venue selection -- `compileOrderIntent` (unaffected by this override)
+      // still has to pick `compileFinanceMoomooOrderIntent` on its own for this request to
+      // compile at all, since the decision carries no Alpaca-only fields.
+      const runOrderMock = vi.fn(async (order: Parameters<typeof runFinanceAlpacaOrder>[0]) => {
+        const compiled = compileFinanceMoomooOrderIntent(order as never);
+        expect(compiled.ok).toBe(true);
+        if (!compiled.ok) {
+          throw new Error("fixture exit compilation failed");
+        }
+        return {
+          ok: true as const,
+          receipt: { receiptId: "moomoo-receipt-1" } as never,
+          notes: [],
+        };
+      });
+      const runOrder = runOrderMock as unknown as typeof runFinanceAlpacaOrder;
+      const recordFill = vi.fn(async () => ({
+        recorded: true,
+        marked: true,
+        quantity: 17.5,
+        notional: 1890,
+        committedNotional: 1890,
+        refusal: null as string | null,
+      }));
+      const tradeDecisionReviewer = approvingReviewer();
+      const result = await executeFinanceIntradayDecision({
+        directory,
+        decision,
+        controller: {
+          accountId: "paper-account",
+          venue: "moomoo:paper",
+          accountBookProvider: vi.fn(async () => ({
+            accountId: "paper-account",
+            venue: "moomoo:paper" as const,
+            observedAt: "2026-09-18T15:00:01.000Z",
+            expiresAt: "2026-09-18T15:01:01.000Z",
+            equity: 100_000,
+            positions: [{ instrument: "SPY", quantity: 67.5, marketValue: 7_290 }],
+            reconciliation: {
+              status: "ready" as const,
+              historyStatus: "reconciled" as const,
+              uncertaintyReserve: 0,
+              quarantinedInstruments: [],
+              reasons: [],
+            },
+          })),
+          executionQuoteProvider: vi.fn(async () => ({
+            referencePrice: 107.9,
+            referencePriceAt: "2026-09-18T15:00:01.000Z",
+            sourceUrlOrArtifact: "fixture",
+            bidPrice: 107.9,
+            askPrice: 108,
+            maxAgeMs: 30_000,
+          })),
+          createSafetyContext: vi.fn(() => ({ kind: "controller_execution_safety" as const })),
+        },
+        caps: { maxOrderNotional: 5000, maxInstrumentNotional: 10000, maxOrdersPerRun: 1 },
+        tradeDecisionReviewer,
+        now: () => Date.parse("2026-09-18T15:00:02.000Z"),
+        runOrder,
+        recordFill,
+      });
+      if (result.status !== "placed") {
+        // Surface the real refusal reason in CI output instead of only "expected placed".
+        console.error("moomoo-venue exit result:", JSON.stringify(result, null, 2));
+      }
+      expect(result).toMatchObject({ status: "placed" });
+      expect(runOrderMock).toHaveBeenCalledTimes(1);
+      expect(tradeDecisionReviewer).not.toHaveBeenCalled();
+      expect(runOrderMock.mock.calls[0]?.[0]).toMatchObject({
+        quantityOverride: 17.5,
+        mode: "paper",
+      });
     },
   );
 

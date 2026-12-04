@@ -11,7 +11,7 @@
  * Usage:
  *   node --import tsx scripts/operator/lcx-finance-strategy-rule-ledger.ts --json \
  *     [--dir PATH] [--declare FILE] [--activate FILE] [--retire FILE] \
- *     [--rule-id ID] [--as-of ISO] [--readiness]
+ *     [--rule-id ID] [--as-of ISO] [--readiness] [--backtest-override-reason TEXT]
  */
 
 import fs from "node:fs/promises";
@@ -31,7 +31,7 @@ import {
 const USAGE =
   "Usage: node --import tsx scripts/operator/lcx-finance-strategy-rule-ledger.ts [--json] " +
   "[--dir PATH] [--declare FILE] [--activate FILE] [--retire FILE] [--rule-id ID] [--as-of ISO] " +
-  "[--readiness]";
+  "[--readiness] [--backtest-override-reason TEXT]";
 
 type Options = Readonly<{
   json: boolean;
@@ -42,6 +42,13 @@ type Options = Readonly<{
   retire?: string;
   ruleId?: string;
   asOf?: string;
+  /**
+   * Human-operator-only escape hatch: required to activate a rule whose latest tagged
+   * backtest record shows a measured loser. Deliberately absent from the model-facing
+   * finance_strategy_rule_lifecycle tool — only a human running this CLI by hand can supply
+   * one, so an autonomous activation can never talk its way past a measured losing backtest.
+   */
+  backtestOverrideReason?: string;
 }>;
 
 function parseArgs(argv: readonly string[]): Options {
@@ -54,6 +61,7 @@ function parseArgs(argv: readonly string[]): Options {
     retire?: string;
     ruleId?: string;
     asOf?: string;
+    backtestOverrideReason?: string;
   } = { json: false, readiness: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -77,6 +85,9 @@ function parseArgs(argv: readonly string[]): Options {
       index += 1;
     } else if (arg === "--as-of") {
       options.asOf = next;
+      index += 1;
+    } else if (arg === "--backtest-override-reason") {
+      options.backtestOverrideReason = next;
       index += 1;
     } else if (arg === "--readiness") {
       options.readiness = true;
@@ -229,6 +240,9 @@ export async function runStrategyRuleLedger(
       const append = await activateImplementedFinanceStrategyRule(
         location.directory,
         await readJsonFile(options.activate),
+        options.backtestOverrideReason === undefined
+          ? {}
+          : { backtestOverrideReason: options.backtestOverrideReason },
       );
       const payload = {
         ...base,

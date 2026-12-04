@@ -25,6 +25,7 @@ import {
 import type { FinanceExecutionSafetyContextFactory } from "./finance-execution-safety.js";
 import {
   compileExecutionIntent,
+  type FinanceIntentCompilationResult,
   type FinanceResearchConclusion,
 } from "./finance-intent-compiler.js";
 import type { FinanceStrategyClass } from "./finance-mandate.js";
@@ -62,6 +63,16 @@ export type FinanceMoomooRunRequest = Readonly<{
   instruments: readonly string[];
   strategyClass?: FinanceStrategyClass;
   minConviction?: number;
+  /**
+   * Trusted controller-only exact quantity, used to close an observed position without
+   * re-sizing it from a risk fraction. This is what every intraday exit, stop, target, and
+   * short cover depends on: "sell exactly what is held", not "sell a freshly computed
+   * fraction". `compileExecutionIntent` has supported this since it was written; the Alpaca
+   * run request has always passed it through. It was never wired here, which is harmless for
+   * the daily cycle (target-weight rebalancing never needs an exact-quantity close) but was a
+   * real gap blocking the intraday engine's exits from moving to moomoo (2026-12-03).
+   */
+  quantityOverride?: number;
   committedInstrumentNotional?: number;
   ordersPlacedThisRun?: number;
   recordedAt?: string;
@@ -84,6 +95,43 @@ export type FinanceMoomooRunResult = Readonly<
       refusals: readonly string[];
     }
 >;
+
+/**
+ * Pure preflight: no provider calls, safety reservations, or execution authority. Mirrors
+ * `compileFinanceAlpacaOrderIntent` in finance-alpaca-run.ts -- extracted out of
+ * `runFinanceMoomooOrder` (2026-12-04) so the intraday engine's venue-agnostic preflight check
+ * (Milestone B of the Alpaca->moomoo migration) has a moomoo-side compiler to call, the same
+ * way it already calls the Alpaca one. Zero behavior change: this is the exact same compile
+ * step `runFinanceMoomooOrder` already ran inline, now also reachable on its own.
+ *
+ * Unlike the Alpaca compiler, this has no venue-specific stop-tick/minimum-distance check --
+ * moomoo's own order-placement path does not impose one (see `finance-moomoo-execution-adapter.ts`)
+ * and none is invented here.
+ */
+export function compileFinanceMoomooOrderIntent(
+  request: FinanceMoomooRunRequest,
+): FinanceIntentCompilationResult {
+  return compileExecutionIntent({
+    conclusion: request.conclusion,
+    market: request.market,
+    equity: request.equity,
+    ...(request.targetWeightAuthorization === undefined
+      ? {}
+      : { maxAuthorizedNotional: request.targetWeightAuthorization.maxOrderNotional }),
+    runAuthorizationId: request.runAuthorizationId,
+    ...(request.strategyClass === undefined ? {} : { strategyClass: request.strategyClass }),
+    ...(request.minConviction === undefined ? {} : { minConviction: request.minConviction }),
+    ...(request.quantityOverride === undefined
+      ? {}
+      : { quantityOverride: request.quantityOverride }),
+    ...(request.riskFractionMultiplier === undefined
+      ? {}
+      : { riskFractionMultiplier: request.riskFractionMultiplier }),
+    ...(request.marketableLimitBps === undefined
+      ? {}
+      : { marketableLimitBps: request.marketableLimitBps }),
+  });
+}
 
 export async function runFinanceMoomooOrder(
   request: FinanceMoomooRunRequest,
@@ -120,23 +168,7 @@ export async function runFinanceMoomooOrder(
     });
   }
 
-  const compiled = compileExecutionIntent({
-    conclusion: request.conclusion,
-    market: request.market,
-    equity: request.equity,
-    ...(request.targetWeightAuthorization === undefined
-      ? {}
-      : { maxAuthorizedNotional: request.targetWeightAuthorization.maxOrderNotional }),
-    runAuthorizationId: request.runAuthorizationId,
-    ...(request.strategyClass === undefined ? {} : { strategyClass: request.strategyClass }),
-    ...(request.minConviction === undefined ? {} : { minConviction: request.minConviction }),
-    ...(request.riskFractionMultiplier === undefined
-      ? {}
-      : { riskFractionMultiplier: request.riskFractionMultiplier }),
-    ...(request.marketableLimitBps === undefined
-      ? {}
-      : { marketableLimitBps: request.marketableLimitBps }),
-  });
+  const compiled = compileFinanceMoomooOrderIntent(request);
   if (!compiled.ok) {
     return Object.freeze({ ok: false, stage: "compile", refusals: compiled.refusals });
   }

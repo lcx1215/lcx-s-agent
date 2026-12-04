@@ -5047,6 +5047,7 @@ async function financeAutomaticLifecycleAudit() {
     moomooHistorySync,
     moomooController,
     _venueSwitch,
+    strategyImplementation,
   ] = await Promise.all([
     readSource("scripts/operator/lcx-finance-scheduler.ts"),
     readSource("scripts/operator/lcx-finance-research-run.ts"),
@@ -5077,6 +5078,7 @@ async function financeAutomaticLifecycleAudit() {
     readSource("src/agents/finance-moomoo-history-sync.ts"),
     readSource("src/agents/finance-moomoo-cycle-controller.ts"),
     readSource("src/agents/finance-venue-switch.ts"),
+    readSource("src/agents/finance-strategy-implementation.ts"),
   ]);
   const handoffs = {
     researchCanProducePortfolioCandidate:
@@ -5158,6 +5160,12 @@ async function financeAutomaticLifecycleAudit() {
     earnedSecondOpinionsReachTargets:
       hasCall(dailyCycle, "tiltTargetsByOpinion") && hasCall(dailyCycle, "arbitrateEntry"),
     marketBetaHedgeOwnedByDailyCycle: hasCall(dailyCycle, "planIndexHedge"),
+    // 2026-12-03: the EFA/IEFA case raised as a pending decision (Summary #2) -- correlated
+    // instruments sized independently are one judgment counted as two diversifying bets.
+    correlatedRiskSurfacedNeverSilentlyResized: hasCall(
+      dailyCycle,
+      "financeCorrelatedRiskClusters",
+    ),
     everyInstrumentHasARecordedRole:
       hasCall(dailyCycle, "assignFinancePositionRoles") &&
       hasCall(dailyCycle, "persistFinancePositionRoles"),
@@ -5183,9 +5191,18 @@ async function financeAutomaticLifecycleAudit() {
     directionalCallsJudgedAgainstMarket:
       outcomeBackfill.includes('outcomeBasis: "excess_vs_benchmark"') &&
       hasCall(outcomeBackfill, "isFinanceUsEquityDailyBarComplete"),
-    liveRequiresPaperTrackRecord:
-      hasCall(dailyCycleOperator, "probabilisticSharpe") &&
-      hasCall(dailyCycleOperator, "appendEquityHistory"),
+    // 2026-12-03: the statistical paper-proof requirement (probabilisticSharpe) was removed
+    // from Live admission by explicit user direction; this check now asserts what remains —
+    // Live still sizes from a time-based ramp derived from its own recorded equity history,
+    // not from an un-vetted full-size jump. See paperProofForLive's comment in
+    // scripts/operator/lcx-finance-daily-cycle.ts for the full removal rationale.
+    liveSizesFromRecordedEquityRamp:
+      hasCall(dailyCycleOperator, "appendEquityHistory") &&
+      hasCall(dailyCycleOperator, "readEquityHistory") &&
+      dailyCycleOperator.includes("rampFraction"),
+    strategyActivationBoundToBacktestEvidence:
+      hasCall(strategyImplementation, "readLatestFinanceBacktestRecordForRule") &&
+      hasCall(strategyImplementation, "financeBacktestActivationIssue"),
   };
   const missingHandoffs = [
     ...(handoffs.researchCanProducePortfolioCandidate
@@ -5234,6 +5251,9 @@ async function financeAutomaticLifecycleAudit() {
       : ["scored_second_opinions_to_daily_targets"]),
     ...(handoffs.marketBetaHedgeOwnedByDailyCycle ? [] : ["daily_cycle_to_market_beta_hedge"]),
     ...(handoffs.everyInstrumentHasARecordedRole ? [] : ["daily_cycle_to_position_role_roster"]),
+    ...(handoffs.correlatedRiskSurfacedNeverSilentlyResized
+      ? []
+      : ["daily_cycle_to_correlated_risk_report"]),
     ...(handoffs.outcomeFeedbackUsesOneConfidencePolicy
       ? []
       : ["outcome_feedback_to_shared_confidence_policy"]),
@@ -5260,9 +5280,12 @@ async function financeAutomaticLifecycleAudit() {
     ...(handoffs.directionalCallsJudgedAgainstMarket
       ? []
       : ["night_settlement_to_market_excess_outcomes"]),
-    ...(handoffs.liveRequiresPaperTrackRecord
+    ...(handoffs.liveSizesFromRecordedEquityRamp
       ? []
       : ["paper_equity_history_to_live_track_record_gate"]),
+    ...(handoffs.strategyActivationBoundToBacktestEvidence
+      ? []
+      : ["strategy_activation_to_backtest_evidence_gate"]),
   ];
   return {
     complete: missingHandoffs.length === 0,

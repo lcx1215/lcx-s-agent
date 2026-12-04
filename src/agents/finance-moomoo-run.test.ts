@@ -164,4 +164,33 @@ describe("runFinanceMoomooOrder", () => {
     }
     expect(bridge.placeOrder).not.toHaveBeenCalled();
   });
+
+  it("sizes the order from quantityOverride, not from a freshly computed risk fraction", async () => {
+    // This is the exact mechanism every intraday exit, stop, target, and short cover depends
+    // on: close the position actually held, not a fraction the compiler would otherwise size
+    // from equity/risk. Regression guard for the 2026-12-03 gap where this field existed on
+    // FinanceMoomooRunRequest's Alpaca sibling but was silently dropped here.
+    const bridge = mockBridge(fill());
+    const result = await runFinanceMoomooOrder({
+      ...base,
+      conclusion: {
+        ...base.conclusion,
+        direction: "sell" as const,
+        // An exit carries no entry stop; reusing the long entry's invalidationPrice (90, below
+        // the 100 reference) would be a stop on the wrong side of a sell and refused earlier.
+        invalidationPrice: undefined,
+      },
+      quantityOverride: 37,
+      mode: "paper",
+      bridge,
+      readiness: { probes: readyProbes },
+    });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(bridge.placeOrder).toHaveBeenCalledOnce();
+    const [placedIntent] = bridge.placeOrder.mock.calls[0];
+    expect(placedIntent.quantity).toBe(37);
+    if (result.ok) {
+      expect(result.receipt.quantity).toBe(37);
+    }
+  });
 });

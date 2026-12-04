@@ -119,12 +119,19 @@ OPEN_ORDER_STATUSES = {
 # A timeout leaves the order working; the TS safety gate treats it as unresolved.
 # 20 s: a marketable limit on the simulation venue did not report a fill within 10 s
 # (BRK.B, 2026-11-24); cancelling a working order is a worse outcome than waiting.
-PLACE_POLL_ATTEMPTS = 40
-PLACE_POLL_INTERVAL_SECONDS = 0.5
+# The venue limits `order_list_query` to 10 calls per 30 s (2026-12-02 error:
+# "查询未完成订单频率太高，请求失败，每30秒最多10次"). The old 40 x 0.5 s poll made 40
+# calls in 20 s, exhausted that quota, and the poll went blind; the cancel refusal
+# ("FILLED_ALL, cannot cancel") then met a rate-limited re-read, so a filled order became
+# an unknown claim that locked the account for the rest of the day (EWT 12-02, LIN 12-03).
+# 4 x 5 s keeps the 20 s window while leaving quota for the cancel-path reads.
+PLACE_POLL_ATTEMPTS = 4
+PLACE_POLL_INTERVAL_SECONDS = 5.0
 # After the placement window the order may still be working. Cancel it and prove the
 # terminal state rather than handing an unresolved order to the ledger as a fill.
-CANCEL_POLL_ATTEMPTS = 10
-CANCEL_POLL_INTERVAL_SECONDS = 0.5
+# 3 x 4 s: the cancel path shares the same `order_list_query` quota as placement.
+CANCEL_POLL_ATTEMPTS = 3
+CANCEL_POLL_INTERVAL_SECONDS = 4.0
 
 
 def _bootstrap():
@@ -458,6 +465,28 @@ def _order_status(raw):
     return value.lower()
 
 
+def _terminal_status_from_message(message):
+    """Recover the venue's own terminal verdict from a refusal message.
+
+    When a cancel is refused because the order already finished, the venue answers with
+    the order's current state ("...当前状态为FILLED_ALL，不支持撤单操作"). That sentence is
+    broker evidence of a terminal outcome. It used to be discarded as "still working",
+    which turned a fully filled order into an unresolved claim that blocks every later
+    order on the account (2026-12-02 EWT, 2026-12-03 LIN).
+
+    Only statuses this module already treats as terminal are accepted, and the token must
+    appear in a cancel refusal rather than anywhere in the payload. Anything else stays
+    unresolved, because a wrong terminal verdict here would fabricate a fill.
+    """
+    text = str(message or "").upper()
+    if not text:
+        return None
+    for token in ("FILLED_ALL", *sorted(FAILED_ORDER_STATUSES)):
+        if token in text:
+            return token
+    return None
+
+
 def _place_order(payload):
     _LAST_PLACED.clear()
     ctx = _ensure_write_context()
@@ -554,6 +583,7 @@ def _place_order(payload):
         # The placement window expired while the order was still working (including a
         # partial fill). Cancel it and prove the terminal state; a timeout is not a fill.
         ret_cancel, cancel_data = _cancel(ctx, order_id, trd_env, acc_id)
+        terminal_proven = False
         if ret_cancel != SDK.RET_OK:
             # The order can fill between the last poll and the cancel, and the venue then refuses
             # to cancel a finished order. Read it once more: a terminal order is an outcome, not
@@ -562,16 +592,37 @@ def _place_order(payload):
             latest_raw = (
                 str(latest.get("order_status", "")).strip().upper() if latest is not None else ""
             )
-            if latest is None or (
-                latest_raw not in FAILED_ORDER_STATUSES and latest_raw != "FILLED_ALL"
+            if latest is not None and (
+                latest_raw in FAILED_ORDER_STATUSES or latest_raw == "FILLED_ALL"
             ):
-                raise RuntimeError(
-                    "moomoo order %s still working after %.1fs; cancel failed: %s"
-                    % (order_id, PLACE_POLL_ATTEMPTS * PLACE_POLL_INTERVAL_SECONDS, cancel_data)
-                )
-            row = latest
-            status = _order_status(latest_raw)
-        for _ in range(CANCEL_POLL_ATTEMPTS):
+                row = latest
+                status = _order_status(latest_raw)
+                terminal_proven = True
+            else:
+                # The confirming read can fail for a reason unrelated to the order: the
+                # placement window spends the venue's order-query quota, so the read is
+                # rate-limited exactly when the cancel is refused. The refusal itself names
+                # the order's terminal status, which is evidence rather than a guess.
+                proven = _terminal_status_from_message(cancel_data)
+                if proven is None:
+                    raise RuntimeError(
+                        "moomoo order %s still working after %.1fs; cancel failed: %s"
+                        % (
+                            order_id,
+                            PLACE_POLL_ATTEMPTS * PLACE_POLL_INTERVAL_SECONDS,
+                            cancel_data,
+                        )
+                    )
+                settled = dict(latest) if latest is not None else {}
+                settled["order_status"] = proven
+                if proven == "FILLED_ALL":
+                    # FILLED_ALL is the whole requested quantity trading, so the dealt
+                    # quantity is exact even when the confirming read never arrived.
+                    settled["dealt_qty"] = qty
+                row = settled
+                status = _order_status(proven)
+                terminal_proven = True
+        for _ in range(0 if terminal_proven else CANCEL_POLL_ATTEMPTS):
             latest = _order_row(ctx, order_id, trd_env, acc_id)
             if latest is not None:
                 row = latest

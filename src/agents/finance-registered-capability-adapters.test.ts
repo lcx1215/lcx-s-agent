@@ -159,7 +159,12 @@ describe("registered provider capabilities", () => {
 
     expect(adapters.length).toBeGreaterThanOrEqual(100);
     expect(ids.size).toBe(adapters.length);
-    expect(registry.length).toBeGreaterThanOrEqual(adapters.length);
+    // FMP and the Yahoo EOD endpoint are removed from the active registry (2026-12-04:
+    // 402/403), while the capability catalog still exposes them for on-demand inspection.
+    expect(registry.length).toBeGreaterThan(0);
+    expect(registry.length).toBeLessThan(adapters.length);
+    expect(registry.some((adapter) => adapter.id.startsWith("fmp_"))).toBe(false);
+    expect(registry.some((adapter) => adapter.id === "yahoo_public_eod_history")).toBe(false);
     expect(registry.some((adapter) => adapter.id === "alpaca_indicative_options_chain")).toBe(true);
     expect(
       registry.some(
@@ -574,7 +579,10 @@ describe("extended capability contracts", () => {
     );
 
     expect(inspection.noNetworkCalled).toBe(true);
-    expect(inspection.candidateAdapters.slice(0, 3)).toEqual([
+    // Yahoo's EOD adapter was removed on 2026-12-04 (403 from a mainland host); with only
+    // the Alpaca key configured, the bounded primary selection is the regional primary plus
+    // the configured Alpaca feed.
+    expect(inspection.candidateAdapters.slice(0, 2)).toEqual([
       {
         id: "china_reachable_us_eod_history",
         providerName: "china-reachable-us-eod-history",
@@ -586,12 +594,6 @@ describe("extended capability contracts", () => {
         providerName: "Alpaca",
         providerRole: "primary_market_data",
         priority: 15,
-      },
-      {
-        id: "yahoo_public_eod_history",
-        providerName: "yahoo-public-eod-history",
-        providerRole: "primary_market_data",
-        priority: 20,
       },
     ]);
   });

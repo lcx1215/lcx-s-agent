@@ -171,10 +171,12 @@
 
 ### 5.4 已实现的诊断工具
 
-- `scripts/operator/lcx-backtest-integrity-audit.py`：从 bar ledger 重建 trial + 收益序列 + 台账落盘。
-- `scripts/operator/lcx-backtest-diagnostics.py`：`--ledger/--series/--out` 参数化，输入任意 trial 集，
-  输出 PSR/DSR/期望最大/PBO/子段稳定性，**双维度报告**（族有没有 edge / 挑最优参数可不可靠）。
-- 注意：当前实现是 Python（依赖 scipy venv），尚未接入中央 harness（owner 机制为 node+tsx）。
+- **（2026-12-03 已归档）** `lcx-backtest-integrity-audit.py`/`lcx-backtest-diagnostics.py`：从 bar ledger
+  重建 trial + 收益序列、输出 PSR/DSR/期望最大/PBO/子段稳定性的那两个 Python 脚本已归档到
+  `state/archive/20261203-backtest-engine-consolidation/`（本来就是 Python/scipy venv 实现，从未接入
+  node+tsx 的 owner 机制，也没有代码/测试依赖它们）。同样的 PSR/DSR/PBO 诊断能力现在由
+  `src/agents/finance-backtest-engine.ts` 直接调用 `src/agents/quant-math-foundations.ts` 的
+  `deflatedSharpe`/`backtestOverfitProbability` 提供，是 node+tsx 原生实现，并接入了策略激活闸门。
   已跑通的结论：重建 19-trial 上 DSR=1.0（族有 edge）、PBO=1.0（挑参是噪声），
   **仅对该重建成立，不冒充验证了判据原始 12%**。
 

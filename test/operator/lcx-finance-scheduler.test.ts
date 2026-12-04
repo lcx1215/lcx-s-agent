@@ -6823,3 +6823,42 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   // the same instant so the hand-off cannot be rejected at the child's boundary.
   expect(spawnedArgs[spawnedArgs.indexOf("--as-of") + 1]).toBe(evidence[0].timestamp);
 });
+
+describe("intraday placement venue boundary", () => {
+  const base = [
+    "--loop",
+    "--place",
+    "--max-order-notional",
+    "10000",
+    "--max-instrument-notional",
+    "20000",
+    "--max-orders",
+    "8",
+    "--intraday-monitor",
+  ];
+
+  it("admits a paper venue that owns an intraday controller", () => {
+    // The plist runs `--venue moomoo:paper --place --intraday-monitor`. This used to throw
+    // "intraday placement requires --venue alpaca", which would have crash-looped the only
+    // producing scheduler on its next boot once the moomoo controller existed.
+    const options = parseFinanceSchedulerArgs([...base, "--venue", "moomoo:paper"]);
+    expect(options.intraday?.place).toBe(true);
+  });
+
+  it("still refuses the live account behind a bare broker name", () => {
+    // `moomoo` alone maps to moomoo:live, so it must never inherit intraday placement.
+    expect(() => parseFinanceSchedulerArgs([...base, "--venue", "moomoo"])).toThrow(
+      /intraday placement requires a paper venue/,
+    );
+  });
+
+  it("keeps monitoring without placement when --place is absent", () => {
+    const options = parseFinanceSchedulerArgs([
+      "--loop",
+      "--venue",
+      "moomoo:paper",
+      "--intraday-monitor",
+    ]);
+    expect(options.intraday?.place).toBe(false);
+  });
+});

@@ -42,6 +42,7 @@ import type { FinanceRealtimeSourceAdapter } from "./finance-realtime-source-reg
 import { normalizeControllerEvidence } from "./finance-research-runner.js";
 import { buildAllRegisteredFinanceResearchTargets } from "./finance-research-runner.js";
 import {
+  augmentTargetsForFinanceModuleExecution,
   buildDefaultFinanceResearchTargets,
   FINANCE_RESEARCH_DISCOVERED_UNIVERSE_MAX_INSTRUMENTS,
   inspectFinanceResearchQualityCallerWitness,
@@ -5255,5 +5256,45 @@ describe("normalizeControllerEvidence broker scope (venue spelling)", () => {
     expect(() =>
       normalizeControllerEvidence(evidence("alpaca:paper"), asOf, ctx("alpaca")),
     ).not.toThrow();
+  });
+});
+
+describe("augmentTargetsForFinanceModuleExecution", () => {
+  it("skips company-only collections for a core ETF but keeps options and technical", () => {
+    // 2026-12-03: eight ETF targets each requested financial_statements/company_profile/
+    // sec_filings/valuation, which cannot exist for an ETF. The plan must keep the ETF in
+    // the universe and skip only the company-only collections.
+    const orchestration = {
+      composition: {
+        nodes: [
+          { moduleId: "company_fundamentals_value" },
+          { moduleId: "options_volatility" },
+          { moduleId: "technical_timing" },
+        ],
+      },
+    } as never;
+    const targets = [
+      { id: "us-equity-spy", instrument: "SPY", assetClass: "us_equity", collections: [] },
+      { id: "us-equity-cvs", instrument: "CVS", assetClass: "us_equity", collections: [] },
+    ] as never;
+    const out = augmentTargetsForFinanceModuleExecution(targets, orchestration);
+    const collections = (instrument: string) =>
+      (
+        (out.find((target) => target.instrument === instrument)?.collections ?? []) as readonly {
+          collection: string;
+        }[]
+      ).map((entry) => entry.collection);
+    const spy = collections("SPY");
+    const cvs = collections("CVS");
+    expect(spy).toContain("options_chain");
+    expect(spy).toContain("technical_indicators");
+    expect(spy).not.toContain("financial_statements");
+    expect(spy).not.toContain("company_profile");
+    expect(spy).not.toContain("sec_filings");
+    expect(spy).not.toContain("valuation");
+    expect(cvs).toContain("financial_statements");
+    expect(cvs).toContain("company_profile");
+    expect(cvs).toContain("sec_filings");
+    expect(cvs).toContain("valuation");
   });
 });

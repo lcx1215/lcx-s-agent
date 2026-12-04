@@ -1,3 +1,7 @@
+import {
+  financeBacktestActivationIssue,
+  readLatestFinanceBacktestRecordForRule,
+} from "./finance-backtest-engine.js";
 import { validateFinanceDailyStrategyDeclaration } from "./finance-daily-strategy.js";
 import {
   FINANCE_INTRADAY_RULE_FORMS,
@@ -31,7 +35,21 @@ export function validateFinanceStrategyImplementation(rule: FinanceStrategyRule)
 }
 
 /** Original operator activation: validate the actual declaration, then append the existing event. */
-export async function activateImplementedFinanceStrategyRule(directory: string, input: unknown) {
+export async function activateImplementedFinanceStrategyRule(
+  directory: string,
+  input: unknown,
+  options: {
+    /**
+     * Required to activate a rule whose latest tagged backtest record shows a measured loser
+     * (non-positive CAGR, or a multiple-testing verdict saying the apparent edge is noise).
+     * A rule with NO backtest record on file is never blocked by this option being absent —
+     * see financeBacktestActivationIssue's doc comment for exactly what counts as a loser.
+     * This is deliberately a free-text reason, not a boolean: a silent bypass flag would
+     * recreate the exact hole this gate exists to close.
+     */
+    backtestOverrideReason?: string;
+  } = {},
+) {
   if (
     !input ||
     typeof input !== "object" ||
@@ -46,5 +64,16 @@ export async function activateImplementedFinanceStrategyRule(directory: string, 
     throw new Error("activation requires an existing non-retired declaration");
   }
   validateFinanceStrategyImplementation(rule);
+  const record = await readLatestFinanceBacktestRecordForRule(directory, rule.ruleId);
+  if (record) {
+    const issue = financeBacktestActivationIssue(record);
+    if (issue && !options.backtestOverrideReason?.trim()) {
+      throw new Error(
+        `activation refused: ${issue}; this rule has a measured losing/unestablished backtest ` +
+          `on file. Pass backtestOverrideReason to activate anyway, or declare a changed rule ` +
+          `that a fresh backtest supports.`,
+      );
+    }
+  }
   return activateFinanceStrategyRule(directory, input);
 }

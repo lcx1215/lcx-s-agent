@@ -4,6 +4,7 @@ import {
   compileFinanceAlpacaOrderIntent,
   runFinanceAlpacaOrder,
   type FinanceAlpacaRunRequest,
+  type FinanceAlpacaRunResult,
 } from "./finance-alpaca-run.js";
 import { AlpacaSafetyQuoteReadError } from "./finance-alpaca-safety-provider.js";
 import { FinanceAccountReadError } from "./finance-alpaca-safety-transport.js";
@@ -58,6 +59,11 @@ import {
 } from "./finance-intraday-position.js";
 import { DEFAULT_FINANCE_CLASS_RULES } from "./finance-mandate.js";
 import {
+  compileFinanceMoomooOrderIntent,
+  runFinanceMoomooOrder,
+  type FinanceMoomooRunResult,
+} from "./finance-moomoo-run.js";
+import {
   readFinanceResearchPortfolioPlan,
   financeStrategyCapitalBudget,
   validateFinancePortfolioPlan,
@@ -84,6 +90,7 @@ import {
   FINANCE_TRADE_REVIEW_INITIAL_MODEL_CALLS,
   FINANCE_TRADE_REVIEW_MAX_MODEL_CALLS,
 } from "./finance-trade-review-evidence.js";
+import { venueBroker } from "./finance-venue.js";
 import { buildFinanceWorldOpportunityContext } from "./finance-world-opportunity-context.js";
 
 type Controller = Required<
@@ -310,6 +317,7 @@ async function managedDynamicExitProofIssue(
   decision: FinanceIntradayDecisionRecord,
   accountId: string,
   contract: FinanceIntradayActiveRuleContract,
+  venue: string,
 ): Promise<string | null> {
   const binding = decision.input.strategyBinding;
   const proof = binding?.managedExitProof;
@@ -351,7 +359,7 @@ async function managedDynamicExitProofIssue(
   if (
     !entryReceipt ||
     entryReceipt.adapterKind !== "venue" ||
-    entryReceipt.venue !== "alpaca:paper" ||
+    entryReceipt.venue !== venue ||
     entryReceipt.accountId !== accountId ||
     entryReceipt.instrument !== decision.input.instrument ||
     entryReceipt.intentId !== `intent:${entry.input.signalId}` ||
@@ -375,7 +383,7 @@ async function managedDynamicExitProofIssue(
   const boundReceipts = positionRecords.receipts.filter(
     (receipt) =>
       receipt.adapterKind === "venue" &&
-      receipt.venue === "alpaca:paper" &&
+      receipt.venue === venue &&
       receipt.accountId === accountId &&
       receipt.instrument === decision.input.instrument &&
       receipt.intentId.startsWith("intent:") &&
@@ -386,6 +394,7 @@ async function managedDynamicExitProofIssue(
   const book = await readFinanceIntradayOwnedPositions({
     directory,
     accountId,
+    venue,
     receipts: boundReceipts,
   });
   const currentQuantity =
@@ -406,6 +415,7 @@ async function strategyBindingIssue(
   decision: FinanceIntradayDecisionRecord,
   asOf: string,
   accountId: string,
+  venue: string,
 ): Promise<string | FinanceIntradayActiveRuleContract> {
   const binding = decision.input.strategyBinding;
   if (!binding) {
@@ -508,7 +518,13 @@ async function strategyBindingIssue(
     if (retiredExit && contract.paperUniverseScope !== "fresh_us_equity_selection_v1") {
       return "retired exits use the existing retired-strategy proof path";
     }
-    const issue = await managedDynamicExitProofIssue(directory, decision, accountId, contract);
+    const issue = await managedDynamicExitProofIssue(
+      directory,
+      decision,
+      accountId,
+      contract,
+      venue,
+    );
     if (issue) {
       return issue;
     }
@@ -534,7 +550,7 @@ async function strategyBindingIssue(
     );
     const net = async (items: typeof receipts) =>
       (
-        await readFinanceIntradayOwnedPositions({ directory, accountId, receipts: items })
+        await readFinanceIntradayOwnedPositions({ directory, accountId, venue, receipts: items })
       ).positions.find((position) => position.instrument === decision.input.instrument)?.quantity ??
       0;
     const owned = await net(boundReceipts);
@@ -701,7 +717,13 @@ export async function executeFinanceIntradayDecision(params: {
   tradeDecisionReviewer?: FinanceTradeDecisionReviewer;
   signal?: AbortSignal;
   now?: () => number;
-  runOrder?: typeof runFinanceAlpacaOrder;
+  /**
+   * Venue-agnostic order dispatch. Defaults to the controller's own venue (Alpaca or moomoo,
+   * selected by `venueBrokerName` below); tests inject either shape via `as never`.
+   */
+  runOrder?: (
+    request: FinanceAlpacaRunRequest,
+  ) => Promise<FinanceAlpacaRunResult | FinanceMoomooRunResult>;
   recordFill?: typeof recordCycleFill;
 }) {
   const prior = await readFinanceIntradayOutcome(params.directory, params.decision.input.signalId);
@@ -709,6 +731,31 @@ export async function executeFinanceIntradayDecision(params: {
     return Object.freeze({ status: "already_terminal" as const, outcome: prior });
   }
   const venue = params.controller.venue ?? "alpaca:paper";
+  // Derive and validate once: every downstream site that used to assume the literal
+  // "alpaca" now reads this instead, so a non-Alpaca venue fails loudly here rather
+  // than silently keeping an Alpaca-only assumption.
+  const venueBrokerName = venueBroker(venue);
+  if (venueBrokerName !== "paper" && venueBrokerName !== "alpaca" && venueBrokerName !== "moomoo") {
+    throw new Error(`intraday execution does not recognize venue broker ${venueBrokerName}`);
+  }
+  // Milestone B (2026-12-04) of the Alpaca->moomoo intraday migration: the request built by
+  // `orderRequest` below is structurally a superset of `FinanceMoomooRunRequest` (both compile
+  // through the same `compileExecutionIntent`; moomoo's extra readiness/bridge/marketableLimitBps
+  // fields are all optional and simply absent here), so one request object can be compiled and
+  // dispatched through whichever venue's own compiler/runner this controller actually uses.
+  // Alpaca stays the default -- this changes nothing for the venue every live decision has used
+  // so far, and only takes the moomoo branch once a moomoo-venue controller actually calls in.
+  const compileOrderIntent = (request: FinanceAlpacaRunRequest) =>
+    venueBrokerName === "moomoo"
+      ? compileFinanceMoomooOrderIntent(request)
+      : compileFinanceAlpacaOrderIntent(request);
+  const dispatchOrder = async (
+    request: FinanceAlpacaRunRequest,
+  ): Promise<FinanceAlpacaRunResult | FinanceMoomooRunResult> =>
+    (
+      params.runOrder ??
+      (venueBrokerName === "moomoo" ? runFinanceMoomooOrder : runFinanceAlpacaOrder)
+    )(request);
   const appendOutcome = (outcome: FinanceIntradayOutcomeInput) =>
     appendFinanceIntradayOutcome(params.directory, {
       ...outcome,
@@ -815,6 +862,7 @@ export async function executeFinanceIntradayDecision(params: {
         params.decision,
         new Date(now()).toISOString(),
         params.controller.accountId,
+        venue,
       ),
     );
     if (typeof strategyIssue === "string") {
@@ -860,6 +908,7 @@ export async function executeFinanceIntradayDecision(params: {
       readFinanceIntradayOwnedPositions({
         directory: params.directory,
         accountId: params.controller.accountId,
+        venue,
         instrument: input.instrument,
         receipts: positionRecords.receipts,
       }),
@@ -930,6 +979,7 @@ export async function executeFinanceIntradayDecision(params: {
             readFinanceIntradayOwnedPositions({
               directory: params.directory,
               accountId: params.controller.accountId,
+              venue,
               receipts: positionRecords.receipts,
             }),
           );
@@ -963,7 +1013,7 @@ export async function executeFinanceIntradayDecision(params: {
             plan,
             asOf: new Date(now()).toISOString(),
             accountId: params.controller.accountId,
-            venue: "alpaca",
+            venue: venueBrokerName,
             strategyId: input.strategyRule,
             equity: account.equity,
             committedNotional,
@@ -1156,7 +1206,7 @@ export async function executeFinanceIntradayDecision(params: {
                 asOf: capitalBudget.asOf,
                 validUntil: capitalBudget.validUntil,
                 accountId: params.controller.accountId,
-                venue: "alpaca",
+                venue: venueBrokerName,
                 ...(capitalBudget.allocationPolicy === undefined
                   ? {}
                   : { allocationPolicy: capitalBudget.allocationPolicy }),
@@ -1225,7 +1275,7 @@ export async function executeFinanceIntradayDecision(params: {
     }
     // Reject known sizing/price contradictions before spending on discretionary review.
     // The venue path recompiles with the final quote and still owns all safety reservations.
-    let preflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
+    let preflight = compileOrderIntent(orderRequest(referencePrice));
     if (preflight.ok && shortOpen) {
       const shortQuantityCap = Math.floor(exitNotionalCap / referencePrice);
       // A short is a new position, so the compiler sizes it from its stop and does not
@@ -1246,7 +1296,7 @@ export async function executeFinanceIntradayDecision(params: {
       }
       if (preflight.intent.quantity > shortQuantityCap) {
         shortOpenQuantity = shortQuantityCap;
-        preflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
+        preflight = compileOrderIntent(orderRequest(referencePrice));
       }
     }
     // The notional the reviewer approves. A buy's share count may follow the price, but
@@ -1715,7 +1765,7 @@ export async function executeFinanceIntradayDecision(params: {
             "intraday quote re-review refused: original candidate model-call budget exhausted";
         }
         if (canReReview) {
-          const refreshedPreflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
+          const refreshedPreflight = compileOrderIntent(orderRequest(referencePrice));
           if (!refreshedPreflight.ok) {
             refusal = refreshedPreflight.refusals.join("; ");
           } else if (
@@ -1806,7 +1856,7 @@ export async function executeFinanceIntradayDecision(params: {
     if (
       referencePrice !== (input.action === "buy" ? reviewedQuote.askPrice : reviewedQuote.bidPrice)
     ) {
-      const finalPreflight = compileFinanceAlpacaOrderIntent(orderRequest(referencePrice));
+      const finalPreflight = compileOrderIntent(orderRequest(referencePrice));
       if (
         !finalPreflight.ok ||
         (!protectiveExit &&
@@ -1855,6 +1905,7 @@ export async function executeFinanceIntradayDecision(params: {
           params.decision,
           new Date(now()).toISOString(),
           params.controller.accountId,
+          venue,
         ),
       remainingReviewMs,
     );
@@ -1886,7 +1937,7 @@ export async function executeFinanceIntradayDecision(params: {
           remainingReviewMs,
         );
         if (plan) {
-          validateFinancePortfolioPlan(plan, new Date(now()).toISOString(), "alpaca");
+          validateFinancePortfolioPlan(plan, new Date(now()).toISOString(), venueBrokerName);
         }
         planIssue = (plan ? caseflowFingerprint(plan) : undefined) !== portfolioPlanRef;
       } catch (error) {
@@ -1913,13 +1964,17 @@ export async function executeFinanceIntradayDecision(params: {
       }
     }
     setStage("order_dispatch");
-    const result = await (params.runOrder ?? runFinanceAlpacaOrder)(orderRequest(referencePrice));
+    const result = await dispatchOrder(orderRequest(referencePrice));
     if (!result.ok) {
       const outcome = await appendOutcome({
         signalId: input.signalId,
         status: "refused",
         reasons: [...result.refusals],
-        ...(result.safetyFailure ? { executionSafetyFailure: result.safetyFailure } : {}),
+        // `safetyFailure` only exists on the Alpaca result shape; the moomoo result shape has
+        // no such field. `in` keeps this safe across the unioned result type.
+        ...("safetyFailure" in result && result.safetyFailure
+          ? { executionSafetyFailure: result.safetyFailure }
+          : {}),
         tradeDecisionReview,
         ...reviewHistory(),
       });

@@ -92,6 +92,15 @@ const AUXILIARY_PATTERNS: readonly RegExp[] = [
   /tuning.*(?:unavailable|failed)/i,
 ];
 
+/**
+ * Facts about the price series, not failed reads. A split adjustment is recorded in the
+ * cycle's `dataIssues` so the signal is honest about which series it used, but it is not a
+ * degradation: treating it as one made every cycle holding a split-adjusted instrument
+ * report `degraded`, which removed the signal from that flag (2026-12-04: all ten
+ * dataIssues were split notes and the day still reported degraded=true).
+ */
+const DATA_NOTE_PATTERNS: readonly RegExp[] = [/split-adjusted for signal/i];
+
 function messageOf(value: unknown): string {
   if (typeof value === "string") {
     return value;
@@ -129,6 +138,10 @@ export function classifyFinanceFailure(value: unknown): FinanceFailureClassifica
   }
   if (AUXILIARY_PATTERNS.some((pattern) => pattern.test(message))) {
     return Object.freeze({ kind: "auxiliary_unavailable", runBlocking: false, degraded: true });
+  }
+  if (DATA_NOTE_PATTERNS.some((pattern) => pattern.test(message))) {
+    // Recorded in `dataIssues` for honesty about the series, but not a degradation.
+    return Object.freeze({ kind: "unknown", runBlocking: false, degraded: false });
   }
   return Object.freeze({ kind: "unknown", runBlocking: false, degraded: true });
 }

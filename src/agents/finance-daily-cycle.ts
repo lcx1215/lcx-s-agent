@@ -115,6 +115,7 @@ import {
 } from "./finance-position-ledger.js";
 import {
   assignFinancePositionRoles,
+  financeCorrelatedRiskClusters,
   financeFamilyBookStats,
   persistFinancePositionRoles,
   readFinanceUnmanagedInstruments,
@@ -3431,6 +3432,15 @@ export async function runFinanceDailyCycle(
         closes,
         rulePerformance: params.rulePerformance?.rules ?? [],
       });
+      // 2026-12-03 (pending decision from Summary #2, the EFA/IEFA case): report, never
+      // silently resize, when two or more currently-weighted instruments move together above
+      // the threshold -- that is one judgment wearing several tickers, not independent
+      // diversification. Read-only transparency alongside the existing hedge/family stats;
+      // it does not change any target weight.
+      const correlatedRiskClusters = financeCorrelatedRiskClusters({
+        weights: new Map(targets.map((target) => [target.instrument, target.weight])),
+        closes,
+      });
       const persistError =
         params.accountId !== undefined
           ? persistFinancePositionRoles(directory, asOf, entries, families)
@@ -3438,6 +3448,7 @@ export async function runFinanceDailyCycle(
       return {
         summary: summarizeFinancePositionRoles(entries),
         families,
+        correlatedRiskClusters,
         hedge: hedgePlan,
         ...(persistError === null ? {} : { persistError }),
         entries,

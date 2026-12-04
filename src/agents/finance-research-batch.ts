@@ -632,7 +632,7 @@ export async function runResearchBatch(
     fredApiKey: keyFrom(env, "FRED_API_KEY"),
   });
   const targetAdapters = createRegisteredCapabilityAdapters({ fmpApiKey: fmpKey }).filter(
-    (a) => a.id === "fmp_price_target_summary",
+    (a) => a.id === "finnhub_stock_price_target",
   );
 
   // Idempotent per instrument and day: a retry, a cron overlap, or a re-run

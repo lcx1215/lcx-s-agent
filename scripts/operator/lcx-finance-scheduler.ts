@@ -81,6 +81,10 @@ import {
   writeFinanceMarketRegimeBrief,
 } from "../../src/agents/finance-market-regime-brief.js";
 import { MoomooBridgeClient } from "../../src/agents/finance-moomoo-bridge.js";
+import {
+  createFinanceMoomooCycleController,
+  type FinanceMoomooCycleController,
+} from "../../src/agents/finance-moomoo-cycle-controller.js";
 import { syncMoomooHistory } from "../../src/agents/finance-moomoo-history-sync.js";
 import {
   buildFinanceBrokerAccountResearchEvidence,
@@ -175,7 +179,11 @@ import {
   applyMoomooVenueSwitch,
   readMoomooVenueSwitch,
 } from "../../src/agents/finance-venue-switch.js";
-import { financeCycleVenueScope, venueBroker } from "../../src/agents/finance-venue.js";
+import {
+  financeCycleVenueScope,
+  isPaperVenue,
+  venueBroker,
+} from "../../src/agents/finance-venue.js";
 import { readLatestWorldOpportunities } from "../../src/agents/finance-world-opportunity-context.js";
 import { createFinanceWriteTransport } from "../../src/agents/finance-write-transport.js";
 import { buildDetachedServeEnv } from "../../src/cli/serve-detach.js";
@@ -574,8 +582,18 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
     throw new Error("--intraday-place requires the shared --place authorization");
   }
   if (intradayEnabled && placementEnabled) {
-    if (extraArgs[extraArgs.indexOf("--venue") + 1] !== "alpaca") {
-      throw new Error("intraday placement requires --venue alpaca (paper account only)");
+    // Intraday placement used to be Alpaca-only because only the Alpaca controller existed.
+    // Both brokers now expose the same controller seam (account facts, quote binding,
+    // reconciliation, recovery), so the real invariant is the paper-only boundary, not the
+    // broker name. Bare `alpaca` keeps meaning alpaca paper (financeCycleVenueScope maps it to
+    // alpaca:paper); bare `moomoo` stays rejected because it defaults to the live account.
+    const intradayVenueIndex = extraArgs.indexOf("--venue");
+    const intradayVenue =
+      intradayVenueIndex < 0 ? "paper" : (extraArgs[intradayVenueIndex + 1] ?? "");
+    if (intradayVenue !== "alpaca" && !isPaperVenue(intradayVenue)) {
+      throw new Error(
+        `intraday placement requires a paper venue (alpaca or <broker>:paper); got ${intradayVenue || "<none>"}`,
+      );
     }
     const missingCaps = [
       "--max-order-notional",
@@ -2087,11 +2105,15 @@ type AccountReconciliationObservation =
     }
   | { source: "idle" | "stream"; phase: "failed"; observedAt: string; error: unknown };
 
+type IntradayController =
+  | ReturnType<typeof createFinanceAlpacaCycleController>
+  | FinanceMoomooCycleController;
+
 type CycleContext = {
   root: FinanceStateDir;
   options: SchedulerOptions;
   signal: AbortSignal;
-  intradayController?: ReturnType<typeof createFinanceAlpacaCycleController>;
+  intradayController?: IntradayController;
   resolveMarketSession?: ReturnType<typeof createFinanceAlpacaMarketSessionResolver>;
   lastIdleReconciliationAtMs?: number;
   lastHistoricalMaintenanceAtMs?: number;
@@ -4196,21 +4218,31 @@ async function resolveIntradayRuntimeOptions(
   return runtimeOptions;
 }
 
-function createIntradayControllerForOptions(directory: string, options: SchedulerOptions) {
+function createIntradayControllerForOptions(
+  directory: string,
+  options: SchedulerOptions,
+): IntradayController | undefined {
   if (options.command !== "loop" || !options.intraday?.place) {
     return undefined;
   }
   const args = options.extraArgs;
   const venue = args[args.indexOf("--venue") + 1] ?? "paper";
-  // The intraday controller currently owns an Alpaca paper account, quote and
-  // reconciliation seam. A moomoo cycle must never inherit it: doing so would
-  // place an Alpaca order from a moomoo scheduler. Bare `paper` remains the
-  // legacy Alpaca alias. Moomoo intraday needs its own controller before it can
-  // be enabled; until then, refuse the controller instead of silently rerouting.
+  // Each venue owns its own account, quote and reconciliation seam. A moomoo cycle must
+  // never inherit the Alpaca controller (it would place an Alpaca order), and an Alpaca
+  // cycle must never inherit moomoo. Bare `paper` remains the legacy Alpaca alias.
   const broker = venue === "paper" ? "alpaca" : venueBroker(venue);
+  if (broker === "moomoo") {
+    return createFinanceMoomooCycleController({
+      directory,
+      instruments: options.intraday.executionInstruments,
+      mode: venue === "moomoo:live" ? "live" : "paper",
+      maxAgeMs: numericExtra(args, "--execution-max-age-ms"),
+      policy: JSON.parse(fs.readFileSync(args[args.indexOf("--execution-policy") + 1], "utf8")),
+    });
+  }
   if (broker !== "alpaca") {
     process.stderr.write(
-      `[scheduler] intraday controller unavailable for venue ${venue}: the current intraday controller is Alpaca-only; no Alpaca order will be placed from a non-Alpaca cycle\n`,
+      `[scheduler] intraday controller unavailable for venue ${venue}: no controller is declared for this venue\n`,
     );
     return undefined;
   }
@@ -4314,7 +4346,7 @@ export async function reconcileResidentAlpacaAccount(
     let reasons: readonly string[] = [];
     let issues: readonly string[] = [];
     let differences: readonly { instrument: string; unexplainedQuantity: number }[] = [];
-    if (context.intradayController) {
+    if (context.intradayController && "inspectReconciliation" in context.intradayController) {
       const refreshed = await context.intradayController.inspectReconciliation(context.signal);
       readiness = refreshed.readiness.status;
       reasons = refreshed.readiness.reasons;

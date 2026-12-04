@@ -341,6 +341,7 @@ describe("LCX flow graph exam", () => {
         nightSettlementSamplesBeforeScoring: true,
         earnedSecondOpinionsReachTargets: true,
         marketBetaHedgeOwnedByDailyCycle: true,
+        correlatedRiskSurfacedNeverSilentlyResized: true,
         everyInstrumentHasARecordedRole: true,
         outcomeFeedbackUsesOneConfidencePolicy: true,
         secondOpinionsCountIndependentEvidence: true,
@@ -352,7 +353,8 @@ describe("LCX flow graph exam", () => {
         brokerReconciliationUsesLifetimeLedger: true,
         residentCycleReadsVenueSwitchBeforeDispatch: true,
         unknownVenueOrdersResolveFromBrokerHistory: true,
-        liveRequiresPaperTrackRecord: true,
+        liveSizesFromRecordedEquityRamp: true,
+        strategyActivationBoundToBacktestEvidence: true,
       },
       missingHandoffs: [],
     });

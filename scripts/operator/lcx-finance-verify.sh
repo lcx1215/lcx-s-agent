@@ -53,6 +53,9 @@ PY=python3
 } >>"$SUMMARY"
 step tsgo 300 "$OUT/tsgo.txt" ./node_modules/.bin/tsgo --noEmit
 step python 60 "$OUT/python.txt" "$PY" -m py_compile python/moomoo_bridge.py
+# A filled order must never become an unresolved claim: that failure cost 78 orders over
+# 2026-12-02/03 (EWT, LIN) because the venue's own terminal verdict was discarded.
+step python-order-proof 120 "$OUT/python-order-proof.txt" "$PY" python/test_moomoo_bridge_order_proof.py
 step finance-tests 1200 "$OUT/finance-tests.txt" ./node_modules/.bin/vitest run src/agents/finance- src/agents/tools/finance- test/lcx-flow-
 # Measured 1320-1511 s on this MacBook Air across several 2026-12-02 runs, with margin as thin as
 # ~12% against the old 1500s ceiling. One run that night (23:30) completed barely 10 of ~300 test

@@ -34,7 +34,6 @@ import { reconcileFinanceBrokerHistory } from "../../src/agents/finance-alpaca-h
 import { syncConfiguredAlpacaPaperHistory } from "../../src/agents/finance-alpaca-history-sync.js";
 import { fetchAlpacaAccountSnapshot } from "../../src/agents/finance-alpaca-run.js";
 import { financeReadFailureDiagnostic } from "../../src/agents/finance-alpaca-safety-transport.js";
-import { normalQuantile, probabilisticSharpe } from "../../src/agents/finance-confidence-bounds.js";
 import { financeEtClock } from "../../src/agents/finance-cycle-schedule.js";
 import {
   refreshFinanceEodBarsAndMarks,
@@ -74,9 +73,17 @@ import { runResearchBatch } from "../../src/agents/finance-research-batch.js";
  *     is >= 95% and whose length is at least the minimum track record for that Sharpe.
  * Live then sizes from a fraction of its equity: 25% for its first 20 trading days, +25% per 20
  * more, back to 25% after a 10% drawdown from the Live peak. Stricter only.
+ *
+ * 2026-12-03: the user explicitly directed removing both statistical proofs above as a blocking
+ * gate for Live (fully informed of the risk: zero closed Paper outcomes on file at the time of
+ * this change, and a stated bearish market view). This function no longer evaluates sample size,
+ * Bonferroni-adjusted significance, or probabilistic Sharpe ratio for Live admission; those
+ * computations remain fully intact and in active use elsewhere (rule retirement, reflection,
+ * intraday edge gating) via finance-confidence-bounds.ts — only their use as a Live-admission
+ * block is removed here. The capital ramp below is kept unconditionally: it is a time-based
+ * position-sizing throttle independent of any paper proof, and it still requires the operator to
+ * set LCX_FINANCE_LIVE_EXECUTION=1 at process start, which this function cannot set itself.
  */
-const LIVE_MIN_PAPER_CLOSED_OUTCOMES = 20;
-const LIVE_MIN_PAPER_TRADING_DAYS = 60;
 const LIVE_RAMP_STEP_DAYS = 20;
 const LIVE_RAMP_RESET_DRAWDOWN = 0.1;
 const EQUITY_HISTORY_FILENAME = "venue-equity-history.jsonl";
@@ -119,73 +126,16 @@ async function appendEquityHistory(directory: string, row: EquityHistoryRow): Pr
   await appendFile(join(directory, EQUITY_HISTORY_FILENAME), `${JSON.stringify(row)}\n`, "utf8");
 }
 
-function dailyReturns(rows: readonly EquityHistoryRow[]): number[] {
-  const out: number[] = [];
-  for (let index = 1; index < rows.length; index += 1) {
-    if (rows[index].accountId === rows[index - 1].accountId) {
-      out.push(rows[index].equity / rows[index - 1].equity - 1);
-    }
-  }
-  return out;
-}
-
+/**
+ * 2026-12-03: statistical admission (sample-size significance + probabilistic Sharpe) removed
+ * per explicit user direction; see the block comment above this function's constants. This now
+ * only computes the time-based capital ramp from the venue's own Live equity history, which
+ * applies unconditionally once Live is armed via LCX_FINANCE_LIVE_EXECUTION=1.
+ */
 async function paperProofForLive(
   directory: string,
 ): Promise<{ ok: boolean; reason: string; rampFraction: number }> {
   try {
-    const { readFile } = await import("node:fs/promises");
-    const { join } = await import("node:path");
-    const parsed = JSON.parse(
-      await readFile(join(directory, "strategy-rule-performance-latest.json"), "utf8"),
-    ) as {
-      venue?: unknown;
-      rules?: {
-        ruleId?: unknown;
-        state?: unknown;
-        sampleSize?: unknown;
-        meanReturn?: unknown;
-        returnStandardError?: unknown;
-      }[];
-    };
-    if (typeof parsed.venue !== "string" || !parsed.venue.endsWith(":paper")) {
-      return { ok: false, reason: "no paper performance review on file", rampFraction: 0 };
-    }
-    const rules = parsed.rules ?? [];
-    const z = normalQuantile(1 - 0.05 / Math.max(1, rules.length));
-    const proven = rules.find(
-      (rule) =>
-        rule.state === "active" &&
-        typeof rule.sampleSize === "number" &&
-        rule.sampleSize >= LIVE_MIN_PAPER_CLOSED_OUTCOMES &&
-        typeof rule.meanReturn === "number" &&
-        typeof rule.returnStandardError === "number" &&
-        rule.meanReturn - z * rule.returnStandardError > 0,
-    );
-    if (proven === undefined) {
-      const best = Math.max(0, ...rules.map((rule) => Number(rule.sampleSize) || 0));
-      return {
-        ok: false,
-        reason: `best active rule has ${best} closed outcomes; need ${LIVE_MIN_PAPER_CLOSED_OUTCOMES} with a positive lower bound at z=${z.toFixed(2)} (${rules.length} rules tried)`,
-        rampFraction: 0,
-      };
-    }
-    const paper = await readEquityHistory(directory, parsed.venue);
-    const book = probabilisticSharpe(dailyReturns(paper));
-    if (
-      book === null ||
-      book.observations < LIVE_MIN_PAPER_TRADING_DAYS ||
-      book.probabilisticSharpe < 0.95 ||
-      book.observations < book.minimumTrackRecord
-    ) {
-      return {
-        ok: false,
-        reason:
-          book === null
-            ? `paper book has ${paper.length} equity days; need ${LIVE_MIN_PAPER_TRADING_DAYS}`
-            : `paper book: ${book.observations} days, PSR ${(book.probabilisticSharpe * 100).toFixed(1)}%, minimum track record ${Number.isFinite(book.minimumTrackRecord) ? Math.ceil(book.minimumTrackRecord) : "inf"} days; need >= ${LIVE_MIN_PAPER_TRADING_DAYS} days, PSR >= 95% and length >= minimum`,
-        rampFraction: 0,
-      };
-    }
     const live = await readEquityHistory(directory, "moomoo:live");
     let peak = 0;
     let since = 0;
@@ -196,7 +146,7 @@ async function paperProofForLive(
     const rampFraction = Math.min(1, 0.25 * (1 + Math.floor(since / LIVE_RAMP_STEP_DAYS)));
     return {
       ok: true,
-      reason: `rule ${String(proven.ruleId)} and the paper book (${book.observations} days, PSR ${(book.probabilisticSharpe * 100).toFixed(1)}%) proven; live sizes from ${(rampFraction * 100).toFixed(0)}% of equity`,
+      reason: `statistical paper proof gate removed by explicit user direction (2026-12-03); live sizes from ${(rampFraction * 100).toFixed(0)}% of equity based on ${since} Live trading day(s) since the last reset`,
       rampFraction,
     };
   } catch (error) {
@@ -1038,15 +988,16 @@ export async function runFinanceDailyCycleOperator(
     if (!readiness.ok) {
       venueUnusable = readiness.refusal ?? "moomoo run refused: readiness checks failed";
     }
-    // Live needs proof from Paper (2026-11-24). Paper runs boldly; real money waits until the
-    // Paper book has earned it: an active rule with >= 20 broker-reconciled closed outcomes whose
-    // mean return per close is positive at the one-sided 95% bound. Stricter only; it never
-    // admits anything the existing gates refuse.
+    // 2026-12-03: the statistical Paper-proof requirement that used to gate Live here was removed
+    // by explicit user direction (see paperProofForLive's comment). This call now only computes
+    // the time-based capital ramp and surfaces a genuine read failure; it no longer blocks Live on
+    // a lack of Paper evidence. LCX_FINANCE_LIVE_EXECUTION=1 at process start is still the only
+    // remaining hard gate, and it is set by the operator, never by this code.
     if (venueUnusable === undefined) {
       const proof = await paperProofForLive(directory);
       liveRampFraction = proof.rampFraction;
       if (!proof.ok) {
-        venueUnusable = `live refused: paper track record not yet proven (${proof.reason})`;
+        venueUnusable = `live refused: capital ramp computation failed (${proof.reason})`;
       }
     }
   }

@@ -125,10 +125,13 @@ describe("research_data_autopilot tool", () => {
         result: expect.objectContaining({
           status: "ready",
           selectedSourceIds: [
+            "massive_us_equity_news",
+            "finnhub_us_equity_news",
             "gdelt_public_news",
             "gdelt_public_news_titles",
             "google_news_rss",
             "yahoo_finance_rss",
+            "alpha_vantage_news_sentiment",
           ],
         }),
         receiptPath: expect.stringContaining("memory/research-data-autopilot/"),
@@ -140,7 +143,9 @@ describe("research_data_autopilot tool", () => {
 });
 
 it("makes extended financial datasets available through the agent-facing router", async () => {
-  vi.stubEnv("FMP_API_KEY", "fixture-key");
+  // FMP was removed on 2026-12-04 (every endpoint except free basic EOD answered 402).
+  // ETF holdings are now served by Alpha Vantage's free ETF_PROFILE endpoint.
+  vi.stubEnv("ALPHA_VANTAGE_API_KEY", "fixture-key");
   try {
     const tool = createResearchDataAutopilotTool({ workspaceDir: "/tmp/lcx-autopilot" });
     const result = await tool.execute("holdings-inspect", {
@@ -153,7 +158,7 @@ it("makes extended financial datasets available through the agent-facing router"
         result: expect.objectContaining({
           noNetworkCalled: true,
           candidateAdapters: expect.arrayContaining([
-            expect.objectContaining({ id: "fmp_etf_holdings" }),
+            expect.objectContaining({ id: "alpha_vantage_etf_profile" }),
           ]),
         }),
       }),
