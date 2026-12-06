@@ -44,10 +44,13 @@ async function privateCollectionFetch(input: string | URL | Request) {
   }
   if (url.includes("fredgraph.csv")) {
     const seriesId = new URL(url).searchParams.get("id")!;
+    // SPY's macro route is the high-yield credit spread (inverse polarity). A falling
+    // series is therefore a second buy source after the FMP analyst-target adapter was
+    // removed from the active registry; a rising series would disagree with the trend.
     const rows = Array.from(
       { length: 100 },
       (_, index) =>
-        `${new Date(Date.UTC(2025, 8, 23 + index)).toISOString().slice(0, 10)},${100 + index}`,
+        `${new Date(Date.UTC(2025, 8, 23 + index)).toISOString().slice(0, 10)},${200 - index}`,
     );
     return new Response(`observation_date,${seriesId}\n${rows.join("\n")}\n`, { status: 200 });
   }

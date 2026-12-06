@@ -22,6 +22,7 @@ import {
 } from "../../src/agents/finance-execution-adapter.ts";
 import * as executionAdapters from "../../src/agents/finance-execution-adapter.ts";
 import { syntheticSafetyContext } from "../../src/agents/finance-execution-safety.test-support.js";
+import { appendFinancePaperEconomicsPromotion } from "../../src/agents/finance-paper-promotion.js";
 import { closeFinancePositionLedger } from "../../src/agents/finance-position-ledger.js";
 import { financePositionLedgerPath } from "../../src/agents/finance-state-dir.ts";
 import { createFinancePositionLedgerReadTool } from "../../src/agents/tools/finance-position-ledger-read-tool.ts";
@@ -57,6 +58,34 @@ async function storeDirectory(): Promise<string> {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "finance-live-execution-"));
   directories.push(directory);
   return directory;
+}
+
+/**
+ * The shared gate requires a same-broker paper economics promotion before a real-money venue
+ * may place (owner decision 2026-12-07: keep the gate). The test adapter's venue is `fixture`,
+ * so seed one fresh promotion in the temporary state directory and scope the gate to it.
+ */
+async function withFixturePaperPromotion<T>(directory: string, run: () => Promise<T>): Promise<T> {
+  const prior = process.env.LCX_FINANCE_STATE_DIR;
+  process.env.LCX_FINANCE_STATE_DIR = directory;
+  await appendFinancePaperEconomicsPromotion(directory, {
+    promotionId: `fixture-promotion-${Date.now()}`,
+    at: new Date().toISOString(),
+    venue: "fixture:paper",
+    evidence: { sessions: 30, fills: 60, totalReturnPct: 5, maxDrawdownPct: 10 },
+    thresholds: { minFills: 50, minSessions: 20, minNetReturnPct: 0, maxDrawdownPct: 30 },
+    executionEligible: true,
+    basis: "test fixture: same-broker paper promotion",
+  });
+  try {
+    return await run();
+  } finally {
+    if (prior === undefined) {
+      delete process.env.LCX_FINANCE_STATE_DIR;
+    } else {
+      process.env.LCX_FINANCE_STATE_DIR = prior;
+    }
+  }
 }
 
 afterEach(async () => {
@@ -475,8 +504,10 @@ describe("mandatory owner-entry mandate and stop delivery", () => {
       credentialsAuthority: "external",
       execute,
     });
-    await buildFinanceLiveExecutionPayload(
-      options({ adapter: "alpaca", ledgerDirectory: directory, stopPrice: 225 }),
+    await withFixturePaperPromotion(directory, () =>
+      buildFinanceLiveExecutionPayload(
+        options({ adapter: "alpaca", ledgerDirectory: directory, stopPrice: 225 }),
+      ),
     );
     expect(execute).toHaveBeenCalledWith(
       expect.objectContaining({ stopPrice: 225 }),
@@ -524,8 +555,10 @@ it.each([
         credentialsAuthority: "external",
         execute,
       }));
-    const payload = await buildFinanceLiveExecutionPayload(
-      options({ adapter: "alpaca", allowInstruments, ledgerDirectory: directory }),
+    const payload = await withFixturePaperPromotion(directory, () =>
+      buildFinanceLiveExecutionPayload(
+        options({ adapter: "alpaca", allowInstruments, ledgerDirectory: directory }),
+      ),
     );
     expect(factory).toHaveBeenCalledWith(expect.objectContaining({ instruments: declared }));
     expect(payload.nodes.declared_execution_adapter.declaredInstruments).toEqual(declared);

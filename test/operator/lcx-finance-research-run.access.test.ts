@@ -33,7 +33,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
 });
 
-async function fixture(httpStatus = 402, adapterId = "fmp_income_statement_annual") {
+async function fixture(httpStatus = 402, adapterId = "finnhub_profile2") {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "finance-endpoint-access-"));
   roots.push(directory);
   const now = Date.now();
@@ -44,7 +44,9 @@ async function fixture(httpStatus = 402, adapterId = "fmp_income_statement_annua
   const fetchImpl: FetchImpl = async (raw) => {
     const endpoint = new URL(raw);
     calls.push(endpoint.pathname);
-    const eod = endpoint.pathname.endsWith("/historical-price-eod/full");
+    // Alpaca daily bars are the allowed EOD consumer; the denied endpoint is the configured
+    // Finnhub profile capability. FMP was removed from the active registry on 2026-12-04.
+    const eod = endpoint.pathname.includes("/v2/stocks/");
     const status = eod ? 200 : denial;
     return {
       ok: status === 200,
@@ -52,20 +54,28 @@ async function fixture(httpStatus = 402, adapterId = "fmp_income_statement_annua
       text: async () =>
         JSON.stringify(
           eod
-            ? [
-                {
-                  symbol: "AAPL",
-                  date: new Date(now - 7 * 86400000).toISOString().slice(0, 10),
-                  close: 100,
-                  volume: 1000,
-                },
-              ]
-            : [{ symbol: "AAPL", date: new Date(now - 86400000).toISOString(), revenue: 100 }],
+            ? {
+                bars: [
+                  {
+                    t: new Date(now - 86400000).toISOString(),
+                    o: 100,
+                    h: 101,
+                    l: 99,
+                    c: 100,
+                    v: 1000,
+                  },
+                ],
+              }
+            : { error: "denied endpoint" },
         ),
     };
   };
   const config = (key = fakeKey) => {
-    const base = buildFinanceResearchRegistryOptions(false, { FMP_API_KEY: key });
+    const base = buildFinanceResearchRegistryOptions(false, {
+      FINNHUB_API_KEY: key,
+      ALPACA_API_KEY_ID: "fake-alpaca-id",
+      ALPACA_API_SECRET_KEY: "fake-alpaca-secret",
+    });
     return {
       realtimeRegistryOptions: { ...base.realtimeRegistryOptions, fetchImpl },
       collectionRegistryOptions: { ...base.collectionRegistryOptions, fetchImpl },
@@ -113,10 +123,10 @@ async function fixture(httpStatus = 402, adapterId = "fmp_income_statement_annua
             instrument: options.instrument ?? adapter.sampleRequest?.instrument ?? "AAPL",
             assetClass: "us_equity",
             realtime: false,
-            sourceAdapterIds: [adapterId, "fmp_free_basic_eod_history"],
+            sourceAdapterIds: [adapterId, "alpaca_daily_history"],
             collections: [
               {
-                collection: adapter.sampleRequest?.collection ?? "financial_statements",
+                collection: adapter.sampleRequest?.collection ?? "company_profile",
                 limit: 3,
                 freshnessMaxMinutes: 43_200,
                 ...(options.fromDate ? { fromDate: options.fromDate } : {}),
@@ -160,38 +170,33 @@ async function fixture(httpStatus = 402, adapterId = "fmp_income_statement_annua
 }
 
 describe("original research entry consumes endpoint-bound access cooldown", () => {
-  it.each([
-    { adapterId: "fmp_news_stock", endpoint: "/news/stock" },
-    { adapterId: "fmp_earnings_calendar", endpoint: "/earnings-calendar" },
-  ])(
-    "binds $adapterId cooldown to the actual original URL-builder query",
-    async ({ adapterId, endpoint }) => {
-      const f = await fixture(402, adapterId);
-      const denied = await f.research();
-      expect(f.calls.filter((entry) => entry.endsWith(endpoint))).toHaveLength(0);
-      expect(
-        denied.sourceRecovery?.entries.some((entry) => entry.action === "resolve_access"),
-      ).toBe(true);
-      const raw = JSON.stringify(await readFinanceSourceHeartbeat({ directory: f.directory }));
-      expect(raw).not.toContain("fake-endpoint-access-key-one");
-      expect(raw).not.toContain("financialmodelingprep.com");
-      f.calls.splice(0);
-      await f.research({ fromDate: new Date(f.now - 30 * 86400000).toISOString().slice(0, 10) });
-      expect(f.calls.filter((entry) => entry.endsWith(endpoint))).toHaveLength(1);
-    },
-  );
+  it("binds the free basic FMP profile cooldown to the actual original URL-builder query", async () => {
+    const f = await fixture(402, "finnhub_profile2");
+    const isDeniedEndpoint = (entry: string) => entry.includes("/stock/profile2");
+    const denied = await f.research();
+    expect(f.calls.filter(isDeniedEndpoint)).toHaveLength(0);
+    expect(denied.sourceRecovery?.entries.some((entry) => entry.action === "resolve_access")).toBe(
+      true,
+    );
+    const raw = JSON.stringify(await readFinanceSourceHeartbeat({ directory: f.directory }));
+    expect(raw).not.toContain("fake-endpoint-access-key-one");
+    expect(raw).not.toContain("financialmodelingprep.com");
+    f.calls.splice(0);
+    // A different instrument produces a different original URL-builder query, so the
+    // endpoint-bound cooldown must not keep blocking it.
+    await f.research({ instrument: "MSFT" });
+    expect(f.calls.filter(isDeniedEndpoint)).toHaveLength(1);
+  });
 
   it.each([401, 402, 403])(
     "does zero denied-endpoint HTTP for known %i while consuming the same provider's EOD",
     async (status) => {
       const f = await fixture(status);
       const result = await f.research();
-      expect(f.calls.filter((endpoint) => endpoint.endsWith("/income-statement"))).toEqual([]);
-      expect(
-        f.calls.filter((endpoint) => endpoint.endsWith("/historical-price-eod/full")),
-      ).toHaveLength(1);
+      expect(f.calls.filter((endpoint) => endpoint.includes("/stock/profile2"))).toEqual([]);
+      expect(f.calls.filter((endpoint) => endpoint.includes("/v2/stocks/"))).toHaveLength(1);
       const denied = result.batch!.jobs.find(
-        (job) => job.kind === "collection" && job.request.collection === "financial_statements",
+        (job) => job.kind === "collection" && job.request.collection === "company_profile",
       )!;
       expect(denied.status).toBe("blocked");
       expect(denied.apiCalls).toEqual(
@@ -275,11 +280,11 @@ describe("original research entry consumes endpoint-bound access cooldown", () =
       ...(fault === "credential" ? { key: "fake-rotated-access-key" } : {}),
       ...(fault === "ticker" ? { instrument: "MSFT" } : {}),
     });
-    expect(f.calls.filter((endpoint) => endpoint.endsWith("/income-statement"))).toHaveLength(1);
+    expect(f.calls.filter((endpoint) => endpoint.includes("/stock/profile2"))).toHaveLength(1);
     if (["legacy", "version", "malformed"].includes(fault)) {
       expect(
         (await readFinanceSourceHeartbeat({ directory: f.directory })).endpointRecords!
-          .fmp_income_statement_annual.accessScope,
+          .finnhub_profile2.accessScope,
       ).toBeUndefined();
     }
   });
@@ -293,9 +298,9 @@ describe("original research entry consumes endpoint-bound access cooldown", () =
     }));
     f.recover();
     const result = await f.research();
-    expect(f.calls.filter((endpoint) => endpoint.endsWith("/income-statement"))).toHaveLength(1);
+    expect(f.calls.filter((endpoint) => endpoint.includes("/stock/profile2"))).toHaveLength(1);
     const job = result.batch!.jobs.find(
-      (entry) => entry.kind === "collection" && entry.request.collection === "financial_statements",
+      (entry) => entry.kind === "collection" && entry.request.collection === "company_profile",
     )!;
     expect(job.apiCalls.some((call) => call.httpStatus === 200)).toBe(true);
     expect(job.apiCalls.some((call) => call.httpStatus === 402)).toBe(false);
@@ -323,7 +328,7 @@ async function quotaFixtureSource(
     cacheMaxAgeMs: 60_000,
   });
   const adapter: FinanceMarketCollectionAdapter = {
-    id: "fmp_fixture",
+    id: "synthetic_fixture",
     providerName: "fmp-fixture",
     providerRole: "primary_market_data",
     priority: 0,

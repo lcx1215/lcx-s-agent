@@ -22,8 +22,6 @@ import { financeEodSessionDate } from "./finance-eod-session-date.js";
 import {
   createBinancePublicEodHistoryCollectionAdapter,
   createFredPublicIndexHistoryCollectionAdapter,
-  createFmpFreeBasicEodCollectionAdapter,
-  createFmpFreeBasicProfileCollectionAdapter,
   createGoogleNewsRssCollectionAdapter,
   createGdeltPublicNewsCollectionAdapter,
   createYahooPublicEodHistoryCollectionAdapter,
@@ -1529,25 +1527,12 @@ export function createFinanceMarketCollectionRegistry(
       }),
     );
   }
-  if (options.fmpApiKey?.trim()) {
-    adapters.push(
-      createFmpFreeBasicProfileCollectionAdapter({
-        apiKey: options.fmpApiKey,
-        fetchImpl: options.fetchImpl,
-      }),
-      createFmpFreeBasicEodCollectionAdapter({
-        apiKey: options.fmpApiKey,
-        fetchImpl: options.fetchImpl,
-      }),
-    );
-  }
   adapters.push(...(options.additionalAdapters ?? []));
-  // Removed at the owner (2026-12-04): every FMP endpoint except the free basic EOD
-  // answered 402 on this account, and Yahoo's EOD endpoint answers 403 from a mainland
-  // host. Their remaining jobs are covered by Alpaca/Massive/Twelve Data/Sina (EOD),
-  // Alpha Vantage/Finnhub/SEC (fundamentals) and Massive/Finnhub/GDELT/Google/Yahoo RSS
-  // (news). Keeping a 402/403 adapter in the candidate list only burns quota and turns a
-  // recoverable job into `access_denied`. The Yahoo RSS news adapter is kept: it answers 200.
+  // Removed at the owner (2026-12-04): every FMP endpoint answered 402 on this account, and
+  // Yahoo's EOD endpoint answers 403 from a mainland host. Their remaining jobs are covered by
+  // Alpaca/Massive/Twelve Data/Sina (EOD), Alpha Vantage/Finnhub/SEC (fundamentals) and
+  // Massive/Finnhub/GDELT/Google/Yahoo RSS (news). The Yahoo RSS news adapter is kept: it
+  // answers 200.
   return adapters.filter(
     (adapter) => !adapter.id.startsWith("fmp_") && adapter.id !== "yahoo_public_eod_history",
   );
