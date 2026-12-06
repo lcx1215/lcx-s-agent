@@ -40,7 +40,10 @@ import {
   runFinanceDailyCycle,
   type FinanceDailyCycleVenue,
 } from "../../src/agents/finance-daily-cycle.js";
-import { bindFinanceDailyStrategy } from "../../src/agents/finance-daily-strategy.js";
+import {
+  bindFinanceDailyStrategy,
+  readFinanceDailyUniversePolicy,
+} from "../../src/agents/finance-daily-strategy.js";
 import { summarizeFinanceFailures } from "../../src/agents/finance-failure-policy.js";
 import { FinanceHttpBodyAbortError } from "../../src/agents/finance-http-body.js";
 import { MoomooBridgeClient, type MoomooBridge } from "../../src/agents/finance-moomoo-bridge.js";
@@ -1285,7 +1288,12 @@ export async function runFinanceDailyCycleOperator(
         )
         .map((rule) => ({
           ...rule,
-          instruments: [...universeSnapshot.selected],
+          // The declaration decides: a fixed list is binding; only a rule that explicitly
+          // authorises the system's validated selection may trade the snapshot universe.
+          instruments:
+            readFinanceDailyUniversePolicy(rule).mode === "validated_system_selection"
+              ? [...universeSnapshot.selected]
+              : [...rule.instruments],
         }));
       strategies = portfolioPlan
         ? universeBoundDailyTrendRules.map((rule) => bindFinanceDailyStrategy([rule]))
@@ -1570,6 +1578,12 @@ export async function runFinanceDailyCycleOperator(
         };
       }
       let moomooController: ReturnType<typeof createFinanceMoomooCycleController> | undefined;
+      // Read once for both the controller's quote/order scope and the cycle's execution
+      // allowlist. A held name outside today's universe must remain sellable even when the
+      // position-roles file still attributes it to yesterday's strategy.
+      const heldSymbols = await readOpenEquityPositionSymbols(directory, options.asOf).catch(
+        () => [] as string[],
+      );
       if (options.venue === "moomoo" && placementEnabled) {
         if (!options.executionPolicyPath) {
           return {
@@ -1589,9 +1603,6 @@ export async function runFinanceDailyCycleOperator(
         // names outside today's strategy universe (IEFA on 2026-11-24) must still be quotable and
         // sellable, or an unmanaged holding can never be exited. Targets still come only from the
         // universe; holdings only add exit authority here.
-        const heldSymbols = await readOpenEquityPositionSymbols(directory, options.asOf).catch(
-          () => [] as string[],
-        );
         moomooController = createFinanceMoomooCycleController({
           directory,
           policy: JSON.parse(await readPortfolioFile(options.executionPolicyPath, "utf8")),
@@ -1603,6 +1614,7 @@ export async function runFinanceDailyCycleOperator(
       const cycleStartedAt = Date.now();
       const report = await runFinanceDailyCycle({
         instruments,
+        exitOnlyInstruments: heldSymbols,
         lookbackMonths: strategy?.lookbackMonths,
         ...(outcomeFeedbackPolicy === undefined ? {} : { outcomeFeedbackPolicy }),
         ...(portfolioPlan ? { portfolioPlan, trendStrategies: strategies } : {}),

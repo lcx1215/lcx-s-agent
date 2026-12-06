@@ -82,7 +82,12 @@ vi.mock("./finance-strategy-rule-ledger.js", () => ({
           formVersion: "1",
           emits: "target_weights",
           schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
-          body: { frozenRule: { lookbackMonths: 12 } },
+          body: {
+            frozenRule: {
+              lookbackMonths: 12,
+              universePolicy: { mode: "validated_system_selection" },
+            },
+          },
         },
         { state: "draft", instruments: ["DRAFT"], ruleId: "draft" },
         { state: "retired", instruments: ["RETIRED"], ruleId: "retired" },

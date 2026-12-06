@@ -3,6 +3,48 @@ import type { FinanceStrategyRule } from "./finance-strategy-rule-ledger.js";
 
 export const FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES = 253;
 
+/**
+ * Which universe the declaration authorises.
+ *
+ * - `declared` (default): the rule's own `instruments` list is binding. A deployment that trades
+ *   anything else has no authority for those trades.
+ * - `validated_system_selection`: the rule authorises the operator's validated universe snapshot.
+ *   The snapshot is the system's own instrument choice, recorded with its selection receipt, so
+ *   the choice is auditable instead of a silent override of the declaration.
+ */
+export type FinanceUniversePolicy =
+  | Readonly<{ mode: "declared" }>
+  | Readonly<{ mode: "validated_system_selection" }>;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+export function parseFinanceUniversePolicy(value: unknown, ruleId: string): FinanceUniversePolicy {
+  if (value === undefined) {
+    return { mode: "declared" };
+  }
+  if (!isRecord(value)) {
+    throw new Error(`strategy ${ruleId}: universePolicy must be an object`);
+  }
+  if (value.mode === "declared" || value.mode === "validated_system_selection") {
+    return { mode: value.mode };
+  }
+  throw new Error(
+    `strategy ${ruleId}: universePolicy.mode must be "declared" or "validated_system_selection"`,
+  );
+}
+
+/** Read the policy straight from a rule record, without binding the rest of its declaration. */
+export function readFinanceDailyUniversePolicy(
+  rule: Pick<FinanceStrategyRule, "ruleId" | "body">,
+): FinanceUniversePolicy {
+  const frozen = rule.body?.frozenRule;
+  return parseFinanceUniversePolicy(
+    isRecord(frozen) ? frozen.universePolicy : undefined,
+    rule.ruleId,
+  );
+}
+
 /** Bind the existing daily trend engine, not a dispatcher for arbitrary rule bodies. */
 export function bindFinanceDailyStrategy(
   rules: readonly Pick<
@@ -64,6 +106,9 @@ export function validateFinanceDailyStrategyDeclaration(
     rule.instruments.length,
   );
   const riskBudget = parseFinanceRiskBudget(frozenRecord.riskBudget, rule.ruleId);
+  // The universe is the third declared dimension: a fixed list or the system's validated
+  // selection. Absent means `declared`, so an existing rule keeps the exact authority it wrote.
+  const universePolicy = parseFinanceUniversePolicy(frozenRecord.universePolicy, rule.ruleId);
   if (
     rule.schedule.kind !== "monthly" ||
     rule.schedule.at !== "last_trading_day" ||
@@ -79,6 +124,7 @@ export function validateFinanceDailyStrategyDeclaration(
     formVersion: rule.formVersion,
     lookbackMonths: lookback,
     instruments: [...rule.instruments],
+    universePolicy,
     ...(selection === undefined ? {} : { selection }),
     ...(riskBudget === undefined ? {} : { riskBudget }),
   };

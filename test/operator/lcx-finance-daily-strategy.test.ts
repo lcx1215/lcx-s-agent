@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   cycle: vi.fn(),
   readiness: vi.fn(),
   eodRefresh: vi.fn(),
+  positions: vi.fn(),
 }));
 vi.mock("../../src/agents/finance-strategy-rule-ledger.js", () => ({
   readFinanceStrategyRuleLedger: mocks.read,
@@ -34,6 +35,9 @@ vi.mock("../../src/agents/finance-rule-readiness-state.js", () => ({
   financeRuleReadinessSection: (state: { readiness: unknown }) => ({
     readiness: state.readiness,
   }),
+}));
+vi.mock("../../src/agents/finance-position-ledger.js", () => ({
+  readFinancePositionLedger: mocks.positions,
 }));
 vi.mock("../../src/agents/finance-scoped-override.js", () => ({
   resolveScopedOverride: async ({ fallback }: { fallback: number }) => ({ value: fallback }),
@@ -70,6 +74,7 @@ beforeEach(() => {
     unpricedHoldings: [],
     dataIssues: [],
   });
+  mocks.positions.mockResolvedValue({ ledger: { positions: [] } });
 });
 
 async function writeValidatedUniverse(directory: string): Promise<void> {
@@ -180,6 +185,103 @@ describe("declared strategy to daily execution", () => {
       ok: true,
       strategyExecution: { ruleId: "trend", lookbackMonths: 6 },
     });
+  });
+  it("keeps a declared instrument list binding when no universe policy is written", async () => {
+    const directory = await createUniverseDirectory("daily-strategy-declared-");
+    mocks.read.mockResolvedValue({
+      ledger: { rules: [{ ...rule, instruments: ["QQQ"] }] },
+    });
+    mocks.cycle.mockResolvedValue({
+      ok: true,
+      modelCalls: 0,
+      targets: [],
+      drift: [],
+      placed: [],
+      refusals: [],
+      researchCandidateWarnings: [],
+      researchCandidateCount: 0,
+      dataIssues: [],
+    });
+    await runFinanceDailyCycleOperator([
+      "--mode",
+      "day",
+      "--dir",
+      directory,
+      "--as-of",
+      "2026-09-21T20:00:00Z",
+      "--json",
+    ]);
+    expect(mocks.cycle).toHaveBeenCalledWith(expect.objectContaining({ instruments: ["QQQ"] }));
+  });
+  it("follows the validated snapshot only when the declaration authorises system selection", async () => {
+    const directory = await createUniverseDirectory("daily-strategy-system-");
+    mocks.read.mockResolvedValue({
+      ledger: {
+        rules: [
+          {
+            ...rule,
+            instruments: ["QQQ"],
+            body: {
+              frozenRule: {
+                lookbackMonths: 6,
+                universePolicy: { mode: "validated_system_selection" },
+              },
+            },
+          },
+        ],
+      },
+    });
+    mocks.cycle.mockResolvedValue({
+      ok: true,
+      modelCalls: 0,
+      targets: [],
+      drift: [],
+      placed: [],
+      refusals: [],
+      researchCandidateWarnings: [],
+      researchCandidateCount: 0,
+      dataIssues: [],
+    });
+    await runFinanceDailyCycleOperator([
+      "--mode",
+      "day",
+      "--dir",
+      directory,
+      "--as-of",
+      "2026-09-21T20:00:00Z",
+      "--json",
+    ]);
+    expect(mocks.cycle).toHaveBeenCalledWith(expect.objectContaining({ instruments: ["SPY"] }));
+  });
+  it("passes held instruments outside the universe as exit-only authority", async () => {
+    const directory = await createUniverseDirectory("daily-strategy-exits-");
+    mocks.read.mockResolvedValue({ ledger: { rules: [rule] } });
+    mocks.positions.mockResolvedValue({
+      ledger: { positions: [{ instrument: "IEFA", quantity: 317 }] },
+    });
+    mocks.cycle.mockResolvedValue({
+      ok: true,
+      modelCalls: 0,
+      targets: [],
+      drift: [],
+      placed: [],
+      refusals: [],
+      researchCandidateWarnings: [],
+      researchCandidateCount: 0,
+      dataIssues: [],
+    });
+    await runFinanceDailyCycleOperator([
+      "--mode",
+      "day",
+      "--dir",
+      directory,
+      "--as-of",
+      "2026-09-21T20:00:00Z",
+      "--json",
+    ]);
+    expect(mocks.cycle).toHaveBeenCalledWith(
+      expect.objectContaining({ instruments: ["SPY"], exitOnlyInstruments: ["IEFA"] }),
+    );
   });
   it("refreshes active rules, not draft-only instruments", async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "night-strategy-"));
@@ -374,6 +476,45 @@ describe("bindFinanceDailyStrategy — optional selection and risk budget", () =
     ]);
     expect(bound).not.toHaveProperty("selection");
     expect(bound).not.toHaveProperty("riskBudget");
+  });
+
+  it("defaults the universe policy to the rule's declared instruments", () => {
+    const bound = bindFinanceDailyStrategy([
+      { ...base, body: { frozenRule: { lookbackMonths: 12 } } },
+    ]);
+    expect(bound.universePolicy).toEqual({ mode: "declared" });
+    expect(bound.instruments).toEqual(["SPY", "TLT", "GLD", "DBC"]);
+  });
+
+  it("carries an explicit system-selection universe policy", () => {
+    const bound = bindFinanceDailyStrategy([
+      {
+        ...base,
+        body: {
+          frozenRule: {
+            lookbackMonths: 12,
+            universePolicy: { mode: "validated_system_selection" },
+          },
+        },
+      },
+    ]);
+    expect(bound.universePolicy).toEqual({ mode: "validated_system_selection" });
+  });
+
+  it("refuses an unknown universe policy instead of guessing which universe it authorized", () => {
+    expect(() =>
+      bindFinanceDailyStrategy([
+        {
+          ...base,
+          body: {
+            frozenRule: {
+              lookbackMonths: 12,
+              universePolicy: { mode: "anything_tradable" },
+            },
+          },
+        },
+      ]),
+    ).toThrow(/universePolicy\.mode/);
   });
 
   it("carries a declared ranking and budget through to the executor", () => {

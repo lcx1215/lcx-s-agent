@@ -490,6 +490,13 @@ export type FinanceDailyCycleParams = Readonly<{
   /** Exact book to re-price when no broker accountBook is supplied (a preview run). */
   positionAccountScope?: Readonly<{ accountId: string; venue: string }>;
   instruments: readonly string[];
+  /**
+   * Held instruments outside today's strategy universe. They are priced and admitted for exits
+   * only: the strategy still emits targets for its own universe, and a held name with no target
+   * receives the existing zero-target exit. Without this, a position that leaves the universe
+   * can be refused by the execution adapter's instrument allowlist and stay on the book.
+   */
+  exitOnlyInstruments?: readonly string[];
   equity: number;
   asOf: string;
   caps: FinanceDailyCycleCaps;
@@ -1247,7 +1254,12 @@ export async function runFinanceDailyCycle(
   const orphanInstruments = readFinanceUnmanagedInstruments(directory).filter(
     (instrument) => !instruments.includes(instrument),
   );
-  const collectionInstruments = [...instruments, ...orphanInstruments];
+  const exitOnlyInstruments = (params.exitOnlyInstruments ?? [])
+    .map((instrument) => instrument.trim().toUpperCase())
+    .filter((instrument) => instrument.length > 0);
+  const collectionInstruments = [
+    ...new Set([...instruments, ...orphanInstruments, ...exitOnlyInstruments]),
+  ];
   const executionInstruments = collectionInstruments;
   const barsFiled: {
     instrument: string;
