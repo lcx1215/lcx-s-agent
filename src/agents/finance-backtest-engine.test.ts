@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  FINANCE_BACKTEST_RECORD_SCHEMA,
   alignFinanceBacktestCloses,
   evaluateFinanceBacktestTrial,
+  financeBacktestActivationIssue,
   judgeFinanceBacktestTrials,
   runFinanceBacktestTrials,
   summarizeFinanceBacktest,
+  type FinanceBacktestMetric,
+  type FinanceBacktestRecord,
   type FinanceBacktestSignal,
+  type FinanceBacktestVerdict,
 } from "./finance-backtest-engine.js";
 import type { FinanceMarketCollectionAdapter } from "./finance-market-collection-registry.js";
 
@@ -321,5 +326,144 @@ describe("runFinanceBacktestTrials", () => {
         costModel: { turnoverCostBps: 0, shortBorrowAnnualBps: 0 },
       }),
     ).rejects.toThrow(/unique/u);
+  });
+});
+
+describe("financeBacktestActivationIssue — judge the rule, not the family winner", () => {
+  const metric = (cagr: number, sharpe: number): FinanceBacktestMetric => ({
+    totalReturn: cagr,
+    cagr,
+    volatility: 0.2,
+    maxDrawdown: -0.2,
+    sharpe,
+    turnover: 1,
+    grossExposureMean: 0.5,
+    netExposureMean: 0.5,
+    worstDailyReturn: -0.02,
+    observations: 252,
+  });
+  const verdict = (overrides: Partial<FinanceBacktestVerdict> = {}): FinanceBacktestVerdict => ({
+    winnerTrialId: "spy",
+    trials: 2,
+    years: 8,
+    expectedMaxSharpe: 0.4,
+    winnerSharpe: 0.04,
+    beatsExpectedMaxSharpe: false,
+    deflatedSharpeRatio: 0.99,
+    probabilityOfBacktestOverfitting: 0.3,
+    selectionLikelyNoise: false,
+    note: "fixture",
+    ...overrides,
+  });
+  const record = (
+    overrides: Partial<FinanceBacktestRecord> & {
+      trials: FinanceBacktestRecord["trials"];
+      ruleTrialId?: string;
+      benchmarkTrialId?: string;
+    },
+  ): FinanceBacktestRecord => ({
+    schemaVersion: FINANCE_BACKTEST_RECORD_SCHEMA,
+    recordId: "fixture-record",
+    recordedAt: "2026-12-07T00:00:00.000Z",
+    question: "fixture",
+    instruments: ["SPY"],
+    fromDate: "2026-01-01",
+    toDate: "2026-12-01",
+    costModel: { turnoverCostBps: 5, shortBorrowAnnualBps: 0 },
+    dataFingerprint: "0".repeat(64),
+    caveats: [],
+    ...overrides,
+  });
+
+  it("blocks the rule when its own trial trails the declared benchmark, even if the baseline is the winner", () => {
+    const issue = financeBacktestActivationIssue(
+      record({
+        ruleTrialId: "rule",
+        benchmarkTrialId: "spy",
+        trials: [
+          { trialId: "rule", metric: metric(0.0488, 0.026) },
+          { trialId: "spy", metric: metric(0.1199, 0.043) },
+        ],
+        verdict: verdict(),
+      }),
+    );
+    expect(issue).toMatch(/below its declared benchmark/u);
+  });
+
+  it("blocks a non-winner rule trial when the record names no benchmark", () => {
+    const issue = financeBacktestActivationIssue(
+      record({
+        ruleTrialId: "rule",
+        trials: [
+          { trialId: "rule", metric: metric(0.05, 0.03) },
+          { trialId: "spy", metric: metric(0.12, 0.04) },
+        ],
+        verdict: verdict(),
+      }),
+    );
+    expect(issue).toMatch(/does not show the rule beats its own baseline/u);
+  });
+
+  it("blocks a named rule trial with non-positive CAGR even when the winner is profitable", () => {
+    const issue = financeBacktestActivationIssue(
+      record({
+        ruleTrialId: "rule",
+        benchmarkTrialId: "spy",
+        trials: [
+          { trialId: "rule", metric: metric(-0.01, 0.05) },
+          { trialId: "spy", metric: metric(0.12, 0.04) },
+        ],
+        verdict: verdict(),
+      }),
+    );
+    expect(issue).toMatch(/non-positive CAGR/u);
+  });
+
+  it("passes a rule trial that beats the benchmark on Sharpe when the family is not judged noise", () => {
+    const issue = financeBacktestActivationIssue(
+      record({
+        ruleTrialId: "rule",
+        benchmarkTrialId: "spy",
+        trials: [
+          { trialId: "rule", metric: metric(0.15, 0.055) },
+          { trialId: "spy", metric: metric(0.12, 0.04) },
+          { trialId: "other", metric: metric(0.2, 0.06) },
+        ],
+        verdict: verdict({ winnerTrialId: "other", trials: 3 }),
+      }),
+    );
+    expect(issue).toBeNull();
+  });
+
+  it("blocks a multi-trial record that does not name the rule trial", () => {
+    const issue = financeBacktestActivationIssue(
+      record({
+        trials: [
+          { trialId: "rule", metric: metric(0.01, 0.01) },
+          { trialId: "spy", metric: metric(0.12, 0.04) },
+        ],
+        verdict: verdict(),
+      }),
+    );
+    expect(issue).toMatch(/does not name ruleTrialId/u);
+  });
+
+  it("keeps a single-trial record readable without ruleTrialId", () => {
+    const issue = financeBacktestActivationIssue(
+      record({
+        trials: [{ trialId: "only", metric: metric(0.08, 0.05) }],
+      }),
+    );
+    expect(issue).toBeNull();
+  });
+
+  it("refuses a ruleTrialId that is not one of the record's trials", () => {
+    const issue = financeBacktestActivationIssue(
+      record({
+        ruleTrialId: "missing",
+        trials: [{ trialId: "rule", metric: metric(0.05, 0.03) }],
+      }),
+    );
+    expect(issue).toMatch(/that trial is absent/u);
   });
 });

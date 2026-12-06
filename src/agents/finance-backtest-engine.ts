@@ -472,6 +472,14 @@ export type FinanceBacktestRecord = Readonly<{
   recordedAt: string;
   /** Links this record to a strategy-rule-ledger ruleId; absent for an exploratory/ad hoc run. */
   ruleId?: string;
+  /**
+   * The trial that represents the declared rule itself. Without it, the gate can only judge the
+   * family winner — which is how a rule that lost to its own baseline slipped through: the
+   * winner was SPY buy-and-hold, so the gate checked SPY's metrics and passed the rule.
+   */
+  ruleTrialId?: string;
+  /** The same-run baseline the rule's question is measured against. */
+  benchmarkTrialId?: string;
   question: string;
   instruments: readonly string[];
   fromDate: string;
@@ -505,6 +513,10 @@ export async function runFinanceBacktestTrials(params: {
   question: string;
   /** Tag this record to a strategy-rule-ledger ruleId so activation can find it later. */
   ruleId?: string;
+  /** Name the trial that is the rule itself; the gate judges this trial, not the family winner. */
+  ruleTrialId?: string;
+  /** Name the same-run baseline trial the rule must beat on risk-adjusted return. */
+  benchmarkTrialId?: string;
   dates: readonly string[];
   closesByInstrument: ReadonlyMap<string, readonly number[]>;
   trials: readonly FinanceBacktestTrial[];
@@ -521,6 +533,14 @@ export async function runFinanceBacktestTrials(params: {
   const trialIds = new Set(params.trials.map((trial) => trial.trialId));
   if (trialIds.size !== params.trials.length) {
     throw new Error("trial ids must be unique within one backtest run");
+  }
+  if (params.ruleTrialId !== undefined && !trialIds.has(params.ruleTrialId)) {
+    throw new Error(`ruleTrialId ${params.ruleTrialId} is not one of the declared trials`);
+  }
+  if (params.benchmarkTrialId !== undefined && !trialIds.has(params.benchmarkTrialId)) {
+    throw new Error(
+      `benchmarkTrialId ${params.benchmarkTrialId} is not one of the declared trials`,
+    );
   }
   const results: FinanceBacktestTrialResult[] = [];
   // Sequential, not Promise.all: trials may share rate-limited external adapters via `fetch`,
@@ -547,6 +567,8 @@ export async function runFinanceBacktestTrials(params: {
     recordId: randomUUID(),
     recordedAt: now.toISOString(),
     ...(params.ruleId ? { ruleId: params.ruleId } : {}),
+    ...(params.ruleTrialId ? { ruleTrialId: params.ruleTrialId } : {}),
+    ...(params.benchmarkTrialId ? { benchmarkTrialId: params.benchmarkTrialId } : {}),
     question: params.question,
     instruments: Object.freeze([...params.closesByInstrument.keys()]),
     fromDate: params.dates[0] ?? "",
@@ -612,22 +634,54 @@ export async function readLatestFinanceBacktestRecordForRule(
 }
 
 /**
- * Pure gate logic: does this record's own numbers show a measured loser? Judges the
- * verdict's winner when two or more trials were run, or the lone trial otherwise. Returns
- * null when the record shows nothing disqualifying (including when it has no trials to
- * judge, which should not happen for a well-formed record but is never treated as a block).
+ * Pure gate logic: does this record's own numbers show a measured loser?
+ *
+ * It judges the trial the record names as the rule itself (`ruleTrialId`), not the family
+ * winner. The old winner-first fallback hid a real failure: on 2026-12-03 the rule's own
+ * trial returned 4.88% CAGR against SPY's 11.99%, but SPY was the verdict winner, so the gate
+ * checked SPY's numbers and returned null. A multi-trial record must name its rule trial; a
+ * record that names one but no benchmark is refused when that trial is not the winner, because
+ * nothing in the record shows the rule beat its own baseline. A single-trial record still falls
+ * back to that trial, so old, unambiguous records remain readable.
  */
 export function financeBacktestActivationIssue(record: FinanceBacktestRecord): string | null {
-  const judgedTrialId = record.verdict?.winnerTrialId ?? record.trials[0]?.trialId;
+  // A multi-trial record must say which trial is the rule. Without that, the gate can only
+  // judge the family winner, which is exactly how a rule that lost to its baseline passed.
+  if (record.trials.length > 1 && record.ruleTrialId === undefined) {
+    return (
+      `backtest record ${record.recordId} has ${record.trials.length} trials but does not ` +
+      `name ruleTrialId; the gate cannot tell which trial is the rule`
+    );
+  }
+  const judgedTrialId =
+    record.ruleTrialId ?? record.verdict?.winnerTrialId ?? record.trials[0]?.trialId;
   const trial = record.trials.find((item) => item.trialId === judgedTrialId);
   if (!trial) {
-    return null;
+    return record.ruleTrialId
+      ? `backtest record ${record.recordId} names ruleTrialId ${record.ruleTrialId}, but that trial is absent`
+      : null;
   }
   if (trial.metric.cagr <= 0) {
     return (
       `backtest record ${record.recordId} measured a non-positive CAGR ` +
       `(${(trial.metric.cagr * 100).toFixed(2)}%) for trial ${trial.trialId}`
     );
+  }
+  if (record.benchmarkTrialId !== undefined) {
+    const benchmark = record.trials.find((item) => item.trialId === record.benchmarkTrialId);
+    if (!benchmark) {
+      return (
+        `backtest record ${record.recordId} names benchmarkTrialId ` +
+        `${record.benchmarkTrialId}, but that trial is absent`
+      );
+    }
+    if (trial.metric.sharpe < benchmark.metric.sharpe) {
+      return (
+        `backtest record ${record.recordId}: the rule trial ${trial.trialId} has Sharpe ` +
+        `${trial.metric.sharpe.toFixed(3)} below its declared benchmark ${benchmark.trialId} ` +
+        `(${benchmark.metric.sharpe.toFixed(3)}); the rule did not beat its own baseline`
+      );
+    }
   }
   if (record.verdict?.selectionLikelyNoise) {
     return (
@@ -636,7 +690,24 @@ export function financeBacktestActivationIssue(record: FinanceBacktestRecord): s
       `this winner among ${record.verdict.trials} trials is indistinguishable from noise`
     );
   }
-  if (record.verdict && record.verdict.deflatedSharpeRatio < 0.95) {
+  if (
+    record.ruleTrialId !== undefined &&
+    record.benchmarkTrialId === undefined &&
+    record.ruleTrialId !== record.verdict?.winnerTrialId
+  ) {
+    return (
+      `backtest record ${record.recordId}: rule trial ${record.ruleTrialId} is not the verdict ` +
+      `winner (${record.verdict?.winnerTrialId ?? "none"}) and no benchmark trial is declared; ` +
+      `the record does not show the rule beats its own baseline`
+    );
+  }
+  // The deflated Sharpe belongs to the verdict winner. Apply it only when that is the trial
+  // being judged; for a non-winner rule trial the benchmark comparison above is the evidence.
+  if (
+    record.verdict &&
+    judgedTrialId === record.verdict.winnerTrialId &&
+    record.verdict.deflatedSharpeRatio < 0.95
+  ) {
     return (
       `backtest record ${record.recordId}: deflated Sharpe ratio ` +
       `${(record.verdict.deflatedSharpeRatio * 100).toFixed(1)}% is below the 95% bar after ` +
