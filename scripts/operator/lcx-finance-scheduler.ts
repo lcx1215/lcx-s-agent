@@ -22,6 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { FinanceCommitteeEvidence } from "../../src/agents/finance-agent-committee.js";
 import {
   createFinanceAlpacaCycleController,
   financeAlpacaCyclePolicySchema,
@@ -87,6 +88,7 @@ import {
 } from "../../src/agents/finance-moomoo-cycle-controller.js";
 import { syncMoomooHistory } from "../../src/agents/finance-moomoo-history-sync.js";
 import {
+  FINANCE_NIGHT_REVIEW_CONTEXT_SCHEMA_VERSION,
   buildFinanceBrokerAccountResearchEvidence,
   buildFinanceNightReviewEvidence,
   writeFinanceNightReviewEvidence,
@@ -192,6 +194,7 @@ import { applyConfigEnvVars } from "../../src/config/env-vars.js";
 import { killProcessTree } from "../../src/process/kill-tree.js";
 import { readResearchReceipt, reflectOnResearchRun } from "./lcx-agent-reflect.js";
 import { DEFAULT_WORKSPACE_DIR } from "./lcx-local-paths.js";
+import { runStrategyIteration } from "./lcx-strategy-iteration.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CYCLE_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-finance-daily-cycle.ts");
@@ -1050,6 +1053,75 @@ function readNightResearchScope(context: CycleContext): {
   } catch {
     return {};
   }
+}
+
+/**
+ * Learning loop, independent of the LLM review.
+ *
+ * Scoring settled decisions and building a reflection is a pure cross-sample
+ * statistic — it needs no model. It used to live at the top of
+ * `runNightResearchReview`, which is gated by `nightResearchReviewEnabled`, so
+ * `--no-night-research-review` silently switched the whole learning loop off:
+ * the last reflection ever written was 2026-11-10 (samples=175), while night
+ * settlement kept succeeding through 2026-12-04. Measured, not inferred.
+ *
+ * The reflection is persisted to its own file because the review is what used
+ * to carry it into evidence; without the review it would otherwise be computed
+ * and dropped on the floor.
+ */
+async function runNightLearningLoop(params: {
+  context: CycleContext;
+  attempt: { firedAt: string; etDate: string };
+}): Promise<unknown> {
+  const asOf = new Date().toISOString();
+  let reflection: unknown = null;
+  try {
+    const cycle = await buildFinanceReflectionCycle({
+      directory: params.context.root.directory,
+      asOf,
+    });
+    reflection = cycle.reflection;
+    process.stderr.write(
+      `[${new Date().toISOString()}] night reflection considered=${cycle.considered} scored=${cycle.scored} pending=${cycle.pending} declined=${cycle.declined} samples=${cycle.reflection.samples}\n`,
+    );
+    fs.writeFileSync(
+      path.join(params.context.root.directory, `night-reflection-${params.attempt.etDate}.json`),
+      `${JSON.stringify(
+        {
+          schemaVersion: "lcx_night_reflection_v1",
+          etDate: params.attempt.etDate,
+          at: asOf,
+          reflection,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+  } catch (error) {
+    process.stderr.write(
+      `night reflection unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+  // The loop's action half: a rule that stays blocked for several consecutive
+  // nights is retired with its evidence instead of being re-evaluated forever.
+  try {
+    const retirement = await runFinanceIntradayEdgeRetirement({
+      directory: params.context.root.directory,
+      asOf,
+    });
+    if (retirement.retired.length > 0) {
+      process.stderr.write(
+        `[${new Date().toISOString()}] intraday edge retirement retired=${retirement.retired.join(",")} ` +
+          `evaluated=${retirement.evaluated} skipped=${retirement.skipped.length}\n`,
+      );
+    }
+  } catch (error) {
+    process.stderr.write(
+      `intraday edge retirement unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+  return reflection;
 }
 
 async function runNightResearchReview(params: {
@@ -1926,6 +1998,36 @@ function runNightTuning(params: {
           : {}),
       }),
     });
+  } catch (error) {
+    return Object.freeze({
+      ok: false,
+      status: "failed",
+      result: null,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * Paper strategy self-iteration, run after night settlement.
+ *
+ * Distinct from runNightTuning: tuning only *records* a calibration proposal
+ * and never changes selection or an execution gate. This stage actually moves
+ * the paper strategy's selection/riskBudget so the loop can close. It carries
+ * its own cooldown, hard cap and audit ledger, and the pipeline can only touch
+ * the paper rule family (see lcx-strategy-iteration.ts for the walls).
+ *
+ * A failure here must not take the night cycle down, but it must not vanish
+ * either: the result is returned and written into the run receipt.
+ */
+async function runStrategyIterationStage(params: { directory: string; firedAt: string }) {
+  try {
+    const result = await runStrategyIteration({
+      directory: params.directory,
+      apply: true,
+      now: new Date(params.firedAt),
+    });
+    return Object.freeze({ ok: true, status: result.action, result });
   } catch (error) {
     return Object.freeze({
       ok: false,
@@ -3689,12 +3791,25 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     settlement && context.options.nightTuningEnabled
       ? runNightTuning({ directory, firedAt: attempt.firedAt, settlement })
       : undefined;
+  // Paper strategy self-iteration closes the loop that tuning leaves open. It is
+  // gated on settlement (there must be a new outcome to learn from) but not on
+  // nightTuningEnabled: the owner asked for the system to iterate its own paper
+  // strategy, and that switch has been off.
+  const strategyIteration =
+    settlement && mode === "night"
+      ? await runStrategyIterationStage({ directory, firedAt: attempt.firedAt })
+      : undefined;
   const reviewSettlement = nightSettlementFailure
     ? undefined
     : (settlement ??
       (mode === "night"
         ? unavailableNightSampleSettlement(result, directory, attempt.firedAt)
         : undefined));
+  // The learning loop runs on every night settlement, whether or not the LLM
+  // review is enabled. Reflection is a statistic, not a model call; gating it on
+  // the review is what silently stopped it after 2026-11-10.
+  const nightLearning =
+    mode === "night" ? await runNightLearningLoop({ context, attempt }) : undefined;
   const nightReview =
     reviewSettlement && context.options.researchPlan && context.options.nightResearchReviewEnabled
       ? await runNightResearchReview({
@@ -3703,6 +3818,49 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
           settlement: reviewSettlement,
         })
       : undefined;
+  // readLatestFinanceReflection() — consumed by the execution path before it
+  // decides — only reads night-review-evidence-*.json. When the LLM review lane
+  // runs, runNightResearchReview writes that file with the reflection folded in.
+  // It does not run when there is no research plan or the lane is disabled (the
+  // production launchd plist passes --no-night-research-review), so without this
+  // the reader stayed pinned to the 2026-11-10 evidence file even though the
+  // learning loop kept computing a fresh reflection. Write the same file with
+  // the same settlement entry id here, so both launch modes converge.
+  if (nightReview === undefined && nightLearning !== undefined && reviewSettlement) {
+    try {
+      const evidencePath = path.join(directory, `night-review-evidence-${attempt.etDate}.json`);
+      // The reader (readLatestFinanceReflection) only needs the settlement
+      // entry's `text` to be JSON carrying a valid `reflection`. Reusing the
+      // full buildFinanceNightReviewEvidence here would require a research
+      // scope (held positions / active rules) that an empty book legitimately
+      // has, so the reflection would be dropped exactly when there is least
+      // data to reflect on. Keep any entries a prior writer left behind and
+      // replace only the settlement entry this reader looks for.
+      const existing = JSON.parse(
+        await fs.promises.readFile(evidencePath, "utf8").catch(() => "[]"),
+      ) as FinanceCommitteeEvidence[];
+      const rest = Array.isArray(existing)
+        ? existing.filter((entry) => entry?.id !== `finance-night:settlement:${attempt.etDate}`)
+        : [];
+      const settlementEntry = {
+        id: `finance-night:settlement:${attempt.etDate}`,
+        source: "finance-night-settlement",
+        timestamp: new Date().toISOString(),
+        text: JSON.stringify({
+          schemaVersion: FINANCE_NIGHT_REVIEW_CONTEXT_SCHEMA_VERSION,
+          etDate: attempt.etDate,
+          ...reviewSettlement,
+          reflection: nightLearning,
+        }),
+      };
+      await writeFinanceNightReviewEvidence(evidencePath, [...rest, settlementEntry]);
+    } catch (error) {
+      // A reflection that cannot reach the reader is a real degradation: say so.
+      process.stderr.write(
+        `night reflection evidence write unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
+  }
   // Classify the research stop so the state can tell a quota pause from a quality
   // refusal. The night review is recorded but not auto-resumed: replaying a night
   // cycle re-runs settlement, universe selection and tuning, which needs its own
@@ -3856,6 +4014,8 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     ...(intradayCloseCapture ? { intradayCloseCapture } : {}),
     ...(universeSelection ? { universeSelection } : {}),
     ...(tuningLifecycle ? { tuningLifecycle } : {}),
+    ...(strategyIteration ? { strategyIteration } : {}),
+    ...(nightLearning === undefined ? {} : { nightLearning }),
     ...(settlement?.sampleSource ? { nightSampleSourceRead: settlement.sampleSource } : {}),
     ...(nightSettlementFailure ? { nightSettlementFailure } : {}),
   };
@@ -3971,7 +4131,12 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
         context.options.intraday.strategyContract
           ? await readFinanceDynamicIntradayExitTargets(
               context.root.directory,
-              parsedPolicy.accountId,
+              // Intraday inventory is Alpaca-only, but the live controller's
+              // accountId is moomoo's. Pinning to `parsedPolicy.accountId`
+              // matched nothing, so 18 open lots produced no exit target
+              // (measured 2026-12-06). `null` = whichever account holds the
+              // intraday book at alpaca:paper.
+              null,
               context.options.intraday.scope?.kind === "system_universe"
                 ? context.options.intraday.instruments
                 : [],

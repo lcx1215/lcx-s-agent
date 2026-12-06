@@ -1510,6 +1510,8 @@ export async function readFinanceScheduledIntradayHistory(params: {
   directory: string;
   asOf: string;
   accountId: string;
+  /** Canonical ledger venue; omitted keeps the legacy alpaca:paper scope. */
+  venue?: string;
   researchWorkspaceDir?: string;
 }) {
   const read = (cursor?: string) =>
@@ -1665,7 +1667,10 @@ export async function readFinanceScheduledIntradayHistory(params: {
       }
       const matching = histories.filter(
         (entry) =>
-          entry.history.accountId === params.accountId && entry.history.venue === "alpaca:paper",
+          entry.history.accountId === params.accountId &&
+          // Caller's venue, not a hard-coded alpaca:paper: a moomoo book's
+          // scheduled intraday history would otherwise never match.
+          entry.history.venue === (params.venue ?? "alpaca:paper"),
       );
       if (matching.length === 0) {
         continue;
@@ -1843,7 +1848,11 @@ async function buildFinanceBrokerAccountResearchEvidenceSnapshot(params: {
       ...new Set(
         brokerReconciliations.records
           .filter(
-            (r) => r.venue === "alpaca:paper" && (!scoped || r.accountId === params.accountId),
+            // Use the caller's canonical venue; hard-coding alpaca:paper made a
+            // moomoo book produce no account-performance window at all.
+            (r) =>
+              r.venue === (params.venue ?? "alpaca:paper") &&
+              (!scoped || r.accountId === params.accountId),
           )
           .map((r) => r.accountId),
       ),

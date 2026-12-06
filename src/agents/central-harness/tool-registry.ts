@@ -185,6 +185,30 @@ const SYSTEM_HEALTH_OWNERS: readonly OwnerCommand[] = [
     args: ["--json"],
     boundary: ["research_only", "local_failure_trace_only"],
   },
+  // "What the system says vs what is real". Read-only: it reports mismatches with
+  // evidence on both sides; fixing them stays with gated_edit under the RSI loop.
+  {
+    id: "selfAudit",
+    script: "scripts/operator/lcx-self-audit.ts",
+    args: ["--json"],
+    boundary: ["research_only", "self_audit_read_only"],
+  },
+  // Why a cycle produced no trades. Turns `ok:true` + zero output into a named
+  // cause, so the brain can see that a "successful" night placed nothing.
+  {
+    id: "zeroOutputAttribution",
+    script: "scripts/operator/lcx-zero-output-attribution.ts",
+    args: ["--json", "--limit", "10"],
+    boundary: ["research_only", "zero_output_attribution_read_only"],
+  },
+  // Deterministic replacement for the LLM cron job that failed 16 times.
+  // Dry-run by default here; --write is only used by an operator in a signed run.
+  {
+    id: "memorySedimentationCheck",
+    script: "scripts/operator/lcx-memory-sedimentation.ts",
+    args: ["--json"],
+    boundary: ["research_only", "memory_sedimentation_check_only"],
+  },
 ];
 
 /**

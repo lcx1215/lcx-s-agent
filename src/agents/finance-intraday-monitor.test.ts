@@ -811,6 +811,11 @@ describe("resident intraday monitor tick", () => {
     expect(await readFinanceDynamicIntradayExitTargets(directory, "paper-account", [])).toEqual([
       { instrument: "QQQ", quantity: 2, contract },
     ]);
+    // `null` means "whichever account holds the intraday book": the live
+    // controller's accountId belongs to the current venue, not to this one.
+    expect(await readFinanceDynamicIntradayExitTargets(directory, null, [])).toEqual([
+      { instrument: "QQQ", quantity: 2, contract },
+    ]);
     await retireFinanceStrategyRule(directory, {
       kind: "retired",
       ruleId: contract.ruleId,

@@ -251,6 +251,15 @@ const PATH_RULES: PathRule[] = [
       /^src\/agents\/finance-(?:execution-(?:safety|recovery)|alpaca-(?:history-sync|safety-provider))(?:\.test)?\.ts$/u,
       /^src\/agents\/finance-universe-selection\.ts$/u,
       /^scripts\/operator\/lcx-finance-daily-cycle\.ts$/u,
+      // The paper strategy self-iteration pipeline writes to the strategy-rule
+      // ledger (declare/activate/retire), so it belongs to the unattended cycle
+      // lane, not to the read-only probes.
+      /^scripts\/operator\/lcx-strategy-iteration\.ts$/u,
+      /^test\/operator\/lcx-strategy-iteration\.test\.ts$/u,
+      // Paper->live promotion: the evidence contract that gates real money.
+      /^src\/agents\/finance-paper-promotion(?:\.test)?\.ts$/u,
+      /^scripts\/operator\/lcx-finance-promote-paper\.ts$/u,
+      /^test\/operator\/lcx-finance-promote-paper\.test\.ts$/u,
       /^scripts\/operator\/lcx-finance-scheduler\.ts$/u,
       /^scripts\/operator\/lcx-finance-universe-select\.ts$/u,
       /^scripts\/operator\/lcx-finance-(?:intraday-paper|trade-economics-eval)\.ts$/u,
@@ -688,6 +697,11 @@ const PATH_RULES: PathRule[] = [
       /^src\/cli\/capabilities-cli\.ts$/u,
       /^src\/shared\/global-evidence-projection\.ts$/u,
       /^src\/shared\/global-evidence-projection-read\.ts$/u,
+      // The research agent's tool-description registry. It pairs with the
+      // quant-lab tool under src/agents/tools/ and decides which statistics
+      // entrypoints the research model can see; a change here is a capability
+      // surface change, not a copy edit.
+      /^src\/agents\/finance-research-tool-registry\.ts$/u,
     ],
     requiredChecks: ["head-tail-consistency", "system-prompt-tests"],
     commands: [
@@ -1233,6 +1247,110 @@ const PATH_RULES: PathRule[] = [
     commands: ["git diff --check"],
     safetyNotes: [
       "Entrypoints and project-level documents. Entrypoint changes affect every CLI invocation and must be exercised by hand; license, security, and vision changes are governance-level and should be called out explicitly.",
+    ],
+  },
+  {
+    // Self-edit sandbox boundary. These files decide what an in-sandbox agent
+    // can write, where the real host workspace stays read-only, and which
+    // sandbox metadata reaches the embedded runner. Widening them is a
+    // capability change, not a copy edit: a wrong mount or a writable host
+    // would let a model edit the real tree, so they carry the same elevated
+    // review as other boundary surfaces.
+    id: "agent_sandbox_self_edit_boundary",
+    lane: "agent_workflow_memory",
+    patterns: [
+      /^src\/agents\/sandbox\//u,
+      /^src\/agents\/pi-embedded-runner\/(?:sandbox-info|types)\.ts$/u,
+      /^src\/auto-reply\/reply\/agent-runner-memory\.ts$/u,
+    ],
+    requiredChecks: ["head-tail-consistency", "git-diff-check"],
+    commands: [
+      "pnpm vitest run src/agents/sandbox/workspace-mounts.test.ts src/agents/sandbox/fs-bridge.test.ts src/agents/sandbox/fs-paths.test.ts src/agents/sandbox/validate-sandbox-security.test.ts",
+      "node --import tsx scripts/operator/lcx-head-tail-consistency.ts --json",
+      "git diff --check",
+    ],
+    headTailRequired: true,
+    risk: "elevated",
+    safetyNotes: [
+      "copy-rw keeps the sandbox copy writable and the real host workspace read-only; a change that makes the host mount writable would let a model edit the real tree without owner review.",
+      "Sandbox writer permission is a capability boundary, not a convenience toggle: `fs-bridge` and `fs-paths` must agree with `workspace-mounts` or the observable permission can disagree with the actual mount.",
+    ],
+  },
+  {
+    // Hand-run read-only operator probes that back the self-repair loop. They
+    // are not scheduled and have no production gate, but one reads a provider
+    // key and the other executes allowlisted verification commands, so a silent
+    // widening (writing cooldowns, touching live flags, gaining an arbitrary
+    // shell) would break explicitly declared boundaries. They need their own
+    // owner lane and tests, not the generic dev-tooling pass.
+    id: "read_only_operator_probes",
+    lane: "local_dev_tooling",
+    patterns: [
+      /^scripts\/operator\/lcx-balance-preflight\.ts$/u,
+      /^scripts\/operator\/lcx-verification-runner\.ts$/u,
+      /^scripts\/operator\/lcx-finance-timeliness-map\.ts$/u,
+      /^scripts\/operator\/lcx-console-server\.ts$/u,
+      /^scripts\/operator\/lcx-console-ui\.ts$/u,
+      /^scripts\/operator\/lcx-console-ui\.html$/u,
+      /^scripts\/operator\/lcx-chat-cli\.ts$/u,
+      /^scripts\/operator\/lcx-analysis-run\.ts$/u,
+      /^scripts\/operator\/lcx-rsi-loop\.ts$/u,
+      /^scripts\/operator\/lcx-zero-output-attribution\.ts$/u,
+      /^scripts\/operator\/lcx-self-audit\.ts$/u,
+      /^scripts\/operator\/lcx-memory-sedimentation\.ts$/u,
+      // Read-only economics projection over the existing moomoo paper ledgers.
+      // It never promotes or places, so it belongs with the probes, not the
+      // execution seam.
+      /^scripts\/operator\/lcx-moomoo-paper-economics\.ts$/u,
+      // Deterministic iteration planner over the economics projection. It only
+      // prints a plan; declaring/activating stay separate audited events.
+      /^scripts\/operator\/lcx-strategy-iteration-plan\.ts$/u,
+      /^scripts\/operator\/lcx-console-app\.ts$/u,
+      /^ops\/desktop\/lcx-console\/icon\.svg$/u,
+      /^ops\/desktop\/lcx-console\/LCXConsole\.icns$/u,
+      /^ops\/desktop\/lcx-console\/LCXConsole\.swift$/u,
+      /^ops\/desktop\/lcx-console\/build-native\.sh$/u,
+      /^ops\/desktop\/lcx-console\/LCXConsoleNative$/u,
+    ],
+    requiredChecks: ["head-tail-consistency", "git-diff-check"],
+    commands: [
+      "pnpm vitest run test/operator/lcx-balance-preflight.test.ts test/operator/lcx-verification-runner.test.ts test/operator/lcx-finance-timeliness-map.test.ts test/operator/lcx-console-server.test.ts",
+      "node --import tsx scripts/operator/lcx-head-tail-consistency.ts --json",
+      "git diff --check",
+    ],
+    headTailRequired: true,
+    risk: "elevated",
+    safetyNotes: [
+      "Both probes are read-only by design: balance preflight must never write cooldowns or provider config, and the verification runner must never run write/live commands or gain an arbitrary shell.",
+      "'read it and saw nothing' is `unknown`, never `unfunded`; skipped verification commands are not passes. Tests must fail on a mutated verdict or an allowlist widening.",
+    ],
+  },
+  {
+    // Gated write authority: the model can edit code/memory through a boundary
+    // check, but never a shell. This is a WRITE capability, so it is NOT grouped
+    // with the read-only probes above. widened allowlists or removed deny
+    // patterns must fail the boundary tests.
+    id: "gated_write_authority",
+    lane: "agent_workflow_memory",
+    patterns: [
+      /^scripts\/operator\/lcx-gated-edit\.ts$/u,
+      /^scripts\/mcp\/gated-edit-server\.mjs$/u,
+      /^test\/operator\/lcx-gated-edit\.test\.ts$/u,
+      /^test\/operator\/lcx-gated-edit-write\.test\.ts$/u,
+      /^test\/operator\/lcx-gated-edit-mcp\.test\.ts$/u,
+    ],
+    requiredChecks: ["head-tail-consistency", "git-diff-check"],
+    commands: [
+      "pnpm vitest run test/operator/lcx-gated-edit.test.ts test/operator/lcx-gated-edit-write.test.ts test/operator/lcx-gated-edit-mcp.test.ts",
+      "node --import tsx scripts/operator/lcx-head-tail-consistency.ts --json",
+      "git diff --check",
+    ],
+    headTailRequired: true,
+    risk: "elevated",
+    safetyNotes: [
+      "Denied patterns (state/ ledgers, credentials, secrets, openclaw.json, protected, execution gates, cooldown) are non-negotiable: removing one must turn the boundary test red.",
+      "Every write snapshots the previous bytes and emits an audit receipt; --rollback must restore. The tool must never gain exec/shell authority.",
+      "Workspace memory paths require an explicit `workspace:` prefix because both repo and workspace contain MEMORY.md/memory/; never guess.",
     ],
   },
   {

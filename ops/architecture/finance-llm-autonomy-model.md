@@ -38,15 +38,22 @@ math 分支同样可以（且已经）是执行器内的内联原子单元。把
 | **能力轴** | 模型*能调用哪些工具*   | 文件读/写、shell、web                   |
 | **信任轴** | 模型*不请示就能做多少* | 三模式 + 每工具 approval 策略 + sandbox |
 
-**三模式（信任轴）**：
+**信任轴（2026-12-04 按官方文档更新；旧三模式已过时）**：
 
-- `suggest`：只给建议，不动手；
-- `auto-edit`：自动批准文件编辑，但命令仍需请示；
-- `full-auto`：自动批准一切，但**强制跑在 sandbox 里**。
+Codex 现行官方模型是**两层**：sandbox mode（技术边界）+ approval policy（何时问用户）。
+旧表述 `suggest`/`auto-edit`/`full-auto` 已不在官方文档（`learn.chatgpt.com/docs/agent-approvals-security`）：
 
-**Sandbox（关键）**：`full-auto` 不等于"无安全"。Codex 的安全来自**沙箱 + approval 策略**，
-而不是模型的自律。沙箱限制：可写目录仅 cwd + `--add-dir`、网络默认关闭、`--dangerously-bypass-approvals-and-sandbox`
-只在受信/CI 场景使用。
+- Sandbox mode：`read-only` / `workspace-write`（Auto preset 默认，写限于当前目录+`/tmp`，workspace 外编辑与
+  需网络的命令触发审批）/ `danger-full-access`（`--yolo`，无沙箱无审批，官方文档标 Elevated Risk）。
+- Approval policy：`on-request`（默认，沙箱内直接跑、越界问用户）/ `never`（`-a never`，不问但仍受 sandbox 约束）/
+  granular（逐类开关 sandbox_approval/rules/mcp_elicitations/request_permissions/skill_approval）。
+- `approvals_reviewer=user|auto_review`：auto_review 用 reviewer agent 审数据外泄/凭据探测/持久化削弱/破坏性动作，fail closed。
+
+**Sandbox（关键）**：沙箱不等于"无安全"也不等于"放开"。Codex 的安全来自**OS 级沙箱 + approval 策略**，
+而不是模型的自律。macOS 用 Seatbelt（`sandbox-exec`）、Linux 用 bwrap+seccomp；网络默认关闭
+（`[sandbox_workspace_write] network_access=true` 才开）；`.git`/`.codex`/`.agents`/`.aws` 等 protected paths
+即使在可写 root 内也递归只读；`--dangerously-bypass-approvals-and-sandbox` 只在受信/CI/容器已是外层边界时使用。
+详见 `cli-sandbox-model-codex-claude-lcx.md`。
 
 **洞见**：Codex "开放权限"的真实做法是——**给模型沙箱内的完整能力自由，用沙箱+审批做护栏，
 而不是靠收紧模型能调用的工具数量**。能力轴拉满，信任/沙箱轴不动。
@@ -185,4 +192,95 @@ Tier 0/1 是"能力轴拉满"的安全区；Tier 2 是决策路径的正确开�
 
 ---
 
-_本文件是战略方向的架构落地草图，非代码改动。落地前按第 6/7 节逐条评审。_
+---
+
+## 9. 「自我调整」闭环现场核查（2026-12-04；先证据后结论）
+
+用户目标原话：**「让我的系统变成我自己的超级聪明的灵活的自我调整度高的agent」**。
+本节只记**现场测量**，不把零件当闭环。
+
+### 9.1 三个能力的实际状态（现场读数）
+
+| 能力                     | 代码里存在                                                                      | 当前车道实际生效                                   | 现场证据                                                                                                                                                                 |
+| ------------------------ | ------------------------------------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 聪明（LLM 第二意见）     | `finance-daily-cycle.ts` 有 `tradeDecisionReviewer` 全链路                      | **否**——候选生成硬编码 `params.venue === "alpaca"` | 最近 4 条 `daily-cycle-runs.jsonl`：`tradeDecisionReview={status:"not_needed", candidateCount:0, modelCalls:0, reasonCode:"not_alpaca_paper_placement"}`，`modelCalls=0` |
+| 自我调整（tuning）       | `runNightTuning()` 在夜轮被调用，写 proposal ledger                             | **只记录、不落回策略**                             | `finance-tuning-proposal-tool.ts` 明写「can't change paper selection or execution gates」；全仓无消费 proposal 改规则的生产代码；plist 里 `--no-night-tuning`            |
+| 灵活（策略规则生命周期） | `finance_strategy_rule_lifecycle` 已暴露给用户 agent（declare/activate/retire） | **受 form 门限制**                                 | `validateFinanceStrategyImplementation` 只认 `cross_asset_trend` 与已实现日内 form；真实世界判断类 declare 后 activate 被拒                                              |
+
+**结论：三处都是「零件在、连接断」。** 之前"第二意见已在日轮中"的判断是**字面信号当证明**——
+接口存在 ≠ 当前 moomoo 钱路上执行。已按冲突信号闸门复测（源码 + 真实日志连读），冲突消解：
+旧结论错，现场对。
+
+### 9.2 为什么现在不改（不是保守，是判据）
+
+1. **唯一外部阻塞仍是欠费**：`is_available=false`、USD 0.00 / CNY −0.37。
+   任何"聪明/自我调整"改动都无法真跑验证——改完只能声称"代码层完成"，那正是第 0 准则禁止的进展计量。
+2. **给 moomoo 移植第二意见是大改**：alpaca 链路绑了 venue state、quote、account economics、eligible 门、
+   资金对齐（约 7 处 `params.venue === "alpaca"`）。paper 验证道当前没有 LLM 第二意见也能按确定性规则下单；
+   为它移植不构成"钱"的判据，先在欠费状态下大改属于产出欲模式。
+3. **tuning 不硬纠正是有意设计**（见项目记忆）：方向性命中率不能推出交易经济性， Promotion 需要已对账的
+   fills/costs/attribution。把它改成"自动改策略"等于放伪造闭合。
+
+### 9.3 充值后的最小验证路径（唯一算数的是真跑）
+
+按顺序，不许跳步：
+
+1. 确认余额恢复（`GET /user/balance` 的 `is_available`）；
+2. 真跑一次带 `--native-tools` 的研究日轮，看 `modelCalls>0`、`directAnswer=YES`、
+   `portfolioPlan` 是否带哈希进入执行；
+3. 若 research 被采纳，再判断第二意见对 moomoo 的价值——**那时才有现场依据**决定是否移植；
+4. 若用户未来要求"自我调整真的改策略"，只能走
+   `finance_strategy_rule_lifecycle` 的 append-only ledger + form 门，且必须有已对账经济性证据，
+   不得让模型直接改 policy / credentials / 执行门。
+
+### 9.4 明确禁止（Tier ∞，与第 4/5 节一致）
+
+模型直接下单、写账本、改凭证、绕过 cutoff、关闭执行门、把 paper 成交当钱。
+新增任何 tool 都走注册表 + `Hook → 审批 → 权限 → 沙箱 → 超时 → 执行 → 结果改写/记录`。
+本系统目前**无 OS 级沙箱**，因此不给界面 agent 开 shell/runtime 工具。
+
+---
+
+## 10. 统计能力盘点与「指导即框定」工具链（2026-12-04）
+
+用户要求原话：**「开的权限要比你 workbuddy 还要多……我非常看重统计能力，简单的回归分析和复杂的多样本信息组合统计都要有，我指导它它就知道框住什么内容来进行统计分析。」**
+
+### 10.1 现场盘点：统计能力不是缺，是有一层没接线
+
+| 层                     | 现场事实                                                                                                                                                                                                                               |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 简单回归               | `regression_diagnostics`（`quant-math-inference.ts`）已在 `quant_lab` action 表中                                                                                                                                                      |
+| **复杂多样本组合统计** | `olsFit(dependent, regressors[][])`（`quant-math-foundations.ts:239`）底层**已实现且有 43 项单测覆盖**，但 `quant_lab` 的 35 个 action 里**没有 `ols_fit`** ⇒ 模型够不到。这是本次唯一真缺口                                           |
+| 其它组合统计           | `correlation_matrix`/`covariance_matrix`/`shrink_covariance`、`granger_causality`、`lead_lag_correlation`、`event_study`、`hmm_regime`、Black-Litterman、Brinson、各类 VaR 已在 action 表                                              |
+| 框定数据               | CLI 对话入口 `node lcx.mjs agent --local --agent main --message "..."` 已通；研究面 `finance_price_history`（instrument + limit 20..500 + includeBars）、`finance_bar_ledger.read`（instrument/asOf/source/limit）可按用户指令框定范围 |
+
+### 10.2 本次改动（接线，不是新增层）
+
+1. `quant-lab-tool.ts`：导入 `olsFit`，schema 增 `dependent`/`regressors`（一回归元一列），
+   `QUANT_LAB_ACTIONS` + 派发表加 `ols_fit`，description 点明多样本组合入口；
+   `series` 保留为 dependent 别名。
+2. `finance-research-tool-registry.ts`：`quant_lab` 描述补 `ols_fit`、`correlation_matrix`
+   与「先用 finance_price_history 框定、再喂 quant_lab」的配对指引。
+3. `openclaw-tools.quant-lab-registration.test.ts`：加 3 项断言（描述含 `ols_fit`、
+   三回归元精确系数恢复、`series` 别名）。
+
+效果：`quant_lab` 同时挂在**用户 agent 面**（`openclaw-tools.ts:242`）和**研究面**
+（`finance-research-tool-registry.ts:322`），一次接线两面都拿到 OLS 多回归元能力。
+每个调用仍走 `CalculationLedger`，返回 `calculationId` 可事后核对——这是数字可追溯的真边界。
+
+**验证层位**：`vitest` 61/61 绿、`oxlint` 3 文件 0 错、`tsgo --noEmit` 0 错。
+这些是**代码层证据**，不是业务结果；欠费未消，`modelCalls` 仍为 0。
+
+### 10.3 「权限比 WorkBuddy 多」落在哪、不落在哪
+
+- **落在**：统计/分析面的确定性工具广度（35+ action、calculation ledger、cutoff 绑定、
+  多样本 OLS 组合）——这些本系统比通用 CLI agent 的裸 shell 更适合金融统计。
+- **不落在**：shell/process/下单/写账本/改凭证。理由见 §4/§5 Tier ∞ 与 §9.4：
+  本系统无 OS 级沙箱，开这些等于把「防烧光钱」的边界拆掉；用户 12-04 明确的边界是
+  「只阻挡把我钱烧光的操作」，统计能力不属于要挡的那一类。
+- **「指导即框定」的真相**：工具链（框定→统计）已在，但**理解用户指什么**这一步靠 LLM，
+  欠费下无法真跑。充值后按 §9.3 的顺序验证，不许把接线完成说成「已经能听懂指导」。
+
+---
+
+_本文件是战略方向的架构落地草图。第 9/10 节为现场核查与接线记录；业务结果须以真跑 receipt 为准。_

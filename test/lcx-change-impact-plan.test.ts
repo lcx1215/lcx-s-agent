@@ -11,6 +11,7 @@ import {
   CONSOLIDATED_ENTRYPOINT_FAMILIES,
   SHARED_ENTRYPOINT_OWNERS,
 } from "../scripts/operator/lcx-flow-consolidation-declarations.js";
+import * as flowGraphCompat from "../scripts/operator/lcx-flow-graph.js";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -114,10 +115,12 @@ it("runs the original cold explicit-path CLI against the single lightweight decl
     "utf8",
   );
   expect(source).not.toMatch(/^import (?!type\b)/mu);
-  const compatibility = await import("../scripts/operator/lcx-flow-graph.js");
-  expect(compatibility.CONSOLIDATION_CLUSTERS).toBe(CONSOLIDATION_CLUSTERS);
-  expect(compatibility.CONSOLIDATED_ENTRYPOINT_FAMILIES).toBe(CONSOLIDATED_ENTRYPOINT_FAMILIES);
-  expect(compatibility.SHARED_ENTRYPOINT_OWNERS).toBe(SHARED_ENTRYPOINT_OWNERS);
+  // Static import above (not a runtime dynamic import): a host-injected NODE_OPTIONS
+  // shim deadlocks dynamic import of this module inside a vitest worker. Loading it
+  // at module init keeps the identity assertions intact without the mid-test hang.
+  expect(flowGraphCompat.CONSOLIDATION_CLUSTERS).toBe(CONSOLIDATION_CLUSTERS);
+  expect(flowGraphCompat.CONSOLIDATED_ENTRYPOINT_FAMILIES).toBe(CONSOLIDATED_ENTRYPOINT_FAMILIES);
+  expect(flowGraphCompat.SHARED_ENTRYPOINT_OWNERS).toBe(SHARED_ENTRYPOINT_OWNERS);
   console.log(
     JSON.stringify({
       coldChangeImpactMs: coldMs,

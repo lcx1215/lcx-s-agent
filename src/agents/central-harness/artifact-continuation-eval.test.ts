@@ -171,9 +171,14 @@ describe("host archive provenance in the original continuation guard (offline sc
     const second = await cycle(registry, "quant_math", args);
     expect(first.steps[0].outcome).toMatchObject({ beta: 2 });
     expect(second.steps[0].outcome).toMatchObject({ beta: 2 });
-    expect(first.steps[0].outcome?.artifactEvidence).not.toEqual(
-      second.steps[0].outcome?.artifactEvidence,
-    );
+    // Host provenance travels outside the outcome JSON: the budget drops
+    // `artifactEvidence` from the decision digest and keeps the archive identity
+    // in `resultArtifact`. Two identical quant runs must still get distinct
+    // host archive ids even though their business outcomes are byte-identical.
+    expect(first.steps[0].resultArtifact?.id).toBeDefined();
+    expect(second.steps[0].resultArtifact?.id).toBeDefined();
+    expect(first.steps[0].resultArtifact?.id).not.toBe(second.steps[0].resultArtifact?.id);
+    expect(first.steps[0].outcomeDroppedKeys).toContain("artifactEvidence");
     expect(first.steps[0].semanticOutcomeSha256).toMatch(/^[a-f0-9]{64}$/u);
     expect(second.steps[0].semanticOutcomeSha256).toBe(first.steps[0].semanticOutcomeSha256);
     expect(nextCycleContinuation(second, 2, 5, first)).toEqual({

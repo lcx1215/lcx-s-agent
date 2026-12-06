@@ -110,11 +110,24 @@ it("reuses byte proofs while decoding only selected intraday records", async () 
   await appendFinanceIntradayBars(root, input());
   await appendFinanceIntradayBars(root, { ...input(), instrument: "QQQ" });
   const all = await readFinanceIntradayLedger(root);
-  const parse = vi.spyOn(JSON, "parse");
+  // A host IPC shim may call JSON.parse for its own transport while the read
+  // runs. Count only parses made from the ledger's `decode` frame; counting
+  // every JSON.parse in the process turns a cache hit into a false failure.
+  const originalParse = JSON.parse;
+  let ledgerDecodeCount = 0;
+  const parse = vi
+    .spyOn(JSON, "parse")
+    .mockImplementation((...args: Parameters<typeof JSON.parse>) => {
+      const stack = new Error().stack ?? "";
+      if (stack.includes("finance-intraday-ledger") && stack.includes("decode")) {
+        ledgerDecodeCount += 1;
+      }
+      return originalParse.apply(JSON, args);
+    });
   try {
     const selected = await readFinanceIntradayLedger(root, { instrument: "SPY" });
     expect(selected).toEqual({ ...all, bars: all.bars.filter((bar) => bar.instrument === "SPY") });
-    expect(parse).toHaveBeenCalledTimes(1);
+    expect(ledgerDecodeCount).toBe(1);
   } finally {
     parse.mockRestore();
   }

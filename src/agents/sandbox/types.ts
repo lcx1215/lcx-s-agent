@@ -26,7 +26,13 @@ export type SandboxToolPolicyResolved = {
   };
 };
 
-export type SandboxWorkspaceAccess = "none" | "ro" | "rw";
+/**
+ * `copy-rw` gives the agent a writable isolated copy of its workspace while the real
+ * host workspace stays read-only mounted at /agent. This is the self-edit mode: the
+ * agent may change files inside its own copy, but cannot write back to the host tree
+ * (and therefore cannot touch execution gates, credentials or the live source).
+ */
+export type SandboxWorkspaceAccess = "none" | "ro" | "rw" | "copy-rw";
 
 export type SandboxBrowserConfig = {
   enabled: boolean;

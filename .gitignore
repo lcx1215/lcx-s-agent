@@ -129,3 +129,10 @@ src/canvas-host/a2ui/test-link-*.txt
 # plain ".bak-" name and missed 8 numbered ".bak2-".."bak7-" copies).
 *.bak[0-9]*-*-aws-quick
 *.bak-*-aws-quick
+
+# Compiled native WKWebView app: swiftc output of LCXConsole.swift, produced by
+# scripts/operator/lcx-console-app.ts (build-native.sh just wraps it). The Swift
+# source and the checked-in LCXConsole.icns are the real inputs; the Mach-O is a
+# per-machine build artifact. Found 2026-12-06: an untracked 114KB binary that
+# `git add -A` would have committed as source.
+ops/desktop/lcx-console/LCXConsoleNative

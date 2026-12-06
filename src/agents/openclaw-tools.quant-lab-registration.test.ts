@@ -18,6 +18,7 @@ describe("createOpenClawTools quant_lab registration", () => {
     expect(tool?.description).toContain("pair_spread_reversion_replay");
     expect(tool?.description).toContain("next-observation close prices as a proxy");
     expect(tool?.description).toContain("do not select pairs");
+    expect(tool?.description).toContain("ols_fit");
   });
 });
 
@@ -57,6 +58,46 @@ describe("quant_lab dispatch", () => {
     } as never)) as { details: { pearson: number; pValue: number } };
     expect(result.details.pearson).toBeCloseTo(1, 10);
     expect(result.details.pValue).toBeLessThan(0.001);
+  });
+
+  it("fits a multi-regressor OLS through the tool surface", async () => {
+    const tool = createQuantLabTool();
+    // y = 2 + 3*x1 - x2 exactly, so coefficients must recover [2, 3, -1].
+    const x1 = [1, 2, 3, 4, 5, 6, 7, 8];
+    const x2 = [2, 1, 4, 3, 6, 5, 8, 7];
+    const y = x1.map((value, index) => 2 + 3 * value - x2[index]);
+    const result = (await tool.execute?.("call-ols", {
+      action: "ols_fit",
+      dependent: y,
+      regressors: [Array.from({ length: x1.length }, () => 1), x1, x2],
+    } as never)) as {
+      details: {
+        coefficients: number[];
+        observations: number;
+        regressors: number;
+        calculationId: string;
+      };
+    };
+    expect(result.details.coefficients).toHaveLength(3);
+    expect(result.details.coefficients[0]).toBeCloseTo(2, 8);
+    expect(result.details.coefficients[1]).toBeCloseTo(3, 8);
+    expect(result.details.coefficients[2]).toBeCloseTo(-1, 8);
+    expect(result.details.observations).toBe(8);
+    expect(result.details.regressors).toBe(3);
+    expect(result.details.calculationId).toMatch(/^calc-/);
+  });
+
+  it("accepts `series` as the dependent alias for ols_fit", async () => {
+    const tool = createQuantLabTool();
+    const x = [1, 2, 3, 4, 5, 6, 7, 8];
+    const y = x.map((value) => 5 + 2 * value);
+    const result = (await tool.execute?.("call-ols-alias", {
+      action: "ols_fit",
+      series: y,
+      regressors: [Array.from({ length: x.length }, () => 1), x],
+    } as never)) as { details: { coefficients: number[] } };
+    expect(result.details.coefficients[0]).toBeCloseTo(5, 8);
+    expect(result.details.coefficients[1]).toBeCloseTo(2, 8);
   });
 });
 

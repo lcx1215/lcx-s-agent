@@ -19,6 +19,20 @@ describe("appendWorkspaceMountArgs", () => {
     expect(args).toContain(expected);
   });
 
+  it("copy-rw: sandbox copy writable, real host workspace read-only (self-edit boundary)", () => {
+    const args: string[] = [];
+    appendWorkspaceMountArgs({
+      args,
+      workspaceDir: "/tmp/sandbox-copy",
+      agentWorkspaceDir: "/tmp/host-workspace",
+      workdir: "/workspace",
+      workspaceAccess: "copy-rw",
+    });
+
+    const mounts = args.filter((arg) => arg.startsWith("/tmp/"));
+    expect(mounts).toEqual(["/tmp/sandbox-copy:/workspace", "/tmp/host-workspace:/agent:ro"]);
+  });
+
   it("omits agent workspace mount when workspaceAccess is none", () => {
     const args: string[] = [];
     appendWorkspaceMountArgs({

@@ -50,7 +50,10 @@ it("carries exact bar-source comparison through the registered reader into the n
       derivation: "ohlcv",
       observedAt: "2026-09-26T01:00:00Z",
       provenance: { origin: "other", sourceUrlOrArtifact: "fixture://other" },
-      bars: [{ ...bars[24], close: 30.5 }],
+      // 30.39 vs 30.5 is ~0.36%, below the 0.5% vendor-basis tolerance and
+      // deliberately NOT a divergence. Use a clearly divergent close so the
+      // all-source disagreement detection is actually exercised.
+      bars: [{ ...bars[24], high: 31.6, close: 31.5 }],
     });
     const registry = createCentralToolRegistry({ workspaceDir: root });
     const args = {

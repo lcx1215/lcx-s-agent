@@ -62,7 +62,7 @@ export function buildSandboxFsMounts(sandbox: SandboxContext): SandboxFsMount[] 
     {
       hostRoot: path.resolve(sandbox.workspaceDir),
       containerRoot: normalizeContainerPath(sandbox.containerWorkdir),
-      writable: sandbox.workspaceAccess === "rw",
+      writable: sandbox.workspaceAccess === "rw" || sandbox.workspaceAccess === "copy-rw",
       source: "workspace",
     },
   ];
@@ -74,6 +74,7 @@ export function buildSandboxFsMounts(sandbox: SandboxContext): SandboxFsMount[] 
     mounts.push({
       hostRoot: path.resolve(sandbox.agentWorkspaceDir),
       containerRoot: SANDBOX_AGENT_WORKSPACE_MOUNT,
+      // The host workspace is never writable in copy-rw: that is the isolation boundary.
       writable: sandbox.workspaceAccess === "rw",
       source: "agent",
     });

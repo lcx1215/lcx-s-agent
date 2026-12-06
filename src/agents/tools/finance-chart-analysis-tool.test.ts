@@ -18,36 +18,21 @@ afterEach(() => {
 const ONE_PIXEL_PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
+// Yahoo public EOD was removed from the registry (2026-12-04): its endpoint
+// returned 403 for every symbol from this host. The canonical first source is
+// now the mainland-reachable Eastmoney adapter, which answers with
+// `data.klines` in `date,open,close,high,low,volume` order.
+const EASTMONEY_KLINES = [
+  "2026-01-01,100,100,101,99,1000",
+  "2026-01-02,101,101,102,100,1100",
+  "2026-01-03,102,102,103,101,1200",
+];
 const fakeFetch: FetchImpl = async (url) => {
-  if (url.includes("query2.finance.yahoo.com/v8/finance/chart/AAPL")) {
+  if (url.includes("push2his.eastmoney.com/api/qt/stock/kline/get")) {
     return {
       ok: true,
       status: 200,
-      text: async () =>
-        JSON.stringify({
-          chart: {
-            result: [
-              {
-                timestamp: Array.from(
-                  { length: 3 },
-                  (_unused, index) => 1_788_523_200 + index * 86_400,
-                ),
-                indicators: {
-                  quote: [
-                    {
-                      open: [100, 101, 102],
-                      high: [101, 102, 103],
-                      low: [99, 100, 101],
-                      close: [100, 101, 102],
-                      volume: [1000, 1100, 1200],
-                    },
-                  ],
-                },
-              },
-            ],
-            error: null,
-          },
-        }),
+      text: async () => JSON.stringify({ data: { klines: EASTMONEY_KLINES } }),
     };
   }
   return { ok: false, status: 404, text: async () => "not found" };
@@ -225,7 +210,7 @@ describe("finance_chart_analysis tool", () => {
         status: "ready",
         normalizedBarCount: 3,
         sourceReceipt: expect.objectContaining({
-          selectedSourceIds: expect.arrayContaining(["yahoo_public_eod_history"]),
+          selectedSourceIds: expect.arrayContaining(["china_reachable_us_eod_history"]),
         }),
       }),
     );

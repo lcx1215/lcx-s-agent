@@ -37,6 +37,8 @@ async function ensureSandboxWorkspaceLayout(params: {
   const scopeKey = resolveSandboxScopeKey(cfg.scope, rawSessionKey);
   const sandboxWorkspaceDir =
     cfg.scope === "shared" ? workspaceRoot : resolveSandboxWorkspaceDir(workspaceRoot, scopeKey);
+  // `rw` deliberately uses the real host workspace. `copy-rw` uses the isolated
+  // sandbox copy (writable inside the container) and keeps the host tree read-only.
   const workspaceDir = cfg.workspaceAccess === "rw" ? agentWorkspaceDir : sandboxWorkspaceDir;
 
   if (workspaceDir === sandboxWorkspaceDir) {

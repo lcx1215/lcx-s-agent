@@ -1,0 +1,17 @@
+{
+  "_comment": "RSI loop config. evidence = the measurable goal; each command must print JSON. allowedPaths limits what the loop may touch. See scripts/operator/lcx-rsi-loop.ts.",
+  "mission": "Repair named defects from self_audit first (false-success, stale knowledge pipelines, paper-only execution), then improve finance execution quality. Never weaken a safety gate, never delete a test or assertion, and never treat a simulation fill as revenue. Live money is the only revenue path; while unfunded, improve readiness and honesty instead of forcing orders.",
+  "evidence": [
+    "node --import tsx scripts/operator/lcx-mind-model.ts --json",
+    "node --import tsx scripts/operator/lcx-universe-index.ts --json",
+    "node --import tsx scripts/operator/lcx-zero-output-attribution.ts --json --limit 10",
+    "node --import tsx scripts/operator/lcx-self-audit.ts --json"
+  ],
+  "allowedPaths": [
+    "scripts/operator/",
+    "src/agents/",
+    "test/operator/"
+  ],
+  "maxIterations": 2,
+  "maxConsecutiveFailures": 2
+}

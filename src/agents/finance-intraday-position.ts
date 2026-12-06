@@ -242,13 +242,21 @@ export async function readFinanceRetiredIntradayExitTargets(directory: string, a
   return targets;
 }
 
-/** Open lots from an opted-in dynamic Paper rule remain managed after leaving the entry universe. */
+/**
+ * Open lots from an opted-in dynamic Paper rule remain managed after leaving the entry universe.
+ *
+ * Intraday inventory is Alpaca-only: measured 2026-12-06, every `intraday-` receipt
+ * is `alpaca:paper@4c912bc5-…`; the moomoo book has none. So the venue stays fixed.
+ * What must not be fixed is the account: the live controller's `accountId` is
+ * moomoo's, so pinning to it matched nothing and silently produced no exit target.
+ * `null` means "whichever account holds intraday inventory at this venue".
+ */
 export async function readFinanceDynamicIntradayExitTargets(
   directory: string,
-  accountId: string,
+  accountId: string | null,
   selectedInstruments: readonly string[],
 ) {
-  if (!accountId.trim()) {
+  if (accountId !== null && !accountId.trim()) {
     throw new Error("dynamic exits require an account");
   }
   const { ledger } = await readFinanceStrategyRuleLedger(directory);
@@ -257,7 +265,7 @@ export async function readFinanceDynamicIntradayExitTargets(
     (receipt) =>
       receipt.adapterKind === "venue" &&
       receipt.venue === "alpaca:paper" &&
-      receipt.accountId === accountId &&
+      (accountId === null || receipt.accountId === accountId) &&
       receipt.fill.filledQuantity > 0 &&
       receipt.fill.terminalOrderIdentity?.terminal === true &&
       receipt.intentId.startsWith(INTRADAY_INTENT_PREFIX),
@@ -265,7 +273,7 @@ export async function readFinanceDynamicIntradayExitTargets(
   const decisions = await readFinanceIntradayDecisions(directory);
   const allBook = await readFinanceIntradayOwnedPositions({
     directory,
-    accountId,
+    ...(accountId === null ? {} : { accountId }),
     receipts: allIntraday,
   });
   const selected = new Set(selectedInstruments.map((instrument) => instrument.toUpperCase()));

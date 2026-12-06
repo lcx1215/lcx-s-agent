@@ -18,9 +18,10 @@ import {
 } from "./finance-alpaca-safety-provider.js";
 import { appendFinanceBars } from "./finance-bar-ledger.js";
 /**
- * The daytime cycle computes strategy targets deterministically. For an authorized Alpaca Paper
- * placement, a configured model can veto exact candidates; approval only lets TypeScript's
- * reconciliation, risk, deduplication, and execution gates continue.
+ * The daytime cycle computes strategy targets deterministically. For an authorized placement
+ * on any venue that supplies a fresh executable quote (Alpaca or moomoo), a configured model
+ * can veto exact candidates; approval only lets TypeScript's reconciliation, risk,
+ * deduplication, and execution gates continue.
  *
  * Two properties are load-bearing here, and both exist because the naive version is wrong:
  *
@@ -36,11 +37,11 @@ import { appendFinanceBars } from "./finance-bar-ledger.js";
  *    band. "Daytime must do work" is satisfied by checking every day; it is not satisfied by
  *    inventing a fresh signal every day.
  *
- * Model review is bounded to one call per eligible placement run. Preview, non-Alpaca placement,
- * empty-candidate, and blocked-readiness runs do not call a model. A valid model veto or a
- * completed response that breaks exact-candidate binding blocks the affected order. An
- * unavailable/failed advisory review is recorded but does not itself approve or veto a
- * deterministic candidate; the shared TypeScript execution gates remain authoritative.
+ * Model review is bounded to one call per eligible placement run on any review-capable venue.
+ * Placement without a reviewer, empty-candidate, and blocked-readiness runs do not call a model.
+ * A valid model veto or a completed response that breaks exact-candidate binding blocks the
+ * affected order. An unavailable/failed advisory review is recorded but does not itself approve
+ * or veto a deterministic candidate; the shared TypeScript execution gates remain authoritative.
  *
  * One side effect is not about trading: every run files the OHLC bars it already fetched into the
  * bar book. The cycle needs closes to trade; range measures (readiness, true drawdown, ATR) need
@@ -558,7 +559,7 @@ export type FinanceDailyCycleParams = Readonly<{
   /** Internal caller seam; no default feed and no promotion of EOD data to an execution quote. */
   executionQuotes?: ReadonlyMap<string, FinanceDailyCycleExecutionQuote>;
   executionQuoteProvider?: FinanceDailyCycleExecutionQuoteProvider;
-  /** Configured-model veto review for exact Alpaca Paper candidates; never creates orders. */
+  /** Configured-model veto review for exact candidates on any review-capable venue; never creates orders. */
   tradeDecisionReviewer?: FinanceTradeDecisionReviewer;
   /** Trusted control-layer clock; never use the strategy's historical asOf for live quote age. */
   executionNow?: () => number;
@@ -2375,54 +2376,63 @@ export async function runFinanceDailyCycle(
 
   const reviewCandidateId = (item: FinanceDailyCycleDrift) =>
     [params.runAuthorizationId, signalAnchor, item.instrument, item.action].join(":");
-  const potentialReviewCandidates =
-    params.place === true && params.venue === "alpaca"
-      ? drift.flatMap((item) => {
-          if (
-            item.action === "none" ||
-            venueUnverified !== null ||
-            unpricedPositions.has(item.instrument) ||
-            inconsistentMarkBars.has(item.instrument)
-          ) {
-            return [];
-          }
-          const target = targets.find((row) => row.instrument === item.instrument);
-          if (!target || !Number.isFinite(target.close) || target.close <= 0) {
-            return [];
-          }
-          if (
-            venueState !== null &&
-            venueReconciliationIssue({
-              instrument: item.instrument,
-              openOrders: venueState.openOrders.get(item.instrument) ?? 0,
-              venueQuantity: venueState.positions.get(item.instrument) ?? 0,
-              ledgerQuantity: ledgerQuantity.get(item.instrument) ?? 0,
-            }) !== null
-          ) {
-            return [];
-          }
-          return [
-            {
-              candidateId: reviewCandidateId(item),
-              instrument: item.instrument,
-              side: item.action,
-              targetWeight: item.target,
-              currentWeight: item.current,
-              weightDelta: item.delta,
-              notional: item.notional,
-              // The review contract predates the short sleeve; a short target is "no long".
-              strategySignal: target.signal === "short" ? "cash" : target.signal,
-              annualisedVol: target.annualisedVol,
-              researchClose: target.close,
-              lastBarDate: target.lastBarDate,
-            },
-          ];
-        })
-      : [];
+  // Review is a venue-agnostic veto capability, not an Alpaca privilege. Any placement
+  // venue that can supply a fresh executable quote can be reviewed (Alpaca and moomoo both
+  // do). Whether a reviewer is actually configured is handled below as an advisory failure,
+  // exactly as it was for Alpaca, so this change does not alter Alpaca's no-reviewer path.
+  // `venueUnverified` is only ever set by the Alpaca venue-state read, so it stays a real
+  // safety gate for that path and is inert elsewhere.
+  const reviewCapable =
+    params.place === true && (params.venue === "alpaca" || params.venue === "moomoo");
+  const potentialReviewCandidates = reviewCapable
+    ? drift.flatMap((item) => {
+        if (
+          item.action === "none" ||
+          venueUnverified !== null ||
+          unpricedPositions.has(item.instrument) ||
+          inconsistentMarkBars.has(item.instrument)
+        ) {
+          return [];
+        }
+        const target = targets.find((row) => row.instrument === item.instrument);
+        if (!target || !Number.isFinite(target.close) || target.close <= 0) {
+          return [];
+        }
+        if (
+          venueState !== null &&
+          venueReconciliationIssue({
+            instrument: item.instrument,
+            openOrders: venueState.openOrders.get(item.instrument) ?? 0,
+            venueQuantity: venueState.positions.get(item.instrument) ?? 0,
+            ledgerQuantity: ledgerQuantity.get(item.instrument) ?? 0,
+          }) !== null
+        ) {
+          return [];
+        }
+        return [
+          {
+            candidateId: reviewCandidateId(item),
+            instrument: item.instrument,
+            side: item.action,
+            targetWeight: item.target,
+            currentWeight: item.current,
+            weightDelta: item.delta,
+            notional: item.notional,
+            // The review contract predates the short sleeve; a short target is "no long".
+            strategySignal: target.signal === "short" ? "cash" : target.signal,
+            annualisedVol: target.annualisedVol,
+            researchClose: target.close,
+            lastBarDate: target.lastBarDate,
+          },
+        ];
+      })
+    : [];
   const accountEconomics =
     params.accountId && params.venue === "alpaca" && potentialReviewCandidates.length > 0
       ? await readFinanceAccountEconomicFeedback(directory, params.accountId, asOf)
       : undefined;
+  // Account economic feedback is Alpaca-scoped data; moomoo review proceeds without it
+  // rather than being blocked by a feed that does not exist on that venue.
   const executionQuotesByInstrument = new Map<
     string,
     FinanceDailyCycleExecutionQuote | undefined
@@ -2562,10 +2572,7 @@ export async function runFinanceDailyCycle(
     status: "not_needed",
     candidateCount: 0,
     modelCalls: 0,
-    reasonCode:
-      params.place === true && params.venue === "alpaca"
-        ? "no_executable_candidates"
-        : "not_alpaca_paper_placement",
+    reasonCode: !reviewCapable ? "review_unavailable" : "no_executable_candidates",
   };
   const tradeDecisions = new Map<
     string,
@@ -2593,7 +2600,15 @@ export async function runFinanceDailyCycle(
       decisionHistory,
       schemaVersion: FINANCE_TRADE_DECISION_REVIEW_SCHEMA,
       ...(accountEconomics ? { accountEconomics } : {}),
-      venue: "alpaca:paper",
+      // The review protocol records a fully-qualified venue name (broker:mode), matching
+      // the intraday path. Previously this was hard-coded `alpaca:paper` even when the
+      // caller ran a different venue; now it reflects the actual placement venue.
+      venue:
+        params.venue === "moomoo"
+          ? `moomoo:${params.moomooMode ?? "paper"}`
+          : params.venue === "alpaca"
+            ? "alpaca:paper"
+            : (params.venue ?? "paper"),
       asOf,
       signalAnchor,
       ruleIds: strategyDefinitions.map((strategy) => strategy.ruleId),
@@ -2791,7 +2806,9 @@ export async function runFinanceDailyCycle(
           continue;
         }
       }
-      if (params.venue === "alpaca") {
+      // Veto enforcement applies to every review-capable venue, not just Alpaca. Without
+      // this, a moomoo review could veto a candidate but the order would still dispatch.
+      if (params.venue === "alpaca" || params.venue === "moomoo") {
         const candidateId = reviewCandidateId(item);
         if (tradeDecisionReview.status === "completed" && !reviewCandidateById.has(candidateId)) {
           refusals.push(

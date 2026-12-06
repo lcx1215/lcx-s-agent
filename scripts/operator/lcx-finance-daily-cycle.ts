@@ -1429,8 +1429,12 @@ export async function runFinanceDailyCycleOperator(
       }
       let reviewer: FinanceTradeDecisionReviewer | undefined;
       let reviewerUnavailable = false;
+      // Model review is a venue-agnostic veto capability: any placement venue with an
+      // execution quote (Alpaca and moomoo both supply one) can be reviewed. A reviewer
+      // that cannot be built stays unavailable/advisory and never blocks the run.
+      const reviewCapableVenue = options.venue === "alpaca" || options.venue === "moomoo";
       const tradeDecisionReviewer: FinanceTradeDecisionReviewer | undefined =
-        placementEnabled && options.venue === "alpaca"
+        placementEnabled && reviewCapableVenue
           ? async (request, signal) => {
               if (!reviewer && !reviewerUnavailable) {
                 try {

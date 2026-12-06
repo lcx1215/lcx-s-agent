@@ -24,6 +24,14 @@ const USAGE =
   "Usage: node --import tsx scripts/operator/lcx-finance-per-instrument-pnl.ts [--json] [--dir PATH]";
 const LATEST_BASENAME = "per-instrument-pnl-latest.json";
 
+/**
+ * The ledger holds every venue's receipts in one table. This projection used to
+ * read all of them, so an alpaca paper fill was attributed to the moomoo book's
+ * per-instrument P&L (measured 2026-12-06: 203 receipts = 154 alpaca + 49 moomoo).
+ * Default matches the active paper venue; callers may select another explicitly.
+ */
+export const PER_INSTRUMENT_PNL_DEFAULT_VENUE = "moomoo:paper";
+
 type Options = Readonly<{ directory: string; json: boolean; help: boolean }>;
 
 function parseArgs(argv: readonly string[]): Options {
@@ -92,7 +100,11 @@ type Fill = Readonly<{
   price: number;
 }>;
 
-function readFills(dbPath: string, decisions: Map<string, Decision>): readonly Fill[] {
+export function readFills(
+  dbPath: string,
+  decisions: Map<string, Decision>,
+  venue: string = PER_INSTRUMENT_PNL_DEFAULT_VENUE,
+): readonly Fill[] {
   const { DatabaseSync } = requireNodeSqlite();
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
@@ -108,7 +120,7 @@ function readFills(dbPath: string, decisions: Map<string, Decision>): readonly F
         continue;
       }
       const receipt = (record as { body?: { receipt?: Record<string, unknown> } })?.body?.receipt;
-      if (!receipt) {
+      if (!receipt || receipt.venue !== venue) {
         continue;
       }
       const instrument = typeof receipt.instrument === "string" ? receipt.instrument : undefined;
@@ -137,7 +149,10 @@ type Adjustment = Readonly<{ instrument: string; delta: number }>;
  * the net quantity, otherwise a position that was reconciled back to zero keeps reading
  * as a live orphan forever.
  */
-function readAdjustments(dbPath: string): readonly Adjustment[] {
+export function readAdjustments(
+  dbPath: string,
+  venue: string = PER_INSTRUMENT_PNL_DEFAULT_VENUE,
+): readonly Adjustment[] {
   const { DatabaseSync } = requireNodeSqlite();
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
@@ -156,7 +171,7 @@ function readAdjustments(dbPath: string): readonly Adjustment[] {
       }
       const adjustment = (record as { body?: { adjustment?: Record<string, unknown> } })?.body
         ?.adjustment;
-      if (!adjustment) {
+      if (!adjustment || adjustment.venue !== venue) {
         continue;
       }
       const instrument =
@@ -275,6 +290,10 @@ function main(): void {
   const receipt = {
     ok: true,
     boundary: "research_only",
+    // Scope is part of the measurement, not metadata: the ledger holds every
+    // venue's receipts, so a consumer must be able to tell which book these
+    // numbers describe without inspecting the source code.
+    venue: PER_INSTRUMENT_PNL_DEFAULT_VENUE,
     directory: options.directory,
     positionLedger: positionPath,
     intradayControlLedger: controlPath,

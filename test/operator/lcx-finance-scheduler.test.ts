@@ -66,6 +66,7 @@ import * as intradayPositions from "../../src/agents/finance-intraday-position.j
 import * as collectionRegistry from "../../src/agents/finance-market-collection-registry.js";
 import * as priceContext from "../../src/agents/finance-night-review-context.js";
 import * as realtimeRegistry from "../../src/agents/finance-realtime-source-registry.js";
+import { readLatestFinanceReflection } from "../../src/agents/finance-reflection-cycle.js";
 import { financeResearchPortfolioContextSchema } from "../../src/agents/finance-research-portfolio-plan.js";
 import * as researchRunner from "../../src/agents/finance-research-runner.js";
 import { runFinanceResearchRun } from "../../src/agents/finance-research-runner.js";
@@ -4198,6 +4199,19 @@ it("keeps night settlement success independent from a failed universe refresh", 
   });
   expect(selection).toMatchObject({ status: "failed" });
   expect(readFinanceSchedulerState(directory).lastSucceeded.night).toBeDefined();
+});
+
+it("carries the night reflection into the file the execution reader consumes", async () => {
+  // Production launches with --no-night-research-review (the launchd plist), so
+  // runNightResearchReview never writes night-review-evidence-*.json. The
+  // reflection statistic must still reach that file: finance-intraday-execution
+  // reads it via readLatestFinanceReflection before deciding. Writing a separate
+  // night-reflection-*.json that nobody reads closes the loop and forgets it.
+  await expect(runFinanceScheduler(["--once", "night", "--dir", directory])).resolves.toBe(0);
+  const latest = readLatestFinanceReflection(directory);
+  expect(latest.status).toBe("present");
+  expect(latest.reflection).not.toBeNull();
+  expect(latest.reflection?.scope).toBe("forecast_directional_accuracy_only");
 });
 
 it.each(["0", "0.7", "1"])(

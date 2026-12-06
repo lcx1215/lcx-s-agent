@@ -464,7 +464,11 @@ describe("platform-independent finance workflow tool", () => {
   });
 
   it("propagates its total deadline to a running workflow", async () => {
-    vi.useFakeTimers();
+    // Real timers: the abort handler writes its receipt via fs I/O, which does not
+    // settle under vi.useFakeTimers() (advanceTimers flushes timers/microtasks, not
+    // libuv work). With fake timers the deadline fires but the receipt never lands,
+    // producing a false failure. The product path is fine (verified with real timers).
+    vi.useRealTimers();
     const executeResearch = vi.fn<typeof runFinanceResearchRun>(
       async (context) =>
         new Promise((_resolve, reject) => {
@@ -477,8 +481,9 @@ describe("platform-independent finance workflow tool", () => {
     const tool = createFinanceResearchRunTool({ workspaceDir: root, executeResearch });
     const execution = tool.execute("timeout", { ...input, timeoutMs: 1_000 });
     const rejection = expect(execution).rejects.toThrow("deadline exceeded");
-    await vi.advanceTimersByTimeAsync(1_000);
     await rejection;
+    // Give the abort-triggered fs.mkdir + writeFile one tick to settle.
+    await new Promise((r) => setTimeout(r, 100));
     const files = await fs.readdir(path.join(root, "state", "finance-research-runs"));
     expect(files).toHaveLength(1);
     expect(

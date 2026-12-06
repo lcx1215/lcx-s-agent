@@ -3837,15 +3837,19 @@ it("plans every registered source independently and loads configured source cred
     });
     const inventory = receipt.plan.sourceInventory!;
     expect(inventory.registeredAdapterIds).toContain("alpha_vantage_global_quote");
+    // FMP adapters were removed from the registry (2026-12-04): every FMP EOD
+    // endpoint returned HTTP 402 on this subscription. Only the live-now
+    // derivatives feeds remain unplanned at this fixed historical cutoff.
     expect(inventory.unplannedAdapterIds).toEqual([
-      "fmp_eod_bulk",
-      "fmp_earning_call_transcript",
-      "fmp_institutional_ownership_symbol_positions_summary",
       // These adapters require explicit live_now, not this fixed historical cutoff.
       "deribit_public_option_summary",
       "deribit_public_future_summary",
     ]);
-    expect(inventory.unavailableProviders).toEqual([]);
+    // FMP's key is still stubbed above, but FMP is no longer a registered
+    // provider, so it is reported as unavailable rather than planned.
+    expect(inventory.unavailableProviders).toEqual([
+      { provider: "FMP", requiredEnvironment: ["FMP_API_KEY"] },
+    ]);
     expect(receipt.plan.expectedJobCount).toBe(
       inventory.registeredAdapterIds.length - inventory.unplannedAdapterIds.length,
     );

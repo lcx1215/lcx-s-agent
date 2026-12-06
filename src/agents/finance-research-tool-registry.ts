@@ -321,7 +321,7 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
     {
       name: "quant_lab",
       description:
-        "Deterministic quantitative toolkit over caller-supplied series: regression_diagnostics, correlation_test, adf_test, acf/pacf, lead_lag_correlation, granger_causality, event_study, pair_spread_diagnostics, regime detection and portfolio construction. Pair with finance_price_history for recorded series. Research evidence only; no execution authority.",
+        "Deterministic quantitative toolkit over caller-supplied series: regression_diagnostics (bivariate), ols_fit (multi-regressor OLS — pass `dependent` plus `regressors` as one column per predictor to combine several series into one fit), correlation_test, correlation_matrix, adf_test, acf/pacf, lead_lag_correlation, granger_causality, event_study, pair_spread_diagnostics, regime detection and portfolio construction. Pair with finance_price_history to bound a recorded series, then feed the returned series into any calculation. Research evidence only; no execution authority.",
       parameters: QuantLabSchema as unknown as Record<string, unknown>,
       boundary: "deterministic_quant_compute_research_only_not_execution_quote",
       execute: async (args, ctx) => {

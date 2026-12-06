@@ -2,11 +2,13 @@ import { SANDBOX_AGENT_WORKSPACE_MOUNT } from "./constants.js";
 import type { SandboxWorkspaceAccess } from "./types.js";
 
 function mainWorkspaceMountSuffix(access: SandboxWorkspaceAccess): "" | ":ro" {
-  return access === "rw" ? "" : ":ro";
+  // The sandbox copy is writable in both `rw` (host tree) and `copy-rw` (isolated copy).
+  return access === "rw" || access === "copy-rw" ? "" : ":ro";
 }
 
 function agentWorkspaceMountSuffix(access: SandboxWorkspaceAccess): "" | ":ro" {
-  return access === "ro" ? ":ro" : "";
+  // Only `copy-rw` keeps the real host workspace read-only while exposing it for reading.
+  return access === "ro" || access === "copy-rw" ? ":ro" : "";
 }
 
 export function appendWorkspaceMountArgs(params: {

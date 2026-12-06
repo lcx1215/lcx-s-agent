@@ -200,6 +200,14 @@ export const FINANCE_RESEARCH_SAMPLES_FILENAME = "research-samples.jsonl" as con
 export const FINANCE_RESEARCH_SCORED_FILENAME = "research-scored.jsonl" as const;
 export const FINANCE_TUNING_PROPOSALS_FILENAME = "tuning-proposals.jsonl" as const;
 export const FINANCE_PAPER_PROMOTIONS_FILENAME = "paper-tuning-promotions.jsonl" as const;
+/**
+ * Trade-economics promotions: the evidence that a paper track earned money after
+ * costs over enough sessions. Separate from `paper-tuning-promotions.jsonl`,
+ * which holds legacy forecast-direction calibration and can never authorise
+ * execution.
+ */
+export const FINANCE_PAPER_ECONOMICS_PROMOTIONS_FILENAME =
+  "paper-economics-promotions.jsonl" as const;
 export const FINANCE_DAILY_CYCLE_RUNS_FILENAME = "daily-cycle-runs.jsonl" as const;
 
 /** Path of the recorded research calls inside `directory`. */
@@ -218,6 +226,10 @@ export function financeTuningProposalsPath(directory: string): string {
 
 export function financePaperPromotionsPath(directory: string): string {
   return path.join(directory, FINANCE_PAPER_PROMOTIONS_FILENAME);
+}
+
+export function financePaperEconomicsPromotionsPath(directory: string): string {
+  return path.join(directory, FINANCE_PAPER_ECONOMICS_PROMOTIONS_FILENAME);
 }
 
 export const FINANCE_BEHAVIOUR_THRESHOLDS_FILENAME = "behaviour-thresholds.json" as const;

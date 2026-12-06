@@ -486,7 +486,7 @@ class SandboxFsBridgeImpl implements SandboxFsBridge {
 }
 
 function allowsWrites(access: SandboxWorkspaceAccess): boolean {
-  return access === "rw";
+  return access === "rw" || access === "copy-rw";
 }
 
 function coerceStatType(typeRaw?: string): "file" | "directory" | "other" {

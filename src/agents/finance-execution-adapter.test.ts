@@ -1,3 +1,6 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createPaperExecutionAdapter,
@@ -12,6 +15,7 @@ import {
   placeFinanceOrder,
 } from "./finance-execution-adapter.js";
 import { syntheticSafetyContext } from "./finance-execution-safety.test-support.js";
+import { appendFinancePaperEconomicsPromotion } from "./finance-paper-promotion.js";
 
 // T3: this suite exercises the live-execution safety pipeline with venue (test-double)
 // adapters, so the test environment is declared "armed". The gate's unarmed refusal is
@@ -538,7 +542,10 @@ it("uses only explicit terminal venue identity for replay-stable receipts", asyn
     ...paper,
     id: "venue-test",
     kind: "venue",
-    venue: "fixture",
+    // `:paper` keeps this fixture out of the real-money gate. The bare name
+    // "fixture" classifies as live (fail-closed), which would subject a receipt
+    // identity test to the paper-promotion evidence gate — unrelated concerns.
+    venue: "fixture:paper",
     execute: async () => ({
       filledQuantity: 10,
       fillPrice: 231.4,
@@ -657,5 +664,83 @@ describe("live execution arm switch (T3)", () => {
       const result = await placeFinanceOrder(liveRequest(venue));
       expect(result.refusalReasons).not.toContain("live_execution_disabled_arm_first");
     }
+  });
+
+  // T4: arming alone is no longer enough. A venue that has never produced a
+  // qualifying paper track must not reach real money.
+  async function withIsolatedState<T>(run: (dir: string) => Promise<T>): Promise<T> {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "lcx-live-gate-"));
+    const prior = process.env.LCX_FINANCE_STATE_DIR;
+    process.env.LCX_FINANCE_STATE_DIR = tmp;
+    process.env.LCX_FINANCE_LIVE_EXECUTION = "1";
+    try {
+      return await run(tmp);
+    } finally {
+      if (prior === undefined) {
+        delete process.env.LCX_FINANCE_STATE_DIR;
+      } else {
+        process.env.LCX_FINANCE_STATE_DIR = prior;
+      }
+      // This suite declares the environment armed at module load; restore that.
+      process.env.LCX_FINANCE_LIVE_EXECUTION = "1";
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  }
+
+  it("refuses a live venue without a paper economics promotion even when armed", async () => {
+    await withIsolatedState(async () => {
+      const result = await placeFinanceOrder(liveRequest("moomoo:live"));
+      expect(result.refusalReasons).toContain("live_execution_requires_paper_economics_promotion");
+    });
+  });
+
+  it("refuses a live venue when the promotion belongs to a different broker", async () => {
+    await withIsolatedState(async (dir) => {
+      await appendFinancePaperEconomicsPromotion(dir, {
+        promotionId: "promo-wrong-broker",
+        at: "2026-12-06T00:00:00.000Z",
+        venue: "alpaca:paper",
+        evidence: { sessions: 30, fills: 60, totalReturnPct: 5, maxDrawdownPct: 10 },
+        thresholds: { minFills: 50, minSessions: 20, minNetReturnPct: 0, maxDrawdownPct: 30 },
+        executionEligible: true,
+        basis: "test fixture",
+      });
+      const result = await placeFinanceOrder(liveRequest("moomoo:live"));
+      expect(result.refusalReasons).toContain("live_execution_requires_paper_economics_promotion");
+    });
+  });
+
+  it("refuses a stale promotion even when the broker matches", async () => {
+    await withIsolatedState(async (dir) => {
+      await appendFinancePaperEconomicsPromotion(dir, {
+        promotionId: "promo-stale",
+        at: "2026-01-01T00:00:00.000Z",
+        venue: "moomoo:paper",
+        evidence: { sessions: 30, fills: 60, totalReturnPct: 5, maxDrawdownPct: 10 },
+        thresholds: { minFills: 50, minSessions: 20, minNetReturnPct: 0, maxDrawdownPct: 30 },
+        executionEligible: true,
+        basis: "test fixture",
+      });
+      const result = await placeFinanceOrder(liveRequest("moomoo:live"));
+      expect(result.refusalReasons).toContain("live_execution_requires_paper_economics_promotion");
+    });
+  });
+
+  it("allows a live venue once a paper economics promotion is on file", async () => {
+    await withIsolatedState(async (dir) => {
+      await appendFinancePaperEconomicsPromotion(dir, {
+        promotionId: "promo-1",
+        at: "2026-12-06T00:00:00.000Z",
+        venue: "moomoo:paper",
+        evidence: { sessions: 30, fills: 60, totalReturnPct: 5, maxDrawdownPct: 10 },
+        thresholds: { minFills: 50, minSessions: 20, minNetReturnPct: 0, maxDrawdownPct: 30 },
+        executionEligible: true,
+        basis: "test fixture",
+      });
+      const result = await placeFinanceOrder(liveRequest("moomoo:live"));
+      expect(result.refusalReasons).not.toContain(
+        "live_execution_requires_paper_economics_promotion",
+      );
+    });
   });
 });

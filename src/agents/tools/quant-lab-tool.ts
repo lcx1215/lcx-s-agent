@@ -45,6 +45,7 @@ import {
   correlationMatrix,
   covarianceMatrix,
   grangerCausality,
+  olsFit,
   rollingCorrelation,
   shrinkCovariance,
   type AdfRegression,
@@ -74,6 +75,10 @@ const NumberMatrix = Type.Array(NumberArray);
 export const QuantLabSchema = Type.Object({
   action: Type.String(),
   series: Type.Optional(NumberArray),
+  /** OLS dependent variable; `series` is accepted as an alias for single-equation actions. */
+  dependent: Type.Optional(NumberArray),
+  /** OLS regressor matrix, one column per regressor (each column length == observation count). */
+  regressors: Type.Optional(NumberMatrix),
   states: Type.Optional(Type.Number()),
   benchmark: Type.Optional(NumberArray),
   cov: Type.Optional(NumberMatrix),
@@ -304,6 +309,7 @@ export const QUANT_LAB_ACTIONS = [
   "turnover_cost",
   "correlation_test",
   "regression_diagnostics",
+  "ols_fit",
   "spurious_regression_check",
   "lead_lag_correlation",
   "event_study",
@@ -331,7 +337,7 @@ export function createQuantLabTool(options: { ledger?: CalculationLedger } = {})
     label: "Quant Lab",
     name: "quant_lab",
     description:
-      "Full quantitative toolkit: portfolio construction (min variance, max Sharpe, risk parity, max diversification, Black-Litterman), risk decomposition (component VaR, Cornish-Fisher VaR, EWMA covariance, stress tests), attribution (Brinson), association testing (correlation with p-values, regression diagnostics, spurious-regression guard, lead-lag, event study), foundational statistics, research-only pair_spread_diagnostics, and pair_spread_reversion_replay. Pair diagnostics report a caller-defined formula, latest z-score, descriptive AR(1), and ADF with limitations; they do not select pairs or prove cointegration, convergence, or profit. The bounded replay accepts only fixed spreads and requires synchronized observations, caller-chosen thresholds, contract legs matched to the named instruments, and per-leg integer lots, multipliers, currency, commission per contract per side, full quoted bid-ask width, slippage per side, and initial margin. Its event policy is first threshold touch while armed, no overlap, and rearm after z-score returns inside the entry threshold. It uses next-observation close prices as a proxy, includes P&L and round-trip costs only for resolved events, reports open censored entry costs and mark-to-market separately, does not model actual order-book fills, rolls, or legging, and has no execution authority. Use these instead of computing portfolio maths or claiming a relationship in prose: each result includes a checkable calculation or stated statistical test, with statistical significance reported only where calculated. Run adf_test before regression on price levels, and adjust_p_values whenever more than one hypothesis was screened. When judging a backtest or a strategy selected from several candidates, run expected_max_sharpe to get the chance level for N trials, deflated_sharpe on the selected strategy's returns with the same N (or effectiveTrials for a correlated parameter grid), and backtest_overfit_probability on all candidate return series: a raw Sharpe below the expected max, a DSR below 0.95, or a PBO at or above 0.5 means the apparent edge is not established — say so rather than presenting it as a finding. When a portfolio action rejects the covariance as not positive definite, run shrink_covariance on the same returns matrix first: that is the usual consequence of having as many assets as observations. A solution that comes back with illConditioned true needs the same treatment even though nothing was rejected — it means two holdings are nearly the same asset, the weights are an artefact of that dependency, and grossExposure will be far above 1 as a result. Always read grossExposure before quoting weights: it is 1 for a fully invested long-only book and larger as soon as the solution is levered or short.",
+      "Full quantitative toolkit: portfolio construction (min variance, max Sharpe, risk parity, max diversification, Black-Litterman), risk decomposition (component VaR, Cornish-Fisher VaR, EWMA covariance, stress tests), attribution (Brinson), association testing (correlation with p-values, bivariate regression diagnostics, OLS with multiple regressors via ols_fit — supply `dependent` and `regressors` as one column per predictor for multi-sample/multi-factor combination, spurious-regression guard, lead-lag, event study), foundational statistics, research-only pair_spread_diagnostics, and pair_spread_reversion_replay. Pair diagnostics report a caller-defined formula, latest z-score, descriptive AR(1), and ADF with limitations; they do not select pairs or prove cointegration, convergence, or profit. The bounded replay accepts only fixed spreads and requires synchronized observations, caller-chosen thresholds, contract legs matched to the named instruments, and per-leg integer lots, multipliers, currency, commission per contract per side, full quoted bid-ask width, slippage per side, and initial margin. Its event policy is first threshold touch while armed, no overlap, and rearm after z-score returns inside the entry threshold. It uses next-observation close prices as a proxy, includes P&L and round-trip costs only for resolved events, reports open censored entry costs and mark-to-market separately, does not model actual order-book fills, rolls, or legging, and has no execution authority. Use these instead of computing portfolio maths or claiming a relationship in prose: each result includes a checkable calculation or stated statistical test, with statistical significance reported only where calculated. Run adf_test before regression on price levels, and adjust_p_values whenever more than one hypothesis was screened. When judging a backtest or a strategy selected from several candidates, run expected_max_sharpe to get the chance level for N trials, deflated_sharpe on the selected strategy's returns with the same N (or effectiveTrials for a correlated parameter grid), and backtest_overfit_probability on all candidate return series: a raw Sharpe below the expected max, a DSR below 0.95, or a PBO at or above 0.5 means the apparent edge is not established — say so rather than presenting it as a finding. When a portfolio action rejects the covariance as not positive definite, run shrink_covariance on the same returns matrix first: that is the usual consequence of having as many assets as observations. A solution that comes back with illConditioned true needs the same treatment even though nothing was rejected — it means two holdings are nearly the same asset, the weights are an artefact of that dependency, and grossExposure will be far above 1 as a result. Always read grossExposure before quoting weights: it is 1 for a fully invested long-only book and larger as soon as the solution is levered or short.",
     parameters: QuantLabSchema,
     execute: async (_toolCallId, params) => {
       const action = readStringParam(params, "action", { required: true });
@@ -569,6 +575,19 @@ export function createQuantLabTool(options: { ledger?: CalculationLedger } = {})
               y: numbers(typed, "benchmark"),
             };
             return { inputs, output: regressionDiagnostics(inputs.x, inputs.y) as never };
+          }
+          case "ols_fit": {
+            // Multi-regressor least squares: `dependent` (or `series` alias) is y,
+            // `regressors` is one column per x. This is the deterministic multi-sample
+            // combination primitive the model reaches for when a question needs more
+            // than a bivariate correlation. olsFit rejects collinearity and short
+            // samples rather than returning plausible-looking coefficients.
+            const y = numbers(typed, typed.dependent === undefined ? "series" : "dependent");
+            const x = matrix(typed, "regressors");
+            return {
+              inputs: { dependent: y, regressors: x },
+              output: olsFit(y, x) as never,
+            };
           }
           case "spurious_regression_check": {
             const inputs = {

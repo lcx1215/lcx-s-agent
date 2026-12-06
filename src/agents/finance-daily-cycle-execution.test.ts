@@ -659,6 +659,39 @@ describe("daily cycle execution data boundary", () => {
     expect(report.refusals.join("\n")).toContain("synthetic refusal");
   });
 
+  it("runs model veto review on a moomoo venue (no longer Alpaca-only)", async () => {
+    const reviewer = vi.fn(async (request: FinanceTradeDecisionReviewRequest) => ({
+      status: "completed" as const,
+      attempted: true,
+      provider: "fixture-provider",
+      modelId: "fixture-model",
+      latencyMs: 1,
+      providerCallObserved: true,
+      adapterAttested: true,
+      decisions: request.candidates.map((candidate) => ({
+        candidateId: candidate.candidateId,
+        decision: "veto" as const,
+        rationale: "Fixture veto on moomoo.",
+      })),
+    }));
+    const report = await runFinanceDailyCycle({
+      ...params,
+      venue: "moomoo",
+      moomooMode: "paper",
+      executionQuotes: quotes(),
+      tradeDecisionReviewer: reviewer,
+    });
+    // The reviewer must actually be called on moomoo, see a fully-qualified moomoo venue,
+    // and a veto must block dispatch — the same semantics Alpaca has always had.
+    expect(reviewer).toHaveBeenCalledTimes(1);
+    expect(reviewer.mock.calls[0]?.[0]).toMatchObject({ venue: "moomoo:paper" });
+    expect(report.modelCalls).toBe(1);
+    expect(report.tradeDecisionReview.candidateCount).toBeGreaterThan(0);
+    expect(report.placed).toHaveLength(0);
+    expect(mocks.moomoo).not.toHaveBeenCalled();
+    expect(report.refusals.join()).toContain("model vetoed");
+  });
+
   it("refuses an unknown venue instead of silently falling back to paper", async () => {
     const report = await runFinanceDailyCycle({
       ...params,

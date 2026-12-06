@@ -35,12 +35,14 @@ import {
   type FinanceExecutionSafetyFailure,
   type FinanceExecutionSafetyFacts,
 } from "./finance-execution-safety.js";
+import { latestFinancePaperEconomicsPromotion } from "./finance-paper-promotion.js";
 import {
   financeAllocationLifetimeFields,
   refineFinanceAllocationLifetime,
 } from "./finance-portfolio-composition.js";
+import { resolveFinanceStateDir } from "./finance-state-dir.js";
 import type { UsEquityPriceNormalizationProvenance } from "./finance-us-equity-price-normalization.js";
-import { isLiveVenue } from "./finance-venue.js";
+import { isLiveVenue, venueBroker } from "./finance-venue.js";
 
 export { isLiveVenue };
 
@@ -464,8 +466,23 @@ function collectRefusalReasons(request: FinanceOrderPlacementRequest): string[] 
   // is untouched, so the existing alpaca:paper simulation path keeps working. This is the single
   // hard switch that must exist before any live venue (e.g. moomoo:live) can be registered.
   const liveExecutionArmed = process.env.LCX_FINANCE_LIVE_EXECUTION === "1";
-  if (adapter !== undefined && isLiveVenue(adapter.venue) && !liveExecutionArmed) {
-    reasons.push("live_execution_disabled_arm_first");
+  if (adapter !== undefined && isLiveVenue(adapter.venue)) {
+    if (!liveExecutionArmed) {
+      reasons.push("live_execution_disabled_arm_first");
+    }
+    // T4 — evidence gate. The arm switch alone used to be enough to reach real
+    // money: an operator could arm a venue that had never traded a single paper
+    // session. A live venue now also needs a recorded trade-economics promotion
+    // (paper earned money after costs, over enough sessions, inside drawdown).
+    // Legacy forecast-direction records are `executionEligible: false` and are
+    // deliberately not consulted here.
+    const promotion = latestFinancePaperEconomicsPromotion(resolveFinanceStateDir().directory);
+    // The promotion carries a venue: it must be the *same broker's* paper book.
+    // Without this check any paper promotion (e.g. alpaca:paper) admitted any
+    // live venue (e.g. moomoo:live) — a cross-broker privilege escalation.
+    if (promotion === null || venueBroker(promotion.venue) !== venueBroker(adapter.venue)) {
+      reasons.push("live_execution_requires_paper_economics_promotion");
+    }
   }
 
   if (intent.intentId.trim().length === 0) {
