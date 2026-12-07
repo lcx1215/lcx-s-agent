@@ -714,6 +714,8 @@ export async function executeFinanceIntradayDecision(params: {
   };
   /** Derive the per-order ceiling from account equity instead of the declared caps. */
   capsFromEquity?: boolean;
+  /** Shares of equity for the derived ceilings; omitted keeps the whole-equity ceiling. */
+  capFractions?: { order?: number; instrument?: number };
   tradeDecisionReviewer?: FinanceTradeDecisionReviewer;
   signal?: AbortSignal;
   now?: () => number;
@@ -1117,7 +1119,7 @@ export async function executeFinanceIntradayDecision(params: {
     // frozen startup constant; callers that declare explicit caps keep them.
     const caps =
       params.capsFromEquity === true
-        ? accountCeilingCaps(params.caps, account.equity)
+        ? accountCeilingCaps(params.caps, account.equity, params.capFractions)
         : params.caps;
     const orderCaps = {
       ...caps,

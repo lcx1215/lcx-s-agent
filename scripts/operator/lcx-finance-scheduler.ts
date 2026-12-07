@@ -4224,6 +4224,10 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
               maxOrdersPerRun: numericExtra(args, "--max-orders"),
             },
             capsFromEquity: true,
+            capFractions: {
+              order: numericExtra(args, "--max-order-notional-fraction"),
+              instrument: numericExtra(args, "--max-instrument-notional-fraction"),
+            },
             signal: context.signal,
           });
           {
@@ -4990,6 +4994,13 @@ async function runTradingTickOnAccountLane(
                 maxOrdersPerRun: numericExtra(context.options.extraArgs, "--max-orders"),
               },
               capsFromEquity: true,
+              capFractions: {
+                order: numericExtra(context.options.extraArgs, "--max-order-notional-fraction"),
+                instrument: numericExtra(
+                  context.options.extraArgs,
+                  "--max-instrument-notional-fraction",
+                ),
+              },
               tradeDecisionReviewer: createIntradayTradeDecisionReviewer(
                 context.options.researchPlan?.ask,
                 {
