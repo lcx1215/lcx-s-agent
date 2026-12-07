@@ -355,6 +355,10 @@ type Options = Readonly<{
   band: number;
   coreWeightFraction: number;
   place: boolean;
+  /** Paper execution accepted by explicit owner direction without readiness evidence. */
+  allowUnreadyPaper?: boolean;
+  /** Model veto review; `false` runs the deterministic lane without it. */
+  tradeDecisionReview?: boolean;
   checkExecution: boolean;
   /** Refresh reconciliation/marks/protection without proposing or placing new exposure. */
   maintenanceOnly: boolean;
@@ -528,6 +532,15 @@ function parseArgs(argv: readonly string[]): Options {
       }
       options.coreWeightFraction = parsed;
       index += 1;
+    } else if (arg === "--no-trade-decision-review") {
+      // The reviewer binds an exact quote; when execution re-reads a moving quote every order
+      // is refused. That is correct for discretionary trades and fatal for a deterministic
+      // rebalance, so the operator can run this lane without the model veto.
+      options.tradeDecisionReview = false;
+    } else if (arg === "--allow-unready-paper") {
+      // Paper only, explicit, and recorded: the readiness gate exists to stop a brand-new
+      // rule from trading without evidence. An owner who accepts that risk says so here.
+      options.allowUnreadyPaper = true;
     } else if (arg === "--place") {
       options.place = true;
     } else if (arg === "--venue") {
@@ -1528,8 +1541,17 @@ export async function runFinanceDailyCycleOperator(
     // (the scheduler still reads `execution_readiness_gate` as `blocked_by_readiness`) and drop
     // only placement authority. No gate, cap, admission rule or conflict count is relaxed:
     // every conflicting bar date stays in `readiness.rules[].barConflicts`.
+    if (paperReadinessBlocked && options.allowUnreadyPaper === true && options.place) {
+      process.stderr.write(
+        "readiness override: paper execution accepted by explicit owner direction while the " +
+          "active rule has no judgeable evidence\n",
+      );
+    }
     const readinessRefusal =
-      options.mode === "day" && options.place && paperReadinessBlocked
+      options.mode === "day" &&
+      options.place &&
+      paperReadinessBlocked &&
+      options.allowUnreadyPaper !== true
         ? {
             failureKind: "execution_readiness_gate" as const,
             error:
@@ -1597,7 +1619,7 @@ export async function runFinanceDailyCycleOperator(
       // that cannot be built stays unavailable/advisory and never blocks the run.
       const reviewCapableVenue = options.venue === "alpaca" || options.venue === "moomoo";
       const tradeDecisionReviewer: FinanceTradeDecisionReviewer | undefined =
-        placementEnabled && reviewCapableVenue
+        placementEnabled && reviewCapableVenue && options.tradeDecisionReview !== false
           ? async (request, signal) => {
               if (!reviewer && !reviewerUnavailable) {
                 try {
