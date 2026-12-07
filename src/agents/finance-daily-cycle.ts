@@ -2441,11 +2441,9 @@ export async function runFinanceDailyCycle(
         `zero target (limit ${(liquidationLimit * 100).toFixed(0)}%); a deliberate strategy ` +
         `switch must pass allowBulkLiquidation`,
     );
-    drift = drift.map((row) =>
-      row.action === "sell" && row.target === 0
-        ? { ...row, action: "none" as const, notional: 0 }
-        : row,
-    );
+    // Refuse the whole plan, not just its sells: the buys belong to the same wrong allocation,
+    // and leaving them to be rejected later for funding is an accident, not a decision.
+    drift = drift.map((row) => ({ ...row, action: "none" as const, notional: 0 }));
   }
 
   // Entry timing: a proven, strong disagreement makes an entry wait a cycle (at most twice).
