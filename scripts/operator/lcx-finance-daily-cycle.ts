@@ -389,6 +389,8 @@ type Options = {
   allowUnreadyPaper?: boolean;
   /** Model veto review; `false` runs the deterministic lane without it. */
   tradeDecisionReview?: boolean;
+  /** 1-based attempt number for the same trading day; each attempt gets its own run id. */
+  authorizationAttempt?: number;
   checkExecution: boolean;
   /** Refresh reconciliation/marks/protection without proposing or placing new exposure. */
   maintenanceOnly: boolean;
@@ -470,6 +472,7 @@ function parseArgs(argv: readonly string[]): Options {
     maxInstrumentNotionalFraction: undefined as number | undefined,
     allowUnreadyPaper: undefined as boolean | undefined,
     tradeDecisionReview: undefined as boolean | undefined,
+    authorizationAttempt: 1,
     executionQuoteFeed: undefined as AlpacaExecutionQuoteFeed | undefined,
     executionMaxAgeMs: undefined as number | undefined,
     researchPairs: undefined as string | undefined,
@@ -565,6 +568,13 @@ function parseArgs(argv: readonly string[]): Options {
         throw new Error(`--core-weight must be between 0 and 1\n${USAGE}`);
       }
       options.coreWeightFraction = parsed;
+      index += 1;
+    } else if (arg === "--authorization-attempt") {
+      const attempt = Number(next);
+      if (!Number.isSafeInteger(attempt) || attempt < 1 || attempt > 5) {
+        throw new Error("--authorization-attempt must be an integer in [1,5]");
+      }
+      options.authorizationAttempt = attempt;
       index += 1;
     } else if (arg === "--no-trade-decision-review") {
       // The reviewer binds an exact quote; when execution re-reads a moving quote every order
@@ -2176,7 +2186,9 @@ export async function runFinanceDailyCycleOperator(
         ...(options.venue === "moomoo" && options.moomooMode === "paper"
           ? { indexHedge: true }
           : {}),
-        runAuthorizationId: `daily-cycle:${options.asOf.slice(0, 10)}`,
+        runAuthorizationId: `daily-cycle:${options.asOf.slice(0, 10)}${
+          (options.authorizationAttempt ?? 1) > 1 ? `#${options.authorizationAttempt}` : ""
+        }`,
         rebalanceBand: options.band,
         ...(peakEquity === undefined ? {} : { peakEquity }),
         ...(declaredDrawdownHalt === undefined
