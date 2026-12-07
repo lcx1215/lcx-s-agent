@@ -50,13 +50,20 @@ it `false` on paper. A priced coverage plan is not protection.
 
 ## 4. Policy knobs that change behaviour
 
-| Knob                        | Where                                          | Effect                                                                                                    |
-| --------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `requireProtectiveStop`     | `state/finance/moomoo-paper-cycle-policy.json` | requires venue stops; impossible on paper                                                                 |
-| `rebalanceBandFraction`     | operator call site (`0.25`)                    | tolerance as a share of target weight; an absolute 5% band is wider than every position on a 46-name book |
-| `--max-order-notional`      | launchd plist (`35000`)                        | per-order ceiling, **not** exempt for sells; too small a value makes full exits impossible                |
-| `--max-instrument-notional` | launchd plist (`20000`)                        | per-instrument ceiling, **exempt** for reducing orders                                                    |
-| `--max-orders`              | launchd plist (`8`)                            | orders per run; reducing orders execute first                                                             |
+| Knob                                                 | Where                                          | Effect                                                                                                    |
+| ---------------------------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `requireProtectiveStop`                              | `state/finance/moomoo-paper-cycle-policy.json` | requires venue stops; impossible on paper                                                                 |
+| `rebalanceBandFraction`                              | operator call site (`0.25`)                    | tolerance as a share of target weight; an absolute 5% band is wider than every position on a 46-name book |
+| `--max-order-notional-fraction`                      | launchd plist (`0.20`)                         | per-order ceiling as a share of equity, **not** exempt for sells; this is the value that binds            |
+| `--max-instrument-notional-fraction`                 | launchd plist (`1.0`)                          | per-instrument ceiling as a share of equity, **exempt** for reducing orders                               |
+| `--max-order-notional` / `--max-instrument-notional` | launchd plist                                  | dollar fallbacks; ignored while `capsFromEquity` is on and a fraction is declared                         |
+| `--max-orders`                                       | launchd plist (`8`)                            | orders per run; a rate limit, not a capital share; reducing orders run first                              |
+
+The cycle derives its ceilings from equity (`capsFromEquity: true`). Before 2026-12-07 that
+derivation set both ceilings to **the whole account**, so a 1M book had a 1M per-order limit
+and the dollar flags were silently ignored — observed as a 38,957 sell against a declared
+35,000 cap. Declared fractions now scale the ceilings with capital, so one policy is valid on
+a 1M paper book and on a live account of any size.
 
 A closed outcome requires `quantity === 0`. Partial exits realise PnL but do not
 count as a closed outcome, so an order cap below the position size delays the

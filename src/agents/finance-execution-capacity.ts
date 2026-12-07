@@ -85,15 +85,33 @@ export function capacityFundingBudget(
  * target decides how much of that room to use. An invalid equity keeps the declared caps as
  * a fallback rather than silently removing the ceiling.
  */
+export type FinanceCapitalCapFractions = Readonly<{
+  /** Per-order ceiling as a share of equity (0 < f <= 1). */
+  order?: number;
+  /** Per-instrument ceiling as a share of equity (0 < f <= 1). */
+  instrument?: number;
+}>;
+
+function usableFraction(fraction: number | undefined): number | undefined {
+  return fraction !== undefined && Number.isFinite(fraction) && fraction > 0 && fraction <= 1
+    ? fraction
+    : undefined;
+}
+
 export function accountCeilingCaps<
   T extends { maxOrderNotional: number; maxInstrumentNotional: number },
->(caps: T, equity: number): T {
+>(caps: T, equity: number, fractions?: FinanceCapitalCapFractions): T {
   if (!Number.isFinite(equity) || equity <= 0) {
     return caps;
   }
+  // Without a declared fraction the ceiling stays the whole equity, which is the old
+  // behaviour; with one, the ceiling moves with the account instead of with a startup
+  // constant, which is what lets the same policy run on a 1M paper book and on live.
+  const order = usableFraction(fractions?.order);
+  const instrument = usableFraction(fractions?.instrument);
   return {
     ...caps,
-    maxOrderNotional: equity,
-    maxInstrumentNotional: equity,
+    maxOrderNotional: order === undefined ? equity : equity * order,
+    maxInstrumentNotional: instrument === undefined ? equity : equity * instrument,
   };
 }

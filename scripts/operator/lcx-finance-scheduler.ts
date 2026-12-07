@@ -430,6 +430,8 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
         "--cycle-timeout-ms",
         "--max-order-notional",
         "--max-instrument-notional",
+        "--max-order-notional-fraction",
+        "--max-instrument-notional-fraction",
         "--max-orders",
         "--core-weight",
         "--execution-quote-feed",

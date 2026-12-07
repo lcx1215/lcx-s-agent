@@ -378,6 +378,10 @@ type Options = Readonly<{
   maxOrderNotional: number;
   maxInstrumentNotional: number;
   maxOrdersPerRun: number;
+  /** Per-order ceiling as a share of equity; takes precedence when caps derive from equity. */
+  maxOrderNotionalFraction?: number;
+  /** Per-instrument ceiling as a share of equity. */
+  maxInstrumentNotionalFraction?: number;
   executionQuoteFeed?: AlpacaExecutionQuoteFeed;
   executionMaxAgeMs?: number;
   /** Optional research sleeves to emit candidates for via the generic candidate tool before compose. */
@@ -565,6 +569,20 @@ function parseArgs(argv: readonly string[]): Options {
       index += 1;
     } else if (arg === "--max-instrument-notional") {
       options.maxInstrumentNotional = positiveNumber(next, "--max-instrument-notional");
+      index += 1;
+    } else if (arg === "--max-order-notional-fraction") {
+      const fraction = positiveNumber(next, "--max-order-notional-fraction");
+      if (fraction > 1) {
+        throw new Error("--max-order-notional-fraction must be in (0, 1]");
+      }
+      options.maxOrderNotionalFraction = fraction;
+      index += 1;
+    } else if (arg === "--max-instrument-notional-fraction") {
+      const fraction = positiveNumber(next, "--max-instrument-notional-fraction");
+      if (fraction > 1) {
+        throw new Error("--max-instrument-notional-fraction must be in (0, 1]");
+      }
+      options.maxInstrumentNotionalFraction = fraction;
       index += 1;
     } else if (arg === "--max-orders") {
       options.maxOrdersPerRun = Math.floor(positiveNumber(next, "--max-orders"));
@@ -1919,6 +1937,19 @@ export async function runFinanceDailyCycleOperator(
           : {}),
         runAuthorizationId: `daily-cycle:${options.asOf.slice(0, 10)}`,
         rebalanceBand: options.band,
+        ...(options.maxOrderNotionalFraction === undefined &&
+        options.maxInstrumentNotionalFraction === undefined
+          ? {}
+          : {
+              capFractions: {
+                ...(options.maxOrderNotionalFraction === undefined
+                  ? {}
+                  : { order: options.maxOrderNotionalFraction }),
+                ...(options.maxInstrumentNotionalFraction === undefined
+                  ? {}
+                  : { instrument: options.maxInstrumentNotionalFraction }),
+              },
+            }),
         // 25% of the target weight: a 2% position is trimmed once it drifts ~0.5 points,
         // while a concentrated name keeps the full absolute band.
         rebalanceBandFraction: 0.25,

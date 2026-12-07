@@ -504,6 +504,14 @@ export type FinanceDailyCycleParams = Readonly<{
   /** Derive the per-order ceiling from account equity instead of the declared caps. */
   capsFromEquity?: boolean;
   /**
+   * Shares of equity the derived ceilings should use (`0 < f <= 1`).
+   *
+   * Without these the derived ceiling is the whole equity, which means a 1M book has a 1M
+   * per-order limit and the declared dollar caps are silently ignored. With them the same
+   * policy scales from the paper book to a live account of any size.
+   */
+  capFractions?: { order?: number; instrument?: number };
+  /**
    * Long/short trend book (2026-11-24): maximum short sleeve as a fraction of equity. Absent
    * keeps the long-only book. Shorting also needs the venue policy's short authorization; the
    * execution gate still owns that decision.
@@ -1297,7 +1305,9 @@ export async function runFinanceDailyCycle(
   // Production opts into deriving the per-order ceiling from the account instead of a
   // frozen startup constant; callers that declare explicit caps keep them.
   const caps =
-    params.capsFromEquity === true ? accountCeilingCaps(params.caps, params.equity) : params.caps;
+    params.capsFromEquity === true
+      ? accountCeilingCaps(params.caps, params.equity, params.capFractions)
+      : params.caps;
   if (params.trendStrategies && !params.portfolioPlan) {
     throw new Error("multiple strategy inputs require an explicit portfolio budget");
   }
