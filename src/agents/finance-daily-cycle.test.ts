@@ -13,6 +13,7 @@ import {
   receiptsForVenue,
   recordCycleFill,
   refreshFinanceEodBarsAndMarks,
+  financeBulkLiquidationFraction,
   financeRebalanceExcess,
   financeShouldEmitExitTarget,
   selectPendingAgentDecision,
@@ -81,6 +82,21 @@ describe("orphan exit targets", () => {
         priced: false,
       }),
     ).toBe(false);
+  });
+});
+
+describe("bulk liquidation guard", () => {
+  it("counts only zero-target sells against the book", () => {
+    const drift = [
+      { action: "sell", target: 0, notional: 600 },
+      { action: "sell", target: 0.02, notional: 300 },
+      { action: "buy", target: 0.1, notional: 900 },
+    ];
+    expect(financeBulkLiquidationFraction(drift, 1000)).toBeCloseTo(0.6, 9);
+  });
+
+  it("returns zero when the book has no value to liquidate", () => {
+    expect(financeBulkLiquidationFraction([], 0)).toBe(0);
   });
 });
 

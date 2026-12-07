@@ -523,6 +523,17 @@ export type FinanceDailyCycleParams = Readonly<{
    * band meaningful at small weights while keeping the wide room for concentrated ones.
    */
   rebalanceBandFraction?: number;
+  /**
+   * Share of the book a single cycle may liquidate before the plan is refused.
+   *
+   * A different rule selection turns every held name it does not target into a zero-target
+   * sell. Demonstrated 2026-12-07: running the cycle without the production strategy context
+   * selected `trend_risk_normalised_v2_top1_vol18` and planned 42 sells (~78% of the book) into
+   * six ETFs — all legal reducing orders that no gate would stop. Defaults to 60%.
+   */
+  maxBulkLiquidationFraction?: number;
+  /** Explicit override for an intended strategy switch. */
+  allowBulkLiquidation?: boolean;
   /** Signal horizon from the bound strategy; direct legacy callers retain 12 months. */
   lookbackMonths?: number;
   /** Fraction kept in the inverse-volatility core sleeve; the remainder is tactical trend. */
@@ -881,6 +892,29 @@ export function solveInvalidationPrice(
   const raw = notional > 0 && equity > 0 ? (equity * RISK_FRACTION) / notional : MAX_STOP;
   const stop = Math.min(Math.max(raw, MIN_STOP), MAX_STOP);
   return Number((close * (side === "buy" ? 1 - stop : 1 + stop)).toFixed(2));
+}
+
+/**
+ * Share of the book a cycle would liquidate: reducing orders whose target is exactly zero.
+ *
+ * Zero-target sells are how a strategy leaves a position, so they are individually correct.
+ * In bulk they are also what a wrong rule selection looks like, which is why the caller
+ * compares this fraction against a declared limit instead of trusting the target list.
+ */
+export function financeBulkLiquidationFraction(
+  drift: readonly { action: string; target: number; notional: number }[],
+  bookNotional: number,
+): number {
+  if (!Number.isFinite(bookNotional) || bookNotional <= 0) {
+    return 0;
+  }
+  const liquidation = drift.reduce((sum, row) => {
+    if (row.action !== "sell" || row.target !== 0) {
+      return sum;
+    }
+    return sum + (Number.isFinite(row.notional) ? Math.max(0, row.notional) : 0);
+  }, 0);
+  return Number.isFinite(liquidation) ? liquidation / bookNotional : 0;
 }
 
 /**
@@ -2391,6 +2425,28 @@ export async function runFinanceDailyCycle(
       ...(positionEffect === undefined ? {} : { positionEffect }),
     };
   });
+
+  // A wrong rule selection shows up as a bulk zero-target liquidation, and every one of those
+  // orders is individually a legal reducing order. Refuse the plan unless the switch is explicit.
+  const liquidationLimit = params.maxBulkLiquidationFraction ?? 0.6;
+  if (!Number.isFinite(liquidationLimit) || liquidationLimit <= 0 || liquidationLimit > 1) {
+    throw new Error("maxBulkLiquidationFraction must be a fraction in (0, 1]");
+  }
+  const bookNotional =
+    [...currentWeight.values()].reduce((sum, weight) => sum + Math.abs(weight), 0) * equity;
+  const liquidationFraction = financeBulkLiquidationFraction(drift, bookNotional);
+  if (params.allowBulkLiquidation !== true && liquidationFraction > liquidationLimit) {
+    refusals.push(
+      `bulk liquidation blocked: ${(liquidationFraction * 100).toFixed(1)}% of the book has a ` +
+        `zero target (limit ${(liquidationLimit * 100).toFixed(0)}%); a deliberate strategy ` +
+        `switch must pass allowBulkLiquidation`,
+    );
+    drift = drift.map((row) =>
+      row.action === "sell" && row.target === 0
+        ? { ...row, action: "none" as const, notional: 0 }
+        : row,
+    );
+  }
 
   // Entry timing: a proven, strong disagreement makes an entry wait a cycle (at most twice).
   try {
