@@ -805,3 +805,33 @@ never creates a portfolio plan or an order. The scheduler records
 preflight timestamp and passed gates, and skips the execution child even if an older
 plan file exists. A successful abstention is a completed research decision, not a
 fill or proof of profitability; independent position monitoring remains active.
+
+## Operator halt switch
+
+The shared execution gate reads `execution-halt.json` in the finance state
+directory (`state/finance/` for the resident book) on every order that would
+increase risk. While the file exists, increases are refused with
+`execution_safety_operator_halt_present`, and an unreadable halt path refuses
+with `execution_safety_operator_halt_unreadable`. The gate is fail-closed: only a
+provably absent file counts as "no halt".
+
+```sh
+# halt new risk (existing positions stay open, no stop of the scheduler needed)
+touch state/finance/execution-halt.json
+
+# resume
+rm state/finance/execution-halt.json
+```
+
+Two properties matter when using it:
+
+- A halt never blocks a reducing or covering order. The gate's own rule is that
+  no check may trap an exit, so `sell` orders that shrink an existing long, and
+  `buy` orders that cover a short, still pass while the halt is present.
+- A halt stops new orders only. It does not cancel working orders, close
+  positions, stop research, or prevent the scheduler from running. To stop the
+  process itself, unload `ai.lcx.finance.scheduler` instead.
+
+The halt is a local file, so it is per book and per machine. An armed resident
+process does not need a restart to observe it, and removing the file takes effect
+on the next order attempt.
