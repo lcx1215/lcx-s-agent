@@ -514,6 +514,15 @@ export type FinanceDailyCycleParams = Readonly<{
   runAuthorizationId: string;
   /** Absolute weight difference that must be exceeded before a position is touched. */
   rebalanceBand?: number;
+  /**
+   * Tolerance as a fraction of the target weight, capped by `rebalanceBand`.
+   *
+   * An absolute band cannot work on a diversified book: with 46 names at 0.8%–3.9% each, a
+   * 5% band is larger than every position's whole weight, so `|delta| - band` is zero for
+   * every held name and no position can ever be trimmed. Proportional tolerance makes the
+   * band meaningful at small weights while keeping the wide room for concentrated ones.
+   */
+  rebalanceBandFraction?: number;
   /** Signal horizon from the bound strategy; direct legacy callers retain 12 months. */
   lookbackMonths?: number;
   /** Fraction kept in the inverse-volatility core sleeve; the remainder is tactical trend. */
@@ -875,6 +884,38 @@ export function solveInvalidationPrice(
 }
 
 /**
+ * Weight difference a rebalance is allowed to act on.
+ *
+ * `band` alone is an absolute weight tolerance. On a diversified book it can exceed every
+ * position's entire weight — 46 names at 0.8%–3.9% against a 5% band meant `|delta| - band`
+ * was zero for every held name, so the rebalance never traded and no position was ever
+ * trimmed. `bandFraction` caps the tolerance at a share of the target weight, which keeps
+ * the wide absolute room for concentrated names and makes small weights tradable.
+ */
+export function financeRebalanceExcess(params: {
+  delta: number;
+  goal: number;
+  band: number;
+  bandFraction?: number;
+  /** Exits and fresh entries act on the whole delta: there is no position to sit near. */
+  bypass: boolean;
+}): number {
+  const magnitude = Math.abs(params.delta);
+  if (!Number.isFinite(magnitude) || magnitude === 0) {
+    return 0;
+  }
+  if (params.bypass) {
+    return magnitude;
+  }
+  const fraction = params.bandFraction;
+  const effectiveBand =
+    fraction !== undefined && fraction > 0 && Math.abs(params.goal) > 0
+      ? Math.min(params.band, Math.abs(params.goal) * fraction)
+      : params.band;
+  return Math.max(0, magnitude - effectiveBand);
+}
+
+/**
  * Turn ledger positions into current weights.
  *
  * A held position whose price cannot be read is NOT a flat book, and it is not returned as a
@@ -1219,6 +1260,13 @@ export async function runFinanceDailyCycle(
   const band = params.rebalanceBand ?? 0.05;
   if (!Number.isFinite(band) || band < 0 || band > 1) {
     throw new Error("rebalanceBand must be between 0 and 1");
+  }
+  const bandFraction = params.rebalanceBandFraction;
+  if (
+    bandFraction !== undefined &&
+    (!Number.isFinite(bandFraction) || bandFraction <= 0 || bandFraction > 1)
+  ) {
+    throw new Error("rebalanceBandFraction must be a fraction in (0, 1]");
   }
   const instruments = params.instruments.map((item) => item.toUpperCase());
   const dataIssues: string[] = [];
@@ -2246,9 +2294,13 @@ export async function runFinanceDailyCycle(
     const freshShort = current === 0 && goal < 0;
     const excess = blockedInstruments.has(target.instrument)
       ? 0
-      : exiting || freshEntry || freshShort
-        ? Math.abs(delta)
-        : Math.max(0, Math.abs(delta) - band);
+      : financeRebalanceExcess({
+          delta,
+          goal,
+          band,
+          bandFraction,
+          bypass: exiting || freshEntry || freshShort,
+        });
     const desiredNotional = excess * equity;
     // Decide action at the same currency precision sent downstream. Floating
     // point residue at the band must not create repeated zero-notional reviews.

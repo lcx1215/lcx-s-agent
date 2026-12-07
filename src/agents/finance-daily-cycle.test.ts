@@ -13,11 +13,57 @@ import {
   receiptsForVenue,
   recordCycleFill,
   refreshFinanceEodBarsAndMarks,
+  financeRebalanceExcess,
   selectPendingAgentDecision,
   solveInvalidationPrice,
   venueReconciliationIssue,
 } from "./finance-daily-cycle.js";
 import { FINANCE_EXECUTION_RECEIPT_SCHEMA } from "./finance-execution-adapter.js";
+
+describe("rebalance band", () => {
+  it("is inert when the absolute band exceeds a small position's whole weight", () => {
+    // 2% target, 1 point of drift, 5% band: the old arithmetic never traded.
+    expect(financeRebalanceExcess({ delta: 0.01, goal: 0.02, band: 0.05, bypass: false })).toBe(0);
+  });
+
+  it("acts on the same drift once the band is proportional to the weight", () => {
+    // 25% of a 2% weight is a 0.5% tolerance, so 1 point of drift leaves 0.5 to trade.
+    expect(
+      financeRebalanceExcess({
+        delta: 0.01,
+        goal: 0.02,
+        band: 0.05,
+        bandFraction: 0.25,
+        bypass: false,
+      }),
+    ).toBeCloseTo(0.005, 9);
+  });
+
+  it("keeps the full absolute band for a concentrated position", () => {
+    // 30% weight, 8 points of drift: the 5% band is tighter than 25% of 30%.
+    expect(
+      financeRebalanceExcess({
+        delta: 0.08,
+        goal: 0.3,
+        band: 0.05,
+        bandFraction: 0.25,
+        bypass: false,
+      }),
+    ).toBeCloseTo(0.03, 9);
+  });
+
+  it("acts on the whole delta for exits and fresh entries", () => {
+    expect(
+      financeRebalanceExcess({
+        delta: -0.02,
+        goal: 0,
+        band: 0.05,
+        bandFraction: 0.25,
+        bypass: true,
+      }),
+    ).toBeCloseTo(0.02, 9);
+  });
+});
 import type { FinanceExecutionReceipt } from "./finance-execution-adapter.js";
 import { FinanceExecutionSafetyTerminalFailureError } from "./finance-execution-safety.js";
 import type { FinancePosition } from "./finance-position-ledger.js";

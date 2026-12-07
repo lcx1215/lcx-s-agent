@@ -1919,6 +1919,9 @@ export async function runFinanceDailyCycleOperator(
           : {}),
         runAuthorizationId: `daily-cycle:${options.asOf.slice(0, 10)}`,
         rebalanceBand: options.band,
+        // 25% of the target weight: a 2% position is trimmed once it drifts ~0.5 points,
+        // while a concentrated name keeps the full absolute band.
+        rebalanceBandFraction: 0.25,
         place: placementEnabled,
         ...(placementEnabled &&
         options.venue === "alpaca" &&
