@@ -163,6 +163,25 @@ export function averageTrueRange(
 }
 
 /**
+ * Build the `protectiveStopPrice` lookup the moomoo controller accepts, from a
+ * symbol -> annualised volatility map. A symbol missing from the map yields
+ * `undefined`, which leaves the controller's own fallback in charge rather than
+ * silently substituting a constant.
+ */
+export function createProtectiveStopPriceLookup(
+  volatilityBySymbol: ReadonlyMap<string, number>,
+): (input: { instrument: string; quantity: number; markPrice: number }) => number | undefined {
+  return (input) => {
+    const volatility = volatilityBySymbol.get(input.instrument.trim().toUpperCase());
+    const stop = solveVolatilityStopPrice({
+      referencePrice: input.markPrice,
+      annualisedVolatility: volatility,
+    });
+    return stop?.stopPrice;
+  };
+}
+
+/**
  * True-range stop: `atr * multiple` below the reference, clamped to the same
  * fraction band so a single wide bar cannot create an unbounded stop.
  */

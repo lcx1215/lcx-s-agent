@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import {
   averageTrueRange,
+  createProtectiveStopPriceLookup,
   solveAtrStopPrice,
   solveVolatilityStopPrice,
 } from "./finance-protective-stop.js";
@@ -57,6 +58,12 @@ it("averages true range from real high/low bars", () => {
   // Bar highs 11/12/13, lows 9/10/11. TR1 = max(2, |12-10|, |10-10|) = 2;
   // TR2 = max(2, |13-11|, |11-11|) = 2. The average is 2, not the raw range 3.
   expect(averageTrueRange(bars)).toBe(2);
+});
+
+it("builds a lookup that prices known symbols and declines unknown ones", () => {
+  const lookup = createProtectiveStopPriceLookup(new Map([["SPY", 0.2]]));
+  expect(lookup({ instrument: "spy", quantity: 10, markPrice: 100 })).toBe(96);
+  expect(lookup({ instrument: "NOPE", quantity: 10, markPrice: 100 })).toBeUndefined();
 });
 
 it("skips point-derived bars whose range was never observed", () => {

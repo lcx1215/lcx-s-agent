@@ -71,6 +71,7 @@ for (const metric of universe.selectedMetrics ?? []) {
 }
 
 const rows: Row[] = [];
+const resolvedVolatility = new Map<string, number>();
 const unresolved: Array<{ instrument: string; reason: string }> = [];
 
 for (const position of projected.positions) {
@@ -101,6 +102,9 @@ for (const position of projected.positions) {
   });
   if (volStop) {
     rows.push({ instrument, quantity: position.quantity, markPrice, ...volStop });
+    if (volatility !== undefined) {
+      resolvedVolatility.set(instrument, volatility);
+    }
     continue;
   }
   unresolved.push({ instrument, reason: "no volatility from the universe table or recorded bars" });
@@ -128,6 +132,25 @@ const plan = {
   rows,
   unresolvedRows: unresolved,
 };
+
+if (process.argv.includes("--write-volatility")) {
+  // Opt-in: the plan is read-only by default, and the cycle only gains a stop rule when
+  // this file exists and parses.
+  await fs.writeFile(
+    path.join(directory, "protective-stop-volatility.json"),
+    `${JSON.stringify(
+      {
+        schemaVersion: "lcx_protective_stop_volatility_v1",
+        asOf: new Date().toISOString(),
+        volatility: Object.fromEntries(resolvedVolatility),
+      },
+      null,
+      2,
+    )}\n`,
+    { mode: 0o600 },
+  );
+  process.stdout.write(`wrote ${resolvedVolatility.size} volatilities\n`);
+}
 
 if (asJson) {
   process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);

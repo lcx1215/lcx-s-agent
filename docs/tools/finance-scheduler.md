@@ -877,6 +877,26 @@ including the 2026-12-04 entries. What does not exist is a moomoo adapter that
 places that stop on entry — `execute` only cancels and restores protection when
 a sell would consume covered shares.
 
+### The paper venue cannot hold a protective stop
+
+Measured on 2026-12-07 against the live paper bridge:
+
+```text
+MOOMOO_PROTECTION_FAILED: moomoo protective stop rejected: 模拟交易不支持止损限价单
+```
+
+The simulated account rejects stop orders. Consequences:
+
+- `requireProtectiveStop: true` on `moomoo:paper` can never be satisfied. Recovery
+  would attempt one stop per uncovered position, every attempt would be rejected,
+  the coverage check would still fail, and the cycle would abort with
+  `execution_recovery_incomplete`. The paper policy therefore keeps it `false`.
+- A volatility-priced plan can be computed for the paper book (see the coverage
+  plan tool), but it cannot be executed on that venue. Do not read a priced plan
+  as protection.
+- Protection is a live-venue question. Turning stops on for a paper book is not a
+  safer half-step; it is a guaranteed cycle failure.
+
 The halt is a local file, so it is per book and per machine. An armed resident
 process does not need a restart to observe it, and removing the file takes effect
 on the next order attempt.

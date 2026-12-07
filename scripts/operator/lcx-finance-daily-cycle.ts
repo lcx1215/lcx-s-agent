@@ -6,6 +6,7 @@
  */
 import { createHash } from "node:crypto";
 import { readFile as readPortfolioFile } from "node:fs/promises";
+import path from "node:path";
 import type { createFinanceAlpacaCycleController } from "../../src/agents/finance-alpaca-cycle-controller.js";
 import {
   createAlpacaExecutionQuoteProvider,
@@ -68,8 +69,34 @@ import {
   validateFinancePortfolioPlan,
 } from "../../src/agents/finance-portfolio-composition.js";
 import { readFinancePositionLedger } from "../../src/agents/finance-position-ledger.js";
+import { createProtectiveStopPriceLookup } from "../../src/agents/finance-protective-stop.js";
 import { buildReflection } from "../../src/agents/finance-reflection.js";
 import { runResearchBatch } from "../../src/agents/finance-research-batch.js";
+
+/**
+ * Symbol -> annualised volatility, written by `lcx-protection-coverage-plan.ts`.
+ *
+ * Read-only and monotic by design: a missing or malformed file returns an empty map,
+ * which leaves the moomoo controller without a stop-price rule instead of inventing one.
+ */
+async function readProtectiveStopVolatility(directory: string): Promise<Map<string, number>> {
+  try {
+    const raw = await readPortfolioFile(
+      path.join(directory, "protective-stop-volatility.json"),
+      "utf8",
+    );
+    const parsed = JSON.parse(raw) as { volatility?: Record<string, unknown> };
+    const map = new Map<string, number>();
+    for (const [symbol, value] of Object.entries(parsed.volatility ?? {})) {
+      if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+        map.set(symbol.trim().toUpperCase(), value);
+      }
+    }
+    return map;
+  } catch {
+    return new Map();
+  }
+}
 
 /**
  * What a Live run must be able to show (2026-11-24 review against Bailey & Lopez de Prado, Harvey
@@ -677,6 +704,10 @@ async function runMaintenanceOnlyCycle(
             historySync,
           };
         }
+        // Protection recovery otherwise prices a missing stop from the entry-time level
+        // (25%–30% on this book). The map is persisted by the coverage-plan tool so the
+        // cycle reads one small file instead of re-reading 46 bar ledgers.
+        const stopVolatility = await readProtectiveStopVolatility(directory);
         const controller = createFinanceMoomooCycleController({
           directory,
           policy,
@@ -684,6 +715,9 @@ async function runMaintenanceOnlyCycle(
           mode: options.moomooMode,
           maxAgeMs: options.executionMaxAgeMs,
           bridge,
+          ...(stopVolatility.size === 0
+            ? {}
+            : { protectiveStopPrice: createProtectiveStopPriceLookup(stopVolatility) }),
         });
         const book = await controller.accountBookProvider(AbortSignal.timeout(120000));
         accountBook = {
