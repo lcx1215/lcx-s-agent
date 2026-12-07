@@ -855,6 +855,28 @@ file keyed by venue, account and `peakScope`, so a fresh account bootstraps its
 peak from the first real observation. Do not "fix" a low `peakEquity` by typing
 in an invented number — that fabricates a drawdown baseline.
 
+### Stop levels for a diversified book are not `solveInvalidationPrice`
+
+`solveInvalidationPrice` sizes a stop from a per-trade risk fraction
+(`equity * 1% / notional`, clamped to 5%–30%). That is a concentrated-trade
+formula. Measured against the current 46-position book (equity 1,000,048,
+per-name notional 13k–39k, i.e. roughly 1.3%–3.9% of equity per name):
+
+- 41 of 46 names clamp to the **30% maximum**,
+- the other 5 land at **25%–27%**,
+- none reach the 5% minimum.
+
+So "reuse the existing solver for protective stops" produces −25% to −30% stops
+on a diversified ETF book: the orders would exist, the protection would be
+theatrical, and the coverage check would report full coverage.
+
+The open decision is a portfolio stop rule (fixed fraction, ATR multiple, or a
+volatility-scaled distance), not more wiring. The wiring already exists:
+execution-safety claims show 326 of 461 recorded intents carried a `stopPrice`,
+including the 2026-12-04 entries. What does not exist is a moomoo adapter that
+places that stop on entry — `execute` only cancels and restores protection when
+a sell would consume covered shares.
+
 The halt is a local file, so it is per book and per machine. An armed resident
 process does not need a restart to observe it, and removing the file takes effect
 on the next order attempt.
