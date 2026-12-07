@@ -832,6 +832,29 @@ Two properties matter when using it:
   positions, stop research, or prevent the scheduler from running. To stop the
   process itself, unload `ai.lcx.finance.scheduler` instead.
 
+### Do not flip `requireProtectiveStop` on an unprotected book
+
+`requireProtectiveStop: true` is not a passive setting. When the policy requires
+stops, the daily controller:
+
+1. refuses a buy whose intent carries no positive `stopPrice`, and
+2. throws `execution_recovery_incomplete` unless every held position is already
+   covered by a recognized protective order, then tries to place the missing
+   stops through `recoverUncoveredStops` — outside the shared execution gate.
+
+Turning it on for a book that has never carried stops therefore fails the next
+cycle and attempts a bulk stop placement in one step. The supported sequence is:
+emit a real `stopPrice` per buy in the rule/strategy layer, place coverage for
+existing positions deliberately, confirm coverage in the broker observation, and
+only then set the policy flag. Paper and live policies differ here: the live
+policy already sets `true`, the paper policy sets `false`.
+
+`peakEquity` is a floor, not a fixed peak. The controller takes
+`max(policy.peakEquity, observed equity)` and appends the observation to a peak
+file keyed by venue, account and `peakScope`, so a fresh account bootstraps its
+peak from the first real observation. Do not "fix" a low `peakEquity` by typing
+in an invented number — that fabricates a drawdown baseline.
+
 The halt is a local file, so it is per book and per machine. An armed resident
 process does not need a restart to observe it, and removing the file takes effect
 on the next order attempt.
