@@ -850,6 +850,24 @@ export function financeExecutionGrossExposureIssue(params: {
   return null;
 }
 
+/** Operator kill switch: a present halt file stops new risk without touching exits. */
+export const FINANCE_EXECUTION_HALT_FILE = "execution-halt.json";
+
+/**
+ * `clear` only when the halt file is provably absent. Any other read error counts as
+ * `unreadable` so a broken filesystem cannot be mistaken for "no halt requested".
+ */
+export async function financeExecutionHaltState(
+  stateDir: string,
+): Promise<"clear" | "halted" | "unreadable"> {
+  try {
+    await fs.access(path.join(stateDir, FINANCE_EXECUTION_HALT_FILE));
+    return "halted";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "clear" : "unreadable";
+  }
+}
+
 export async function withFinanceExecutionSafety(params: {
   context: FinanceExecutionSafetyContext | undefined;
   intent: FinanceExecutionIntent;
@@ -1119,6 +1137,17 @@ export async function withFinanceExecutionSafety(params: {
           facts.positionQuantity > 0 &&
           intent.quantity <= facts.positionQuantity) ||
         (intent.side === "buy" && shortPosition && intent.quantity <= positionSize);
+      // Operator halt: stop new risk on this account, but never trap an exit or cover.
+      if (!reducing) {
+        const haltState = await financeExecutionHaltState(root);
+        if (haltState !== "clear") {
+          return refuse(
+            haltState === "halted"
+              ? "execution_safety_operator_halt_present"
+              : "execution_safety_operator_halt_unreadable",
+          );
+        }
+      }
       if (
         intent.positionEffect === "open" &&
         intent.side === "sell" &&

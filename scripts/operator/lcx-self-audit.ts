@@ -189,11 +189,26 @@ async function checkDeclaredTools(findings: Finding[]): Promise<void> {
     });
     return;
   }
-  const res = await listTool.execute("probe", { server: "gated_edit" });
-  const outer = JSON.parse(JSON.stringify(res)) as { content?: Array<{ text?: string }> };
-  const declared = JSON.parse(outer?.content?.[0]?.text ?? "{}") as {
-    tools?: Array<{ name: string }>;
-  };
+  let declared: { tools?: Array<{ name: string }> };
+  try {
+    const res = await listTool.execute("probe", { server: "gated_edit" });
+    const outer = JSON.parse(JSON.stringify(res)) as { content?: Array<{ text?: string }> };
+    declared = JSON.parse(outer?.content?.[0]?.text ?? "{}") as {
+      tools?: Array<{ name: string }>;
+    };
+  } catch (error) {
+    // An audit must report an unreachable surface, never die on it: a throw here
+    // would skip every remaining check and read as "no problems found".
+    findings.push({
+      id: "declared-tool-surface-unreachable",
+      severity: "error",
+      kind: "declared_tool_surface_unreachable",
+      claim: "TOOLS.md documents gated_edit tools that the live MCP tool surface must expose",
+      reality: `mcp_list_tools(gated_edit) failed: ${error instanceof Error ? error.message : String(error)}`,
+      evidence: [{ source: toolsMd, detail: `claimed: ${[...claimed].join(", ")}` }],
+    });
+    return;
+  }
   const names = new Set((declared.tools ?? []).map((t) => t.name));
   const absent = [...claimed].filter((name) => !names.has(name));
   if (absent.length > 0) {

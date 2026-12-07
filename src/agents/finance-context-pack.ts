@@ -701,16 +701,19 @@ export async function buildFinanceContextPack(params: {
       : receipts.length === ledger.receipts.length
         ? ledger.ledger
         : projectFinancePositions({ receipts, marks: ledger.marks });
-  const positions = (projected?.positions ?? [])
-    .filter((position: FinancePosition) => position.quantity !== 0)
-    .slice(0, 20)
-    .map((position: FinancePosition) => ({
-      instrument: position.instrument,
-      quantity: position.quantity,
-      averageCost: position.averageCost,
-      ...(finite(position.markPrice) === undefined ? {} : { markPrice: position.markPrice }),
-      ...(text(position.markPriceAt) === undefined ? {} : { markPriceAt: position.markPriceAt }),
-    }));
+  // Context budget caps the displayed list at 20, but every aggregate below must use
+  // the full book: summing the capped list understated gross exposure by 44% on a
+  // 46-position account (560,995 reported vs 994,984 actually held).
+  const heldPositions = (projected?.positions ?? []).filter(
+    (position: FinancePosition) => position.quantity !== 0,
+  );
+  const positions = heldPositions.slice(0, 20).map((position: FinancePosition) => ({
+    instrument: position.instrument,
+    quantity: position.quantity,
+    averageCost: position.averageCost,
+    ...(finite(position.markPrice) === undefined ? {} : { markPrice: position.markPrice }),
+    ...(text(position.markPriceAt) === undefined ? {} : { markPriceAt: position.markPriceAt }),
+  }));
 
   const heldByInstrument = new Map(
     (projected?.positions ?? []).map((position: FinancePosition) => [
@@ -1003,8 +1006,8 @@ export async function buildFinanceContextPack(params: {
           status: "observed" as const,
           equity,
           cash,
-          grossExposure: positions.reduce(
-            (sum: number, position: FinanceContextPackPosition) =>
+          grossExposure: heldPositions.reduce(
+            (sum: number, position: FinancePosition) =>
               sum + Math.abs(position.quantity * (position.markPrice ?? position.averageCost)),
             0,
           ),

@@ -2605,3 +2605,54 @@ it("surface a bounded known cause code from an uncertain dispatch, dropping vend
   const codeInMessage = new FinanceExecutionSafetyUncertainError("claim-3", "net ETIMEDOUT here");
   expect(codeInMessage.causeDiagnostic).toBe("ETIMEDOUT");
 });
+
+it("refuses new risk while the operator halt file is present", async () => {
+  const f = await fixture();
+  await fs.writeFile(
+    path.join(f.input.stateDir, "execution-halt.json"),
+    JSON.stringify({ reason: "operator test halt" }),
+  );
+  const result = await placeFinanceOrder({
+    ...f.request,
+    safetyContext: createFinanceExecutionSafetyContext(f.input),
+  });
+  expect(result.status).toBe("refused");
+  expect(result.refusalReasons).toContain("execution_safety_operator_halt_present");
+});
+
+it("still allows a reducing sell while the operator halt file is present", async () => {
+  const f = await fixture();
+  await fs.writeFile(path.join(f.input.stateDir, "execution-halt.json"), "{}");
+  const intent = { ...f.input.intent, side: "sell" as const, quantity: 5 };
+  const adapter = {
+    ...f.adapter,
+    kind: "venue" as const,
+    venue: "alpaca:paper",
+    supportsProtectedReduction: true,
+    execute: async () => ({
+      filledQuantity: 5,
+      fillPrice: 100,
+      filledAt: new Date().toISOString(),
+      venueRef: "alpaca:paper:halt-sale",
+      terminalOrderIdentity: { orderId: "halt-sale", terminal: true as const },
+    }),
+  };
+  const result = await placeFinanceOrder({
+    ...f.request,
+    adapters: [adapter],
+    intent,
+    safetyContext: createFinanceExecutionSafetyContext({
+      ...f.input,
+      venue: adapter.venue,
+      intent,
+      policy: { ...f.input.policy, authorizedSide: "sell" as const },
+      readFacts: async () => ({
+        ...f.facts,
+        venue: adapter.venue,
+        reservedSellQuantity: 5,
+        protectiveOrders: [],
+      }),
+    }),
+  });
+  expect(result.refusalReasons).not.toContain("execution_safety_operator_halt_present");
+});
