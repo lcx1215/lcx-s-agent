@@ -550,6 +550,10 @@ export type FinanceDailyCycleParams = Readonly<{
    * market ticked between review and dispatch.
    */
   reviewQuoteToleranceFraction?: number;
+  /** Account peak equity; with `drawdownHaltFraction`, scales order ceilings continuously. */
+  peakEquity?: number;
+  /** Drawdown at which the gate halts. Scaling approaches it instead of stepping over it. */
+  drawdownHaltFraction?: number;
   /** Signal horizon from the bound strategy; direct legacy callers retain 12 months. */
   lookbackMonths?: number;
   /** Fraction kept in the inverse-volatility core sleeve; the remainder is tactical trend. */
@@ -1311,10 +1315,31 @@ export async function runFinanceDailyCycle(
   const asOf = params.asOf;
   // Production opts into deriving the per-order ceiling from the account instead of a
   // frozen startup constant; callers that declare explicit caps keep them.
-  const caps =
+  let caps =
     params.capsFromEquity === true
       ? accountCeilingCaps(params.caps, params.equity, params.capFractions)
       : params.caps;
+  // Continuous drawdown response: at half the declared halt the ceilings are half, and the
+  // scale never drops below 20% so a losing book keeps trading small instead of freezing.
+  let drawdownNote: string | undefined;
+  if (params.peakEquity !== undefined && params.drawdownHaltFraction !== undefined) {
+    const peak = params.peakEquity;
+    const halt = params.drawdownHaltFraction;
+    if (Number.isFinite(peak) && peak > 0 && Number.isFinite(halt) && halt > 0 && halt < 1) {
+      const drawdown = Math.max(0, (peak - params.equity) / peak);
+      const scale = Math.max(0.2, Math.min(1, 1 - drawdown / halt));
+      if (scale < 1) {
+        caps = {
+          ...caps,
+          maxOrderNotional: caps.maxOrderNotional * scale,
+          maxInstrumentNotional: caps.maxInstrumentNotional * scale,
+        };
+        drawdownNote =
+          `drawdown ${(drawdown * 100).toFixed(2)}% of peak: order ceilings scaled to ` +
+          `${(scale * 100).toFixed(0)}%`;
+      }
+    }
+  }
   if (params.trendStrategies && !params.portfolioPlan) {
     throw new Error("multiple strategy inputs require an explicit portfolio budget");
   }
@@ -1360,6 +1385,9 @@ export async function runFinanceDailyCycle(
   }
   const instruments = params.instruments.map((item) => item.toUpperCase());
   const dataIssues: string[] = [];
+  if (drawdownNote !== undefined) {
+    dataIssues.push(drawdownNote);
+  }
   const researchCandidateWarnings: string[] = [];
   const refusals: string[] = [];
   const executionFailures: FinanceDailyCycleReport["executionFailures"][number][] = [];

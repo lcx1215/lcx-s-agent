@@ -1953,6 +1953,46 @@ export async function runFinanceDailyCycleOperator(
         });
       }
       const cycleStartedAt = Date.now();
+      // Peak and drawdown limit live with the policy/controller; read them here so the cycle
+      // can size down as drawdown grows instead of only meeting the gate's binary halt.
+      let peakEquity: number | undefined;
+      let declaredDrawdownHalt: number | undefined;
+      if (options.venue === "moomoo" && executionPolicy) {
+        const accountId =
+          typeof executionPolicy.accountId === "string" ? executionPolicy.accountId.trim() : "";
+        const peakScope =
+          typeof executionPolicy.peakScope === "string" ? executionPolicy.peakScope.trim() : "";
+        const declared = Number(executionPolicy.maxPortfolioDrawdownFraction);
+        if (Number.isFinite(declared) && declared > 0 && declared < 1) {
+          declaredDrawdownHalt = declared;
+        }
+        if (accountId && peakScope) {
+          const peakFile = path.join(
+            directory,
+            `account-peak-${createHash("sha256")
+              .update(JSON.stringify([`moomoo:${options.moomooMode}`, accountId, peakScope]))
+              .digest("hex")}.jsonl`,
+          );
+          try {
+            const rawPeak = await readPortfolioFile(peakFile, "utf8");
+            for (const line of rawPeak.split("\n")) {
+              if (!line.trim()) {
+                continue;
+              }
+              try {
+                const value = JSON.parse(line) as { peakEquity?: unknown };
+                if (typeof value.peakEquity === "number" && Number.isFinite(value.peakEquity)) {
+                  peakEquity = Math.max(peakEquity ?? 0, value.peakEquity);
+                }
+              } catch {
+                // A torn line is not a peak.
+              }
+            }
+          } catch {
+            peakEquity = undefined;
+          }
+        }
+      }
       const report = await runFinanceDailyCycle({
         instruments,
         exitOnlyInstruments: heldSymbols,
@@ -1985,6 +2025,10 @@ export async function runFinanceDailyCycleOperator(
           : {}),
         runAuthorizationId: `daily-cycle:${options.asOf.slice(0, 10)}`,
         rebalanceBand: options.band,
+        ...(peakEquity === undefined ? {} : { peakEquity }),
+        ...(declaredDrawdownHalt === undefined
+          ? {}
+          : { drawdownHaltFraction: declaredDrawdownHalt }),
         ...(options.maxOrderNotionalFraction === undefined &&
         options.maxInstrumentNotionalFraction === undefined
           ? {}
