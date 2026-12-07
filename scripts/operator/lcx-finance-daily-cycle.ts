@@ -1733,6 +1733,46 @@ export async function runFinanceDailyCycleOperator(
         });
         validateFinancePortfolioPlan(planForCycle, options.asOf, options.venue);
       }
+      // When research produced no adoptable plan, the day still runs the active rule without a
+      // plan. Options cannot compose without one, so build a controller-owned fallback plan:
+      // the active rule keeps 1 - optionBudget and the option sleeve gets its declared share.
+      // This is not model output and not new authority; the rule was already active and the
+      // option budget is declared in the execution policy.
+      if (
+        planForCycle === undefined &&
+        options.venue === "moomoo" &&
+        optionSleeveBudgetFraction > 0 &&
+        optionCandidates.length > 0 &&
+        strategies.length > 0 &&
+        typeof executionPolicy?.accountId === "string"
+      ) {
+        const sleeveIds = [...new Set(optionCandidates.map((candidate) => candidate.strategyId))];
+        const totalOptionBudget = Math.min(optionSleeveBudgetFraction, 0.05);
+        const perSleeve = totalOptionBudget / sleeveIds.length;
+        const trendBudget = (1 - totalOptionBudget) / strategies.length;
+        planForCycle = financePortfolioPlanSchema.parse({
+          asOf: options.asOf,
+          validUntil: null,
+          allocationPolicy: "until_replaced_v1",
+          venue: "moomoo",
+          accountId: executionPolicy.accountId,
+          conflictPolicy: "block",
+          allocations: [
+            ...strategies.map((bound) => ({
+              strategyId: bound.ruleId,
+              budgetFraction: trendBudget,
+            })),
+            ...sleeveIds.map((strategyId) => ({ strategyId, budgetFraction: perSleeve })),
+          ],
+          candidates: [],
+          provenance: {
+            kind: "finance_research_allocation",
+            receiptId: `daily-rule-fallback:${options.asOf}`,
+            evidenceIds: ["daily-rule-fallback"],
+          },
+        });
+        validateFinancePortfolioPlan(planForCycle, options.asOf, options.venue);
+      }
 
       // The moomoo readiness gate already ran above (before this call) and refused an unready run,
       // so by here a moomoo venue has passed its prerequisites. The cycle still dispatches moomoo to
