@@ -283,6 +283,20 @@ describe("attemptCycleOrder", () => {
     expect(result.refusals.join(" ")).toContain("insufficient buying power");
   });
 
+  it("keeps the venue's own reason from a dispatch error's cause", async () => {
+    const result = await attemptCycleOrder(async () => {
+      throw new Error("execution was not accepted by the venue", {
+        cause: new Error("order rejected: 模拟交易不支持止损限价单"),
+      });
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.refusals.join(" ")).toContain("cause=");
+    expect(result.refusals.join(" ")).toContain("止损限价单");
+  });
+
   it("contains an order whose fill state never resolved", async () => {
     const result = await attemptCycleOrder(async () => {
       throw new Error("Alpaca order ord-77 was submitted but its fill state is unknown");

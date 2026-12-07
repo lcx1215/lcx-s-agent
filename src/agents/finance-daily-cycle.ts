@@ -1155,7 +1155,12 @@ export async function attemptCycleOrder(
         `order path threw — ${error instanceof Error ? error.message : String(error)}` +
           (error instanceof FinanceExecutionSafetyUncertainError && error.causeDiagnostic
             ? ` (cause=${error.causeDiagnostic})`
-            : ""),
+            : error instanceof Error && error.cause instanceof Error
+              ? // A dispatch error carries the venue's own reason in `cause`. Dropping it left
+                // the 2026-12-04 ADI rejection undiagnosable: the record said only "execution
+                // was not accepted by the venue".
+                ` (cause=${error.cause.message})`
+              : ""),
       ]),
     });
   }
