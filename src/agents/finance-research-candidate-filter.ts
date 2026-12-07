@@ -3,11 +3,11 @@
  * compose, and explains every rejection.
  *
  * The generic candidate path lets the model name *any* instrument — a US equity, an OCC option,
- * or a crypto/derivative name. Only Alpaca (US equities) has a live execution adapter today;
- * option/crypto/forex require venue adapters that are not wired for placement yet. This module is
- * the honest seam: it keeps a candidate whose instruments the selected venue can place, and drops
- * the rest with a *named* warning instead of silently handing an OCC/crypto symbol to Alpaca and
- * watching it fail downstream.
+ * or a crypto/derivative name. moomoo places US equities and US listed options; Alpaca's wired
+ * adapter and the local paper simulator are equity-only; crypto/forex have no placement adapter.
+ * This module is the honest seam: it keeps a candidate whose instruments the selected venue can
+ * place, and drops the rest with a *named* warning instead of silently handing an OCC/crypto
+ * symbol to a venue that cannot place it and watching it fail downstream.
  *
  * Extracted from the daily-cycle operator so the exact same decision is unit-tested end-to-end
  * (candidate lands in the ledger → read back → dropped with a warning) and the operator does not
@@ -53,7 +53,7 @@ export function filterResearchCandidatesForVenue(
     const unsupported: Array<{ instrument: string; reason: string }> = [];
     for (const target of candidate.targets) {
       try {
-        assertInstrumentVenueSupported(target.instrument);
+        assertInstrumentVenueSupported(target.instrument, options.venue);
       } catch (error) {
         if (error instanceof UnsupportedVenueError) {
           unsupported.push({ instrument: error.instrument, reason: error.reason });

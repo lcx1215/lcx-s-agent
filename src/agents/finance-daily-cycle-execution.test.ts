@@ -758,6 +758,52 @@ describe("daily cycle execution data boundary", () => {
     expect(aapl?.weight).toBeCloseTo(0.5, 10); // only the equity sleeve's half, not 1.0
   });
 
+  it("drops a research sleeve the plan never budgeted instead of failing the whole cycle", async () => {
+    // An options/pair sleeve can emit without an allocation (its strategy id is not an active
+    // controller rule). Compose refuses an unallocated strategy by throwing, which used to take
+    // the trend orders down with it; the cycle now drops it and says so.
+    const portfolioPlan = {
+      asOf,
+      validUntil: "2026-12-31T00:00:00.000Z",
+      venue: "alpaca" as const,
+      accountId: "synthetic-account",
+      conflictPolicy: "block" as const,
+      allocations: [{ strategyId: "equity-sleeve", budgetFraction: 0.5 }],
+      candidates: [],
+      provenance: {
+        kind: "finance_research_allocation" as const,
+        receiptId: "research-receipt",
+        evidenceIds: ["evidence-1"],
+      },
+    };
+    const report = await runFinanceDailyCycle({
+      ...params,
+      place: false,
+      trendStrategies: [],
+      portfolioPlan,
+      researchCandidates: [
+        {
+          strategyId: "equity-sleeve",
+          basis: "price_strategy" as const,
+          evidenceReceiptId: "equity-evidence",
+          targets: [{ instrument: "AAPL", weight: 1, stance: "accumulate" as const }],
+        },
+        {
+          strategyId: "option-SPY",
+          basis: "price_strategy" as const,
+          evidenceReceiptId: "option-evidence",
+          targets: [{ instrument: "MSFT", weight: 1, stance: "accumulate" as const }],
+        },
+      ],
+    });
+    expect(report.researchCandidateWarnings.join("\n")).toContain(
+      "candidate option-SPY dropped: no budget allocation in the portfolio plan",
+    );
+    expect(report.researchCandidateCount).toBe(1);
+    expect(report.targets.map((target) => target.instrument)).toEqual(["AAPL"]);
+    expect(report.targets[0]?.weight).toBeCloseTo(0.5, 10);
+  });
+
   it("applies the realised-outcome rule review to a sleeve's budget before compose", async () => {
     const portfolioPlan = {
       asOf,

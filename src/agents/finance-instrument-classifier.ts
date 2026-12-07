@@ -18,7 +18,16 @@ export type FinanceInstrumentClass = "us_equity" | "option_occ" | "crypto" | "fo
 
 export type FinanceVenue = "alpaca" | "deribit" | "moomoo" | "unknown";
 
-const OCC_PATTERN = /^([A-Z]{1,6})(\d{6})([CP])(\d{8})$/;
+/**
+ * OCC option symbols, with or without the broker's left-padding spaces.
+ *
+ * OCC renders the root left-aligned in a six-character field, so moomoo returns
+ * `AAPL  261218C00150000` while a normalised form drops the padding to
+ * `AAPL261218C00150000`. Both name the same contract; classifying only the padded-free
+ * form made the padded one `unknown` here while `finance-instrument-contract.ts`
+ * recognised it as an option — two modules disagreeing about one symbol.
+ */
+const OCC_PATTERN = /^([A-Z]{1,6})\s{0,6}(\d{6})([CP])(\d{8})$/;
 
 /** Fiat currencies, used to tell foreign-exchange pairs (both sides fiat) from crypto pairs. */
 const FIAT_CURRENCIES = new Set([
@@ -160,9 +169,15 @@ export function routeFinanceInstrument(instrument: string): InstrumentRoute {
     case "option_occ":
       return {
         instrumentClass,
-        requiredVenue: "deribit",
-        supported: false,
-        reason: "OCC option requires a listed-options venue adapter (not yet wired for placement)",
+        // US listed options are placed through the moomoo STOCK_AND_OPTION account. Placement is
+        // supported: verified on 2026-12-07 against the paper account — a real AAPL call was
+        // accepted (order 842652) and cancelled, and the bridge now normalises the OCC strike
+        // padding. What is NOT available is option market data (no OPRA permission), so the
+        // caller must supply a limit price rather than read a quote.
+        requiredVenue: "moomoo",
+        supported: true,
+        reason:
+          "OCC option routes to the moomoo STOCK_AND_OPTION account; pricing needs a supplied limit",
       };
     case "crypto":
       return {

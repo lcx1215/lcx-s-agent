@@ -33,10 +33,10 @@ import { resolveFinanceCredentialEnv } from "../../src/agents/finance-credential
 import { createDeribitPublicCollectionAdapters } from "../../src/agents/finance-deribit-collection.js";
 import { createFmpFreeBasicEodCollectionAdapter } from "../../src/agents/finance-free-market-collection-adapters.js";
 import {
+  createFinanceMarketCollectionRegistry,
   type FinanceMarketCollectionItem,
   runFinanceMarketCollectionRefresh,
 } from "../../src/agents/finance-market-collection-registry.js";
-import { createRegisteredCapabilityAdapters } from "../../src/agents/finance-registered-capability-adapters.js";
 import { resolveFinanceStateDir } from "../../src/agents/finance-state-dir.js";
 
 type SleeveResult = {
@@ -167,24 +167,19 @@ async function runOptionSleeve(
   underlying: string,
   invokeModel: EmitModelInvoker,
   directory: string,
-  apiKey: string,
+  keys: {
+    massiveApiKey: string;
+    fmpApiKey: string;
+    alpacaKeyId: string;
+    alpacaSecretKey: string;
+  },
   signal?: AbortSignal,
 ): Promise<SleeveResult> {
-  const now = new Date().toISOString();
-  const chain = await runFinanceMarketCollectionRefresh({
-    request: {
-      collection: "options_chain",
-      instrument: underlying,
-      assetClass: "us_equity",
-      asOf: now,
-      limit: 200,
-    } as never,
-    adapters: createRegisteredCapabilityAdapters({ fmpApiKey: apiKey }).filter(
-      (a) => a.id === "massive_us_equity_options_chain",
-    ),
-  });
-  const rows = (chain.records ?? []) as FinanceMarketCollectionItem[];
-  const bars = await fetchEodBars(underlying, apiKey, signal);
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  // The underlying's EOD bars are needed for both the spot and the trend side. Without a spot
+  // there is no strike window to ask for and no way to judge moneyness.
+  const bars = await fetchEodBars(underlying, keys.fmpApiKey, signal);
   const spot = bars.length > 0 ? bars[bars.length - 1].close : 0;
   if (spot <= 0) {
     return {
@@ -193,6 +188,41 @@ async function runOptionSleeve(
       reason: "no underlying spot available",
     };
   }
+  // A 260-record page cannot hold every strike of every expiry (SPY lists daily expirations),
+  // so ask for ONE weekly expiry around 35 DTE and strikes within ±4% of spot — enough to span
+  // roughly delta 0.25-0.75. Without this the page is truncated at the lowest strikes and the
+  // near-the-money contracts never reach the summariser.
+  const expiration = optionExpiryWindow(nowMs);
+  const chain = await runFinanceMarketCollectionRefresh({
+    request: {
+      collection: "options_chain",
+      instrument: underlying,
+      assetClass: "us_equity",
+      asOf: now,
+      limit: 260,
+      fromDate: expiration.fromDate,
+      toDate: expiration.toDate,
+      strikePriceGte: Math.max(0.01, spot * 0.96),
+      strikePriceLte: spot * 1.04,
+    } as never,
+    // Options-chain adapters live in the full market-collection registry, NOT in
+    // `createRegisteredCapabilityAdapters` (which carries only capability endpoints and no
+    // options chain). Using the narrow factory here made the filter below always empty, so
+    // the sleeve reported "no chain" no matter which keys were present — a dead path that
+    // looked like missing data. Alpaca is preferred (it returns IV + greeks + a two-sided
+    // quote); Massive is the fallback.
+    adapters: createFinanceMarketCollectionRegistry({
+      ...(keys.alpacaKeyId.trim() ? { alpacaApiKeyId: keys.alpacaKeyId } : {}),
+      ...(keys.alpacaSecretKey.trim() ? { alpacaApiSecretKey: keys.alpacaSecretKey } : {}),
+      ...(keys.massiveApiKey.trim() ? { massiveApiKey: keys.massiveApiKey } : {}),
+    }).filter(
+      (a) =>
+        a.id === "alpaca_us_equity_options_chain" || a.id === "massive_us_equity_options_chain",
+    ),
+  });
+  // The chain comes from Alpaca (Massive as fallback); the underlying's EOD bars come from
+  // FMP. Two providers, two keys — reusing one for the other silently yields spot=0.
+  const rows = dedupeOptionChainRows((chain.records ?? []) as FinanceMarketCollectionItem[]);
   const out = await emitOptionsCandidate({
     directory,
     strategyId: `option-${underlying}`.slice(0, 60),
@@ -200,9 +230,80 @@ async function runOptionSleeve(
     invokeModel,
     rows,
     options: { asOf: now, underlyingSpot: spot, underlyingSpotAt: bars[bars.length - 1].timestamp },
+    // Without a directional read the model can only judge whether premium is rich, and the
+    // honest answer to "buy a leg at rich IV with no thesis" is always no. The same monthly
+    // trend the equity engine sizes on supplies the direction; the option is the expression,
+    // not a separate forecast.
+    direction: optionDirectionFromBars(bars),
     signal,
   });
   return { sleeve: `option:${underlying}`, emitted: out.emitted, reason: out.reason };
+}
+
+/**
+ * One weekly expiration around 35 DTE (inside the 30-60 band), widened by one day on each side
+ * so a holiday Thursday/Friday listing is still included.
+ */
+function optionExpiryWindow(nowMs: number): { fromDate: string; toDate: string } {
+  const day = 86_400_000;
+  const target = new Date(nowMs + 35 * day);
+  const daysToFriday = (5 - target.getUTCDay() + 7) % 7;
+  target.setUTCDate(target.getUTCDate() + daysToFriday);
+  const fridayMs = Date.parse(`${target.toISOString().slice(0, 10)}T00:00:00.000Z`);
+  return {
+    fromDate: new Date(fridayMs - day).toISOString().slice(0, 10),
+    toDate: new Date(fridayMs + day).toISOString().slice(0, 10),
+  };
+}
+
+/**
+ * Both chain adapters can succeed in one refresh (Alpaca and Massive). Concatenating them would
+ * double-count every contract and mix `O:`-prefixed tickers with bare ones, so keep one row per
+ * normalized OCC symbol and prefer Alpaca's record (it carries IV/greeks and the bare symbol).
+ */
+function dedupeOptionChainRows(
+  records: readonly FinanceMarketCollectionItem[],
+): FinanceMarketCollectionItem[] {
+  const sorted = records.toSorted((left, right) => {
+    const score = (row: FinanceMarketCollectionItem) =>
+      row.providerName === "alpaca-us-equity-options-chain" ? 0 : 1;
+    return score(left) - score(right);
+  });
+  const byTicker = new Map<string, FinanceMarketCollectionItem>();
+  for (const record of sorted) {
+    const data = (record.data ?? {}) as Record<string, unknown>;
+    const details = (data.details ?? {}) as Record<string, unknown>;
+    const raw = typeof details.ticker === "string" ? details.ticker : record.itemId;
+    const key = raw.replace(/^O:/u, "");
+    if (!byTicker.has(key)) {
+      byTicker.set(key, record);
+    }
+  }
+  return [...byTicker.values()];
+}
+
+/**
+ * Monthly trend of the underlying, used only to tell the options sleeve which side of the
+ * chain to look at. Mirrors the equity engine's monthly-momentum read (last close vs the
+ * close ~1 month back); an unusable bar series yields `undefined` and the sleeve falls back
+ * to "no direction", which is an honest refusal rather than a guessed side.
+ */
+function optionDirectionFromBars(
+  bars: readonly { timestamp: string; close: number }[],
+): { lookbackReturn: number; side: "call" | "put" } | undefined {
+  if (bars.length < 22) {
+    return undefined;
+  }
+  const latest = bars[bars.length - 1];
+  const prior = bars[bars.length - 22];
+  if (!latest || !prior || prior.close <= 0 || latest.close <= 0) {
+    return undefined;
+  }
+  const lookbackReturn = latest.close / prior.close - 1;
+  if (!Number.isFinite(lookbackReturn)) {
+    return undefined;
+  }
+  return { lookbackReturn, side: lookbackReturn >= 0 ? "call" : "put" };
 }
 
 async function runCryptoSleeve(
@@ -284,6 +385,13 @@ export async function runFinanceCandidateResearch(
     LCX_FINANCE_STATE_DIR: directory,
   }) as Record<string, unknown>;
   const apiKey = typeof env.FMP_API_KEY === "string" ? env.FMP_API_KEY : "";
+  // The options-chain adapter is a Massive one; it needs its own key, not the FMP one.
+  const massiveApiKey = typeof env.MASSIVE_API_KEY === "string" ? env.MASSIVE_API_KEY : "";
+  // Alpaca is read here ONLY as an options-data source. Placement stays with
+  // `routeFinanceInstrument` (moomoo today); a data dependency is not a venue commitment.
+  const alpacaKeyId = typeof env.ALPACA_API_KEY_ID === "string" ? env.ALPACA_API_KEY_ID : "";
+  const alpacaSecretKey =
+    typeof env.ALPACA_API_SECRET_KEY === "string" ? env.ALPACA_API_SECRET_KEY : "";
   const invokeModel = deps.invokeModel ?? invokeModelViaAgent;
 
   const pairs = splitList(readArg(args, "--pair"));
@@ -304,7 +412,15 @@ export async function runFinanceCandidateResearch(
   }
   for (const underlying of options) {
     try {
-      results.push(await runOptionSleeve(underlying, invokeModel, directory, apiKey, deps.signal));
+      results.push(
+        await runOptionSleeve(
+          underlying,
+          invokeModel,
+          directory,
+          { massiveApiKey, fmpApiKey: apiKey, alpacaKeyId, alpacaSecretKey },
+          deps.signal,
+        ),
+      );
     } catch (error) {
       results.push({
         sleeve: `option:${underlying}`,

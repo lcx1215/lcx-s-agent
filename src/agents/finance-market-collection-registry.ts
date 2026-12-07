@@ -90,6 +90,9 @@ export type FinanceMarketCollectionRequest = Readonly<{
   seriesId?: string;
   fromDate?: string;
   toDate?: string;
+  /** Options only: keep the limited page on contracts near the underlying's price. */
+  strikePriceGte?: number;
+  strikePriceLte?: number;
   limit?: number;
 }>;
 
@@ -258,7 +261,34 @@ function normalizeRequest(request: FinanceMarketCollectionRequest): FinanceMarke
     seriesId: request.seriesId?.trim() || undefined,
     fromDate: assertIsoDate(request.fromDate, "fromDate"),
     toDate: assertIsoDate(request.toDate, "toDate"),
+    ...normalizedStrikeWindow(request),
     limit,
+  };
+}
+
+/**
+ * A 260-record page cannot hold every strike of every expiry (SPY lists daily expirations with
+ * hundreds of strikes), so an options request may name a strike window. Without it the page is
+ * truncated at the lowest strikes and the near-the-money contracts never reach the summariser.
+ */
+function normalizedStrikeWindow(request: FinanceMarketCollectionRequest): {
+  strikePriceGte?: number;
+  strikePriceLte?: number;
+} {
+  const gte = request.strikePriceGte;
+  const lte = request.strikePriceLte;
+  if (gte !== undefined && (!Number.isFinite(gte) || gte <= 0)) {
+    throw new Error("strikePriceGte must be a positive number");
+  }
+  if (lte !== undefined && (!Number.isFinite(lte) || lte <= 0)) {
+    throw new Error("strikePriceLte must be a positive number");
+  }
+  if (gte !== undefined && lte !== undefined && gte > lte) {
+    throw new Error("strikePriceGte must not exceed strikePriceLte");
+  }
+  return {
+    ...(gte === undefined ? {} : { strikePriceGte: gte }),
+    ...(lte === undefined ? {} : { strikePriceLte: lte }),
   };
 }
 
@@ -647,6 +677,182 @@ export function createMassiveOptionsChainCollectionAdapter(options: {
       });
     },
   };
+}
+
+/**
+ * Alpaca options chain — a READ-ONLY market-data source.
+ *
+ * This adapter exists because moomoo's paper account has no OPRA option market-data
+ * permission, so `get_option_chain` returns "无权限获取美国市场期权行情". Alpaca's data API
+ * answers with what the option analysis needs: `impliedVolatility`, `greeks` and a
+ * two-sided `latestQuote`. Open interest is not in the snapshot, so the contracts endpoint
+ * is read as a second call and merged by ticker; a contract without OI stays `null` and is
+ * filtered out downstream rather than being guessed.
+ *
+ * It carries NO execution meaning. Where an option is *placed* is decided by
+ * `routeFinanceInstrument` (moomoo today, another venue tomorrow); this adapter only
+ * supplies evidence. Do not read a data dependency here as a venue commitment.
+ */
+export function createAlpacaOptionsChainCollectionAdapter(options: {
+  keyId: string;
+  secretKey: string;
+  feed?: string;
+  fetchImpl?: FetchImpl;
+}): FinanceMarketCollectionAdapter {
+  const keyId = requiredText(options.keyId, "Alpaca key id");
+  const secretKey = requiredText(options.secretKey, "Alpaca secret key");
+  // `ALPACA_DATA_FEED` defaults to `iex`, which is a STOCK feed and is rejected by the options
+  // snapshot endpoint. Options accept only `opra` (needs a signed OPRA agreement) and
+  // `indicative` (free); anything else falls back to `indicative` instead of sending a 400.
+  const requestedFeed = options.feed?.trim().toLowerCase();
+  const feed = requestedFeed === "opra" ? "opra" : "indicative";
+  const headers = { "APCA-API-KEY-ID": keyId, "APCA-API-SECRET-KEY": secretKey };
+  return {
+    id: "alpaca_us_equity_options_chain",
+    providerName: "alpaca-us-equity-options-chain",
+    providerRole: "primary_market_data",
+    priority: 12,
+    supports: (request) => massMarketRequest(request) && request.collection === "options_chain",
+    collect: async (request) => {
+      const underlying = request.instrument.toUpperCase();
+      // Alpaca caps one snapshot page at 1000 contracts. Without a lower expiry bound the page
+      // is filled by the nearest expirations (SPY lists daily), so a 30-60 DTE window would
+      // never be reached. `request.fromDate` is the caller's tradeable window start.
+      const limit = Math.min(request.limit ?? 50, 1_000);
+      const asOfDate = /^\d{4}-\d{2}-\d{2}/u.test(request.asOf)
+        ? request.asOf.slice(0, 10)
+        : undefined;
+      const expirationFrom = request.fromDate ?? asOfDate;
+      const snapshotBase = `https://data.alpaca.markets/v1beta1/options/snapshots/${encodeURIComponent(underlying)}`;
+      const snapshotParams: Record<string, string | number> = { limit, feed };
+      if (expirationFrom !== undefined) {
+        snapshotParams.expiration_date_gte = expirationFrom;
+      }
+      if (request.toDate !== undefined) {
+        snapshotParams.expiration_date_lte = request.toDate;
+      }
+      if (request.strikePriceGte !== undefined) {
+        snapshotParams.strike_price_gte = request.strikePriceGte;
+      }
+      if (request.strikePriceLte !== undefined) {
+        snapshotParams.strike_price_lte = request.strikePriceLte;
+      }
+      const snapshotPayload = (await fetchJson(
+        resolveFinanceFetch(options.fetchImpl),
+        apiUrl(snapshotBase, snapshotParams),
+        headers,
+      )) as { snapshots?: Record<string, unknown> };
+      const snapshots = snapshotPayload.snapshots ?? {};
+
+      // Open interest lives on the contracts endpoint, not the snapshot. Ask for the same
+      // window and merge by ticker; a failure here degrades OI to null (filtered later)
+      // rather than losing the quotes and IV that are already in hand.
+      const openInterestByTicker = new Map<string, number>();
+      try {
+        const contractsBase = "https://paper-api.alpaca.markets/v2/options/contracts";
+        const contractParams: Record<string, string | number> = {
+          underlying_symbols: underlying,
+          limit: 1_000,
+          status: "active",
+        };
+        if (expirationFrom !== undefined) {
+          contractParams.expiration_date_gte = expirationFrom;
+        }
+        if (request.toDate) {
+          contractParams.expiration_date_lte = request.toDate;
+        }
+        if (request.strikePriceGte !== undefined) {
+          contractParams.strike_price_gte = request.strikePriceGte;
+        }
+        if (request.strikePriceLte !== undefined) {
+          contractParams.strike_price_lte = request.strikePriceLte;
+        }
+        const contractsPayload = (await fetchJson(
+          resolveFinanceFetch(options.fetchImpl),
+          apiUrl(contractsBase, contractParams),
+          headers,
+        )) as { option_contracts?: readonly Record<string, unknown>[] };
+        for (const contract of contractsPayload.option_contracts ?? []) {
+          const symbol = textValue(contract.symbol);
+          const oi = Number(contract.open_interest);
+          if (symbol && Number.isFinite(oi)) {
+            openInterestByTicker.set(symbol, oi);
+          }
+        }
+      } catch {
+        // OI is optional evidence; its absence must not void the chain.
+      }
+
+      const items: FinanceMarketCollectionItem[] = [];
+      for (const [ticker, raw] of Object.entries(snapshots)) {
+        const snapshot = (raw ?? {}) as Record<string, unknown>;
+        const quote = (snapshot.latestQuote ?? {}) as Record<string, unknown>;
+        const trade = (snapshot.latestTrade ?? {}) as Record<string, unknown>;
+        const day = (snapshot.dailyBar ?? {}) as Record<string, unknown>;
+        const greeks = (snapshot.greeks ?? {}) as Record<string, unknown>;
+        const openInterest = openInterestByTicker.get(ticker);
+        items.push(
+          buildItem(request, {
+            itemId: ticker,
+            providerName: "alpaca-us-equity-options-chain",
+            providerRole: "primary_market_data",
+            sourceFamily: "market_data_api",
+            sourceTimestamp: sourceTimestamp(
+              quote.t ?? trade.t ?? day.t ?? snapshot.updatedAt,
+              request.asOf,
+            ),
+            delayStatus: "delayed",
+            sourceUrlOrArtifact: `alpaca:options:${underlying}:${ticker}`,
+            data: {
+              details: {
+                ticker,
+                contract_type: optionRightFromTicker(ticker),
+                strike_price: optionStrikeFromTicker(ticker),
+                expiration_date: optionExpiryFromTicker(ticker),
+                implied_volatility: snapshot.impliedVolatility,
+                open_interest: openInterest === undefined ? null : openInterest,
+              },
+              greeks,
+              last_quote: { bid: quote.bp, ask: quote.ap, last_updated: quote.t },
+            },
+          }),
+        );
+      }
+      return items.slice(0, limit);
+    },
+  };
+}
+
+/** `AAPL261211C00345000` -> `call`; anything else -> undefined (the row is then dropped). */
+function optionRightFromTicker(ticker: string): "call" | "put" | undefined {
+  const match = /^[A-Z]{1,6}\d{6}([CP])\d{8}$/u.exec(ticker);
+  return match === null ? undefined : match[1] === "C" ? "call" : "put";
+}
+
+/** `AAPL261211C00345000` -> 345 (OCC strike is price*1000, zero-padded to eight digits). */
+function optionStrikeFromTicker(ticker: string): number | undefined {
+  const match = /^[A-Z]{1,6}\d{6}[CP](\d{8})$/u.exec(ticker);
+  if (match === null) {
+    return undefined;
+  }
+  const strike = Number(match[1]) / 1_000;
+  return Number.isFinite(strike) && strike > 0 ? strike : undefined;
+}
+
+/** `AAPL261211C00345000` -> `2026-12-11`. */
+function optionExpiryFromTicker(ticker: string): string | undefined {
+  const match = /^[A-Z]{1,6}(\d{6})[CP]\d{8}$/u.exec(ticker);
+  if (match === null) {
+    return undefined;
+  }
+  const raw = match[1];
+  const year = 2_000 + Number(raw.slice(0, 2));
+  const month = Number(raw.slice(2, 4));
+  const day = Number(raw.slice(4, 6));
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return undefined;
+  }
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
 function createMassiveCorporateActionAdapter(options: {
@@ -1489,6 +1695,18 @@ export function createFinanceMarketCollectionRegistry(
     adapters.push(
       createYahooPublicEodHistoryCollectionAdapter({ fetchImpl: options.fetchImpl }),
       createYahooFinanceRssCollectionAdapter({ fetchImpl: options.fetchImpl }),
+    );
+  }
+  if (options.alpacaApiKeyId?.trim() && options.alpacaApiSecretKey?.trim()) {
+    // Read-only options evidence. Placement stays wherever `routeFinanceInstrument` says
+    // (moomoo today); using Alpaca for the chain is a data choice, not a venue choice.
+    adapters.push(
+      createAlpacaOptionsChainCollectionAdapter({
+        keyId: options.alpacaApiKeyId,
+        secretKey: options.alpacaApiSecretKey,
+        ...(options.alpacaDataFeed === undefined ? {} : { feed: options.alpacaDataFeed }),
+        fetchImpl: options.fetchImpl,
+      }),
     );
   }
   if (options.massiveApiKey?.trim()) {

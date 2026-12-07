@@ -193,6 +193,79 @@ describe("options candidate emission (④)", () => {
     expect(read.candidates[0].targets[0].instrument).toBe("AAPL261218C00150000");
   });
 
+  it("refuses an emit decision whose only target had an illegal stance", async () => {
+    const directory = await storeDirectory();
+    const out = await emitOptionsCandidate({
+      directory,
+      strategyId: "options-gamma",
+      evidenceReceiptId: "ev-opt",
+      invokeModel: async () =>
+        JSON.stringify({
+          emit: true,
+          targets: [{ instrument: "AAPL261218C00150000", weight: 0.3, stance: "buy" }],
+          rationale: "wrong vocabulary",
+        }),
+      rows: optionRows(),
+      options: {
+        asOf: "2026-12-01T00:00:00.000Z",
+        underlyingSpot: 150,
+        underlyingSpotAt: "2026-12-01T00:00:00.000Z",
+      },
+    });
+    expect(out.emitted).toBe(false);
+    expect(String(out.reason)).toMatch(/no valid target/i);
+    const read = await readFinancePortfolioCandidateLedger(directory);
+    expect(read.candidates).toHaveLength(0);
+  });
+
+  it("reports a ledger rejection instead of claiming an emission", async () => {
+    const directory = await storeDirectory();
+    const out = await emitOptionsCandidate({
+      directory,
+      strategyId: "options-gamma",
+      evidenceReceiptId: "ev-opt",
+      invokeModel: async () =>
+        JSON.stringify({
+          emit: true,
+          targets: [{ instrument: "AAPL261218C00150000", weight: 1.5, stance: "accumulate" }],
+          rationale: "oversized",
+        }),
+      rows: optionRows(),
+      options: {
+        asOf: "2026-12-01T00:00:00.000Z",
+        underlyingSpot: 150,
+        underlyingSpotAt: "2026-12-01T00:00:00.000Z",
+      },
+    });
+    expect(out.emitted).toBe(false);
+    expect(String(out.reason)).toMatch(/candidate ledger rejected/i);
+    expect(out.toolResult?.ok).toBe(false);
+  });
+
+  it("gives the model the legal stance vocabulary, concrete contracts and the trend side", async () => {
+    let prompt = "";
+    const out = await emitOptionsCandidate({
+      directory: await storeDirectory(),
+      strategyId: "options-gamma",
+      evidenceReceiptId: "ev-opt",
+      invokeModel: async (input: string) => {
+        prompt = input;
+        return JSON.stringify({ emit: false, reason: "capture only" });
+      },
+      rows: optionRows(),
+      options: {
+        asOf: "2026-12-01T00:00:00.000Z",
+        underlyingSpot: 150,
+        underlyingSpotAt: "2026-12-01T00:00:00.000Z",
+      },
+      direction: { lookbackReturn: 0.05, side: "call" },
+    });
+    expect(out.emitted).toBe(false);
+    expect(prompt).toContain('stance MUST be one of "accumulate" | "reduce" | "neutral"');
+    expect(prompt).toContain("directional side is CALL");
+    expect(prompt).toContain("AAPL");
+  });
+
   it("refuses when the chain is insufficient (no eligible contracts)", async () => {
     const directory = await storeDirectory();
     const out = await emitOptionsCandidate({

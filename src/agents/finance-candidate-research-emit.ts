@@ -124,7 +124,25 @@ function buildPairPrompt(diagnostic: PairSpreadDiagnostics): string {
   ].join("\n");
 }
 
-function buildOptionsPrompt(summary: FinanceOptionsChainSummary): string {
+function buildOptionsPrompt(
+  summary: FinanceOptionsChainSummary,
+  direction?: { lookbackReturn: number; side: "call" | "put" },
+): string {
+  // The model is asked for a concrete OCC symbol, so it must SEE concrete contracts. Before
+  // 2026-12-07 this prompt carried only aggregate statistics (median IV, put/call OI, gamma)
+  // and no ticker, expiration or strike — every reply then said "no OCC symbol can be
+  // constructed", which read like a market-data gap but was a missing-evidence gap.
+  const contractLines = summary.representatives.map(
+    (contract) =>
+      `- ${contract.ticker}: ${contract.contractType} strike=${contract.strike} expiry=${contract.expiration} ` +
+      `bid=${contract.bid} ask=${contract.ask} mid=${contract.mid} spreadPct=${contract.spreadPct} ` +
+      `IV=${contract.impliedVolatility} OI=${contract.openInterest ?? "null"} ` +
+      `delta=${contract.greeks.delta} gamma=${contract.greeks.gamma} theta=${contract.greeks.theta} vega=${contract.greeks.vega}`,
+  );
+  const expirationLines = summary.expirations.map(
+    (expiration) =>
+      `- ${expiration.expiration}: contracts=${expiration.contracts} medianIV=${expiration.medianImpliedVolatility} OI=${expiration.openInterest}`,
+  );
   return [
     "You are an options research analyst. A research-only options-chain summary has been",
     "computed. Decide whether to emit an option-structure candidate (e.g. a long option leg,",
@@ -140,9 +158,24 @@ function buildOptionsPrompt(summary: FinanceOptionsChainSummary): string {
     "- openInterestWeightedGamma: " + (summary.openInterestWeightedGamma ?? "null"),
     "- warnings: " + summary.warnings.join("; "),
     "",
+    // The side comes from the same monthly trend the equity engine sizes on. Without it the
+    // only defensible answer is "do not buy premium", which is what every earlier run said.
+    direction === undefined
+      ? "Underlying trend: unavailable (no usable monthly bar series) — a directional leg is not justified."
+      : `Underlying trend: 1-month return ${(direction.lookbackReturn * 100).toFixed(2)}% ⇒ directional side is ${direction.side.toUpperCase()}.`,
+    "",
+    "Tradeable contracts nearest the money (use ONE of these exact tickers if you emit):",
+    ...(contractLines.length > 0 ? contractLines : ["- (none passed the liquidity gates)"]),
+    "",
+    "Expirations present in the chain:",
+    ...(expirationLines.length > 0 ? expirationLines : ["- (none)"]),
+    "",
     "Use OCC option symbols (root + YYMMDD + C/P + zero-padded strike*1000), e.g.",
     "AAPL261218C00150000. Emit only if the chain is usable and the structure is justified by",
     "the evidence (IV richness, skew, gamma). weights in [0,1].",
+    // The ledger rejects any other stance, and a rejected target used to surface as a
+    // successful emission because the tool result was never checked. State the vocabulary.
+    'stance MUST be one of "accumulate" | "reduce" | "neutral" (not long/short/buy/sell).',
     "",
     'Reply with JSON only: {"emit": boolean, "targets": [{"instrument","weight","stance"}], "rationale": string}.',
     'If not emitting, reply {"emit": false, "reason": string}.',
@@ -280,6 +313,8 @@ export async function emitOptionsCandidate(params: {
   evidenceReceiptId: string;
   rows: readonly FinanceMarketCollectionItem[];
   options: FinanceOptionsChainSummaryOptions;
+  /** Underlying's own trend read; the sleeve needs a side, not only a rich/cheap verdict. */
+  direction?: { lookbackReturn: number; side: "call" | "put" };
   directory?: string;
   invokeModel?: EmitModelInvoker;
   signal?: AbortSignal;
@@ -292,10 +327,20 @@ export async function emitOptionsCandidate(params: {
     return { emitted: false, reason: "no model invoker available", summary };
   }
   const decision = parseEmitDecision(
-    await params.invokeModel(buildOptionsPrompt(summary), params.signal),
+    await params.invokeModel(buildOptionsPrompt(summary, params.direction), params.signal),
   );
   if (!decision.emit) {
     return { emitted: false, reason: decision.reason, summary };
+  }
+  // A decision with emit:true but no surviving target (e.g. every stance was invalid) is a
+  // refusal, not an emission. Reporting it as emitted hid a ledger rejection behind a
+  // success line, so the sleeve looked productive while writing nothing.
+  if ((decision.targets ?? []).length === 0) {
+    return {
+      emitted: false,
+      reason: "model chose emit but supplied no valid target (instrument/weight/stance)",
+      summary,
+    };
   }
   const toolResult = await recordViaTool({
     strategyId: params.strategyId,
@@ -304,6 +349,22 @@ export async function emitOptionsCandidate(params: {
     rationale: decision.rationale,
     directory: params.directory,
   });
+  if (toolResult.ok !== true) {
+    // The ledger refused the write. Surface the ledger's own reason instead of claiming a
+    // candidate that does not exist. The reason may be absent or non-string (a nested error
+    // object); stringify it rather than letting `String(unknown)` print `[object Object]`.
+    const rejection = [toolResult.reason, toolResult.error].find(
+      (value): value is string => typeof value === "string" && value.trim().length > 0,
+    );
+    return {
+      emitted: false,
+      reason:
+        "candidate ledger rejected the emission: " +
+        (rejection ?? JSON.stringify(toolResult).slice(0, 300)),
+      summary,
+      toolResult,
+    };
+  }
   return { emitted: true, summary, toolResult };
 }
 

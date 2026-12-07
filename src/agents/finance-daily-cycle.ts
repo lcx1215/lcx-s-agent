@@ -1671,7 +1671,26 @@ export async function runFinanceDailyCycle(
     venue: params.venue ?? "paper",
   });
   researchCandidateWarnings.push(...researchFilter.warnings);
-  const researchCandidateCount = researchFilter.candidates.length;
+  // "The choice is free; the budget is not": a research sleeve that the plan did not allocate
+  // cannot reach compose. Enforce that here instead of letting compose throw — an unallocated
+  // `option-SPY` candidate used to take the whole day down with it, including the trend orders.
+  // A zero-budget allocation already skips in compose; an absent one is dropped with a warning.
+  const allocatedStrategyIds = new Set(
+    (params.portfolioPlan?.allocations ?? []).map((allocation) => allocation.strategyId),
+  );
+  const budgetedResearchCandidates =
+    params.portfolioPlan === undefined
+      ? researchFilter.candidates
+      : researchFilter.candidates.filter((candidate) => {
+          if (allocatedStrategyIds.has(candidate.strategyId)) {
+            return true;
+          }
+          researchCandidateWarnings.push(
+            `candidate ${candidate.strategyId} dropped: no budget allocation in the portfolio plan`,
+          );
+          return false;
+        });
+  const researchCandidateCount = budgetedResearchCandidates.length;
   // A funded sleeve whose only candidate was dropped must not kill the whole run: compose refuses a
   // positive budget with no candidate. Withhold that budget to cash (never redistribute it to other
   // sleeves) and say so, instead of throwing away the day's trend orders too.
@@ -1720,7 +1739,7 @@ export async function runFinanceDailyCycle(
     ? composeFinancePortfolioTargets(planForCompose, [
         ...candidates,
         ...planForCompose.candidates,
-        ...researchFilter.candidates,
+        ...budgetedResearchCandidates,
       ])
     : undefined;
   let targets: FinanceDailyCycleTarget[] = portfolio

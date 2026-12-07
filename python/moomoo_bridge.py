@@ -39,6 +39,7 @@ Only US equities are targeted (TrdMarket.US), per the integration decision.
 import json
 import math
 import os
+import re
 import sys
 import time
 import traceback
@@ -362,6 +363,26 @@ def _resolve_account_id(payload, trd_env):
 
 _MARKET_PREFIXES = ("US.", "HK.", "SH.", "SZ.", "SG.", "JP.", "AU.", "MY.", "CA.")
 
+# OCC option symbol: root (1-6 letters, optionally space-padded), YYMMDD, C/P, strike*1000
+# padded to eight digits — e.g. "AAPL261211C00345000".
+_OCC_OPTION_RE = re.compile(r"^([A-Z]{1,6})\s{0,6}(\d{6})([CP])(\d{8})$")
+
+
+def _occ_to_moomoo(value):
+    """Rewrite an OCC option symbol to the form OpenD accepts, or return it unchanged.
+
+    OCC pads the strike to eight digits (`AAPL261211C00345000`); OpenD wants the same
+    strike*1000 with no padding (`AAPL261211C345000`). Before 2026-12-07 the padded form
+    went to the venue verbatim and every option order was refused with "美股找不到" —
+    the contract existed, the code was simply wrong. Verified against the paper account:
+    `US.AAPL261211C345000` and `US.F261218C13000` are accepted, the padded forms are not.
+    """
+    match = _OCC_OPTION_RE.match(value)
+    if match is None:
+        return value
+    root, expiry, right, strike = match.groups()
+    return "%s%s%s%d" % (root, expiry, right, int(strike))
+
 
 def _to_code(instrument):
     """AAPL -> US.AAPL, BRK.B -> US.BRK.B; an already market-qualified code is passed through.
@@ -369,9 +390,20 @@ def _to_code(instrument):
     A dot alone does not mean "qualified": US share classes (BRK.B, BF.B) contain one. Before
     2026-11-24 BRK.B went to OpenD as the code "BRK.B", which matches no market, so its quote
     failed every day and a top-weighted target could never be bought.
+
+    An OCC option symbol is normalised to OpenD's unpadded strike form first; see
+    `_occ_to_moomoo`. The prefix is split off before normalising so `US.AAPL261211C00345000`
+    and `AAPL261211C00345000` both reach the venue as `US.AAPL261211C345000`.
     """
     value = str(instrument).strip().upper()
-    return value if value.startswith(_MARKET_PREFIXES) else "US." + value
+    prefix = ""
+    for candidate in _MARKET_PREFIXES:
+        if value.startswith(candidate):
+            prefix = candidate
+            value = value[len(candidate) :]
+            break
+    value = _occ_to_moomoo(value)
+    return prefix + value if prefix else "US." + value
 
 
 def _ensure_quote_context():

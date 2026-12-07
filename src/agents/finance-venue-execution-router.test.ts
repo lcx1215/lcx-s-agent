@@ -33,17 +33,15 @@ describe("finance_venue_execution_router", () => {
     expect(route.supported).toBe(true);
   });
 
-  it("throws UnsupportedVenueError for an OCC option, naming the required venue", () => {
-    expect(() => assertInstrumentVenueSupported("AAPL261218C00150000")).toThrow(
-      UnsupportedVenueError,
-    );
-    try {
-      assertInstrumentVenueSupported("AAPL261218C00150000");
-    } catch (error) {
-      expect(error).toBeInstanceOf(UnsupportedVenueError);
-      const typed = error as UnsupportedVenueError;
-      expect(typed.instrumentClass).toBe("option_occ");
-      expect(typed.requiredVenue).toBe("deribit");
+  it("accepts an OCC option on moomoo and refuses it where no option adapter is wired", () => {
+    const route = assertInstrumentVenueSupported("AAPL261218C00150000", "moomoo:paper");
+    expect(route.instrumentClass).toBe("option_occ");
+    expect(route.requiredVenue).toBe("moomoo");
+    expect(route.supported).toBe(true);
+    for (const venue of ["alpaca", "paper"]) {
+      expect(() => assertInstrumentVenueSupported("AAPL261218C00150000", venue)).toThrow(
+        UnsupportedVenueError,
+      );
     }
   });
 
@@ -82,11 +80,11 @@ describe("finance_venue_execution_router", () => {
 
     it("surfaces an unsupported instrument as a readable, structured warning", () => {
       const moomoo = fakeAdapter("moomoo:live", ["AAPL"]);
-      const attempt = trySelectVenueAdapter("AAPL261218C00150000", [moomoo]);
+      const attempt = trySelectVenueAdapter("BTC-PERPETUAL", [moomoo]);
       expect(attempt.ok).toBe(false);
       if (!attempt.ok) {
         expect(attempt.code).toBe("unsupported_venue");
-        expect(attempt.instrument).toBe("AAPL261218C00150000");
+        expect(attempt.instrument).toBe("BTC-PERPETUAL");
         expect(attempt.reason).toContain("deribit");
       }
     });

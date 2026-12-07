@@ -63,11 +63,20 @@ describe("routeFinanceInstrument", () => {
     expect(route.supported).toBe(true);
   });
 
-  it("routes an OCC option to Deribit and marks it unsupported", () => {
+  it("routes an OCC option to moomoo and marks it supported with a limit-price note", () => {
     const route = routeFinanceInstrument("AAPL261218C00150000");
     expect(route.instrumentClass).toBe("option_occ");
-    expect(route.requiredVenue).toBe("deribit");
-    expect(route.supported).toBe(false);
+    // US listed options belong to the moomoo STOCK_AND_OPTION account, not to a crypto venue.
+    expect(route.requiredVenue).toBe("moomoo");
+    expect(route.supported).toBe(true);
+    expect(route.reason).toMatch(/limit/i);
+  });
+
+  it("classifies an OCC symbol written with the broker's padded spaces", () => {
+    // moomoo/OCC render the root left-padded to six characters: "AAPL  261218C00150000".
+    const route = routeFinanceInstrument("AAPL  261218C00150000");
+    expect(route.instrumentClass).toBe("option_occ");
+    expect(route.requiredVenue).toBe("moomoo");
   });
 
   it("routes crypto to Deribit and marks it unsupported", () => {

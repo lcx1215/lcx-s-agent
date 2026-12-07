@@ -1393,6 +1393,83 @@ describe("finance price arithmetic before model prompting", () => {
     expect(summary.eligibleContracts).toBe(0);
     expect(summary.warnings.join(" ")).toContain("no contract passed liquidity gates");
   });
+
+  it("derives IV from the quote midpoint when a provider supplies only prices", () => {
+    // The live Alpaca `indicative` options feed returns latestQuote without impliedVolatility.
+    // Rejecting those rows kept the whole options sleeve empty; the midpoint is sufficient input.
+    const row = optionRow({
+      // Massive prefixes `O:`; the summary (and the ledger) must carry the bare OCC form.
+      ticker: "O:SPY261218C00100000",
+      contractType: "call",
+      strike: 100,
+      expiration: "2026-10-09",
+      impliedVolatility: 0.2,
+      bid: 2.9,
+      ask: 3.1,
+      openInterest: 100,
+    });
+    const priceOnly = {
+      ...row,
+      data: {
+        details: {
+          ticker: "SPY261218C00100000",
+          contract_type: "call",
+          strike_price: 100,
+          expiration_date: "2026-10-09",
+          open_interest: 100,
+        },
+        last_quote: { bid: 2.9, ask: 3.1 },
+      },
+    } as FinanceMarketCollectionItem;
+    const summary = summarizeFinanceOptionsChain([priceOnly], {
+      asOf: "2026-09-10T00:00:00Z",
+      underlyingSpot: 100,
+      underlyingSpotAt: "2026-09-09",
+    });
+    expect(summary.status).toBe("usable");
+    expect(summary.derivedImpliedVolatilityContracts).toBe(1);
+    expect(summary.invalidContracts).toBe(0);
+    const contract = summary.representatives[0];
+    expect(contract.ticker).toBe("SPY261218C00100000");
+    expect(contract.impliedVolatilitySource).toBe("derived");
+    expect(contract.impliedVolatility).toBeGreaterThan(0.1);
+    expect(contract.impliedVolatility).toBeLessThan(0.6);
+    expect(summary.warnings.join(" ")).toContain("derived by inverting the same model");
+  });
+
+  it("refuses to derive IV from a quote with no time value", () => {
+    const row = optionRow({
+      ticker: "SPY261218C00090000",
+      contractType: "call",
+      strike: 90,
+      expiration: "2026-10-09",
+      impliedVolatility: 0.2,
+      bid: 5,
+      ask: 5,
+      openInterest: 100,
+    });
+    const noTimeValue = {
+      ...row,
+      data: {
+        details: {
+          ticker: "SPY261218C00090000",
+          contract_type: "call",
+          strike_price: 90,
+          expiration_date: "2026-10-09",
+          open_interest: 100,
+        },
+        last_quote: { bid: 5, ask: 5 },
+      },
+    } as FinanceMarketCollectionItem;
+    const summary = summarizeFinanceOptionsChain([noTimeValue], {
+      asOf: "2026-09-10T00:00:00Z",
+      underlyingSpot: 100,
+      underlyingSpotAt: "2026-09-09",
+    });
+    expect(summary.status).toBe("insufficient");
+    expect(summary.derivedImpliedVolatilityContracts).toBe(0);
+    expect(summary.invalidContracts).toBe(1);
+  });
 });
 
 it("projects quality failure without fabricating a soft-module replan and preserves bounded omissions", () => {

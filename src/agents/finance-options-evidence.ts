@@ -26,6 +26,16 @@ function text(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+/**
+ * OCC symbols only. Massive writes them with an `O:` asset prefix (`O:SPY261218C00680000`);
+ * Alpaca writes the bare OCC form, and the candidate ledger's instrument pattern rejects `:`,
+ * so the prefix must be removed at the consumer rather than leaking into a target.
+ */
+function occTicker(value: unknown): string | undefined {
+  const raw = text(value);
+  return raw === undefined ? undefined : raw.replace(/^O:/u, "");
+}
+
 function median(values: readonly number[]): number | null {
   if (values.length === 0) {
     return null;
@@ -63,6 +73,59 @@ function optionField(data: Row, details: Row, ...names: readonly string[]): unkn
   return undefined;
 }
 
+/**
+ * Invert the same Black-Scholes model the summary uses for greeks to recover the volatility
+ * that reproduces the observed mid price.
+ *
+ * Measured 2026-12-07 against the live Alpaca key: the free `indicative` options feed returns
+ * `latestQuote` only — no `impliedVolatility`, no `greeks` (the `opra` feed answers "OPRA
+ * agreement is not signed"). The chain still carries two-sided prices, which is sufficient
+ * input for a deterministic inversion; refusing the whole chain for a missing derived field
+ * is what kept the options sleeve empty. A quote with no time value (`price <= intrinsic`)
+ * has no finite IV and returns undefined rather than a guessed number.
+ */
+function impliedVolatilityFromMid(params: {
+  spot: number;
+  strike: number;
+  timeToExpiryYears: number;
+  riskFreeRate: number;
+  optionType: "call" | "put";
+  price: number;
+}): number | undefined {
+  const discountedStrike =
+    params.strike * Math.exp(-params.riskFreeRate * params.timeToExpiryYears);
+  const intrinsic =
+    params.optionType === "call"
+      ? Math.max(0, params.spot - discountedStrike)
+      : Math.max(0, discountedStrike - params.spot);
+  if (!(params.price > intrinsic)) {
+    return undefined;
+  }
+  const modelPrice = (volatility: number) =>
+    calculateBlackScholes({
+      spot: params.spot,
+      strike: params.strike,
+      timeToExpiryYears: params.timeToExpiryYears,
+      riskFreeRate: params.riskFreeRate,
+      volatility,
+      optionType: params.optionType,
+    }).price;
+  let low = 0.005;
+  let high = 5;
+  if (modelPrice(low) > params.price || modelPrice(high) < params.price) {
+    return undefined;
+  }
+  for (let iteration = 0; iteration < 60; iteration += 1) {
+    const middle = (low + high) / 2;
+    if (modelPrice(middle) > params.price) {
+      high = middle;
+    } else {
+      low = middle;
+    }
+  }
+  return (low + high) / 2;
+}
+
 export type FinanceOptionGreek = Readonly<{
   price: number;
   delta: number;
@@ -79,6 +142,12 @@ export type FinanceOptionContractEvidence = Readonly<{
   expiration: string;
   timeToExpiryYears: number;
   impliedVolatility: number;
+  /**
+   * `provider` when the source supplied IV, `derived` when it was inverted from the
+   * quote midpoint because the source supplied only a two-sided quote (Alpaca's free
+   * indicative feed is exactly that: latestQuote, no greeks, no impliedVolatility).
+   */
+  impliedVolatilitySource: "provider" | "derived";
   bid: number;
   ask: number;
   mid: number;
@@ -98,6 +167,7 @@ export type FinanceOptionsChainSummary = Readonly<{
   invalidContracts: number;
   staleContracts: number;
   eligibleContracts: number;
+  derivedImpliedVolatilityContracts: number;
   medianImpliedVolatility: number | null;
   medianSpreadPct: number | null;
   putCallOpenInterestRatio: number | null;
@@ -157,6 +227,7 @@ export function summarizeFinanceOptionsChain(
   const contracts: FinanceOptionContractEvidence[] = [];
   let invalidContracts = 0;
   let staleContracts = 0;
+  let derivedImpliedVolatilityContracts = 0;
   for (const row of rows) {
     const sourceTimestampMs = Date.parse(row.sourceTimestamp);
     if (!Number.isFinite(sourceTimestampMs) || sourceTimestampMs > futureTimestampLimitMs) {
@@ -166,12 +237,12 @@ export function summarizeFinanceOptionsChain(
     const data = object(row.data);
     const details = object(data.details);
     const contractType = text(optionField(data, details, "contract_type", "contractType"));
-    const ticker = text(optionField(data, details, "ticker", "symbol"));
+    const ticker = occTicker(optionField(data, details, "ticker", "symbol"));
     const strike = positiveNumber(optionField(data, details, "strike_price", "strike"));
     const expiration = dateOnly(
       optionField(data, details, "expiration_date", "expiration", "expiry"),
     );
-    const impliedVolatility = positiveNumber(
+    const providerImpliedVolatility = positiveNumber(
       optionField(data, details, "implied_volatility", "impliedVolatility", "iv"),
     );
     const quote = object(data.last_quote ?? data.quote);
@@ -185,8 +256,6 @@ export function summarizeFinanceOptionsChain(
       !ticker ||
       strike === undefined ||
       !expiration ||
-      impliedVolatility === undefined ||
-      impliedVolatility > 5 ||
       bid === undefined ||
       ask === undefined ||
       ask < bid ||
@@ -202,6 +271,33 @@ export function summarizeFinanceOptionsChain(
     if (!Number.isFinite(mid) || mid <= 0 || !Number.isFinite(spreadPct)) {
       invalidContracts += 1;
       continue;
+    }
+    // Prefer the provider's own IV; only a source that supplies none (or an unusable
+    // value) gets the derived value, and the provenance travels with the contract.
+    const usableProviderIv =
+      providerImpliedVolatility !== undefined && providerImpliedVolatility <= 5
+        ? providerImpliedVolatility
+        : undefined;
+    const derivedIv =
+      usableProviderIv === undefined
+        ? impliedVolatilityFromMid({
+            spot: options.underlyingSpot,
+            strike,
+            timeToExpiryYears,
+            riskFreeRate,
+            optionType: contractType,
+            price: mid,
+          })
+        : undefined;
+    const impliedVolatility = usableProviderIv ?? derivedIv;
+    if (impliedVolatility === undefined) {
+      invalidContracts += 1;
+      continue;
+    }
+    const impliedVolatilitySource: "provider" | "derived" =
+      usableProviderIv === undefined ? "derived" : "provider";
+    if (impliedVolatilitySource === "derived") {
+      derivedImpliedVolatilityContracts += 1;
     }
     let greeks: ReturnType<typeof calculateBlackScholes>;
     try {
@@ -224,6 +320,7 @@ export function summarizeFinanceOptionsChain(
       expiration,
       timeToExpiryYears: rounded(timeToExpiryYears, 8),
       impliedVolatility: rounded(impliedVolatility),
+      impliedVolatilitySource,
       bid: rounded(bid),
       ask: rounded(ask),
       mid: rounded(mid),
@@ -288,7 +385,9 @@ export function summarizeFinanceOptionsChain(
         )
       : null;
   const warnings: string[] = [
-    "Greeks are Black-Scholes European estimates using provider IV, riskFreeRate=0, no dividend yield, and no American-exercise adjustment.",
+    derivedImpliedVolatilityContracts > 0
+      ? `Greeks are Black-Scholes European estimates; ${derivedImpliedVolatilityContracts} implied volatility value(s) were derived by inverting the same model against the quote midpoint because the provider supplied none (riskFreeRate=0, no dividend yield, no American-exercise adjustment).`
+      : "Greeks are Black-Scholes European estimates using provider IV, riskFreeRate=0, no dividend yield, and no American-exercise adjustment.",
     "Option evidence is research-only; no contract selection or options order authority is created.",
   ];
   if (rows.length === 0) {
@@ -313,6 +412,7 @@ export function summarizeFinanceOptionsChain(
     invalidContracts,
     staleContracts,
     eligibleContracts: eligible.length,
+    derivedImpliedVolatilityContracts,
     medianImpliedVolatility: median(eligible.map((contract) => contract.impliedVolatility)),
     medianSpreadPct: median(eligible.map((contract) => contract.spreadPct)),
     putCallOpenInterestRatio:

@@ -6,8 +6,9 @@
  * execution gate uses to turn an instrument into a concrete, already-registered adapter, and to
  * refuse clearly when the system has no live adapter for that instrument class:
  *
- *  - `assertInstrumentVenueSupported` throws `UnsupportedVenueError` for an OCC option, a crypto
- *    name, or an FX pair — the classes that have no execution adapter wired yet.
+ *  - `assertInstrumentVenueSupported` throws `UnsupportedVenueError` for a crypto name or an FX
+ *    pair (no execution adapter at all), and for an instrument class the caller's concrete venue
+ *    has no wired adapter for (an OCC option outside moomoo).
  *  - `selectVenueAdapter` then picks the registered adapter whose broker matches the instrument's
  *    required venue; if none is registered it throws `VenueAdapterNotWiredError` rather than
  *    silently defaulting to the wrong broker.
@@ -58,10 +59,25 @@ export class VenueAdapterNotWiredError extends Error {
 }
 
 /**
- * Refuse an instrument whose class the current system cannot place. Returns the route when it is
- * supported, so callers can assert-then-use in one step.
+ * Instrument classes each run venue can actually place through a wired adapter today.
+ *
+ * `paper` is the local simulator (equities only — it has no option multiplier). Alpaca's wired
+ * adapter is equity-only. moomoo's paper account places US options through its STOCK_AND_OPTION
+ * account (verified 2026-12-07: a real AAPL call was accepted and cancelled). This table is about
+ * the wired adapters, not about what each broker sells. A broker absent here is not filtered —
+ * only the venues listed are asserted against.
  */
-export function assertInstrumentVenueSupported(instrument: string) {
+const VENUE_PLACEABLE_INSTRUMENT_CLASSES: Readonly<Record<string, readonly string[]>> = {
+  paper: ["us_equity"],
+  alpaca: ["us_equity"],
+  moomoo: ["us_equity", "option_occ"],
+};
+
+/**
+ * Refuse an instrument the current system cannot place — globally (crypto/forex) or on the venue
+ * the run will actually use (an OCC option outside moomoo). Returns the route when supported.
+ */
+export function assertInstrumentVenueSupported(instrument: string, venue?: string) {
   const route = routeFinanceInstrument(instrument);
   if (!route.supported) {
     throw new UnsupportedVenueError({
@@ -70,6 +86,18 @@ export function assertInstrumentVenueSupported(instrument: string) {
       requiredVenue: route.requiredVenue,
       reason: route.reason,
     });
+  }
+  if (venue !== undefined && venue.length > 0) {
+    const broker = venueBroker(venue);
+    const placeable = VENUE_PLACEABLE_INSTRUMENT_CLASSES[broker];
+    if (placeable !== undefined && !placeable.includes(route.instrumentClass)) {
+      throw new UnsupportedVenueError({
+        instrument,
+        instrumentClass: route.instrumentClass,
+        requiredVenue: route.requiredVenue,
+        reason: `${route.instrumentClass} is placeable only through ${route.requiredVenue}, not ${broker}`,
+      });
+    }
   }
   return route;
 }

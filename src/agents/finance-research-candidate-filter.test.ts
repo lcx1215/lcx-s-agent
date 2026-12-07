@@ -122,7 +122,7 @@ describe("filterResearchCandidatesForVenue (e2e ledger warning)", () => {
     );
   });
 
-  it("drops an unsupported instrument regardless of venue, and names the asked venue in the warning", async () => {
+  it("keeps an OCC option on moomoo and drops it on a venue with no option adapter", async () => {
     const directory = await storeDirectory();
     await appendFinancePortfolioCandidate(
       directory,
@@ -130,16 +130,17 @@ describe("filterResearchCandidatesForVenue (e2e ledger warning)", () => {
     );
     const read = await readFinancePortfolioCandidateLedger(directory, { asOf: READ_AT });
 
-    // `supported` is a property of the instrument class (no options adapter exists anywhere in the
-    // system yet), so the gate drops it for any venue — not only Alpaca. The venue string is still
-    // surfaced so an operator reading the run knows *which* run dropped it.
-    const { candidates, warnings } = filterResearchCandidatesForVenue(read.candidates, {
-      venue: "moomoo",
-    });
+    // moomoo's STOCK_AND_OPTION paper account places US options (verified 2026-12-07), so the
+    // sleeve survives there; Alpaca's wired adapter is equity-only and the local paper simulator
+    // has no option multiplier, so the same candidate is dropped with the venue named.
+    const moomoo = filterResearchCandidatesForVenue(read.candidates, { venue: "moomoo:paper" });
+    expect(moomoo.candidates).toHaveLength(1);
+    expect(moomoo.warnings).toHaveLength(0);
 
-    expect(candidates).toHaveLength(0);
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain("AAPL261218C00150000");
-    expect(warnings[0]).toContain("not supported by venue moomoo");
+    const alpaca = filterResearchCandidatesForVenue(read.candidates, { venue: "alpaca" });
+    expect(alpaca.candidates).toHaveLength(0);
+    expect(alpaca.warnings).toHaveLength(1);
+    expect(alpaca.warnings[0]).toContain("AAPL261218C00150000");
+    expect(alpaca.warnings[0]).toContain("not supported by venue alpaca");
   });
 });

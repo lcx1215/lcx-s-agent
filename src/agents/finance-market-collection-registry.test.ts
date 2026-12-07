@@ -11,6 +11,7 @@ import {
   createGdeltPublicNewsCollectionAdapter,
   createGoogleNewsRssCollectionAdapter,
   createSecFilingsCollectionAdapter,
+  createAlpacaOptionsChainCollectionAdapter,
   createMassiveDividendsCollectionAdapter,
   createMassiveNewsCollectionAdapter,
   createMassiveOptionsChainCollectionAdapter,
@@ -520,6 +521,94 @@ describe("finance market collection registry", () => {
     }
     const news = await adapters[4].collect(EQUITY_REQUEST, new AbortController().signal);
     expect(news[0]?.providerRole).toBe("cross_check_market_data");
+  });
+
+  it("collects an Alpaca options chain with IV, quotes and merged open interest", async () => {
+    const calls: Array<{ url: string; keyId?: string }> = [];
+    const fetchImpl: FetchImpl = async (url, init) => {
+      calls.push({
+        url,
+        keyId: init?.headers?.["APCA-API-KEY-ID"],
+      });
+      if (url.includes("/v1beta1/options/snapshots/AAPL")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              snapshots: {
+                AAPL261218C00345000: {
+                  impliedVolatility: 0.31,
+                  latestQuote: { bp: 5.1, ap: 5.4, t: "2026-12-07T20:55:00.000000000Z" },
+                  greeks: { delta: 0.51, gamma: 0.02, theta: -0.04, vega: 0.12, rho: 0.03 },
+                },
+                AAPL261218P00345000: {
+                  latestQuote: { bp: 4.2, ap: 4.6, t: "2026-12-07T20:55:00.000000000Z" },
+                },
+              },
+            }),
+        };
+      }
+      if (url.includes("/v2/options/contracts")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              option_contracts: [
+                { symbol: "AAPL261218C00345000", open_interest: 1_234 },
+                { symbol: "AAPL261218P00345000", open_interest: 0 },
+              ],
+            }),
+        };
+      }
+      throw new Error(`unexpected call ${url}`);
+    };
+    const adapter = createAlpacaOptionsChainCollectionAdapter({
+      keyId: "alpaca-key-id",
+      secretKey: "alpaca-secret",
+      // An `iex` stock feed must not reach the options snapshot endpoint.
+      feed: "iex",
+      fetchImpl,
+    });
+    const records = await adapter.collect(
+      {
+        ...EQUITY_REQUEST,
+        collection: "options_chain",
+        instrument: "AAPL",
+        fromDate: "2027-01-04",
+        toDate: "2027-02-15",
+        strikePriceGte: 300,
+        strikePriceLte: 400,
+        limit: 10,
+      },
+      new AbortController().signal,
+    );
+    expect(records).toHaveLength(2);
+    const call = records[0]?.data as Record<string, Record<string, unknown>>;
+    expect(call.details).toMatchObject({
+      ticker: "AAPL261218C00345000",
+      contract_type: "call",
+      strike_price: 345,
+      expiration_date: "2026-12-18",
+      implied_volatility: 0.31,
+      open_interest: 1_234,
+    });
+    expect(call.last_quote).toMatchObject({ bid: 5.1, ask: 5.4 });
+    expect(records[0]?.sourceTimestamp).toBe("2026-12-07T20:55:00.000Z");
+    expect(records[1]?.data).toMatchObject({
+      details: { contract_type: "put", open_interest: 0 },
+    });
+    const putDetails = (records[1].data as Record<string, Record<string, unknown>>).details;
+    expect(putDetails.implied_volatility).toBeUndefined();
+    const snapshotUrl = new URL(calls[0].url);
+    expect(snapshotUrl.searchParams.get("feed")).toBe("indicative");
+    expect(snapshotUrl.searchParams.get("expiration_date_gte")).toBe("2027-01-04");
+    expect(snapshotUrl.searchParams.get("expiration_date_lte")).toBe("2027-02-15");
+    expect(snapshotUrl.searchParams.get("strike_price_gte")).toBe("300");
+    expect(snapshotUrl.searchParams.get("strike_price_lte")).toBe("400");
+    expect(calls[0]?.keyId).toBe("alpaca-key-id");
+    expect(records[0]?.sourceUrlOrArtifact).not.toContain("alpaca-secret");
   });
 
   it("does not send Treasury or BLS identifiers to FRED", async () => {
