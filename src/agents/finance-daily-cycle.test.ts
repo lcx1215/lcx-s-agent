@@ -29,6 +29,7 @@ describe("orphan exit targets", () => {
         targeted: false,
         withheld: false,
         exitOnly: true,
+        priced: true,
       }),
     ).toBe(true);
   });
@@ -40,6 +41,7 @@ describe("orphan exit targets", () => {
         targeted: false,
         withheld: true,
         exitOnly: false,
+        priced: true,
       }),
     ).toBe(true);
   });
@@ -51,13 +53,33 @@ describe("orphan exit targets", () => {
         targeted: true,
         withheld: false,
         exitOnly: true,
+        priced: true,
       }),
     ).toBe(false);
   });
 
   it("ignores a flat position", () => {
     expect(
-      financeShouldEmitExitTarget({ weight: 0, targeted: false, withheld: true, exitOnly: true }),
+      financeShouldEmitExitTarget({
+        weight: 0,
+        targeted: false,
+        withheld: true,
+        exitOnly: true,
+        priced: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("never sells an orphan it could not price this cycle", () => {
+    // Absent from the target table because its bars failed to load is a data gap, not an exit.
+    expect(
+      financeShouldEmitExitTarget({
+        weight: 0.03,
+        targeted: false,
+        withheld: true,
+        exitOnly: true,
+        priced: false,
+      }),
     ).toBe(false);
   });
 });

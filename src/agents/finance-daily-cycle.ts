@@ -897,7 +897,16 @@ export function financeShouldEmitExitTarget(params: {
   targeted: boolean;
   withheld: boolean;
   exitOnly: boolean;
+  /**
+   * Whether the instrument has a usable close this cycle. An unpriced holding is a data gap,
+   * not a decision to leave: without this guard a name whose bars failed to load would be
+   * absent from `targets` and then sold at market.
+   */
+  priced: boolean;
 }): boolean {
+  if (!params.priced) {
+    return false;
+  }
   if (!Number.isFinite(params.weight) || Math.abs(params.weight) === 0) {
     return false;
   }
@@ -1959,6 +1968,7 @@ export async function runFinanceDailyCycle(
         targeted: targetedInstruments.has(key),
         withheld: withheldInstruments.has(key),
         exitOnly: exitOnlyInstruments.includes(key),
+        priced: Number.isFinite(lastBar.get(key)?.close),
       })
     ) {
       continue;
