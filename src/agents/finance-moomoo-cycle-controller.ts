@@ -192,6 +192,18 @@ export function createFinanceMoomooCycleController(options: {
    * options are refused with a named reason rather than silently priced from the stock.
    */
   optionQuoteProvider?: (instrument: string, signal: AbortSignal) => Promise<MoomooQuote>;
+  /**
+   * Protective stop price for an uncovered position, evaluated against the current mark.
+   *
+   * Recovery otherwise falls back to the last receipt or claim price, which is the entry-time
+   * level: on this book that is 25%–30% below entry, so the "protection" would exist without
+   * protecting anything. Returning `undefined` keeps the fallback order intact.
+   */
+  protectiveStopPrice?: (input: {
+    instrument: string;
+    quantity: number;
+    markPrice: number;
+  }) => number | undefined;
   now?: () => number;
 }): FinanceMoomooCycleController {
   const policy = financeMoomooCyclePolicySchema.parse(options.policy);
@@ -364,7 +376,14 @@ export function createFinanceMoomooCycleController(options: {
         const covered = params.stops
           .filter((order) => fromMoomooCode(order.instrument) === position.instrument)
           .reduce((sum, order) => sum + order.quantity, 0);
-        return { instrument: position.instrument, quantity: position.quantity - covered };
+        return {
+          instrument: position.instrument,
+          quantity: position.quantity - covered,
+          // The mark belongs to the whole position, so a partially covered name keeps its
+          // real reference price instead of dividing by the uncovered remainder.
+          positionQuantity: position.quantity,
+          marketValue: position.marketValue,
+        };
       })
       .filter((position) => position.quantity > 1e-9);
     if (uncovered.length === 0) {
@@ -397,9 +416,25 @@ export function createFinanceMoomooCycleController(options: {
       // An unreadable claim journal leaves the receipt-derived price as the only source.
     }
     for (const target of uncovered) {
+      const markPrice =
+        target.positionQuantity !== 0
+          ? Math.abs(target.marketValue / target.positionQuantity)
+          : Number.NaN;
+      const proposed =
+        options.protectiveStopPrice !== undefined && Number.isFinite(markPrice) && markPrice > 0
+          ? options.protectiveStopPrice({
+              instrument: target.instrument,
+              quantity: target.quantity,
+              markPrice,
+            })
+          : undefined;
+      // A rule-derived level wins over the entry-time fallback, but only when it sits
+      // strictly below the current mark: a stop at or above price is not a stop.
       const stopPrice =
-        latestProtectiveStopPrice(receipts, target.instrument) ??
-        intendedStopPrice(claims, target.instrument);
+        proposed !== undefined && Number.isFinite(proposed) && proposed > 0 && proposed < markPrice
+          ? proposed
+          : (latestProtectiveStopPrice(receipts, target.instrument) ??
+            intendedStopPrice(claims, target.instrument));
       if (stopPrice === undefined) {
         return false;
       }

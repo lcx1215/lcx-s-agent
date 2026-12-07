@@ -428,6 +428,48 @@ describe("createFinanceMoomooCycleController", () => {
     );
   });
 
+  it("places the injected current-mark stop rather than the entry-time fallback", async () => {
+    const placed: Array<{ instrument: string; quantity: number; stopPrice: number }> = [];
+    const placeProtection = vi.fn(
+      async (instrument: string, quantity: number, stopPrice: number) => {
+        placed.push({ instrument, quantity, stopPrice });
+        return { orderId: `stop-${instrument}`, instrument, quantity, stopPrice };
+      },
+    );
+    const bridge = mockBridge({
+      getPositions: vi.fn(async () => [
+        { symbol: "US.AAPL", quantity: 10, avgPrice: 100, marketValue: 1000, side: "long" },
+      ]),
+      getOpenOrders: vi.fn(async () =>
+        placed.map((order) => ({
+          orderId: `stop-${order.instrument}`,
+          instrument: `US.${order.instrument}`,
+          side: "sell" as const,
+          quantity: order.quantity,
+          status: "SUBMITTED",
+          orderType: "stop" as const,
+          stopPrice: order.stopPrice,
+        })),
+      ),
+      placeProtection,
+    });
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "lcx-moomoo-controller-"));
+    dirs.push(directory);
+    const controller = createFinanceMoomooCycleController({
+      directory,
+      policy: { ...policy, requireProtectiveStop: true },
+      instruments: ["AAPL"],
+      mode: "paper",
+      maxAgeMs: 60_000,
+      bridge,
+      // A volatility rule would return this; the fallback would have used no stop at all.
+      protectiveStopPrice: () => 90,
+    });
+    const book = await controller.accountBookProvider(AbortSignal.timeout(10_000));
+    expect(book.positions).toMatchObject([{ instrument: "AAPL", quantity: 10 }]);
+    expect(placeProtection).toHaveBeenCalledWith("AAPL", 10, 90, expect.anything());
+  });
+
   it("refuses a buy without a protective stop when the policy requires one", async () => {
     const { controller } = await setup(mockBridge(), { requireProtectiveStop: true });
     expect(() =>
