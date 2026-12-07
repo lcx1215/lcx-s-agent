@@ -521,18 +521,23 @@ export function createFinanceMoomooCycleController(options: {
       // refuse the whole book, so one resting limit order at 09:30 cost every instrument
       // the entire session. The per-order gate refuses a new order on that instrument;
       // the rest of the book stays tradable.
-      positions = snapshot.positions.map((position) => {
-        const instrument = fromMoomooCode(position.symbol);
-        const quantity = signedMoomooPositionQuantity(position);
-        // Signed book (2026-11-24): a short is a negative quantity with a negative market
-        // value, so the cycle sizes against what is actually owed instead of refusing the day.
-        return {
-          instrument,
-          quantity,
-          marketValue:
-            quantity < 0 ? -Math.abs(position.marketValue) : Math.abs(position.marketValue),
-        };
-      });
+      // A closed option can stay in the broker's position list with quantity 0 and value 0.
+      // It is not a holding: carrying it into the book failed the cycle's own snapshot
+      // validation ("invalid account-bound position") and stopped the entire day.
+      positions = snapshot.positions
+        .filter((position) => signedMoomooPositionQuantity(position) !== 0)
+        .map((position) => {
+          const instrument = fromMoomooCode(position.symbol);
+          const quantity = signedMoomooPositionQuantity(position);
+          // Signed book (2026-11-24): a short is a negative quantity with a negative market
+          // value, so the cycle sizes against what is actually owed instead of refusing the day.
+          return {
+            instrument,
+            quantity,
+            marketValue:
+              quantity < 0 ? -Math.abs(position.marketValue) : Math.abs(position.marketValue),
+          };
+        });
       if (policy.requireProtectiveStop !== true) {
         break;
       }
