@@ -100,6 +100,55 @@ async function setup(
   return { directory, controller };
 }
 
+describe("moomoo controller option scope", () => {
+  it("prices an OCC instrument from the injected option quote source, never the stock snapshot", async () => {
+    const occ = "SPY270115P00730000";
+    const getQuote = vi.fn(async () => quote());
+    const bridge = mockBridge({ getQuote });
+    const optionQuoteProvider = vi.fn(async () => ({
+      instrument: occ,
+      price: 5,
+      bidPrice: 4.9,
+      askPrice: 5,
+      observedAt: new Date().toISOString(),
+      currency: "USD",
+    }));
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "lcx-moomoo-controller-"));
+    dirs.push(directory);
+    const controller = createFinanceMoomooCycleController({
+      directory,
+      policy,
+      instruments: [occ],
+      mode: "paper",
+      maxAgeMs: 60_000,
+      bridge,
+      optionQuoteProvider,
+    });
+    const executionQuote = await controller.executionQuoteProvider(
+      { instrument: occ, assetClass: "us_option", side: "buy" },
+      AbortSignal.timeout(10_000),
+    );
+    expect(executionQuote.referencePrice).toBe(5);
+    expect(executionQuote.priceBasis).toBe("ask");
+    expect(optionQuoteProvider).toHaveBeenCalledWith(occ, expect.anything());
+    expect(getQuote).not.toHaveBeenCalled();
+  });
+
+  it("refuses an option universe when the policy requires protective stops", () => {
+    expect(() =>
+      createFinanceMoomooCycleController({
+        directory: "/synthetic/not-written",
+        policy: { ...policy, requireProtectiveStop: true },
+        instruments: ["SPY270115P00730000"],
+        mode: "paper",
+        maxAgeMs: 60_000,
+        bridge: mockBridge(),
+        optionQuoteProvider: async () => quote(),
+      }),
+    ).toThrow(/protective stops are not supported for options/u);
+  });
+});
+
 /** The same placement path the daily cycle uses, so the gate decides, not the test. */
 async function placeBuy(
   controller: ReturnType<typeof createFinanceMoomooCycleController>,

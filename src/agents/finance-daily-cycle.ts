@@ -61,6 +61,7 @@ import {
   capacityFundingBudget,
   freshExecutionCapacity,
 } from "./finance-execution-capacity.js";
+import { financeContractMultiplier, financeSignedNotional } from "./finance-instrument-contract.js";
 export { annualisedVol } from "./finance-daily-strategy.js";
 import {
   arbitrateEntry,
@@ -1260,7 +1261,9 @@ export async function runFinanceDailyCycle(
   const collectionInstruments = [
     ...new Set([...instruments, ...orphanInstruments, ...exitOnlyInstruments]),
   ];
-  const executionInstruments = collectionInstruments;
+  // OCC targets are execution-only: they have no bar series and must not enter collection.
+  // They are added to the execution allowlist after the portfolio is composed.
+  let executionInstruments: string[] = [...collectionInstruments];
   const barsFiled: {
     instrument: string;
     barCount: number;
@@ -1742,17 +1745,32 @@ export async function runFinanceDailyCycle(
         ...budgetedResearchCandidates,
       ])
     : undefined;
+  const optionTargetInstruments = (portfolio?.targets ?? [])
+    .map((target) => target.instrument)
+    .filter((instrument) => financeContractMultiplier(instrument) === 100);
+  if (optionTargetInstruments.length > 0) {
+    executionInstruments = [...new Set([...executionInstruments, ...optionTargetInstruments])];
+  }
   let targets: FinanceDailyCycleTarget[] = portfolio
-    ? portfolio.targets.map((t) => ({
-        instrument: t.instrument,
-        weight: t.weight,
-        signal: t.weight > 0 ? "hold" : "cash",
-        annualisedVol:
-          metadata.get(t.instrument)?.annualisedVol ??
-          annualisedVol(closes.get(t.instrument) ?? []),
-        lastBarDate: lastBar.get(t.instrument)?.date ?? "",
-        close: lastBar.get(t.instrument)?.close ?? Number.NaN,
-      }))
+    ? portfolio.targets.map((t) => {
+        // A listed option has no bar series: its price is the contract's own executable
+        // quote, not the underlying's close. The caller supplies that quote; without it the
+        // target stays unpriced and cannot size, which is the honest refusal.
+        const optionQuote = params.executionQuotes?.get(t.instrument);
+        const isOption = financeContractMultiplier(t.instrument) === 100;
+        return {
+          instrument: t.instrument,
+          weight: t.weight,
+          signal: t.weight > 0 ? "hold" : "cash",
+          annualisedVol:
+            metadata.get(t.instrument)?.annualisedVol ??
+            (isOption ? 0.3 : annualisedVol(closes.get(t.instrument) ?? [])),
+          lastBarDate: lastBar.get(t.instrument)?.date ?? (isOption ? asOf.slice(0, 10) : ""),
+          close:
+            lastBar.get(t.instrument)?.close ??
+            (isOption ? (optionQuote?.referencePrice ?? Number.NaN) : Number.NaN),
+        };
+      })
     : [...metadata.values()];
   const blockedInstruments = new Set(
     portfolio?.targets.filter((t) => t.blocked).map((t) => t.instrument),
@@ -1996,7 +2014,10 @@ export async function runFinanceDailyCycle(
     Math.max(
       0,
       (currentWeight.get(instrument) ?? 0) * equity,
-      Number.isFinite(price) && price > 0 ? (ledgerQuantity.get(instrument) ?? 0) * price : 0,
+      // The ledger stores contract counts; a listed option's cash value is quantity × price × 100.
+      Number.isFinite(price) && price > 0
+        ? financeSignedNotional(instrument, ledgerQuantity.get(instrument) ?? 0, price)
+        : 0,
     );
 
   // Only the part OUTSIDE the band is traded, and never more than the declared cap.
@@ -2481,7 +2502,12 @@ export async function runFinanceDailyCycle(
       try {
         executionQuote = await withTimeout(
           params.executionQuoteProvider(
-            { instrument: candidate.instrument, assetClass: "us_equity", side: candidate.side },
+            {
+              instrument: candidate.instrument,
+              assetClass:
+                financeContractMultiplier(candidate.instrument) === 100 ? "us_option" : "us_equity",
+              side: candidate.side,
+            },
             AbortSignal.timeout(20_000),
           ),
           20_000,
@@ -3001,7 +3027,8 @@ export async function runFinanceDailyCycle(
           instrument: item.instrument,
           direction: item.action,
           conviction: 1,
-          assetClass: "us_equity",
+          assetClass:
+            financeContractMultiplier(item.instrument) === 100 ? "us_option" : "us_equity",
           horizonDays: 30,
           invalidationPrice: solveInvalidationPrice(
             referencePrice,

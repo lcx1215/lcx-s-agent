@@ -209,6 +209,33 @@ describe("compileExecutionIntent", () => {
     }
   });
 
+  it("sizes an OCC option in contracts (100-share multiplier), not underlying shares", () => {
+    const optionConclusion: FinanceResearchConclusion = {
+      ...equityConclusion,
+      instrument: "AAPL261218C00150000",
+      assetClass: "us_option",
+      invalidationPrice: 2.5,
+    };
+    const optionMarket = { referencePrice: 5, referencePriceAt: "2026-09-20T00:00:00.000Z" };
+    const riskSized = compileExecutionIntent({
+      conclusion: optionConclusion,
+      market: optionMarket,
+      equity,
+      runAuthorizationId: "auth-1",
+    });
+    // Class A risks 1% ($1,000) over a $2.50 stop distance = 400 underlying units = 4 contracts.
+    expect(riskSized.ok && riskSized.intent.quantity).toBe(4);
+    const capped = compileExecutionIntent({
+      conclusion: optionConclusion,
+      market: optionMarket,
+      equity,
+      runAuthorizationId: "auth-1",
+      maxAuthorizedNotional: 1_000,
+    });
+    // $1,000 / ($5 premium x 100) = 2 contracts.
+    expect(capped.ok && capped.intent.quantity).toBe(2);
+  });
+
   it("refuses a stop-driven class that gives no stop", () => {
     const result = compileExecutionIntent({
       conclusion: { ...equityConclusion, invalidationPrice: undefined },

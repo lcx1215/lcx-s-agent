@@ -29,6 +29,14 @@ describe("moomoo US code mapping", () => {
     expect(fromMoomooCode("aapl")).toBe("AAPL");
   });
 
+  it("pads an OpenD option strike back to the canonical OCC symbol", () => {
+    // OpenD returns `US.SPY270115P730000`; the claim/intent/ledger key is
+    // `SPY270115P00730000`. Without padding the same fill never matched its claim.
+    expect(fromMoomooCode("US.SPY270115P730000")).toBe("SPY270115P00730000");
+    expect(fromMoomooCode("SPY270115P00730000")).toBe("SPY270115P00730000");
+    expect(toMoomooCode("SPY270115P00730000")).toBe("US.SPY270115P730000");
+  });
+
   it("sends the adapter's declared mode, never an ambient default", () => {
     const intent = {
       instrument: "AAPL",

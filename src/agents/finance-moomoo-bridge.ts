@@ -370,12 +370,23 @@ export class MoomooBridgeClient implements MoomooBridge {
 export function toMoomooCode(instrument: string): string {
   const normalized = instrument.trim().toUpperCase();
   // A dot alone is not a market qualifier: US share classes (BRK.B, BF.B) contain one.
-  return /^(US|HK|SH|SZ|SG|JP|AU|MY|CA)\./u.test(normalized) ? normalized : `US.${normalized}`;
+  const prefix = /^(US|HK|SH|SZ|SG|JP|AU|MY|CA)\./u.exec(normalized)?.[0] ?? "US.";
+  const body = normalized.startsWith(prefix) ? normalized.slice(prefix.length) : normalized;
+  // OpenD wants the strike without OCC's eight-digit padding. The Python bridge normalizes
+  // this too; doing it on the TS side keeps the wire form and the receipt/claim keys identical.
+  const occ = /^([A-Z]{1,6}\d{6}[CP])(\d{8})$/u.exec(body);
+  return `${prefix}${occ === null ? body : `${occ[1]}${Number(occ[2])}`}`;
 }
 
 export function fromMoomooCode(code: string): string {
   const normalized = code.trim().toUpperCase();
-  return normalized.startsWith("US.") ? normalized.slice(3) : normalized;
+  const stripped = normalized.startsWith("US.") ? normalized.slice(3) : normalized;
+  // OpenD returns an option strike without OCC's eight-digit padding
+  // (`SPY270115P730000`), while every claim/intent/ledger key uses the padded form.
+  // Without this the same contract read back as two different instruments, so an option
+  // fill could never resolve the claim that placed it.
+  const occ = /^([A-Z]{1,6}\d{6}[CP])(\d{1,8})$/u.exec(stripped);
+  return occ === null ? stripped : `${occ[1]}${occ[2].padStart(8, "0")}`;
 }
 
 /**

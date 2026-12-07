@@ -34,10 +34,12 @@ import { reconcileFinanceBrokerHistory } from "../../src/agents/finance-alpaca-h
 import { syncConfiguredAlpacaPaperHistory } from "../../src/agents/finance-alpaca-history-sync.js";
 import { fetchAlpacaAccountSnapshot } from "../../src/agents/finance-alpaca-run.js";
 import { financeReadFailureDiagnostic } from "../../src/agents/finance-alpaca-safety-transport.js";
+import { resolveFinanceCredentialEnv } from "../../src/agents/finance-credential-env.js";
 import { financeEtClock } from "../../src/agents/finance-cycle-schedule.js";
 import {
   refreshFinanceEodBarsAndMarks,
   runFinanceDailyCycle,
+  type FinanceDailyCycleExecutionQuote,
   type FinanceDailyCycleVenue,
 } from "../../src/agents/finance-daily-cycle.js";
 import {
@@ -46,6 +48,11 @@ import {
 } from "../../src/agents/finance-daily-strategy.js";
 import { summarizeFinanceFailures } from "../../src/agents/finance-failure-policy.js";
 import { FinanceHttpBodyAbortError } from "../../src/agents/finance-http-body.js";
+import { financeContractMultiplier } from "../../src/agents/finance-instrument-contract.js";
+import {
+  createAlpacaOptionsChainCollectionAdapter,
+  type FinanceMarketCollectionItem,
+} from "../../src/agents/finance-market-collection-registry.js";
 import { MoomooBridgeClient, type MoomooBridge } from "../../src/agents/finance-moomoo-bridge.js";
 import { createFinanceMoomooCycleController } from "../../src/agents/finance-moomoo-cycle-controller.js";
 import { syncMoomooHistory } from "../../src/agents/finance-moomoo-history-sync.js";
@@ -737,6 +744,102 @@ async function runMaintenanceOnlyCycle(
     ...(eodRefresh ? { eodRefresh } : {}),
     dataIssues,
   };
+}
+
+/**
+ * Read executable option quotes for exact OCC symbols from Alpaca's chain.
+ *
+ * This is a data read, not a venue choice: placement stays on moomoo. moomoo's paper account
+ * has no OPRA market-data permission, so without this an option target has no price and the
+ * cycle must refuse it. Each underlying/expiry is read once and shared across its contracts.
+ */
+async function readOptionExecutionQuotes(params: {
+  instruments: readonly string[];
+  asOf: string;
+  directory: string;
+  maxAgeMs: number;
+}): Promise<Map<string, FinanceDailyCycleExecutionQuote>> {
+  const quotes = new Map<string, FinanceDailyCycleExecutionQuote>();
+  if (params.instruments.length === 0) {
+    return quotes;
+  }
+  const env = resolveFinanceCredentialEnv({
+    ...process.env,
+    LCX_FINANCE_STATE_DIR: params.directory,
+  });
+  const keyId = env.ALPACA_API_KEY_ID?.trim();
+  const secretKey = env.ALPACA_API_SECRET_KEY?.trim();
+  if (!keyId || !secretKey) {
+    return quotes;
+  }
+  const adapter = createAlpacaOptionsChainCollectionAdapter({ keyId, secretKey });
+  const cache = new Map<string, readonly FinanceMarketCollectionItem[]>();
+  for (const instrument of params.instruments) {
+    const occ = /^([A-Z]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})$/u.exec(instrument);
+    if (!occ) {
+      continue;
+    }
+    const [, root, year, month, day, , strikeDigits] = occ;
+    const expiration = `20${year}-${month}-${day}`;
+    const strike = Number(strikeDigits) / 1_000;
+    if (!Number.isFinite(strike) || strike <= 0) {
+      continue;
+    }
+    const key = `${root}:${expiration}`;
+    let rows = cache.get(key);
+    if (rows === undefined) {
+      try {
+        rows = await adapter.collect(
+          {
+            collection: "options_chain",
+            instrument: root,
+            assetClass: "us_equity",
+            asOf: params.asOf,
+            limit: 260,
+            fromDate: expiration,
+            toDate: expiration,
+            strikePriceGte: strike * 0.999,
+            strikePriceLte: strike * 1.001,
+          } as never,
+          AbortSignal.timeout(20_000),
+        );
+      } catch {
+        rows = [];
+      }
+      cache.set(key, rows);
+    }
+    const row = rows.find((item) => {
+      const details = ((item.data as Record<string, unknown>).details ?? {}) as Record<
+        string,
+        unknown
+      >;
+      const ticker = typeof details.ticker === "string" ? details.ticker : "";
+      return ticker.replace(/^O:/u, "") === instrument;
+    });
+    if (row === undefined) {
+      continue;
+    }
+    const quote = ((row.data as Record<string, unknown>).last_quote ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const bid = Number(quote.bid);
+    const ask = Number(quote.ask);
+    if (!(bid > 0) || !(ask > 0) || ask < bid) {
+      continue;
+    }
+    quotes.set(instrument, {
+      referencePrice: ask,
+      referencePriceAt: row.sourceTimestamp,
+      sourceUrlOrArtifact: `alpaca:options:${instrument}`,
+      bidPrice: bid,
+      askPrice: ask,
+      feed: "alpaca-options-indicative",
+      priceBasis: "ask",
+      maxAgeMs: params.maxAgeMs,
+    });
+  }
+  return quotes;
 }
 
 export async function runFinanceDailyCycleOperator(
@@ -1497,18 +1600,62 @@ export async function runFinanceDailyCycleOperator(
               return reviewer(request, signal);
             }
           : undefined;
+      // The execution policy carries the option sleeve's declared budget. Read it once here so
+      // the producer, the plan injection and the outcome-feedback block all use the same bytes.
+      let executionPolicy: Record<string, unknown> | undefined;
+      if (options.executionPolicyPath) {
+        try {
+          executionPolicy = JSON.parse(
+            await readPortfolioFile(options.executionPolicyPath, "utf8"),
+          ) as Record<string, unknown>;
+        } catch (error) {
+          return {
+            ...base,
+            ok: false,
+            error:
+              "execution policy unreadable: " +
+              (error instanceof Error ? error.message : String(error)),
+          };
+        }
+      }
+      const optionSleeveBudgetFraction =
+        typeof executionPolicy?.optionSleeveBudgetFraction === "number" &&
+        Number.isFinite(executionPolicy.optionSleeveBudgetFraction) &&
+        executionPolicy.optionSleeveBudgetFraction > 0 &&
+        executionPolicy.optionSleeveBudgetFraction <= 0.05
+          ? executionPolicy.optionSleeveBudgetFraction
+          : 0;
+      const optionUnderlyings = Array.isArray(executionPolicy?.optionUnderlyings)
+        ? executionPolicy.optionUnderlyings.filter(
+            (value): value is string =>
+              typeof value === "string" && /^[A-Z][A-Z0-9.]{0,14}$/u.test(value),
+          )
+        : [];
+      const policyDrivenOptions =
+        options.venue === "moomoo" &&
+        optionSleeveBudgetFraction > 0 &&
+        optionUnderlyings.length > 0;
       // Producer step: if research sleeves are configured, run the candidate research now so the
       // day run composes freshly-emitted pair/options/cross-asset candidates. Rides the existing
       // daily cron; optional and non-breaking when no --research-* flags are passed. Per-sleeve
       // failures are recorded as refusals and do not abort the run.
       const researchOutcome =
-        options.researchPairs || options.researchOptions || options.researchCryptos
+        options.researchPairs ||
+        options.researchOptions ||
+        options.researchCryptos ||
+        policyDrivenOptions
           ? await runFinanceCandidateResearch([
               ...(options.researchAuthorization
                 ? ["--run-authorization", options.researchAuthorization]
-                : []),
+                : policyDrivenOptions
+                  ? ["--run-authorization", `daily-option-research:${options.asOf.slice(0, 10)}`]
+                  : []),
               ...(options.researchPairs ? ["--pair", options.researchPairs] : []),
-              ...(options.researchOptions ? ["--option", options.researchOptions] : []),
+              ...(options.researchOptions
+                ? ["--option", options.researchOptions]
+                : policyDrivenOptions
+                  ? ["--option", optionUnderlyings.join(",")]
+                  : []),
               ...(options.researchCryptos ? ["--crypto", options.researchCryptos] : []),
               "--directory",
               directory,
@@ -1533,33 +1680,58 @@ export async function runFinanceDailyCycleOperator(
       // decision and hide dropped sleeves from the budget-withholding path.
       const researchCandidates = candidateRead.candidates;
       let outcomeFeedbackPolicy: FinanceOutcomeFeedbackPolicy | undefined;
-      if (options.executionPolicyPath) {
-        try {
-          const parsedPolicy = JSON.parse(
-            await readPortfolioFile(options.executionPolicyPath, "utf8"),
-          ) as Record<string, unknown>;
-          if (parsedPolicy.outcomeFeedback !== undefined) {
-            const parsed = financeOutcomeFeedbackPolicySchema.safeParse(
-              parsedPolicy.outcomeFeedback,
-            );
-            if (!parsed.success) {
-              return {
-                ...base,
-                ok: false,
-                error: `outcome feedback policy invalid: ${parsed.error.message}`,
-              };
-            }
-            outcomeFeedbackPolicy = parsed.data;
-          }
-        } catch (error) {
+      if (executionPolicy?.outcomeFeedback !== undefined) {
+        const parsed = financeOutcomeFeedbackPolicySchema.safeParse(
+          executionPolicy.outcomeFeedback,
+        );
+        if (!parsed.success) {
           return {
             ...base,
             ok: false,
-            error:
-              "execution policy unreadable: " +
-              (error instanceof Error ? error.message : String(error)),
+            error: `outcome feedback policy invalid: ${parsed.error.message}`,
           };
         }
+        outcomeFeedbackPolicy = parsed.data;
+      }
+      // The options sleeve gets capital only when a current option candidate exists and the
+      // policy declares a budget. Its fraction is taken from the other sleeves proportionally,
+      // never added on top: the plan's total stays within equity.
+      const optionCandidates = researchCandidates.filter(
+        (candidate) =>
+          candidate.strategyId.startsWith("option-") &&
+          candidate.targets.some((target) => financeContractMultiplier(target.instrument) === 100),
+      );
+      const optionInstruments = [
+        ...new Set(
+          optionCandidates.flatMap((candidate) =>
+            candidate.targets
+              .map((target) => target.instrument)
+              .filter((instrument) => financeContractMultiplier(instrument) === 100),
+          ),
+        ),
+      ];
+      let planForCycle = portfolioPlan;
+      if (
+        options.venue === "moomoo" &&
+        optionSleeveBudgetFraction > 0 &&
+        optionCandidates.length > 0 &&
+        portfolioPlan !== undefined
+      ) {
+        const sleeveIds = [...new Set(optionCandidates.map((candidate) => candidate.strategyId))];
+        const totalOptionBudget = Math.min(optionSleeveBudgetFraction, 0.05);
+        const perSleeve = totalOptionBudget / sleeveIds.length;
+        const scale = 1 - totalOptionBudget;
+        planForCycle = financePortfolioPlanSchema.parse({
+          ...portfolioPlan,
+          allocations: [
+            ...portfolioPlan.allocations.map((allocation) => ({
+              ...allocation,
+              budgetFraction: allocation.budgetFraction * scale,
+            })),
+            ...sleeveIds.map((strategyId) => ({ strategyId, budgetFraction: perSleeve })),
+          ],
+        });
+        validateFinancePortfolioPlan(planForCycle, options.asOf, options.venue);
       }
 
       // The moomoo readiness gate already ran above (before this call) and refused an unready run,
@@ -1577,6 +1749,15 @@ export async function runFinanceDailyCycleOperator(
             "paper venue cannot place: it has no execution controller; use --venue moomoo:paper or moomoo:live",
         };
       }
+      // Executable option quotes come from Alpaca's chain: moomoo's paper account has no OPRA
+      // permission. They serve both as the target price (no bar series exists for an OCC) and
+      // as the controller's bound execution quote.
+      const optionExecutionQuotes = await readOptionExecutionQuotes({
+        instruments: optionInstruments,
+        asOf: options.asOf,
+        directory,
+        maxAgeMs: options.executionMaxAgeMs ?? 120_000,
+      });
       let moomooController: ReturnType<typeof createFinanceMoomooCycleController> | undefined;
       // Read once for both the controller's quote/order scope and the cycle's execution
       // allowlist. A held name outside today's universe must remain sellable even when the
@@ -1606,9 +1787,29 @@ export async function runFinanceDailyCycleOperator(
         moomooController = createFinanceMoomooCycleController({
           directory,
           policy: JSON.parse(await readPortfolioFile(options.executionPolicyPath, "utf8")),
-          instruments: [...new Set([...instruments, ...heldSymbols.map((s) => s.toUpperCase())])],
+          instruments: [
+            ...new Set([
+              ...instruments,
+              ...heldSymbols.map((s) => s.toUpperCase()),
+              ...optionInstruments,
+            ]),
+          ],
           mode: options.moomooMode,
           maxAgeMs: options.executionMaxAgeMs,
+          optionQuoteProvider: async (instrument) => {
+            const quote = optionExecutionQuotes.get(instrument);
+            if (!quote) {
+              throw new Error(`no executable Alpaca option quote for ${instrument}`);
+            }
+            return {
+              instrument,
+              price: quote.referencePrice,
+              ...(quote.bidPrice === undefined ? {} : { bidPrice: quote.bidPrice }),
+              ...(quote.askPrice === undefined ? {} : { askPrice: quote.askPrice }),
+              observedAt: quote.referencePriceAt,
+              currency: "USD",
+            };
+          },
         });
       }
       const cycleStartedAt = Date.now();
@@ -1617,8 +1818,9 @@ export async function runFinanceDailyCycleOperator(
         exitOnlyInstruments: heldSymbols,
         lookbackMonths: strategy?.lookbackMonths,
         ...(outcomeFeedbackPolicy === undefined ? {} : { outcomeFeedbackPolicy }),
-        ...(portfolioPlan ? { portfolioPlan, trendStrategies: strategies } : {}),
+        ...(planForCycle ? { portfolioPlan: planForCycle, trendStrategies: strategies } : {}),
         ...(researchCandidates.length > 0 ? { researchCandidates } : {}),
+        ...(optionExecutionQuotes.size > 0 ? { executionQuotes: optionExecutionQuotes } : {}),
         ...(rulePerformance ? { rulePerformance } : {}),
         moomooMode: options.moomooMode,
         equity,

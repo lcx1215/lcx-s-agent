@@ -21,6 +21,7 @@ import type {
   FinanceExecutionIntent,
   FinanceOrderSide,
 } from "./finance-execution-adapter.js";
+import { financeContractMultiplier } from "./finance-instrument-contract.js";
 import {
   DEFAULT_FINANCE_CLASS_RULES,
   classifyFinanceStrategy,
@@ -232,6 +233,10 @@ export function compileExecutionIntent(
     riskFractionOverride === undefined && riskFractionMultiplier === 1
       ? ""
       : ` (${riskFractionSource}${riskFractionMultiplier === 1 ? "" : ` x ${riskFractionMultiplier} measured-edge`})`;
+  // One option contract controls 100 shares, so every price-based size must divide by the
+  // contract multiplier. Without it a $5 premium against a $20k budget compiled to 4,000
+  // contracts instead of 40. Equities keep multiplier 1 and the arithmetic is unchanged.
+  const unitMultiplier = financeContractMultiplier(instrument);
   const minConviction = params.minConviction ?? DEFAULT_MIN_CONVICTION[strategyClass];
   const conviction = conclusion.conviction;
   if (conviction === undefined || !Number.isFinite(conviction)) {
@@ -337,12 +342,16 @@ export function compileExecutionIntent(
         refusals.push("refuse: stop distance is zero; size would be unbounded");
       } else {
         try {
-          quantity = calculateFinancePositionSize({
-            side: conclusion.direction === "buy" ? "buy" : "sell",
-            entryPrice: market.referencePrice,
-            stopPrice: stop,
-            riskBudget: equity * riskFraction,
-          }).quantity;
+          // The sizing helper works in underlying units; a contract carries `unitMultiplier`
+          // of them, so the contract count is the share size divided by that multiplier.
+          quantity = Math.floor(
+            calculateFinancePositionSize({
+              side: conclusion.direction === "buy" ? "buy" : "sell",
+              entryPrice: market.referencePrice,
+              stopPrice: stop,
+              riskBudget: equity * riskFraction,
+            }).quantity / unitMultiplier,
+          );
         } catch (error) {
           refusals.push(
             `refuse: invalid position size: ${error instanceof Error ? error.message : String(error)}`,
@@ -364,7 +373,7 @@ export function compileExecutionIntent(
         `refuse: class ${strategyClass} needs a stated invalidation condition in place of a price stop`,
       );
     } else {
-      quantity = Math.floor((equity * riskFraction) / market.referencePrice);
+      quantity = Math.floor((equity * riskFraction) / (market.referencePrice * unitMultiplier));
       notes.push(
         `sized on full position at risk (no price stop) at ${(riskFraction * 100).toFixed(2)}% of equity${riskFractionNoteSuffix()}`,
       );
@@ -386,7 +395,7 @@ export function compileExecutionIntent(
     } else if (Number.isFinite(market.referencePrice) && market.referencePrice > 0) {
       const bounded = Math.min(
         quantity,
-        Math.floor(params.maxAuthorizedNotional / market.referencePrice),
+        Math.floor(params.maxAuthorizedNotional / (market.referencePrice * unitMultiplier)),
       );
       if (bounded < quantity) {
         notes.push(
@@ -399,7 +408,7 @@ export function compileExecutionIntent(
     if (
       !Number.isFinite(params.maxAuthorizedNotional) ||
       params.maxAuthorizedNotional < 0 ||
-      quantity * market.referencePrice > params.maxAuthorizedNotional
+      quantity * market.referencePrice * unitMultiplier > params.maxAuthorizedNotional
     ) {
       refusals.push("refuse: exact quantity exceeds controller authorized order notional");
     }
@@ -415,7 +424,7 @@ export function compileExecutionIntent(
     } else if (Number.isFinite(market.referencePrice) && market.referencePrice > 0) {
       const bounded = Math.min(
         quantity,
-        Math.floor(params.maxEntryNotional / market.referencePrice),
+        Math.floor(params.maxEntryNotional / (market.referencePrice * unitMultiplier)),
       );
       if (bounded < quantity) {
         notes.push(

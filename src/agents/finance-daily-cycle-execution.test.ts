@@ -804,6 +804,61 @@ describe("daily cycle execution data boundary", () => {
     expect(report.targets[0]?.weight).toBeCloseTo(0.5, 10);
   });
 
+  it("composes an allocated option candidate into a priced OCC target on moomoo", async () => {
+    const portfolioPlan = {
+      asOf,
+      validUntil: "2026-12-31T00:00:00.000Z",
+      venue: "moomoo" as const,
+      accountId: "synthetic-account",
+      conflictPolicy: "block" as const,
+      allocations: [{ strategyId: "option-SPY", budgetFraction: 0.02 }],
+      candidates: [],
+      provenance: {
+        kind: "finance_research_allocation" as const,
+        receiptId: "research-receipt",
+        evidenceIds: ["evidence-1"],
+      },
+    };
+    const report = await runFinanceDailyCycle({
+      ...params,
+      place: false,
+      venue: "moomoo",
+      moomooMode: "paper",
+      trendStrategies: [],
+      portfolioPlan,
+      researchCandidates: [
+        {
+          strategyId: "option-SPY",
+          basis: "price_strategy" as const,
+          evidenceReceiptId: "options-chain:SPY",
+          targets: [
+            { instrument: "SPY270115P00730000", weight: 0.3, stance: "accumulate" as const },
+          ],
+        },
+      ],
+      executionQuotes: new Map([
+        [
+          "SPY270115P00730000",
+          {
+            referencePrice: 5,
+            referencePriceAt: asOf,
+            sourceUrlOrArtifact: "alpaca:options:SPY270115P00730000",
+            bidPrice: 4.9,
+            askPrice: 5,
+            feed: "alpaca-options-indicative",
+            priceBasis: "ask" as const,
+            maxAgeMs: 120_000,
+          },
+        ],
+      ]),
+    });
+    const option = report.targets.find((target) => target.instrument === "SPY270115P00730000");
+    // The sleeve's 2% budget times the model's 0.3 weight; no bar series is required because
+    // the OCC price comes from the caller-supplied executable quote.
+    expect(option?.weight).toBeCloseTo(0.006, 10);
+    expect(report.researchCandidateWarnings.join("\n")).not.toContain("option-SPY dropped");
+  });
+
   it("applies the realised-outcome rule review to a sleeve's budget before compose", async () => {
     const portfolioPlan = {
       asOf,

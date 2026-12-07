@@ -35,6 +35,7 @@ import type {
   FinanceRiskBudget,
 } from "./finance-execution-adapter.js";
 import { FinanceHttpBodyAbortError } from "./finance-http-body.js";
+import { financeContractMultiplier } from "./finance-instrument-contract.js";
 import {
   FinanceProtectedReductionError,
   type FinanceProtectedReductionDiagnostic,
@@ -184,7 +185,7 @@ export type FinanceExecutionSafetyFacts = Readonly<{
   instrumentEvidence: Readonly<{
     source: string;
     observedAt: string;
-    assetType: "spot_equity" | "spot_crypto";
+    assetType: "spot_equity" | "spot_crypto" | "spot_option";
     fullyPaid: boolean;
     marginEnabled: boolean;
     hedged: boolean;
@@ -1017,11 +1018,13 @@ export async function withFinanceExecutionSafety(params: {
         facts.instrument.trim().toUpperCase() !== intent.instrument.trim().toUpperCase() ||
         !instrumentEvidence ||
         !text(instrumentEvidence.source) ||
-        !["spot_equity", "spot_crypto"].includes(instrumentEvidence.assetType) ||
+        !["spot_equity", "spot_crypto", "spot_option"].includes(instrumentEvidence.assetType) ||
         typeof instrumentEvidence.fullyPaid !== "boolean" ||
         !instrumentEvidence.fullyPaid ||
         typeof instrumentEvidence.marginEnabled !== "boolean" ||
         (instrumentEvidence.marginEnabled && policy.riskModel !== "margin_unhedged_spot") ||
+        (instrumentEvidence.assetType === "spot_option" &&
+          policy.riskModel !== "fully_funded_unhedged_spot") ||
         typeof instrumentEvidence.hedged !== "boolean" ||
         instrumentEvidence.hedged ||
         !ageOkay(instrumentEvidence.observedAt, policy.maxInstrumentEvidenceAgeMs) ||
@@ -1186,9 +1189,13 @@ export async function withFinanceExecutionSafety(params: {
           "execution_safety_protection_change_requires_terminal_cancel_and_fresh_position",
         );
       }
+      // A listed option contract controls 100 shares. Without the multiplier an option
+      // order's notional is understated 100x, so every notional cap (per order, per
+      // instrument, gross exposure, daily turnover) would admit 100x the intended size.
       const notional =
         intent.quantity *
-        Math.max(intent.referencePrice, intent.limitPrice ?? intent.referencePrice);
+        Math.max(intent.referencePrice, intent.limitPrice ?? intent.referencePrice) *
+        financeContractMultiplier(intent.instrument);
       const targetAuthorization = intent.targetWeightAuthorization;
       if (targetAuthorization !== undefined) {
         if (

@@ -42,6 +42,7 @@ import {
   type FinanceExecutionSafetyFacts,
   type FinanceExecutionSafetyPolicy,
 } from "./finance-execution-safety.js";
+import { classifyFinanceInstrument as classifyFinanceContractInstrument } from "./finance-instrument-contract.js";
 import {
   fromMoomooCode,
   MoomooBridgeClient,
@@ -74,6 +75,22 @@ const financeMoomooCyclePolicySchema = z
     requireProtectiveStop: z.boolean().optional(),
     /** Policy-owned thresholds for the realized-outcome risk multiplier. */
     outcomeFeedback: financeOutcomeFeedbackPolicySchema.optional(),
+    /**
+     * Capital declared for research option sleeves, as a fraction of equity. 0/absent keeps
+     * options research-only. The daily cycle splits this across current `option-*` candidates
+     * and scales the other sleeves down by the same amount, so the total stays within 1.
+     */
+    optionSleeveBudgetFraction: z.number().min(0).max(0.05).optional(),
+    /** Underlyings the options research sleeve may propose; absent means no option research. */
+    optionUnderlyings: z
+      .array(
+        z
+          .string()
+          .trim()
+          .regex(/^[A-Z][A-Z0-9.]{0,14}$/u),
+      )
+      .max(10)
+      .optional(),
     marginAuthorization: z
       .object({
         riskModel: z.literal("margin_unhedged_spot"),
@@ -169,15 +186,33 @@ export function createFinanceMoomooCycleController(options: {
   mode: "paper" | "live";
   maxAgeMs: number;
   bridge?: MoomooBridge;
+  /**
+   * Read-only option quotes (Alpaca's chain), keyed by OCC. moomoo's paper account has no
+   * OPRA market-data permission, so `getQuote` cannot answer for an option. Absent means
+   * options are refused with a named reason rather than silently priced from the stock.
+   */
+  optionQuoteProvider?: (instrument: string, signal: AbortSignal) => Promise<MoomooQuote>;
   now?: () => number;
 }): FinanceMoomooCycleController {
   const policy = financeMoomooCyclePolicySchema.parse(options.policy);
   const policyExpiresAt =
     policy.authorizationMode === "until_revoked" ? null : (policy.expiresAt ?? null);
-  // moomoo execution is US equities; a mixed universe keeps only instruments it can place.
+  // moomoo places US equities and US listed options. Crypto/forex still have no adapter here.
   const instruments = new Set(
-    options.instruments.filter((instrument) => /^[A-Z][A-Z0-9.]{0,14}$/.test(instrument)),
+    options.instruments.filter(
+      (instrument) =>
+        classifyFinanceContractInstrument(instrument) === "option" ||
+        /^[A-Z][A-Z0-9.]{0,14}$/.test(instrument),
+    ),
   );
+  if (
+    policy.requireProtectiveStop === true &&
+    [...instruments].some(
+      (instrument) => classifyFinanceContractInstrument(instrument) === "option",
+    )
+  ) {
+    throw new Error("moomoo protective stops are not supported for options");
+  }
   if (
     !instruments.size ||
     !Number.isFinite(options.maxAgeMs) ||
@@ -494,7 +529,15 @@ export function createFinanceMoomooCycleController(options: {
     if (!instruments.has(request.instrument)) {
       throw new Error("instrument outside controller universe");
     }
-    const raw = await bridge.getQuote(request.instrument, signal);
+    const instrumentKind = classifyFinanceContractInstrument(request.instrument);
+    const raw =
+      instrumentKind === "option"
+        ? options.optionQuoteProvider
+          ? await options.optionQuoteProvider(request.instrument, signal)
+          : (() => {
+              throw new Error("option quote source is not configured; moomoo has no OPRA data");
+            })()
+        : await bridge.getQuote(request.instrument, signal);
     const observedMs = Date.parse(raw.observedAt);
     if (
       !Number.isFinite(observedMs) ||
@@ -632,7 +675,10 @@ export function createFinanceMoomooCycleController(options: {
           instrumentEvidence: {
             source: `moomoo:account:${venue}`,
             observedAt,
-            assetType: "spot_equity",
+            assetType:
+              classifyFinanceContractInstrument(binding.intent.instrument) === "option"
+                ? "spot_option"
+                : "spot_equity",
             fullyPaid: true,
             marginEnabled: false,
             hedged: false,
