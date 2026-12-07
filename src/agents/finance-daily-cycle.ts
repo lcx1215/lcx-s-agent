@@ -884,6 +884,30 @@ export function solveInvalidationPrice(
 }
 
 /**
+ * Whether a held instrument that has no target this cycle should receive an explicit zero
+ * target so the drift path plans its exit.
+ *
+ * Two kinds of orphan need one: a position whose rule was withheld or retired, and a position
+ * the operator declares exit-only because it left the strategy universe. Without the zero
+ * target such a name is priced, admitted for trading, and then never planned for sale — the
+ * book keeps it indefinitely, which is exactly how a position becomes uncloseable.
+ */
+export function financeShouldEmitExitTarget(params: {
+  weight: number;
+  targeted: boolean;
+  withheld: boolean;
+  exitOnly: boolean;
+}): boolean {
+  if (!Number.isFinite(params.weight) || Math.abs(params.weight) === 0) {
+    return false;
+  }
+  if (params.targeted) {
+    return false;
+  }
+  return params.withheld || params.exitOnly;
+}
+
+/**
  * Weight difference a rebalance is allowed to act on.
  *
  * `band` alone is an absolute weight tolerance. On a diversified book it can exceed every
@@ -1924,12 +1948,14 @@ export async function runFinanceDailyCycle(
     if (Math.abs(weight) === 0 || targetedInstruments.has(key)) {
       continue;
     }
-    // A withheld rule explains most orphans, but not all: a held name that has simply left the
-    // strategy universe is declared exit-only by the operator. Without a zero target it is
-    // priced, admitted, and then never planned for sale, which is how a book accumulates
-    // positions that cannot be closed. Exits still go through the normal drift and gate path.
-    const exitOnly = exitOnlyInstruments.includes(key);
-    if (!withheldInstruments.has(key) && !exitOnly) {
+    if (
+      !financeShouldEmitExitTarget({
+        weight,
+        targeted: targetedInstruments.has(key),
+        withheld: withheldInstruments.has(key),
+        exitOnly: exitOnlyInstruments.includes(key),
+      })
+    ) {
       continue;
     }
     // Keep the ledger's own spelling as the key: the drift step looks `currentWeight` up by

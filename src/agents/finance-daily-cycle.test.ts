@@ -14,11 +14,53 @@ import {
   recordCycleFill,
   refreshFinanceEodBarsAndMarks,
   financeRebalanceExcess,
+  financeShouldEmitExitTarget,
   selectPendingAgentDecision,
   solveInvalidationPrice,
   venueReconciliationIssue,
 } from "./finance-daily-cycle.js";
 import { FINANCE_EXECUTION_RECEIPT_SCHEMA } from "./finance-execution-adapter.js";
+
+describe("orphan exit targets", () => {
+  it("gives an exit-only orphan a zero target so it can be sold", () => {
+    expect(
+      financeShouldEmitExitTarget({
+        weight: 0.026,
+        targeted: false,
+        withheld: false,
+        exitOnly: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("gives a withheld-rule orphan a zero target", () => {
+    expect(
+      financeShouldEmitExitTarget({
+        weight: 0.03,
+        targeted: false,
+        withheld: true,
+        exitOnly: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("leaves a name that already has a target alone", () => {
+    expect(
+      financeShouldEmitExitTarget({
+        weight: 0.02,
+        targeted: true,
+        withheld: false,
+        exitOnly: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("ignores a flat position", () => {
+    expect(
+      financeShouldEmitExitTarget({ weight: 0, targeted: false, withheld: true, exitOnly: true }),
+    ).toBe(false);
+  });
+});
 
 describe("rebalance band", () => {
   it("is inert when the absolute band exceeds a small position's whole weight", () => {
