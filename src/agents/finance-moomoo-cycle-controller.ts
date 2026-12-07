@@ -205,13 +205,19 @@ export function createFinanceMoomooCycleController(options: {
         /^[A-Z][A-Z0-9.]{0,14}$/.test(instrument),
     ),
   );
-  if (
-    policy.requireProtectiveStop === true &&
-    [...instruments].some(
+  // moomoo cannot attach a protective stop to an option. Requiring stops therefore
+  // withholds option instruments from this controller instead of throwing: throwing here
+  // bricked every cycle for a configuration the policy schema accepts, and equities — the
+  // 98% of the book that can be protected — went untraded because 2% could not be.
+  const optionsWithheldForStops = new Set<string>();
+  if (policy.requireProtectiveStop === true) {
+    const optionInstruments = [...instruments].filter(
       (instrument) => classifyFinanceContractInstrument(instrument) === "option",
-    )
-  ) {
-    throw new Error("moomoo protective stops are not supported for options");
+    );
+    for (const instrument of optionInstruments) {
+      instruments.delete(instrument);
+      optionsWithheldForStops.add(instrument);
+    }
   }
   if (
     !instruments.size ||
@@ -566,6 +572,11 @@ export function createFinanceMoomooCycleController(options: {
   };
 
   const createSafetyContext: FinanceExecutionSafetyContextFactory = (binding) => {
+    if (optionsWithheldForStops.has(binding.intent.instrument)) {
+      throw new Error(
+        "moomoo protective stops are not supported for options; this option instrument is withheld while requireProtectiveStop is true",
+      );
+    }
     if (
       binding.adapterId !== "moomoo-venue" ||
       binding.venue !== venue ||

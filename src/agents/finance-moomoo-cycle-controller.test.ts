@@ -134,7 +134,21 @@ describe("moomoo controller option scope", () => {
     expect(getQuote).not.toHaveBeenCalled();
   });
 
-  it("refuses an option universe when the policy requires protective stops", () => {
+  it("withholds options but keeps equities tradable when stops are required", () => {
+    expect(() =>
+      createFinanceMoomooCycleController({
+        directory: "/synthetic/not-written",
+        policy: { ...policy, requireProtectiveStop: true },
+        instruments: ["AAPL", "SPY270115P00730000"],
+        mode: "paper",
+        maxAgeMs: 60_000,
+        bridge: mockBridge(),
+        optionQuoteProvider: async () => quote(),
+      }),
+    ).not.toThrow();
+  });
+
+  it("refuses a stops-required universe with nothing protectable left", () => {
     expect(() =>
       createFinanceMoomooCycleController({
         directory: "/synthetic/not-written",
@@ -145,7 +159,7 @@ describe("moomoo controller option scope", () => {
         bridge: mockBridge(),
         optionQuoteProvider: async () => quote(),
       }),
-    ).toThrow(/protective stops are not supported for options/u);
+    ).toThrow(/invalid or expired moomoo daily controller configuration/u);
   });
 });
 
