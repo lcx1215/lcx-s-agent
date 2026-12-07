@@ -1924,7 +1924,12 @@ export async function runFinanceDailyCycle(
     if (Math.abs(weight) === 0 || targetedInstruments.has(key)) {
       continue;
     }
-    if (!withheldInstruments.has(key)) {
+    // A withheld rule explains most orphans, but not all: a held name that has simply left the
+    // strategy universe is declared exit-only by the operator. Without a zero target it is
+    // priced, admitted, and then never planned for sale, which is how a book accumulates
+    // positions that cannot be closed. Exits still go through the normal drift and gate path.
+    const exitOnly = exitOnlyInstruments.includes(key);
+    if (!withheldInstruments.has(key) && !exitOnly) {
       continue;
     }
     // Keep the ledger's own spelling as the key: the drift step looks `currentWeight` up by
