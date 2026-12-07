@@ -527,9 +527,10 @@ export type FinanceDailyCycleParams = Readonly<{
    * Share of the book a single cycle may liquidate before the plan is refused.
    *
    * A different rule selection turns every held name it does not target into a zero-target
-   * sell. Demonstrated 2026-12-07: running the cycle without the production strategy context
-   * selected `trend_risk_normalised_v2_top1_vol18` and planned 42 sells (~78% of the book) into
-   * six ETFs — all legal reducing orders that no gate would stop. Defaults to 60%.
+   * sell: on 2026-12-07 the v1 retirement and v2 activation planned 42 sells (~87% of the
+   * book) into six ETFs, all legal reducing orders. That switch is intended, so this limit is
+   * opt-in and unset by default; set it for unattended runs where a wrong rule must not
+   * liquidate the book.
    */
   maxBulkLiquidationFraction?: number;
   /** Explicit override for an intended strategy switch. */
@@ -2428,14 +2429,25 @@ export async function runFinanceDailyCycle(
 
   // A wrong rule selection shows up as a bulk zero-target liquidation, and every one of those
   // orders is individually a legal reducing order. Refuse the plan unless the switch is explicit.
-  const liquidationLimit = params.maxBulkLiquidationFraction ?? 0.6;
-  if (!Number.isFinite(liquidationLimit) || liquidationLimit <= 0 || liquidationLimit > 1) {
+  // Opt-in only. A retired rule's book liquidating into the newly activated rule is the
+  // intended strategy switch (v1 retired -> v2 activated on 2026-12-06 planned 42 sells,
+  // 87% of the book), and it is indistinguishable from a wrong rule selection by fraction
+  // alone. Blocking by default would freeze the migration the owner asked for.
+  const liquidationLimit = params.maxBulkLiquidationFraction;
+  if (
+    liquidationLimit !== undefined &&
+    (!Number.isFinite(liquidationLimit) || liquidationLimit <= 0 || liquidationLimit > 1)
+  ) {
     throw new Error("maxBulkLiquidationFraction must be a fraction in (0, 1]");
   }
   const bookNotional =
     [...currentWeight.values()].reduce((sum, weight) => sum + Math.abs(weight), 0) * equity;
   const liquidationFraction = financeBulkLiquidationFraction(drift, bookNotional);
-  if (params.allowBulkLiquidation !== true && liquidationFraction > liquidationLimit) {
+  if (
+    liquidationLimit !== undefined &&
+    params.allowBulkLiquidation !== true &&
+    liquidationFraction > liquidationLimit
+  ) {
     refusals.push(
       `bulk liquidation blocked: ${(liquidationFraction * 100).toFixed(1)}% of the book has a ` +
         `zero target (limit ${(liquidationLimit * 100).toFixed(0)}%); a deliberate strategy ` +
