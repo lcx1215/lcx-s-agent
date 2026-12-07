@@ -58,6 +58,11 @@ import { MoomooBridgeClient, type MoomooBridge } from "../../src/agents/finance-
 import { createFinanceMoomooCycleController } from "../../src/agents/finance-moomoo-cycle-controller.js";
 import { syncMoomooHistory } from "../../src/agents/finance-moomoo-history-sync.js";
 import { assertMoomooRunReady } from "../../src/agents/finance-moomoo-readiness.js";
+import { runFinanceMoomooOrder } from "../../src/agents/finance-moomoo-run.js";
+import {
+  financeOptionExpiry,
+  planFinanceOptionExits,
+} from "../../src/agents/finance-option-exit.js";
 import { backfillOutcomes } from "../../src/agents/finance-outcome-backfill.js";
 import {
   financeOutcomeFeedbackPolicySchema,
@@ -254,6 +259,31 @@ async function readOpenEquityPositionSymbols(directory: string, asOf: string): P
 }
 
 /**
+ * Held option contracts from the local ledger, in the shape the exit rule needs.
+ *
+ * Only OCC instruments are returned; equities are managed by the drift lane.
+ */
+async function readHeldOptionPositions(
+  directory: string,
+  asOf: string,
+): Promise<
+  Array<{ instrument: string; quantity: number; averageCost: number; markPrice?: number }>
+> {
+  const { ledger } = await readFinancePositionLedger(directory, { asOf });
+  return ledger.positions
+    .filter(
+      (position) =>
+        position.quantity !== 0 && financeOptionExpiry(position.instrument) !== undefined,
+    )
+    .map((position) => ({
+      instrument: position.instrument,
+      quantity: position.quantity,
+      averageCost: position.averageCost,
+      ...(position.markPrice === undefined ? {} : { markPrice: position.markPrice }),
+    }));
+}
+
+/**
  * Read one field of a settled row as text.
  *
  * A row comes off disk as parsed JSON, so a field is whatever the file happened to hold. Anything
@@ -346,7 +376,7 @@ function asFinanceDailyCycleVenue(value: string): FinanceDailyCycleVenue {
 
 type Mode = "day" | "night";
 
-type Options = Readonly<{
+type Options = {
   json: boolean;
   mode: Mode;
   directory?: string;
@@ -393,7 +423,7 @@ type Options = Readonly<{
   researchOptions?: string;
   researchCryptos?: string;
   researchAuthorization?: string;
-}>;
+};
 
 const USAGE =
   "Usage: node --import tsx scripts/operator/lcx-finance-daily-cycle.ts [--json] " +
@@ -436,6 +466,10 @@ function parseArgs(argv: readonly string[]): Options {
     maxOrderNotional: 10_000,
     maxInstrumentNotional: 20_000,
     maxOrdersPerRun: 8,
+    maxOrderNotionalFraction: undefined as number | undefined,
+    maxInstrumentNotionalFraction: undefined as number | undefined,
+    allowUnreadyPaper: undefined as boolean | undefined,
+    tradeDecisionReview: undefined as boolean | undefined,
     executionQuoteFeed: undefined as AlpacaExecutionQuoteFeed | undefined,
     executionMaxAgeMs: undefined as number | undefined,
     researchPairs: undefined as string | undefined,
@@ -1892,8 +1926,20 @@ export async function runFinanceDailyCycleOperator(
       // Executable option quotes come from Alpaca's chain: moomoo's paper account has no OPRA
       // permission. They serve both as the target price (no bar series exists for an OCC) and
       // as the controller's bound execution quote.
+      const heldOptionPositions = await readHeldOptionPositions(directory, options.asOf).catch(
+        () =>
+          [] as Array<{
+            instrument: string;
+            quantity: number;
+            averageCost: number;
+            markPrice?: number;
+          }>,
+      );
+      const optionQuoteInstruments = [
+        ...new Set([...optionInstruments, ...heldOptionPositions.map((p) => p.instrument)]),
+      ];
       const optionExecutionQuotes = await readOptionExecutionQuotes({
-        instruments: optionInstruments,
+        instruments: optionQuoteInstruments,
         asOf: options.asOf,
         directory,
         maxAgeMs: options.executionMaxAgeMs ?? 120_000,
@@ -1932,6 +1978,7 @@ export async function runFinanceDailyCycleOperator(
               ...instruments,
               ...heldSymbols.map((s) => s.toUpperCase()),
               ...optionInstruments,
+              ...heldOptionPositions.map((p) => p.instrument),
             ]),
           ],
           mode: options.moomooMode,
@@ -2015,6 +2062,87 @@ export async function runFinanceDailyCycleOperator(
             }
           } catch {
             dayOpenEquity = undefined;
+          }
+        }
+      }
+      // Option exits run before the equity cycle, while the controller is still open. Every
+      // order still passes the shared execution gate and caps; this only decides which held
+      // contracts must be closed and with what quantity.
+      const optionExitResults: Array<{
+        instrument: string;
+        reason: string;
+        ok: boolean;
+        refusals: readonly string[];
+      }> = [];
+      if (
+        options.venue === "moomoo" &&
+        placementEnabled &&
+        heldOptionPositions.length > 0 &&
+        moomooController !== undefined
+      ) {
+        const planned = planFinanceOptionExits({
+          positions: heldOptionPositions,
+          asOf: new Date(options.asOf),
+        });
+        let optionExitIndex = 0;
+        for (const exit of planned) {
+          const quote = optionExecutionQuotes.get(exit.instrument);
+          if (!quote) {
+            optionExitResults.push({
+              instrument: exit.instrument,
+              reason: exit.reason,
+              ok: false,
+              refusals: ["no executable option quote"],
+            });
+            continue;
+          }
+          try {
+            const outcome = await runFinanceMoomooOrder({
+              credentialStateDirectory: directory,
+              createSafetyContext: moomooController.createSafetyContext,
+              conclusion: {
+                conclusionId: `option-exit:${options.asOf.slice(0, 10)}:${exit.instrument}`,
+                instrument: exit.instrument,
+                direction: "sell",
+                assetClass: "us_option",
+                horizonDays: 1,
+                conviction: 1,
+                thesis: `option exit (${exit.reason})`,
+                invalidationCondition: "contract closed",
+              },
+              market: {
+                referencePrice: quote.referencePrice,
+                referencePriceAt: quote.referencePriceAt,
+              },
+              equity,
+              runAuthorizationId: `option-exit:${options.asOf.slice(0, 10)}`,
+              positionEffect: "close",
+              budget: {
+                automation: "unattended",
+                allowedInstruments: [exit.instrument],
+                maxOrderNotional: options.maxOrderNotional,
+                maxInstrumentNotional: options.maxInstrumentNotional,
+                maxOrdersPerRun: 8,
+              },
+              instruments: [exit.instrument],
+              quantityOverride: exit.quantity,
+              mode: options.moomooMode,
+              ordersPlacedThisRun: optionExitIndex,
+            });
+            optionExitIndex += 1;
+            optionExitResults.push({
+              instrument: exit.instrument,
+              reason: exit.reason,
+              ok: outcome.ok,
+              refusals: outcome.ok ? [] : outcome.refusals,
+            });
+          } catch (error) {
+            optionExitResults.push({
+              instrument: exit.instrument,
+              reason: exit.reason,
+              ok: false,
+              refusals: [error instanceof Error ? error.message : String(error)],
+            });
           }
         }
       }
@@ -2136,6 +2264,7 @@ export async function runFinanceDailyCycleOperator(
         ...(strategyReadiness ? financeRuleReadinessSection(strategyReadiness) : {}),
         ...(report.portfolio ? { portfolio: report.portfolio } : {}),
         modelCalls: report.modelCalls,
+        ...(optionExitResults.length > 0 ? { optionExits: optionExitResults } : {}),
         ...(report.tradeDecisionReview ? { tradeDecisionReview: report.tradeDecisionReview } : {}),
         positionBook: report.positionBook,
         signalAnchor: report.signalAnchor,

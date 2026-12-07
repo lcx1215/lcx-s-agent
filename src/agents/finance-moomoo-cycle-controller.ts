@@ -367,7 +367,7 @@ export function createFinanceMoomooCycleController(options: {
    * claim's original intent; it is never inferred from the current market price.
    */
   async function recoverUncoveredStops(params: {
-    positions: readonly { instrument: string; quantity: number }[];
+    positions: readonly { instrument: string; quantity: number; marketValue: number }[];
     stops: readonly MoomooOpenOrder[];
     signal: AbortSignal;
   }): Promise<boolean> {

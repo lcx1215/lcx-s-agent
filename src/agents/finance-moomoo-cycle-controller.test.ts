@@ -433,7 +433,14 @@ describe("createFinanceMoomooCycleController", () => {
     const placeProtection = vi.fn(
       async (instrument: string, quantity: number, stopPrice: number) => {
         placed.push({ instrument, quantity, stopPrice });
-        return { orderId: `stop-${instrument}`, instrument, quantity, stopPrice };
+        return {
+          orderId: `stop-${instrument}`,
+          instrument,
+          quantity,
+          stopPrice,
+          status: "SUBMITTED",
+          orderType: "stop" as const,
+        };
       },
     );
     const bridge = mockBridge({
