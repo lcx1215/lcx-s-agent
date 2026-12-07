@@ -554,6 +554,10 @@ export type FinanceDailyCycleParams = Readonly<{
   peakEquity?: number;
   /** Drawdown at which the gate halts. Scaling approaches it instead of stepping over it. */
   drawdownHaltFraction?: number;
+  /** Equity at the session open; with `dailyLossHaltFraction`, scales ceilings intraday. */
+  dayOpenEquity?: number;
+  /** Session loss at which the gate halts. Scaling approaches it instead of stepping over it. */
+  dailyLossHaltFraction?: number;
   /** Signal horizon from the bound strategy; direct legacy callers retain 12 months. */
   lookbackMonths?: number;
   /** Fraction kept in the inverse-volatility core sleeve; the remainder is tactical trend. */
@@ -1322,23 +1326,50 @@ export async function runFinanceDailyCycle(
   // Continuous drawdown response: at half the declared halt the ceilings are half, and the
   // scale never drops below 20% so a losing book keeps trading small instead of freezing.
   let drawdownNote: string | undefined;
+  const continuousScale = (lossFraction: number, haltFraction: number): number => {
+    if (
+      !Number.isFinite(lossFraction) ||
+      !Number.isFinite(haltFraction) ||
+      haltFraction <= 0 ||
+      haltFraction >= 1
+    ) {
+      return 1;
+    }
+    return Math.max(0.2, Math.min(1, 1 - Math.max(0, lossFraction) / haltFraction));
+  };
+  let exposureScale = 1;
   if (params.peakEquity !== undefined && params.drawdownHaltFraction !== undefined) {
     const peak = params.peakEquity;
-    const halt = params.drawdownHaltFraction;
-    if (Number.isFinite(peak) && peak > 0 && Number.isFinite(halt) && halt > 0 && halt < 1) {
+    if (Number.isFinite(peak) && peak > 0) {
       const drawdown = Math.max(0, (peak - params.equity) / peak);
-      const scale = Math.max(0.2, Math.min(1, 1 - drawdown / halt));
-      if (scale < 1) {
-        caps = {
-          ...caps,
-          maxOrderNotional: caps.maxOrderNotional * scale,
-          maxInstrumentNotional: caps.maxInstrumentNotional * scale,
-        };
+      const scale = continuousScale(drawdown, params.drawdownHaltFraction);
+      if (scale < exposureScale) {
+        exposureScale = scale;
         drawdownNote =
           `drawdown ${(drawdown * 100).toFixed(2)}% of peak: order ceilings scaled to ` +
           `${(scale * 100).toFixed(0)}%`;
       }
     }
+  }
+  if (params.dayOpenEquity !== undefined && params.dailyLossHaltFraction !== undefined) {
+    const open = params.dayOpenEquity;
+    if (Number.isFinite(open) && open > 0) {
+      const loss = Math.max(0, (open - params.equity) / open);
+      const scale = continuousScale(loss, params.dailyLossHaltFraction);
+      if (scale < exposureScale) {
+        exposureScale = scale;
+        drawdownNote =
+          `session loss ${(loss * 100).toFixed(2)}% from open: order ceilings scaled to ` +
+          `${(scale * 100).toFixed(0)}%`;
+      }
+    }
+  }
+  if (exposureScale < 1) {
+    caps = {
+      ...caps,
+      maxOrderNotional: caps.maxOrderNotional * exposureScale,
+      maxInstrumentNotional: caps.maxInstrumentNotional * exposureScale,
+    };
   }
   if (params.trendStrategies && !params.portfolioPlan) {
     throw new Error("multiple strategy inputs require an explicit portfolio budget");

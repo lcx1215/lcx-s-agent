@@ -1957,6 +1957,8 @@ export async function runFinanceDailyCycleOperator(
       // can size down as drawdown grows instead of only meeting the gate's binary halt.
       let peakEquity: number | undefined;
       let declaredDrawdownHalt: number | undefined;
+      let dayOpenEquity: number | undefined;
+      const dailyLossHaltFraction = 0.02;
       if (options.venue === "moomoo" && executionPolicy) {
         const accountId =
           typeof executionPolicy.accountId === "string" ? executionPolicy.accountId.trim() : "";
@@ -1990,6 +1992,29 @@ export async function runFinanceDailyCycleOperator(
             }
           } catch {
             peakEquity = undefined;
+          }
+          try {
+            const accountKey = createHash("sha256")
+              .update(JSON.stringify([`moomoo:${options.moomooMode}`, accountId]))
+              .digest("hex");
+            const rawOpen = await readPortfolioFile(
+              path.join(directory, `execution-safety-day-open-${accountKey}.json`),
+              "utf8",
+            );
+            const parsed = JSON.parse(rawOpen) as { date?: unknown; equity?: unknown };
+            const todayEt = new Intl.DateTimeFormat("en-CA", {
+              timeZone: "America/New_York",
+            }).format(new Date(options.asOf));
+            if (
+              parsed.date === todayEt &&
+              typeof parsed.equity === "number" &&
+              Number.isFinite(parsed.equity) &&
+              parsed.equity > 0
+            ) {
+              dayOpenEquity = parsed.equity;
+            }
+          } catch {
+            dayOpenEquity = undefined;
           }
         }
       }
@@ -2029,6 +2054,7 @@ export async function runFinanceDailyCycleOperator(
         ...(declaredDrawdownHalt === undefined
           ? {}
           : { drawdownHaltFraction: declaredDrawdownHalt }),
+        ...(dayOpenEquity === undefined ? {} : { dayOpenEquity, dailyLossHaltFraction }),
         ...(options.maxOrderNotionalFraction === undefined &&
         options.maxInstrumentNotionalFraction === undefined
           ? {}
