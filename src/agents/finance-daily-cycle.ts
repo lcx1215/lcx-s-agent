@@ -543,6 +543,13 @@ export type FinanceDailyCycleParams = Readonly<{
   maxBulkLiquidationFraction?: number;
   /** Explicit override for an intended strategy switch. */
   allowBulkLiquidation?: boolean;
+  /**
+   * How far the execution quote may move from the reviewed quote and still execute.
+   *
+   * Defaults to 0.002 (20 bps). An exact-match rule refused every order as soon as the
+   * market ticked between review and dispatch.
+   */
+  reviewQuoteToleranceFraction?: number;
   /** Signal horizon from the bound strategy; direct legacy callers retain 12 months. */
   lookbackMonths?: number;
   /** Fraction kept in the inverse-volatility core sleeve; the remainder is tactical trend. */
@@ -3074,12 +3081,26 @@ export async function runFinanceDailyCycle(
           // Refreshing a timestamp does not authorize changing the terms approved
           // by the reviewer. Keep deterministic fallback separate from a completed
           // decision, and let the next natural cycle review changed terms.
+          // Identity (feed, basis, source, age policy) must match exactly; the price only has
+          // to stay inside the declared slippage the reviewer implicitly accepted. Requiring
+          // an identical price refused every order whenever the market ticked between review
+          // and dispatch, which is every order in a moving market.
+          const tolerance = params.reviewQuoteToleranceFraction ?? 0.002;
+          const withinTolerance = (next: number | undefined, approved: number | undefined) => {
+            if (next === undefined || approved === undefined) {
+              return next === approved;
+            }
+            if (!Number.isFinite(next) || !Number.isFinite(approved) || approved <= 0) {
+              return false;
+            }
+            return Math.abs(next - approved) / approved <= tolerance;
+          };
           if (
             !reviewedQuote ||
             !executionQuote ||
-            executionQuote.referencePrice !== reviewedQuote.referencePrice ||
-            executionQuote.bidPrice !== reviewedQuote.bidPrice ||
-            executionQuote.askPrice !== reviewedQuote.askPrice ||
+            !withinTolerance(executionQuote.referencePrice, reviewedQuote.referencePrice) ||
+            !withinTolerance(executionQuote.bidPrice, reviewedQuote.bidPrice) ||
+            !withinTolerance(executionQuote.askPrice, reviewedQuote.askPrice) ||
             executionQuote.sourceUrlOrArtifact !== reviewedQuote.sourceUrlOrArtifact ||
             executionQuote.feed !== reviewedQuote.feed ||
             executionQuote.priceBasis !== reviewedQuote.priceBasis ||

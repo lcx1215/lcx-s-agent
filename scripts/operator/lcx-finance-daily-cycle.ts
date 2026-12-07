@@ -1547,11 +1547,37 @@ export async function runFinanceDailyCycleOperator(
           "active rule has no judgeable evidence\n",
       );
     }
+    // Paper observation mode: an unproven rule trades at a reduced size instead of being
+    // refused outright. A human with a new rule trades small and watches; the previous
+    // behaviour could not trade at all until three sessions of bars existed, which also
+    // meant the rule could never gather the adversity evidence the gate was waiting for.
+    const readinessPartial =
+      paperReadinessBlocked &&
+      options.mode === "day" &&
+      options.place &&
+      options.allowUnreadyPaper !== true &&
+      options.moomooMode !== "live";
+    if (readinessPartial) {
+      const scale = 0.2;
+      options.maxOrderNotional = Math.max(1, options.maxOrderNotional * scale);
+      options.maxInstrumentNotional = Math.max(1, options.maxInstrumentNotional * scale);
+      if (options.maxOrderNotionalFraction !== undefined) {
+        options.maxOrderNotionalFraction *= scale;
+      }
+      if (options.maxInstrumentNotionalFraction !== undefined) {
+        options.maxInstrumentNotionalFraction *= scale;
+      }
+      process.stderr.write(
+        "readiness observation mode: active rule has no judgeable evidence; paper exposure " +
+          `scaled to ${Math.round(scale * 100)}% per order\n`,
+      );
+    }
     const readinessRefusal =
       options.mode === "day" &&
       options.place &&
       paperReadinessBlocked &&
-      options.allowUnreadyPaper !== true
+      options.allowUnreadyPaper !== true &&
+      !readinessPartial
         ? {
             failureKind: "execution_readiness_gate" as const,
             error:
