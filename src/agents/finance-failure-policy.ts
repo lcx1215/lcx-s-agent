@@ -101,6 +101,19 @@ const AUXILIARY_PATTERNS: readonly RegExp[] = [
  */
 const DATA_NOTE_PATTERNS: readonly RegExp[] = [/split-adjusted for signal/i];
 
+/**
+ * Continuous exposure scaling is an operating fact, not an unresolved money state.
+ *
+ * The cycle records `drawdown 1.16% of peak: order ceilings scaled to 94%` in `dataIssues`
+ * so the size of every order is traceable. `/drawdown/i` classified that note as a money
+ * mismatch, so on 2026-12-08 a run that placed four fills also reported `ok:false`,
+ * `blocked:true`, `kind:"money_mismatch"` — the productive run was recorded as an
+ * unsuccessful trading day. The class that must block is the halt itself
+ * (`authorized_drawdown_halt`, its own pattern below); a scaling note is the opposite,
+ * it is what keeps the book trading small instead of stopping.
+ */
+const SCALING_NOTE_PATTERNS: readonly RegExp[] = [/order ceilings scaled to \d+%/i];
+
 function messageOf(value: unknown): string {
   if (typeof value === "string") {
     return value;
@@ -116,6 +129,11 @@ function messageOf(value: unknown): string {
 
 export function classifyFinanceFailure(value: unknown): FinanceFailureClassification {
   const message = messageOf(value).trim();
+  if (SCALING_NOTE_PATTERNS.some((pattern) => pattern.test(message))) {
+    // Carried in dataIssues so the order size is traceable; the ceiling moved, nothing
+    // about ownership or funding is unresolved.
+    return Object.freeze({ kind: "unknown", runBlocking: false, degraded: false });
+  }
   if (MONEY_PATTERNS.some((pattern) => pattern.test(message))) {
     return Object.freeze({ kind: "money_mismatch", runBlocking: true, degraded: false });
   }

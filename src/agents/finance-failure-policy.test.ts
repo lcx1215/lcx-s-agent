@@ -71,6 +71,26 @@ describe("finance failure policy", () => {
     ).toMatchObject({ degraded: false, degradedKinds: [] });
   });
 
+  it("does not report continuous exposure scaling as a blocked day", () => {
+    // 2026-12-08: the day cycle placed four fills, then reported ok:false / blocked:true /
+    // kind:"money_mismatch" because the scaling note contains the word "drawdown". A note
+    // that says the ceiling moved is the opposite of an unresolved ownership state.
+    expect(
+      classifyFinanceFailure("drawdown 1.16% of peak: order ceilings scaled to 94%"),
+    ).toMatchObject({ kind: "unknown", runBlocking: false, degraded: false });
+    expect(
+      classifyFinanceFailure("session loss 0.40% from open: order ceilings scaled to 84%"),
+    ).toMatchObject({ runBlocking: false, degraded: false });
+    // The halt itself still blocks: scaling and halting are different facts.
+    expect(classifyFinanceFailure("authorized_drawdown_halt reached")).toMatchObject({
+      kind: "money_mismatch",
+      runBlocking: true,
+    });
+    expect(classifyFinanceFailure("broker reconciliation cashDifference 11.56")).toMatchObject({
+      runBlocking: true,
+    });
+  });
+
   it("never claims to gate orders", () => {
     // The classifier describes a finished run. Order admission lives in the execution
     // gate; a field implying otherwise is how a phantom safety layer gets believed in.
