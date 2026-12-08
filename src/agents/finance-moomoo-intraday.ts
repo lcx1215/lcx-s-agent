@@ -140,6 +140,11 @@ export async function syncMoomooIntradayBars(options: {
       bars,
       // No revisionPolicy: `alpaca_same_feed_cumulative_v1` is Alpaca-specific
       // cumulative-merge semantics and must not be asserted for moomoo data.
+      // `skip` on conflict: the bars Alpaca filed for the same key stay the recorded series.
+      // Throwing here aborted the whole tick, so after the 2026-12-07 provider switch SPY,
+      // GLD and CAT failed every tick with `conflicting intraday bar for …` and the lane
+      // could not evaluate a series it already held.
+      conflictPolicy: "skip" as const,
     });
 
     return Object.freeze({

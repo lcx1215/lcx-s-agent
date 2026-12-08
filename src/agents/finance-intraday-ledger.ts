@@ -42,6 +42,17 @@ export const FinanceIntradayAppendInput = z
     provenance: Provenance,
     bars: z.array(IntradayBarInput).min(1),
     revisionPolicy: z.literal("alpaca_same_feed_cumulative_v1").optional(),
+    /**
+     * What to do when a bar for an existing key differs from the stored one.
+     *
+     * `throw` (default) is the evidence-integrity contract: an append-only store refuses to
+     * rewrite a recorded bar. `skip` keeps the first stored bar and reports the keys, which
+     * is what a *re-fetch* needs: after the 2026-12-07 provider switch, moomoo re-read the
+     * same 5-minute bars Alpaca had already filed and every tick for SPY/GLD/CAT died on
+     * `conflicting intraday bar for SPY|300|…` — the lane could not evaluate the series it
+     * already had, for the rest of the session.
+     */
+    conflictPolicy: z.enum(["throw", "skip"]).optional(),
   })
   .strict();
 export type FinanceIntradayAppendInput = z.infer<typeof FinanceIntradayAppendInput>;
@@ -257,6 +268,9 @@ export async function appendFinanceIntradayBars(
   Readonly<{
     appended: boolean;
     repeatsSkipped: number;
+    /** Keys kept at their first stored value because the input disagreed (policy `skip`). */
+    conflictsSkipped: number;
+    conflictingKeys: readonly string[];
     recordCount: number;
     headRef: string | null;
   }>
@@ -290,6 +304,8 @@ export async function appendFinanceIntradayBars(
       const fresh: FinanceIntradayBar[] = [];
       const revisions: z.infer<typeof Revision>[] = [];
       let repeatsSkipped = 0;
+      let conflictsSkipped = 0;
+      const conflictingKeys: string[] = [];
       for (const bar of bars) {
         const key = `${bar.instrument}|${bar.intervalSeconds}|${bar.startAt}`;
         const existing = byInterval.get(key);
@@ -304,6 +320,13 @@ export async function appendFinanceIntradayBars(
             previousRecordRef: existing.record.ref,
             previousBarHash: signature(existing.bar),
           });
+        } else if (input.conflictPolicy === "skip") {
+          // Keep the first stored bar: the series the strategy has been reading stays the
+          // series it reads. Report the key so the divergence is not silent.
+          conflictsSkipped += 1;
+          if (conflictingKeys.length < 10) {
+            conflictingKeys.push(key);
+          }
         } else {
           throw new Error(`conflicting intraday bar for ${key}`);
         }
@@ -313,6 +336,8 @@ export async function appendFinanceIntradayBars(
         return Object.freeze({
           appended: false,
           repeatsSkipped,
+          conflictsSkipped,
+          conflictingKeys: Object.freeze([...conflictingKeys]),
           recordCount,
           headRef,
         });
@@ -341,6 +366,8 @@ export async function appendFinanceIntradayBars(
       return Object.freeze({
         appended: true,
         repeatsSkipped,
+        conflictsSkipped,
+        conflictingKeys: Object.freeze([...conflictingKeys]),
         recordCount: recordCount + 1,
         headRef: ref,
       });

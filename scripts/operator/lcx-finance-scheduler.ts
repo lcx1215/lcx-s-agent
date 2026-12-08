@@ -152,6 +152,7 @@ import {
   normalizeFinanceSchedulerIntradayLastTick,
   type FinanceSchedulerCycleStage,
   type FinanceSchedulerIntradayLastTick,
+  type SchedulerState,
   inspectFinanceSchedulerProgress,
   readFinanceSchedulerPolicyAuthorization,
   readFinanceSchedulerState,
@@ -425,10 +426,16 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
       intradayActiveRule = true;
     } else if (
       arg === "--place" ||
+      arg === "--no-trade-decision-review" ||
       arg === "--equity-from-venue" ||
       arg === "--sync-alpaca-history" ||
       arg === "--sync-moomoo-history"
     ) {
+      // `--no-trade-decision-review` is a cycle flag the resident must be able to pass
+      // through the supervisor: the day lane is a deterministic drift rebalance, and a
+      // model review that binds an exact quote refuses every order once the market ticks
+      // between review and dispatch (2026-12-08: 6 of 10 candidates). The flag is also
+      // listed in the cycle's own argv builder, so the scheduler is only forwarding it.
       extraArgs.push(arg);
     } else if (
       [
@@ -3519,6 +3526,83 @@ export async function captureFinanceIntradayCloseBars(options: {
   }
 }
 
+/**
+ * Whether a day attempt that already fired today may be repeated without a human.
+ *
+ * `lastFired[mode] === etDate` used to remove the ET day permanently, so a failure that
+ * stopped before the venue was reached cost the whole session: on 2026-12-08 the 10:00 ET
+ * attempt degraded to a maintenance pass (the research child refused a rule the night
+ * iteration had retired twelve hours earlier) and nothing could re-enter the trading lane
+ * until the following morning — a resident that trades only when someone notices is not the
+ * product. The retry below is deliberately narrow, because the guard exists for one reason:
+ * never repeat a possible venue action.
+ *
+ * Allowed only when the recorded attempt is *provably pre-venue*: it exited failed, and its
+ * execution receipt reports no placement (`reportedPlacements` null). One retry per ET date,
+ * at least `retryNotBeforeMs` after the failure, and never from a money/position stop, where
+ * the account facts a retry would size against are themselves unknown.
+ */
+export const FINANCE_DAY_RETRY_DELAY_MS = 5 * 60_000;
+
+export function financeDayRetryEligibility(
+  state: SchedulerState,
+  etDate: string,
+  nowMs: number,
+): Readonly<{ allowed: boolean; reason: string; attempt: 1 | 2; retryOf?: string }> {
+  if (state.lastStatus.day !== "failed") {
+    return Object.freeze({ allowed: false, reason: "previous_attempt_not_failed", attempt: 1 });
+  }
+  const lastRun = state.lastRun as
+    | {
+        mode?: unknown;
+        etDate?: unknown;
+        status?: unknown;
+        runId?: unknown;
+        researchAttempt?: unknown;
+      }
+    | undefined;
+  if (
+    lastRun === undefined ||
+    lastRun.mode !== "day" ||
+    lastRun.etDate !== etDate ||
+    lastRun.status !== "failed"
+  ) {
+    return Object.freeze({ allowed: false, reason: "previous_run_not_this_day", attempt: 1 });
+  }
+  if (lastRun.researchAttempt === 2) {
+    // One retry. A second failure is a fact about the day, not a transient to keep poking.
+    return Object.freeze({ allowed: false, reason: "retry_already_used", attempt: 2 });
+  }
+  const execution =
+    isObjectRecord(lastRun) && isObjectRecord((lastRun as Record<string, unknown>).execution)
+      ? ((lastRun as Record<string, unknown>).execution as Record<string, unknown>)
+      : undefined;
+  // An absent execution receipt is unknown, not "nothing was placed": a crash mid-dispatch
+  // leaves no record and the venue may hold an order. Only an explicit `null` count proves
+  // the attempt stopped before placement.
+  if (execution?.reportedPlacements !== null) {
+    return Object.freeze({
+      allowed: false,
+      reason: "previous_attempt_may_have_placed",
+      attempt: 1,
+    });
+  }
+  const stamp = (value: unknown): string => (typeof value === "string" ? value : "");
+  const failedAtMs = Date.parse(
+    stamp((lastRun as Record<string, unknown>).completedAt) ||
+      stamp((lastRun as Record<string, unknown>).firedAt),
+  );
+  if (Number.isFinite(failedAtMs) && nowMs - failedAtMs < FINANCE_DAY_RETRY_DELAY_MS) {
+    return Object.freeze({ allowed: false, reason: "retry_delay_not_elapsed", attempt: 1 });
+  }
+  return Object.freeze({
+    allowed: true,
+    reason: "previous_attempt_failed_before_the_venue",
+    attempt: 2,
+    ...(typeof lastRun.runId === "string" ? { retryOf: lastRun.runId } : {}),
+  });
+}
+
 async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   if (context.signal.aborted) {
     return false;
@@ -3550,8 +3634,17 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     );
     writeFinanceSchedulerState(directory, state);
   }
+  const retry =
+    mode === "day" && state.lastFired.day === firedEtDate
+      ? financeDayRetryEligibility(state, firedEtDate, startedAt)
+      : undefined;
   const attempt = {
-    ...(mode === "day" && context.options.researchPlan ? { researchAttempt: 1 } : {}),
+    ...(mode === "day" && context.options.researchPlan
+      ? { researchAttempt: retry?.allowed === true ? retry.attempt : 1 }
+      : {}),
+    ...(retry?.allowed === true && retry.retryOf !== undefined
+      ? { retryOf: retry.retryOf, retryReason: retry.reason }
+      : {}),
     runId: randomUUID(),
     firedAt: new Date(startedAt).toISOString(),
     etDate: firedEtDate,
@@ -3571,11 +3664,20 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     );
     return false;
   }
-  if (state.lastFired[mode] === attempt.etDate) {
+  if (state.lastFired[mode] === attempt.etDate && !(retry?.allowed === true)) {
     process.stderr.write(
-      `cycle blocked: ${mode} already fired for ET ${attempt.etDate}; the next attempt is the next ET trading day\n`,
+      retry === undefined
+        ? `cycle blocked: ${mode} already completed for ET ${attempt.etDate}; the next attempt is the next ET trading day\n`
+        : `cycle blocked: ${mode} already fired for ET ${attempt.etDate} (retry ${retry.reason}); the next attempt is the next ET trading day\n`,
     );
     return false;
+  }
+  if (retry?.allowed === true) {
+    // The previous attempt is recorded as failed with no placement, so re-entering is not a
+    // replay. Say so in the process log; the run record carries researchAttempt=2.
+    process.stderr.write(
+      `cycle retry: day ${attempt.etDate} failed before the venue (${retry.reason}); one autonomous retry\n`,
+    );
   }
   if (state.lastStatus[mode] === "running") {
     process.stderr.write(
@@ -5271,8 +5373,14 @@ async function runTradingTickOnAccountLane(
 function scheduledCycleDue(context: CycleContext): boolean {
   const clock = financeEtClock(new Date());
   const state = readFinanceSchedulerState(context.root.directory);
-  return DEFAULT_FINANCE_CYCLE_SLOTS.some((slot) =>
-    isFinanceCycleSlotDue(slot, clock, state.lastFired),
+  return DEFAULT_FINANCE_CYCLE_SLOTS.some(
+    (slot) =>
+      isFinanceCycleSlotDue(slot, clock, state.lastFired) ||
+      // The pending autonomous retry is a due cycle for this guard: the intraday tick must
+      // not start an order while the retrying day cycle is about to read the same book.
+      (slot.mode === "day" &&
+        clock.minutes >= slot.hour * 60 + slot.minute &&
+        financeDayRetryEligibility(state, clock.date, Date.now()).allowed),
   );
 }
 
@@ -5478,7 +5586,17 @@ async function tick(context: CycleContext): Promise<void> {
     // Re-read time and state after each cycle; a long day cycle can cross midnight.
     const clock = financeEtClock(new Date());
     const state = readFinanceSchedulerState(context.root.directory);
-    if (isFinanceCycleSlotDue(slot, clock, state.lastFired)) {
+    // A day attempt that died before the venue leaves lastFired at today, which the slot
+    // predicate reads as "done". The slot is the only caller of fire(), so the retry has to
+    // be admitted here as well — otherwise the rule that makes a lost slot recoverable would
+    // never be consulted (2026-12-08: the 10:00 ET attempt degraded to maintenance and the
+    // session stayed at zero until a human ran the cycle).
+    const retryDue =
+      slot.mode === "day" &&
+      !isFinanceCycleSlotDue(slot, clock, state.lastFired) &&
+      clock.minutes >= slot.hour * 60 + slot.minute &&
+      financeDayRetryEligibility(state, clock.date, Date.now()).allowed;
+    if (retryDue || isFinanceCycleSlotDue(slot, clock, state.lastFired)) {
       await fire(context, slot.mode);
     }
   }

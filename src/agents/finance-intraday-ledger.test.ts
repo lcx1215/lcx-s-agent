@@ -321,3 +321,35 @@ it.each([
   await expect(appendFinanceIntradayBars(root, next)).rejects.toThrow(/conflicting intraday bar/);
   expect((await readFinanceIntradayLedger(root)).bars[0]?.close).toBe(219.39);
 });
+
+it("keeps the recorded series and reports the keys under conflictPolicy skip", async () => {
+  // 2026-12-08: after the provider switch, moomoo re-read bars Alpaca had already filed and
+  // every tick for SPY/GLD/CAT died on `conflicting intraday bar for …`, so the intraday lane
+  // could not evaluate a series it already held — it sat at zero the whole session.
+  const root = await directory();
+  const original = nativeRevisionInput();
+  await appendFinanceIntradayBars(root, original);
+  const refetched: FinanceIntradayAppendInput = {
+    ...original,
+    observedAt: "2026-10-14T14:43:00.000Z",
+    provenance: {
+      origin: "moomoo OpenD market data",
+      sourceUrlOrArtifact: "moomoo://OpenD",
+      feed: "iex",
+    },
+    revisionPolicy: undefined,
+    conflictPolicy: "skip",
+    bars: [{ ...original.bars[0], close: 219.595, volume: 1162 }],
+  };
+  const result = await appendFinanceIntradayBars(root, refetched);
+  expect(result).toMatchObject({ appended: false, conflictsSkipped: 1 });
+  expect(result.conflictingKeys).toEqual(["HWM|300|2026-10-14T14:35:00.000Z"]);
+  // The first stored bar is still the series, so the strategy reads what it read before.
+  expect((await readFinanceIntradayLedger(root, { instrument: "HWM" })).bars).toMatchObject([
+    { close: 219.39, volume: 1049 },
+  ]);
+  // The default stays strict: an append-only store refuses to rewrite history.
+  await expect(
+    appendFinanceIntradayBars(root, { ...refetched, conflictPolicy: undefined }),
+  ).rejects.toThrow(/conflicting intraday bar/);
+});

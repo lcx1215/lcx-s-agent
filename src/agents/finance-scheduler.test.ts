@@ -20,6 +20,7 @@ vi.mock("../config/config.js", () => ({
 import {
   cycleOutputSucceeded,
   parseFinanceSchedulerArgs,
+  financeDayRetryEligibility,
   resolvePortfolioStrategyIds,
   runFinanceScheduler,
 } from "../../scripts/operator/lcx-finance-scheduler.js";
@@ -538,5 +539,72 @@ describe("portfolio strategy resolution against the controller ledger", () => {
     const resolution = await resolvePortfolioStrategyIds(root, ["never_declared"], AFTER);
     expect(resolution.ids).toEqual(["never_declared"]);
     expect(resolution.substitutions).toEqual([]);
+  });
+});
+
+describe("autonomous retry of a day attempt that died before the venue", () => {
+  const state = (overrides: Record<string, unknown> = {}) => ({
+    lastFired: { day: "2026-12-08" },
+    lastSucceeded: {},
+    lastStatus: { day: "failed" },
+    lastRun: {
+      mode: "day",
+      etDate: "2026-12-08",
+      status: "failed",
+      runId: "run-1",
+      firedAt: "2026-12-08T15:00:02.000Z",
+      completedAt: "2026-12-08T15:02:02.000Z",
+      execution: { outcome: "maintenance", reportedPlacements: null, refusalCount: 0 },
+      ...overrides,
+    },
+  });
+  const later = Date.parse("2026-12-08T15:30:00.000Z");
+
+  it("retries once when the recorded attempt stopped before placement", () => {
+    const eligibility = financeDayRetryEligibility(state(), "2026-12-08", later);
+    expect(eligibility).toMatchObject({
+      allowed: true,
+      attempt: 2,
+      reason: "previous_attempt_failed_before_the_venue",
+    });
+  });
+
+  it("refuses when the attempt may have reached the venue", () => {
+    for (const execution of [
+      { reportedPlacements: 1 },
+      { reportedPlacements: [] },
+      { reportedPlacements: null, outcome: "unknown" },
+    ]) {
+      expect(financeDayRetryEligibility(state({ execution }), "2026-12-08", later).allowed).toBe(
+        execution.reportedPlacements === null,
+      );
+    }
+    // No execution receipt at all is unknown, not proof of no placement.
+    expect(
+      financeDayRetryEligibility(state({ execution: undefined }), "2026-12-08", later),
+    ).toMatchObject({ allowed: false, reason: "previous_attempt_may_have_placed" });
+  });
+
+  it("uses one retry only, and not before the delay has elapsed", () => {
+    expect(
+      financeDayRetryEligibility(state({ researchAttempt: 2 }), "2026-12-08", later),
+    ).toMatchObject({ allowed: false, reason: "retry_already_used" });
+    expect(
+      financeDayRetryEligibility(state(), "2026-12-08", Date.parse("2026-12-08T15:03:00.000Z")),
+    ).toMatchObject({ allowed: false, reason: "retry_delay_not_elapsed" });
+  });
+
+  it("never retries a day that succeeded or a different ET date", () => {
+    expect(
+      financeDayRetryEligibility(
+        { ...state(), lastStatus: { day: "succeeded" } },
+        "2026-12-08",
+        later,
+      ),
+    ).toMatchObject({ allowed: false });
+    expect(financeDayRetryEligibility(state(), "2026-12-09", later)).toMatchObject({
+      allowed: false,
+      reason: "previous_run_not_this_day",
+    });
   });
 });
