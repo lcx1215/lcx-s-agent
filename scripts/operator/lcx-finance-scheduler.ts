@@ -114,7 +114,10 @@ import {
   validateFinancePortfolioPlan,
   type FinancePortfolioPlanVenue,
 } from "../../src/agents/finance-portfolio-composition.js";
-import { readFinancePositionRecords } from "../../src/agents/finance-position-ledger.js";
+import {
+  readFinancePositionLedger,
+  readFinancePositionRecords,
+} from "../../src/agents/finance-position-ledger.js";
 import { runFinancePositionMarkingPass } from "../../src/agents/finance-position-marking.js";
 import { createFinanceRealtimeSourceRegistry } from "../../src/agents/finance-realtime-source-registry.js";
 import { buildFinanceReflectionCycle } from "../../src/agents/finance-reflection-cycle.js";
@@ -751,6 +754,45 @@ export function inspectFinanceResearchReceiptPersistence(stdout: string): boolea
   } catch {
     return false;
   }
+}
+
+/**
+ * The attempt number an on-demand intent may use today.
+ *
+ * The cycle derives its run authorization from `daily-cycle:<date>#<attempt>`, and the
+ * execution-safety claim is keyed on that plus the intent id, so reusing an attempt number
+ * makes every instrument already traded under it look like a replay
+ * (`execution_safety_intent_already_claimed`, 2026-12-08 17:18). The attempt space is bounded
+ * by the cycle's own [1,5] contract, so this reports exhaustion instead of guessing.
+ */
+export async function nextFinanceAuthorizationAttempt(
+  directory: string,
+  etDate: string,
+  signal?: AbortSignal,
+): Promise<Readonly<{ attempt: number }> | Readonly<{ exhausted: string[] }>> {
+  let used: string[] = [];
+  try {
+    const read = await readFinancePositionLedger(directory, { signal });
+    const rows: readonly { runAuthorizationId?: string }[] = read.receipts;
+    used = [
+      ...new Set(
+        rows
+          .map((receipt) => receipt.runAuthorizationId ?? "")
+          .filter((id) => id.startsWith(`daily-cycle:${etDate}`))
+          .map((id) => (id.includes("#") ? id.slice(id.indexOf("#") + 1) : "1")),
+      ),
+    ];
+  } catch {
+    // An unreadable ledger is not proof that an attempt is free: the caller keeps the
+    // declared attempt and the safety gate refuses if it was already used.
+    return Object.freeze({ attempt: 1 });
+  }
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    if (!used.includes(String(attempt))) {
+      return Object.freeze({ attempt });
+    }
+  }
+  return Object.freeze({ exhausted: used });
 }
 
 /**
@@ -3897,10 +3939,25 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   // A queued intent gets its own run authorization in either lane: the slot attempt already
   // holds `daily-cycle:<date>`, and the execution-safety ledger must not read a deliberate
   // second request as a replay of the first one.
-  const intentAuthorizationArgs =
+  const intentAttempt =
     pendingIntent === undefined
+      ? undefined
+      : await nextFinanceAuthorizationAttempt(directory, attempt.etDate, context.signal);
+  if (pendingIntent !== undefined && intentAttempt !== undefined && "exhausted" in intentAttempt) {
+    process.stderr.write(
+      `finance intent ${pendingIntent.intent.intentId}: no free run authorization left today (used ${intentAttempt.exhausted.join(",")}); the request waits for the next ET day\n`,
+    );
+    completeFinanceIntent(directory, pendingIntent, {
+      status: "refused",
+      detail: `authorization_attempts_exhausted:${intentAttempt.exhausted.join(",")}`,
+      placements: 0,
+    });
+    return false;
+  }
+  const intentAuthorizationArgs =
+    intentAttempt === undefined || "exhausted" in intentAttempt
       ? []
-      : ["--authorization-attempt", String(pendingIntent.intent.authorizationAttempt)];
+      : ["--authorization-attempt", String(intentAttempt.attempt)];
   if (researchAccepted && venueUsable) {
     result = await runScheduledCycleProcess(context, "execution", {
       argv: [

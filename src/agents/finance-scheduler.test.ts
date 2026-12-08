@@ -643,7 +643,12 @@ describe("on-demand rebalance intents", () => {
     const argv = mocks.run.mock.calls[0][0].argv as string[];
     // Deterministic lane: no portfolio plan, its own authorization attempt.
     expect(argv).not.toContain("--portfolio-plan");
-    expect(argv).toEqual(expect.arrayContaining(["--authorization-attempt", "2"]));
+    // The attempt is resolved against the receipts already filed today, so a repeat request
+    // cannot collide with the claim an earlier attempt holds.
+    const attemptIndex = argv.indexOf("--authorization-attempt");
+    expect(attemptIndex).toBeGreaterThan(-1);
+    expect(Number(argv[attemptIndex + 1])).toBeGreaterThanOrEqual(1);
+    expect(Number(argv[attemptIndex + 1])).toBeLessThanOrEqual(5);
     // The intent left the queue with its outcome, so it cannot be replayed.
     expect(readPendingFinanceIntent(root)).toBeUndefined();
     const consumed = fs.readdirSync(path.join(root, "intents", "consumed"));
