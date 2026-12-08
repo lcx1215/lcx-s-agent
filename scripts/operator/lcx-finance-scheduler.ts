@@ -1688,6 +1688,43 @@ async function runDayResearchPreflight(params: {
   } catch (error) {
     return failedDayResearchPreflight("invalid_scope", error);
   }
+  // The ledger is the activation authority; the context file only names an instance.
+  // A rotation between cycles must not be able to empty the day, and it must not be
+  // applied by guessing: resolve, record, and let the child's gate refuse anything
+  // the ledger does not confirm. A ledger read failure degrades to the declaration.
+  const declaredStrategyIds = [...portfolioContext.activeStrategyIds];
+  try {
+    const resolution = await resolvePortfolioStrategyIds(
+      params.context.root.directory,
+      declaredStrategyIds,
+      params.attempt.firedAt,
+    );
+    if (resolution.substitutions.length > 0) {
+      portfolioContext.activeStrategyIds = [...resolution.ids];
+      try {
+        fs.appendFileSync(
+          path.join(params.context.root.directory, "strategy-resolution.jsonl"),
+          `${JSON.stringify({
+            schemaVersion: "lcx_finance_portfolio_strategy_resolution_v1",
+            asOf: params.attempt.firedAt,
+            runId: params.attempt.runId,
+            declared: declaredStrategyIds,
+            resolved: [...resolution.ids],
+            substitutions: [...resolution.substitutions],
+          })}\n`,
+          { mode: 0o600 },
+        );
+      } catch {
+        // The resolution still binds this run; a receipt write failure is recorded by
+        // the run's own output rather than turned into a second failure mode.
+      }
+    }
+  } catch (error) {
+    params.context.signal.throwIfAborted();
+    process.stderr.write(
+      `portfolio strategy resolution unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
   const evidencePath = path.join(
     params.context.root.directory,
     `day-research-controller-evidence-${params.attempt.etDate}-${params.attempt.runId}.json`,
@@ -2761,6 +2798,90 @@ export async function resolveActiveIntradayRules(
     );
   }
   return Object.freeze({ contracts: Object.freeze(contracts), skipped: Object.freeze(skipped) });
+}
+
+/**
+ * Resolve a portfolio context's declared rule ids against the controller ledger.
+ *
+ * The context file names rule *instances*. The lifecycle owner rotates them: on
+ * 2026-12-07T22:35:58Z an automatic paper iteration activated
+ * `trend_risk_normalised_v2_top1_vol26` and retired `..._vol18` in one transaction,
+ * while `scheduler-research-portfolio-context.json` still named vol18. The research
+ * child's own gate then refused the whole day with `portfolio strategies are not
+ * active in the controller ledger`, the day degraded to a maintenance pass, and the
+ * 2026-12-08 10:00 ET slot was consumed with no order considered — a routine
+ * self-tuning rotation silently killed the next session.
+ *
+ * The activation record stays the authority: nothing is switched on here. A declared
+ * id that is no longer active is re-pointed only when exactly one active rule shares
+ * its declared `form` + `formVersion`, which is the same rule family the deployment
+ * named; an ambiguous or absent successor keeps the declared id so the child's
+ * refusal stands rather than becoming a guess.
+ */
+export type FinancePortfolioStrategyResolution = Readonly<{
+  ids: readonly string[];
+  substitutions: readonly Readonly<{
+    declared: string;
+    resolved: string;
+    form: string;
+    formVersion: string;
+    reason: string;
+  }>[];
+}>;
+
+export async function resolvePortfolioStrategyIds(
+  directory: string,
+  declaredIds: readonly string[],
+  asOf: string,
+): Promise<FinancePortfolioStrategyResolution> {
+  const { ledger } = await readFinanceStrategyRuleLedger(directory, { asOf });
+  const active = ledger.rules.filter((rule) => rule.state === "active");
+  const activeById = new Map(active.map((rule) => [rule.ruleId, rule]));
+  const ids: string[] = [];
+  const substitutions: Array<{
+    declared: string;
+    resolved: string;
+    form: string;
+    formVersion: string;
+    reason: string;
+  }> = [];
+  for (const declaredId of declaredIds) {
+    if (activeById.has(declaredId)) {
+      ids.push(declaredId);
+      continue;
+    }
+    const declaredRule = ledger.rules.find((rule) => rule.ruleId === declaredId);
+    const form = declaredRule?.form;
+    const formVersion = declaredRule?.formVersion ?? null;
+    const successors =
+      form === undefined
+        ? []
+        : active.filter(
+            (rule) =>
+              rule.form === form &&
+              (rule.formVersion ?? null) === formVersion &&
+              rule.ruleId !== declaredId,
+          );
+    if (successors.length === 1) {
+      const successor = successors[0];
+      ids.push(successor.ruleId);
+      substitutions.push({
+        declared: declaredId,
+        resolved: successor.ruleId,
+        form: successor.form,
+        formVersion: formVersion ?? "",
+        reason: "declared rule is not active at asOf; same-form successor is active",
+      });
+      continue;
+    }
+    // Ambiguous (several same-form successors) or absent: keep the declaration so the
+    // child's activation gate refuses with its own reason instead of trading a guess.
+    ids.push(declaredId);
+  }
+  return Object.freeze({
+    ids: Object.freeze(ids),
+    substitutions: Object.freeze(substitutions),
+  });
 }
 
 /** The primary (long-first) contract, retained for callers that run a single rule. */

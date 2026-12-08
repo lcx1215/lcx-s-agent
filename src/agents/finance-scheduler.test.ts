@@ -20,6 +20,7 @@ vi.mock("../config/config.js", () => ({
 import {
   cycleOutputSucceeded,
   parseFinanceSchedulerArgs,
+  resolvePortfolioStrategyIds,
   runFinanceScheduler,
 } from "../../scripts/operator/lcx-finance-scheduler.js";
 import { readFinancePaperPromotions } from "./finance-paper-promotion.js";
@@ -30,7 +31,15 @@ import {
 } from "./finance-research-portfolio-plan.js";
 import { readFinanceSchedulerState } from "./finance-scheduler-state.js";
 import { financeResearchScoredPath } from "./finance-state-dir.js";
+import {
+  activateFinanceStrategyRule,
+  declareFinanceStrategyRule,
+  retireFinanceStrategyRule,
+} from "./finance-strategy-rule-ledger.js";
 let root: string;
+/** Safely in the past relative to the suite's fake clock, so no future-observation guard fires. */
+const PAST = "2026-09-17T00:00:00Z";
+const AFTER = "2026-09-22T19:30:00Z";
 const researchContext: FinanceResearchPortfolioContext = {
   accountId: "fixture-account",
   venue: "alpaca",
@@ -455,5 +464,79 @@ describe("research ask file argument", () => {
         askFile,
       ]),
     ).toThrow(/only one of --research-ask and --research-ask-file/);
+  });
+});
+
+describe("portfolio strategy resolution against the controller ledger", () => {
+  const basis = {
+    form: "cross_asset_trend",
+    instruments: ["SPY"],
+    emits: "target_weights",
+    schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
+    body: { question: "resolver fixture" },
+  } as const;
+  const declare = (ruleId: string) =>
+    declareFinanceStrategyRule(root, { ...basis, kind: "declared", ruleId, observedAt: PAST });
+  const activate = (ruleId: string, at = PAST) =>
+    activateFinanceStrategyRule(root, {
+      kind: "activated",
+      ruleId,
+      reason: "fixture",
+      observedAt: at,
+    });
+
+  it("keeps a declaration the ledger already confirms", async () => {
+    await declare("rule_a");
+    await activate("rule_a");
+    const resolution = await resolvePortfolioStrategyIds(root, ["rule_a"], AFTER);
+    expect(resolution.ids).toEqual(["rule_a"]);
+    expect(resolution.substitutions).toEqual([]);
+  });
+
+  it("re-points a retired declaration to the one same-form successor", async () => {
+    await declare("rule_a");
+    await activate("rule_a");
+    await declare("rule_b");
+    await activate("rule_b", "2026-09-18T00:00:00Z");
+    await retireFinanceStrategyRule(root, {
+      kind: "retired",
+      ruleId: "rule_a",
+      reason: "superseded",
+      observedAt: "2026-09-18T00:00:00Z",
+    });
+    const resolution = await resolvePortfolioStrategyIds(root, ["rule_a"], AFTER);
+    expect(resolution.ids).toEqual(["rule_b"]);
+    expect(resolution.substitutions).toHaveLength(1);
+    expect(resolution.substitutions[0]).toMatchObject({
+      declared: "rule_a",
+      resolved: "rule_b",
+      form: "cross_asset_trend",
+    });
+  });
+
+  it("refuses to guess between two same-form successors", async () => {
+    await declare("rule_a");
+    await activate("rule_a");
+    for (const ruleId of ["rule_b", "rule_c"]) {
+      await declare(ruleId);
+      await activate(ruleId, "2026-09-18T00:00:00Z");
+    }
+    await retireFinanceStrategyRule(root, {
+      kind: "retired",
+      ruleId: "rule_a",
+      reason: "superseded",
+      observedAt: "2026-09-18T00:00:00Z",
+    });
+    const resolution = await resolvePortfolioStrategyIds(root, ["rule_a"], AFTER);
+    // The declared id stands, so the research child's activation gate refuses with its
+    // own reason instead of the scheduler trading an unconfirmed rule.
+    expect(resolution.ids).toEqual(["rule_a"]);
+    expect(resolution.substitutions).toEqual([]);
+  });
+
+  it("leaves an unknown id to the consumer's own refusal", async () => {
+    const resolution = await resolvePortfolioStrategyIds(root, ["never_declared"], AFTER);
+    expect(resolution.ids).toEqual(["never_declared"]);
+    expect(resolution.substitutions).toEqual([]);
   });
 });
