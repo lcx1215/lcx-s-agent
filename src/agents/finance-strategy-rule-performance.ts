@@ -274,7 +274,16 @@ export function buildFinanceStrategyRulePerformance(params: {
       if (rule === undefined) {
         continue;
       }
-      const weight = contributionWeight(contribution.accountWeight);
+      // A `reduce` contribution carries accountWeight 0 by construction: it is a
+      // liquidation target, so `budgetFraction * target.weight` collapses to zero.
+      // Weighting the sale by that zero dropped every sell-side receipt, which meant
+      // a rule could never be judged (or retired) for a bad exit — only for a bad
+      // entry. A reduce receipt's own notional IS the amount that rule acted on, so
+      // it is the correct attribution base for that stance.
+      const isReduce = contribution.stance === "reduce";
+      const weight = isReduce
+        ? contributionWeight(contribution.accountWeight) || 1
+        : contributionWeight(contribution.accountWeight);
       if (weight === 0) {
         continue;
       }

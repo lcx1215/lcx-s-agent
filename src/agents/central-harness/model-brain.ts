@@ -79,7 +79,11 @@ export const CENTRAL_BRAIN_PROMPT_CACHE_PREFIX = [
 
 /** Trusted, source-derived capability context; separate from volatile perception. */
 export const CENTRAL_FINANCE_CATALOG_BUDGET_BYTES = 8_192;
-export const CENTRAL_TOOL_CATALOG_BUDGET_BYTES = 24_576;
+// Raised from 24_576 when the two gated self-repair tools (code_edit/code_verify)
+// joined the registry: descriptions are already kept to the minimum safe contract,
+// and a tool-discovery budget that leaves no headroom turns every future tool
+// addition into a hard crash of the brain prompt. This bounds context, not authority.
+export const CENTRAL_TOOL_CATALOG_BUDGET_BYTES = 26_000;
 
 /** The model must discover the same registry the deterministic gate will use. */
 export function buildCentralToolCatalog(tools: readonly CentralToolSpec[]): string {

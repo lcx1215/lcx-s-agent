@@ -4,26 +4,62 @@
 
 [![LCX Agent progress](docs/assets/lcx-agent-daily-progress-wave.svg)](docs/assets/lcx-agent-daily-progress-wave.svg)
 
-LCX Agent is a standalone personal AI research operating system. It exposes a
-vendor-neutral External Message Channel for connecting software over HTTP,
-routes natural-language requests into specialist workflows, and keeps durable
-evidence about what was read, tested, learned, promoted, or blocked.
+A personal AI research operating system that runs on one machine, stays resident,
+and is built around a single hard rule: **only a real run's business result counts
+as progress.**
 
-Finance defaults to `research_only`. Explicit strategy modes may produce
-reviewable candidates. Authorized autonomous Paper trading uses the existing
-finance scheduler, controller and shared execution gate; it still requires
-source, funding, risk, deduplication, reconciliation and position-protection
-evidence. Paper authorization never grants Live authority. Live execution needs
-separate authorization for the declared venue, instrument, size and run.
-The Central Agent Harness proposes bounded capability actions and has no
-trading authority. See the [finance scheduler](docs/tools/finance-scheduler.md)
-for the execution owner and the [architecture map](ops/architecture/LCX-SYSTEM-ARCHITECTURE.md)
-for responsibilities; capability presence alone does not prove execution or profit.
+Most agent projects demo a loop that works once. This one is engineered around the
+opposite problem — what happens when a loop silently stops working. Every layer
+keeps a durable receipt, and every claim has to survive a check that is independent
+of the code that produced it:
 
-`gateway` and `serve` are equal runtime entries with different coverage. Use the
-existing [daemon-free HTTP entry](docs/cli/serve.md) when that entry fits the task;
-it does not require a Gateway. Model providers and local Qwen/MLX training are
-optional adapters, not system-wide prerequisites.
+- **A resident process, not a cron of one-shot scripts.** `serve` (loopback HTTP)
+  and the finance `scheduler` stay alive under launchd; the scheduler owns the
+  day/night cycles, the position book, reconciliation and one shared execution gate.
+- **Evidence gates between every layer.** A green test is not a business result, a
+  stored source is not learned capability, and a receipt is not model-weight
+  absorption. Those distinctions are enforced in code, not in prose.
+- **One execution venue, one authority path.** moomoo is the only trading venue
+  (`:paper` for verification, `:live` for real money). Paper authorization never
+  grants live authority; live needs separate authorization for the declared venue,
+  instrument, size and run.
+- **A conversation front-end that is not the system.** The interactive UI is
+  DeepSeek Harness on loopback, reaching the system through a read/gated-edit MCP
+  bridge. The bridge exposes a read-only `business_status` tool so an agent must see
+  real equity, positions and fills _before_ claiming progress.
+
+### What is verifiable today
+
+Rather than describe capabilities, the repo ships the checks:
+
+```bash
+# Does the conversation surface actually work? Drives the real MCP tool path.
+npm run -s lcx:portal:capability-benchmark
+# -> 13 assertions: read, edit, targeted replace, ambiguous-replace refusal,
+#    ledger/credential write denial, rollback, verify, live business status
+
+# Is the portal's identity and progress discipline real? Graded rubric suite.
+node --import tsx scripts/operator/lcx-agent-eval.ts \
+  --suite portal-discipline-v1 --judge-command "node ops/probes/rubric-judge-deepseek.mjs"
+
+# What is the system actually doing right now?
+node --import tsx scripts/operator/lcx-finance-resident-status.ts --json
+```
+
+The capability benchmark refuses to pass on a skipped command, and a mutation that
+adds a nonexistent tool turns it red — a detector that cannot fail is not a
+detector.
+
+## What this is not
+
+- It is not a trading bot that promises returns. Finance defaults to `research_only`;
+  a cycle that emits no candidate is an honest outcome, not a silent failure.
+- It is not a benchmark-maximising demo. The finance side runs under a drawdown
+  ceiling with a declared baseline, and results that lose money are reported as
+  losing money.
+- It is not a fork with a new coat of paint. Internal runtime paths still carry the
+  historical `openclaw` name because renaming them would break a live deployment;
+  the product, the data model and the gates are this project's own.
 
 ## Current operating shape
 
@@ -280,6 +316,9 @@ corepack pnpm exec vitest run extensions/external/src/send.test.ts
 | `src/agents/`              | Agent runtime, system prompt, tools, routing, and review surfaces.                 |
 | `src/auto-reply/`          | User-visible command replies, truth surfaces, and reply-flow evidence.             |
 | `ops/local-brain/`         | Operator runbook for local-brain training, eval, guard, and recovery.              |
+| `Swabble/`                 | Bundled Swift helper package for Apple-platform surfaces (native app shell).       |
+| `evals/agent/`             | Graded eval suites: static honesty rubrics and portal-discipline cases.            |
+| `ops/probes/`              | Executable probes, including the capability benchmark and its judge adapter.       |
 | `docs/`                    | LCX Agent documentation and compatibility notes.                                   |
 
 ## Identity and compatibility

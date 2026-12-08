@@ -33,7 +33,7 @@ function receipt(params: {
   receiptId: string;
   instrument: string;
   notional: number;
-  contributions: { strategyId: string; accountWeight: number }[];
+  contributions: { strategyId: string; accountWeight: number; stance?: string }[];
   recordedAt?: string;
 }): FinanceExecutionReceipt {
   return {
@@ -157,6 +157,53 @@ describe("finance strategy rule performance", () => {
     });
     expect(performance.unattributedRealizedPnl).toBe(25);
     expect(performance.rules[0]?.sampleSize).toBe(0);
+  });
+
+  it("attributes a reduce (liquidation) receipt by its own notional so exits are judged", () => {
+    // A reduce target is a liquidation: budgetFraction * target.weight collapses to
+    // zero, so weighting the sale by accountWeight dropped every exit-side receipt
+    // and a rule could never be retired for a bad exit. The reduce receipt's own
+    // notional is the amount that rule acted on.
+    const performance = buildFinanceStrategyRulePerformance({
+      asOf: "2026-11-02T00:00:00.000Z",
+      rules: [rule("rule-a")],
+      receipts: [
+        receipt({
+          receiptId: "sell-1",
+          instrument: "SPY",
+          notional: 40_000,
+          contributions: [{ strategyId: "rule-a", accountWeight: 0, stance: "reduce" }],
+        }),
+      ],
+      positions: [position("SPY", -1_200)],
+    });
+    expect(performance.rules[0]).toMatchObject({
+      ruleId: "rule-a",
+      sampleSize: 1,
+      realizedPnl: -1_200,
+      losingCount: 1,
+    });
+    expect(performance.unattributedRealizedPnl).toBe(0);
+  });
+
+  it("keeps an accumulate receipt weighted by accountWeight, not by its notional", () => {
+    // Guard against the reduce fix leaking into the entry side: an accumulate with
+    // a zero accountWeight is genuinely unweighted and must stay unattributed.
+    const performance = buildFinanceStrategyRulePerformance({
+      asOf: "2026-11-02T00:00:00.000Z",
+      rules: [rule("rule-a")],
+      receipts: [
+        receipt({
+          receiptId: "buy-1",
+          instrument: "AAPL",
+          notional: 10_000,
+          contributions: [{ strategyId: "rule-a", accountWeight: 0, stance: "accumulate" }],
+        }),
+      ],
+      positions: [position("AAPL", 500)],
+    });
+    expect(performance.rules[0]).toMatchObject({ ruleId: "rule-a", sampleSize: 0, realizedPnl: 0 });
+    expect(performance.unattributedRealizedPnl).toBe(500);
   });
 });
 

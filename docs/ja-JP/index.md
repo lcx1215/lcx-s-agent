@@ -12,7 +12,7 @@ x-i18n:
   workflow: 15
 ---
 
-# LCX Agent 🦞
+# LCX Agent
 
 <p align="center">
     <img
@@ -29,7 +29,7 @@ x-i18n:
     />
 </p>
 
-> _「EXFOLIATE! EXFOLIATE!」_ — たぶん宇宙ロブスター
+> 常駐する個人向け AI リサーチ OS。実際に走った業務結果だけが進捗であり、テスト・配線・再起動は進捗ではない。
 
 <p align="center">
   <strong>WhatsApp、Telegram、Discord、iMessageなどに対応した、あらゆるOS向けのAIエージェントgateway。</strong><br />

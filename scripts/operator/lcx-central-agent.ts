@@ -36,6 +36,8 @@ import {
   CENTRAL_CAPABILITY_OWNER_IDS,
   CENTRAL_EXCLUDED_WRITE_OWNER_IDS,
   CENTRAL_GOVERNANCE_OWNER_IDS,
+  CENTRAL_SELF_REPAIR_BOUNDARY,
+  CENTRAL_SELF_REPAIR_OWNER_IDS,
 } from "../../src/agents/central-harness/tool-registry.js";
 import type {
   CentralHostTask,
@@ -901,8 +903,12 @@ function centralCoverage() {
   return {
     governanceOwners: CENTRAL_GOVERNANCE_OWNER_IDS.length,
     capabilities: CENTRAL_CAPABILITY_OWNER_IDS.length,
+    selfRepairOwnerIds: [...CENTRAL_SELF_REPAIR_OWNER_IDS],
     excludedWriteOwners: [...CENTRAL_EXCLUDED_WRITE_OWNER_IDS],
-    boundary: "read_only_owners_plus_planning_only_capabilities",
+    // Honest boundary: the registry exposes gated write capabilities, but the
+    // cheap plan-only heartbeat never dispatches them. They run only in an
+    // explicit non-plan-only cycle against the canonical gated editor.
+    boundary: `${CENTRAL_SELF_REPAIR_BOUNDARY}_plus_read_only_owners`,
   };
 }
 

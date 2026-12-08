@@ -25,7 +25,7 @@ import { createLearningDistillTool } from "../tools/learning-distill-tool.js";
 import { createMemoryGetTool } from "../tools/memory-tool.js";
 import { createQuantMathTool } from "../tools/quant-math-tool.js";
 import { markCentralArtifactOutcome } from "./harness-loop.js";
-import { executeOwnedProcess } from "./owned-process.js";
+import { executeOwnedProcess, executeStdinProcess } from "./owned-process.js";
 import type { CentralToolInvocation, CentralToolSpec } from "./types.js";
 import { CENTRAL_FORBIDDEN_SIDE_EFFECTS } from "./types.js";
 
@@ -33,6 +33,16 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 // src/agents/central-harness/ -> repo root is 3 levels up.
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "..", "..", "..");
 const EXEC_MAX_BUFFER = 48 * 1024 * 1024;
+const GATED_EDIT_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-gated-edit.ts");
+const VERIFICATION_SCRIPT = path.join(
+  REPO_ROOT,
+  "scripts",
+  "operator",
+  "lcx-verification-runner.ts",
+);
+
+/** Injectable stdin executor: tests never spawn the real editor against the checkout. */
+type StdinExecutor = typeof executeStdinProcess;
 
 /** A read-only governance owner the LLM brain may propose running. */
 type OwnerCommand = Readonly<{
@@ -308,6 +318,17 @@ export const CENTRAL_EXCLUDED_WRITE_OWNER_IDS = ["selfRepairHands"] as const;
  * pending learning-review notes into durable keep cards and writes only its own
  * state surface, never the memory notes it reads.
  */
+/**
+ * Self-repair capabilities: the system edits and verifies its own code through
+ * the SAME gated-edit/verification operators the DSH bridge uses. Deliberately
+ * NOT in CENTRAL_CAPABILITY_OWNER_IDS: the resident hourly (plan-only) heartbeat
+ * records but never dispatches these steps, so a cheap observation pass can never
+ * write to the checkout. They run only in an explicit, non-plan-only cycle.
+ */
+export const CENTRAL_SELF_REPAIR_OWNER_IDS = ["code_edit", "code_verify"] as const;
+/** Exact boundary label for the coverage declaration; kept as one source of truth. */
+export const CENTRAL_SELF_REPAIR_BOUNDARY = "explicit_cycle_gated_self_repair_not_in_plan_only_set";
+
 export const CENTRAL_CAPABILITY_OWNER_IDS = [
   "finance_bar_ledger",
   "finance_position_ledger_read",
@@ -389,6 +410,96 @@ function escalationReason(args: Readonly<Record<string, unknown>>): string | und
     }
   }
   return undefined;
+}
+
+/**
+ * Strict key/type gate for `code_edit`. This does NOT reuse `escalationReason`:
+ * that gate is for CLI flags, where `write`/`apply` are escalation tokens. Here
+ * `content`/`newString` are arbitrary code text that legitimately contains words
+ * like `--write` or `execute`, so running the token filter would reject every
+ * real edit. Instead the key set is a strict allowlist and the type/shape checks
+ * are exact; the *path* boundary (state/**, credentials, execution gates, ...)
+ * is enforced by the single gated-edit implementation we delegate to, never
+ * duplicated here so the two cannot drift apart.
+ */
+const CODE_EDIT_KEYS = ["path", "content", "oldString", "newString", "reason"] as const;
+const CODE_EDIT_MAX_BYTES = 400_000;
+
+function approveCodeEdit(args: Readonly<Record<string, unknown>>): {
+  ok: boolean;
+  reason?: string;
+} {
+  for (const key of Object.keys(args)) {
+    if (!(CODE_EDIT_KEYS as readonly string[]).includes(key)) {
+      return { ok: false, reason: `code_edit rejects unknown key: ${key}` };
+    }
+  }
+  if (typeof args.path !== "string" || args.path.trim().length === 0 || args.path.length > 1_000) {
+    return { ok: false, reason: "code_edit path must be a non-empty string (<=1000 chars)" };
+  }
+  if (
+    typeof args.reason !== "string" ||
+    args.reason.trim().length === 0 ||
+    args.reason.length > 1_000
+  ) {
+    return { ok: false, reason: "code_edit reason must be a non-empty string (<=1000 chars)" };
+  }
+  const fullWrite = typeof args.content === "string";
+  const replace = typeof args.oldString === "string" && typeof args.newString === "string";
+  const halfReplace = typeof args.oldString === "string" || typeof args.newString === "string";
+  if (fullWrite && replace) {
+    return {
+      ok: false,
+      reason: "code_edit accepts either content OR oldString+newString, not both",
+    };
+  }
+  if (!fullWrite && !replace) {
+    return { ok: false, reason: "code_edit needs content or oldString+newString" };
+  }
+  if (halfReplace && !replace) {
+    return { ok: false, reason: "code_edit needs both oldString and newString" };
+  }
+  const payload = fullWrite
+    ? (args.content as string)
+    : (args.oldString as string) + (args.newString as string);
+  if (Buffer.byteLength(payload, "utf8") > CODE_EDIT_MAX_BYTES) {
+    return { ok: false, reason: `code_edit payload exceeds ${CODE_EDIT_MAX_BYTES} bytes` };
+  }
+  return { ok: true };
+}
+
+/** Strict gate for `code_verify`: only bounded shape, no shell authority. The
+ * verification runner itself classifies every command token as read-only. */
+const CODE_VERIFY_KEYS = ["commands", "timeoutMs"] as const;
+
+function approveCodeVerify(args: Readonly<Record<string, unknown>>): {
+  ok: boolean;
+  reason?: string;
+} {
+  for (const key of Object.keys(args)) {
+    if (!(CODE_VERIFY_KEYS as readonly string[]).includes(key)) {
+      return { ok: false, reason: `code_verify rejects unknown key: ${key}` };
+    }
+  }
+  const commands = args.commands;
+  if (
+    !Array.isArray(commands) ||
+    commands.length < 1 ||
+    commands.length > 12 ||
+    commands.some((c) => typeof c !== "string" || c.trim().length === 0 || c.length > 2_000)
+  ) {
+    return {
+      ok: false,
+      reason: "code_verify commands must be 1-12 non-empty strings (<=2000 chars)",
+    };
+  }
+  if (args.timeoutMs !== undefined) {
+    const t = args.timeoutMs;
+    if (!Number.isSafeInteger(t) || Number(t) < 1_000 || Number(t) > 600_000) {
+      return { ok: false, reason: "code_verify timeoutMs must be an integer in [1000, 600000]" };
+    }
+  }
+  return { ok: true };
 }
 
 /** Deterministic gate. Rejects unknown owners, missing owner scripts, --write
@@ -536,6 +647,7 @@ function createCapabilityTools(
   financeLedgerDirectories: readonly string[] = [],
   config?: OpenClawConfig,
   agentId = "main",
+  stdinExecutor: StdinExecutor = executeStdinProcess,
 ): readonly CentralToolSpec[] {
   const financeResearch = createFinanceResearchRunTool({ workspaceDir });
   const tuningProposal = createFinanceTuningProposalTool();
@@ -700,8 +812,118 @@ function createCapabilityTools(
         : { capability: tool.name, completed: true };
     },
   });
+  /**
+   * code_edit delegates to the exact gated-edit operator the DSH MCP bridge uses.
+   * The harness never reimplements the path boundary: `verdict: applied|denied|invalid`
+   * comes from the one source of truth, and a denied write is a normal tool RESULT
+   * (observedOk false), not a thrown transport error.
+   */
+  const codeEdit: CentralToolSpec = {
+    ownerId: "code_edit",
+    name: "code_edit",
+    label: "Gated Code Edit",
+    description:
+      "Gated source/memory edit via the canonical gated editor. Args: path, reason, content OR oldString+newString. src/scripts/test/ops/docs + workspace: allowed; state/credentials/execution-gates/trade-ledgers hard-denied. Snapshotted+audited, rollback by runId. No shell/order; not live until restart. Explicit self-repair only.",
+    inputKeys: [...CODE_EDIT_KEYS],
+    allowedSideEffects: ["local_write"],
+    boundary: ["delegates_to_canonical_gated_editor", "no_execution_authority"],
+    approve: approveCodeEdit,
+    execute: async (args, signal) => {
+      const gate = approveCodeEdit(args);
+      if (!gate.ok) {
+        throw new Error(gate.reason);
+      }
+      signal.throwIfAborted();
+      const payload: Record<string, unknown> = {
+        path: args.path,
+        reason: args.reason,
+      };
+      // Forward only fields the caller actually supplied: synthesizing an empty
+      // `content` would turn a targeted replace into a zero-byte truncation.
+      if (typeof args.content === "string") {
+        payload.content = args.content;
+      }
+      if (typeof args.oldString === "string") {
+        payload.oldString = args.oldString;
+      }
+      if (typeof args.newString === "string") {
+        payload.newString = args.newString;
+      }
+      const { stdout, stderr, code } = await stdinExecutor(
+        process.execPath,
+        ["--import", "tsx", GATED_EDIT_SCRIPT, "--apply"],
+        JSON.stringify(payload),
+        { cwd: REPO_ROOT, env: process.env, maxBuffer: EXEC_MAX_BUFFER, signal },
+      );
+      signal.throwIfAborted();
+      const receipt = tryParseJsonObject(stdout);
+      if (receipt === undefined) {
+        throw new Error(
+          `code_edit produced no parseable receipt (exit ${String(code)}): ${(stderr || stdout).slice(0, 300)}`,
+        );
+      }
+      return {
+        ...receipt,
+        exitCode: code,
+        // The editor's own verdict is the authority; a denied write is a red
+        // light the next cycle must see, never a "could not run" error.
+        observedOk: receipt.verdict === "applied",
+      };
+    },
+  };
+
+  /** code_verify closes the edit->verify loop through the canonical verifier. */
+  const codeVerify: CentralToolSpec = {
+    ownerId: "code_verify",
+    name: "code_verify",
+    label: "Gated Verify Run",
+    description:
+      "Verify after an edit via the canonical verifier. Args: commands (1-12 read-only shapes), optional timeoutMs (1000-600000). Write/live flags, shell metacharacters and non-repo binaries are skipped — skipped is NOT a pass. Never edits source or places an order.",
+    inputKeys: [...CODE_VERIFY_KEYS],
+    allowedSideEffects: ["local_compute"],
+    boundary: ["delegates_to_canonical_verification_runner", "no_execution_authority"],
+    approve: approveCodeVerify,
+    execute: async (args, signal) => {
+      const gate = approveCodeVerify(args);
+      if (!gate.ok) {
+        throw new Error(gate.reason);
+      }
+      signal.throwIfAborted();
+      const commands = args.commands as string[];
+      const childArgs: string[] = [];
+      for (const command of commands) {
+        childArgs.push("--command", command);
+      }
+      childArgs.push("--json");
+      if (typeof args.timeoutMs === "number") {
+        childArgs.push("--timeout-ms", String(args.timeoutMs));
+      }
+      const { stdout, stderr, code } = await stdinExecutor(
+        process.execPath,
+        ["--import", "tsx", VERIFICATION_SCRIPT, ...childArgs],
+        "",
+        { cwd: REPO_ROOT, env: process.env, maxBuffer: EXEC_MAX_BUFFER, signal },
+      );
+      signal.throwIfAborted();
+      const receipt = tryParseJsonObject(stdout);
+      if (receipt === undefined) {
+        throw new Error(
+          `code_verify produced no parseable receipt (exit ${String(code)}): ${(stderr || stdout).slice(0, 300)}`,
+        );
+      }
+      return {
+        ...receipt,
+        exitCode: code,
+        // A skipped command is not a pass: the runner's own `ok` is the verdict.
+        observedOk: receipt.ok === true,
+      };
+    },
+  };
+
   return [
     memoryRead,
+    codeEdit,
+    codeVerify,
     {
       ownerId: tuningProposal.name,
       name: tuningProposal.name,
@@ -1005,9 +1227,12 @@ export function createCentralToolRegistry(
     agentId?: string;
     /** Exact host-owned ledger roots the model may select (synthetic/eval use only). */
     financeLedgerDirectories?: readonly string[];
+    /** Injectable stdin executor for code_edit/code_verify (tests only). */
+    stdinExecutor?: StdinExecutor;
   } = {},
 ): ReadonlyMap<string, CentralToolSpec> {
   const executeFn = options.execute ?? runOwner;
+  const stdinExecutor = options.stdinExecutor ?? executeStdinProcess;
   const ownerSpecs = READ_ONLY_OWNERS.map((owner) => {
     const spec: CentralToolSpec = {
       ownerId: owner.id,
@@ -1030,6 +1255,7 @@ export function createCentralToolRegistry(
     options.financeLedgerDirectories,
     options.config,
     options.agentId,
+    stdinExecutor,
   ).map((spec) => [spec.ownerId, spec] as const);
   const specs = [...ownerSpecs, ...capabilitySpecs];
   const config = options.config;

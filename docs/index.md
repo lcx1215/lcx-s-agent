@@ -9,7 +9,7 @@ title: "LCX Agent"
 > available, use the [LCX source installation](/install) and install the local
 > build archive with `LCX_INSTALL_TARBALL`; do not substitute upstream packages.
 
-# LCX Agent 🦞
+# LCX Agent
 
 <p align="center">
     <img
@@ -26,7 +26,8 @@ title: "LCX Agent"
     />
 </p>
 
-> _"EXFOLIATE! EXFOLIATE!"_ — A space lobster, probably
+> A resident personal AI research operating system. Only a real run's business
+> result counts as progress — tests, wiring and restarts do not.
 
 <p align="center">
   <strong>Any OS gateway for AI agents across WhatsApp, Telegram, Discord, iMessage, and more.</strong><br />

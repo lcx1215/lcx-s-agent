@@ -9,7 +9,11 @@ import { runFinanceTuningLifecycle } from "../finance-tuning-lifecycle.js";
 import { compactReceipts, runCentralHarnessCycle } from "./harness-loop.js";
 import { buildCentralToolCatalog } from "./model-brain.js";
 import { executeOwnedProcess } from "./owned-process.js";
-import { createCentralToolRegistry } from "./tool-registry.js";
+import {
+  CENTRAL_CAPABILITY_OWNER_IDS,
+  CENTRAL_SELF_REPAIR_OWNER_IDS,
+  createCentralToolRegistry,
+} from "./tool-registry.js";
 import type { CentralPerception, CentralToolSpec } from "./types.js";
 
 it("propagates cancellation through the registered position ledger reader", async () => {
@@ -411,6 +415,145 @@ it("carries canonical calibration proposal contents into the next central decisi
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+it("registers code_edit/code_verify as gated self-repair capabilities kept out of the auto-dispatch set", () => {
+  const registry = createCentralToolRegistry({ workspaceDir: "/unused-self-repair-fixture" });
+  const edit = registry.get("code_edit")!;
+  const verify = registry.get("code_verify")!;
+  expect(edit).toBeDefined();
+  expect(verify).toBeDefined();
+
+  // Write capability is declared honestly and only on the edit tool.
+  expect(edit.allowedSideEffects).toEqual(["local_write"]);
+  expect(verify.allowedSideEffects).toEqual(["local_compute"]);
+  expect(edit.boundary).toContain("delegates_to_canonical_gated_editor");
+  expect(verify.boundary).toContain("delegates_to_canonical_verification_runner");
+
+  // Critical safety invariant: the cheap plan-only heartbeat dispatches only
+  // CENTRAL_CAPABILITY_OWNER_IDS. A source-writing tool must never be in it.
+  expect(CENTRAL_CAPABILITY_OWNER_IDS).not.toContain("code_edit");
+  expect(CENTRAL_CAPABILITY_OWNER_IDS).not.toContain("code_verify");
+  expect(CENTRAL_SELF_REPAIR_OWNER_IDS).toEqual(["code_edit", "code_verify"]);
+
+  // Strict key allowlist: authority-seeking keys are refused, and code-text
+  // containing `--write` is NOT treated as a CLI escalation (no escalationReason).
+  expect(
+    edit.approve({ path: "src/agents/foo.ts", reason: "fix", oldString: "a", newString: "b" }),
+  ).toEqual({ ok: true });
+  expect(
+    edit.approve({
+      path: "src/agents/foo.ts",
+      reason: "fix",
+      content: "--write execute trade\nconst x=1",
+    }),
+  ).toEqual({ ok: true });
+  expect(
+    edit.approve({ path: "src/agents/foo.ts", reason: "fix", content: "x", live: true }).ok,
+  ).toBe(false);
+  expect(
+    edit.approve({ path: "src/agents/foo.ts", reason: "fix", content: "x", execute: true }).ok,
+  ).toBe(false);
+  expect(
+    edit.approve({ path: "src/agents/foo.ts", reason: "fix", content: "x", apply: true }).ok,
+  ).toBe(false);
+  expect(edit.approve({ path: "src/agents/foo.ts", reason: "fix", oldString: "a" }).ok).toBe(false);
+  expect(
+    edit.approve({
+      path: "src/agents/foo.ts",
+      reason: "fix",
+      content: "x",
+      oldString: "a",
+      newString: "b",
+    }).ok,
+  ).toBe(false);
+  expect(edit.approve({ path: "", reason: "fix", content: "x" }).ok).toBe(false);
+  expect(edit.approve({ path: "src/a.ts", reason: "", content: "x" }).ok).toBe(false);
+
+  expect(verify.approve({ commands: ["pnpm vitest run test/foo.test.ts"] })).toEqual({ ok: true });
+  expect(verify.approve({ commands: [], timeoutMs: 5_000 }).ok).toBe(false);
+  expect(
+    verify.approve({ commands: ["pnpm vitest run test/foo.test.ts"], timeoutMs: 60_000 }),
+  ).toEqual({ ok: true });
+  expect(verify.approve({ commands: ["x"], timeoutMs: 10 }).ok).toBe(false);
+  expect(verify.approve({ commands: ["x"], write: true }).ok).toBe(false);
+  expect(verify.approve({ commands: ["x"], live: true }).ok).toBe(false);
+
+  // The catalog the brain sees is the same registry the gate uses.
+  const catalog = buildCentralToolCatalog([...registry.values()]);
+  const table = JSON.parse(catalog.split("\n")[1]) as { rows: unknown[][] };
+  const editRow = table.rows.find((row) => row[0] === "code_edit");
+  const verifyRow = table.rows.find((row) => row[0] === "code_verify");
+  expect(editRow?.[4]).toEqual(["local_write"]);
+  expect(editRow?.[2]).toEqual(
+    expect.arrayContaining(["path", "oldString", "newString", "reason"]),
+  );
+  expect(verifyRow?.[2]).toEqual(expect.arrayContaining(["commands", "timeoutMs"]));
+});
+
+it("code_edit/code_verify delegate to the canonical operators and read the operator's own verdict", async () => {
+  const calls: Array<{ file: string; args: string[]; stdin: string }> = [];
+  type Receipt = { stdout: string; stderr: string; code: number | null };
+  const responses: Receipt[] = [
+    {
+      stdout: JSON.stringify({ verdict: "applied", runId: "gedit-test", exitCode: 0 }),
+      stderr: "",
+      code: 0,
+    },
+    {
+      stdout: JSON.stringify({ verdict: "denied", why: "hard_denied_boundary_path" }),
+      stderr: "",
+      code: 3,
+    },
+    { stdout: JSON.stringify({ ok: true, passed: 2, failed: 0, skipped: 0 }), stderr: "", code: 0 },
+  ];
+  // One implementation records every call and pops its queued response, so a
+  // later call never bypasses the recording side effect (mockResolvedValueOnce
+  // replaces the implementation entirely and would hide the call).
+  const stdinExecutor = vi.fn(
+    async (file: string, args: readonly string[], stdin: string): Promise<Receipt> => {
+      calls.push({ file, args: [...args], stdin });
+      return responses.shift() ?? { stdout: "{}", stderr: "", code: 1 };
+    },
+  );
+  const registry = createCentralToolRegistry({ stdinExecutor });
+  const signal = new AbortController().signal;
+
+  const edit = await registry
+    .get("code_edit")!
+    .execute(
+      {
+        path: "src/agents/foo.ts",
+        reason: "fix",
+        oldString: "const a = 1;",
+        newString: "const a = 2;",
+      },
+      signal,
+    );
+  expect(calls[0].args.some((a) => a.endsWith("lcx-gated-edit.ts"))).toBe(true);
+  expect(calls[0].args).toContain("--apply");
+  const payload = JSON.parse(calls[0].stdin);
+  expect(payload).toMatchObject({ path: "src/agents/foo.ts", oldString: "const a = 1;" });
+  expect(payload).not.toHaveProperty("content");
+  expect(edit).toMatchObject({ verdict: "applied", observedOk: true });
+
+  // A denied write is a red-light RESULT, not a thrown transport error.
+  const denied = await registry
+    .get("code_edit")!
+    .execute({ path: "state/finance/ledger.jsonl", reason: "no", content: "x" }, signal);
+  expect(denied).toMatchObject({ verdict: "denied", observedOk: false, exitCode: 3 });
+
+  const verify = await registry
+    .get("code_verify")!
+    .execute(
+      { commands: ["pnpm vitest run test/foo.test.ts", "pnpm tsgo --noEmit"], timeoutMs: 30_000 },
+      signal,
+    );
+  const last = calls.at(-1)!;
+  expect(last.args.some((a) => a.endsWith("lcx-verification-runner.ts"))).toBe(true);
+  expect(last.args).toContain("--json");
+  expect(last.args).toContain("--timeout-ms");
+  expect(verify).toMatchObject({ ok: true, observedOk: true });
 });
 
 it("registers the durable wake capability with a host-owned, bounded request gate", () => {

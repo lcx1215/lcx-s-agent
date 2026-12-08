@@ -25,6 +25,10 @@ export const CENTRAL_ALLOWED_SIDE_EFFECTS = [
   "local_read",
   "local_compute",
   "local_output",
+  // Bounded, gated code-edit capability only. Attaching it to any other tool is a
+  // deliberate act reviewed in tool-registry; it never reaches ledgers/credentials/
+  // execution gates because the underlying gated-edit boundary still denies those.
+  "local_write",
 ] as const;
 export type CentralAllowedSideEffect = (typeof CENTRAL_ALLOWED_SIDE_EFFECTS)[number];
 

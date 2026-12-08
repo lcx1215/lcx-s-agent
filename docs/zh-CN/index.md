@@ -12,7 +12,7 @@ x-i18n:
   workflow: 15
 ---
 
-# LCX Agent 🦞
+# LCX Agent
 
 <p align="center">
     <img
@@ -29,7 +29,7 @@ x-i18n:
     />
 </p>
 
-> _"去壳！去壳！"_ — 大概是一只太空龙虾说的
+> 一个常驻本机的个人 AI 研究操作系统。只有真实运行留下的业务结果才算进展——测试、接线、重启都不算。
 
 <p align="center">
   <strong>适用于任何操作系统的 AI 智能体 Gateway 网关，支持 WhatsApp、Telegram、Discord、iMessage 等。</strong><br />
