@@ -560,13 +560,29 @@ const PATH_RULES: PathRule[] = [
   {
     id: "ide_scaffolding_plans",
     lane: "global_doctrine_and_runbook",
-    patterns: [/^\.trae\//u],
+    // Trae's share package is the deployed copy of the public console, not a
+    // source file. Without this prefix the recovery inventory sees a dirty file
+    // with no owning lane and reports the whole inventory as incomplete.
+    patterns: [/^\.trae\//u, /^\.trae-html-share-packages\//u],
     requiredChecks: ["universe-index", "head-tail-consistency"],
     commands: [
       "node --import tsx scripts/operator/lcx-universe-index.ts --json --no-write",
       "node --import tsx scripts/operator/lcx-head-tail-consistency.ts --json",
     ],
     headTailRequired: true,
+  },
+  {
+    // The public ledger's whitelisted projection: it reads state/finance and emits
+    // signed outbound data. It is an observability surface, not an execution owner,
+    // so it owns a lane rather than falling through recovery as an unmatched file.
+    id: "public_ledger_projection",
+    lane: "local_automation",
+    patterns: [/^scripts\/operator\/lcx-console-(?:snapshot|push)\.mjs$/u],
+    requiredChecks: ["universe-index"],
+    commands: ["node --import tsx scripts/operator/lcx-universe-index.ts --json --no-write"],
+    safetyNotes: [
+      "The projection is one-way and whitelisted: it never opens an inbound port and never writes back to local state.",
+    ],
   },
   {
     id: "logical_agent_pool",
