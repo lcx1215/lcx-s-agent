@@ -181,7 +181,10 @@ REQUIRED_TRADE_METHODS = (
     "get_acc_list",  # production-verified
     "unlock_trade",  # doc 20008; real orders are rejected until this succeeds, paper never needs it (doc 20065)
 )
-REQUIRED_QUOTE_METHODS = ("get_market_snapshot",)  # doc 3621
+REQUIRED_QUOTE_METHODS = (
+    "get_market_snapshot",  # doc 3621
+    "request_history_kline",  # production-verified 2026-12-08: K_5M bars for the intraday monitor
+)
 REQUIRED_SDK_ENUMS = (
     "ModifyOrderOp.CANCEL",
     "OrderType.NORMAL",
@@ -979,6 +982,62 @@ def _get_quote(payload):
     return result
 
 
+def _get_klines(payload):
+    """Read US-equity minute bars from moomoo OpenD for the intraday monitor.
+
+    Alpaca was retired as a venue and its data endpoint now returns 401, so the
+    resident intraday monitor cannot keep using it as its bar source. moomoo's
+    quote context exposes the same 5Min history. `time_key` is New York local
+    time and is normalized to UTC with the existing `_quote_time` helper so the
+    downstream ledger sees the same instant Alpaca bars used to provide.
+    """
+    instrument = _to_code(payload["instrument"])
+    start = str(payload.get("start") or "").strip()
+    end = str(payload.get("end") or "").strip()
+    if not start or not end:
+        raise RuntimeError("moomoo get_klines requires start and end")
+    interval = int(payload.get("intervalSeconds") or 300)
+    ktype = {60: "K_1M", 300: "K_5M", 900: "K_15M"}.get(interval)
+    if ktype is None:
+        raise RuntimeError("moomoo get_klines supports 60, 300 or 900 second intervals")
+    ctx = _ensure_quote_context()
+    # request_history_kline returns a 3-tuple (ret, data, page_req_key); the
+    # 2-tuple shape belongs to the older request_history_kline overload.
+    result = _bounded_sdk_call(
+        ctx.request_history_kline,
+        instrument,
+        start=start[:10],
+        end=end[:10],
+        ktype=ktype,
+        autype="qfq",
+        max_count=2000,
+    )
+    ret = result[0]
+    data = result[1]
+    if ret != SDK.RET_OK:
+        raise RuntimeError("moomoo request_history_kline failed: %s" % data)
+    if data is None or not hasattr(data, "iloc"):
+        raise RuntimeError("moomoo request_history_kline returned no bar table for %s" % instrument)
+    bars = []
+    for _, row in data.iterrows():
+        price_open = float(row.get("open", 0) or 0)
+        price_high = float(row.get("high", 0) or 0)
+        price_low = float(row.get("low", 0) or 0)
+        price_close = float(row.get("close", 0) or 0)
+        volume = float(row.get("volume", 0) or 0)
+        if price_open <= 0 or price_close <= 0 or price_high <= 0 or price_low <= 0:
+            continue
+        bars.append({
+            "startAt": _quote_time(row.get("time_key")),
+            "open": price_open,
+            "high": price_high,
+            "low": price_low,
+            "close": price_close,
+            "volume": volume,
+        })
+    return {"instrument": instrument, "intervalSeconds": interval, "bars": bars}
+
+
 def _get_open_orders(payload):
     ctx = _ensure_context()
     trd_env = _trd_env(payload)
@@ -1068,6 +1127,7 @@ HANDLERS = {
     "get_positions": _get_positions,
     "get_deals": _get_deals,
     "get_quote": _get_quote,
+    "get_klines": _get_klines,
     "get_open_orders": _get_open_orders,
 }
 
@@ -1076,7 +1136,7 @@ HANDLERS = {
 # 网络中断): observed several times a day, each one failing a whole idle reconciliation.
 # A write (place/cancel/protection) is never retried here: a retry could duplicate an order
 # that already reached the venue, which the TS safety gate must reconcile instead.
-_READ_REQUESTS = {"get_account", "get_positions", "get_deals", "get_quote", "get_open_orders"}
+_READ_REQUESTS = {"get_account", "get_positions", "get_deals", "get_quote", "get_klines", "get_open_orders"}
 _TRANSPORT_TOKENS = ("timeout", "time out", "disconnect", "packeterr", "network", "超时", "网络", "断开")
 
 

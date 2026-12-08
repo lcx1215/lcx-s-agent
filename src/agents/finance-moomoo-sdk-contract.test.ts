@@ -18,6 +18,7 @@ const DOCUMENTED: Record<string, string> = {
   accinfo_query: "doc 20090",
   get_acc_list: "production-verified",
   get_market_snapshot: "doc 3621",
+  request_history_kline: "production-verified 2026-12-08 (K_5M, 156 bars returned via OpenD)",
   unlock_trade: "doc 20008 (real orders are rejected without it; paper never needs it, doc 20065)",
 };
 /** Documented as real-account only (doc 22227, 22364): never usable on the paper account. */

@@ -87,6 +87,10 @@ import {
   type FinanceMoomooCycleController,
 } from "../../src/agents/finance-moomoo-cycle-controller.js";
 import { syncMoomooHistory } from "../../src/agents/finance-moomoo-history-sync.js";
+// Alpaca was retired as a venue; its market-data endpoint now returns 401. The
+// resident intraday monitor's bar source must come from moomoo OpenD instead, or
+// every tick pulls from a dead endpoint and no decision is ever produced.
+import { syncMoomooIntradayBars } from "../../src/agents/finance-moomoo-intraday.js";
 import {
   FINANCE_NIGHT_REVIEW_CONTEXT_SCHEMA_VERSION,
   buildFinanceBrokerAccountResearchEvidence,
@@ -3331,7 +3335,7 @@ export async function captureFinanceIntradayCloseBars(options: {
         continue;
       }
       try {
-        await (options.sync ?? syncAlpacaIntradayBars)({
+        await (options.sync ?? syncMoomooIntradayBars)({
           directory: options.directory,
           instrument,
           start: lastStart,
@@ -4182,6 +4186,7 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
                 ? { kind: "managed_position_exit" }
                 : { kind: "strategy_universe" },
             resolveMarketSession: context.resolveMarketSession,
+            sync: syncMoomooIntradayBars,
             signal: context.signal,
           });
         } catch (error) {
@@ -4933,6 +4938,7 @@ async function runTradingTickOnAccountLane(
           ...(context.resolveMarketSession
             ? { resolveMarketSession: context.resolveMarketSession }
             : {}),
+          sync: syncMoomooIntradayBars,
           signal: context.signal,
         });
         if (

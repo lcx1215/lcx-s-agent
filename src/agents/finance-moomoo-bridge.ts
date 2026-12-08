@@ -118,6 +118,26 @@ export type MoomooQuote = {
   currency: string;
 };
 
+/**
+ * A US-equity minute bar from moomoo OpenD. `startAt` is UTC ISO (the bridge
+ * converts the SDK's New York-local `time_key`), matching the instant Alpaca
+ * bars used to carry before that venue was retired.
+ */
+export type MoomooBar = {
+  startAt: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+};
+
+export type MoomooKlines = {
+  instrument: string;
+  intervalSeconds: 60 | 300 | 900;
+  bars: readonly MoomooBar[];
+};
+
 /** An order still working at the venue. */
 export type MoomooOpenOrder = {
   orderId: string;
@@ -148,6 +168,14 @@ export interface MoomooBridge {
   /** Executed deals, so the account can be reconciled through the same activity stream. */
   getDeals(signal: AbortSignal): Promise<MoomooDeal[]>;
   getQuote(instrument: string, signal: AbortSignal): Promise<MoomooQuote>;
+  /** Minute bars for the resident intraday monitor, replacing the retired Alpaca data source. */
+  getKlines?(
+    instrument: string,
+    start: string,
+    end: string,
+    intervalSeconds: 60 | 300 | 900,
+    signal: AbortSignal,
+  ): Promise<MoomooKlines>;
   getOpenOrders(signal: AbortSignal): Promise<MoomooOpenOrder[]>;
   close(): void;
 }
@@ -345,6 +373,20 @@ export class MoomooBridgeClient implements MoomooBridge {
       { instrument, mode: this.mode },
       signal,
     )) as MoomooQuote;
+  }
+
+  async getKlines(
+    instrument: string,
+    start: string,
+    end: string,
+    intervalSeconds: 60 | 300 | 900,
+    signal: AbortSignal,
+  ): Promise<MoomooKlines> {
+    return (await this.request(
+      "get_klines",
+      { instrument, start, end, intervalSeconds, mode: this.mode },
+      signal,
+    )) as MoomooKlines;
   }
 
   async getOpenOrders(signal: AbortSignal): Promise<MoomooOpenOrder[]> {
