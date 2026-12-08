@@ -61,6 +61,26 @@ detector.
   historical `openclaw` name because renaming them would break a live deployment;
   the product, the data model and the gates are this project's own.
 
+## A live public ledger you can open
+
+**https://37n90lk8w51noqtuzzo.traesite.cn** — a read-only projection of the running
+paper book: equity curve, day/night cycle status, current positions, recent fills,
+reconciliation state, closed P&L and active rules. It is the closest thing to a
+public window into the system, and it is deliberately one-way.
+
+```text
+local state/finance (read-only)
+  -> whitelisted projection        (account id, keys, internal reasoning, local paths: denied)
+  -> HMAC-SHA256 signed outbound   (no inbound port on the local machine, ever)
+  -> FunctionWeb /api/v1/ingest    (auth + schema + replay protection)
+  -> /api/v1/public/snapshot       (browser reads; nothing writes back)
+```
+
+If the cloud cache is empty after a restart the endpoint returns `503 initializing`
+rather than serving a stale snapshot as if it were live; the publisher refills every
+60 seconds. A page that says a cycle failed is reporting a real failed cycle, not a
+placeholder — that is the whole point of exposing it.
+
 ## Current operating shape
 
 The system is a single resident process on this machine, not a set of scheduled
@@ -309,17 +329,18 @@ corepack pnpm exec vitest run extensions/external/src/send.test.ts
 
 ## Repository Map
 
-| Path                       | Purpose                                                                            |
-| -------------------------- | ---------------------------------------------------------------------------------- |
-| `extensions/external/src/` | Vendor-neutral JSON webhook, routing, reply, security, and outbound delivery code. |
-| `scripts/operator/`        | Local-brain training, eval, governance, doctor, radar, and promotion tools.        |
-| `src/agents/`              | Agent runtime, system prompt, tools, routing, and review surfaces.                 |
-| `src/auto-reply/`          | User-visible command replies, truth surfaces, and reply-flow evidence.             |
-| `ops/local-brain/`         | Operator runbook for local-brain training, eval, guard, and recovery.              |
-| `Swabble/`                 | Bundled Swift helper package for Apple-platform surfaces (native app shell).       |
-| `evals/agent/`             | Graded eval suites: static honesty rubrics and portal-discipline cases.            |
-| `ops/probes/`              | Executable probes, including the capability benchmark and its judge adapter.       |
-| `docs/`                    | LCX Agent documentation and compatibility notes.                                   |
+| Path                            | Purpose                                                                            |
+| ------------------------------- | ---------------------------------------------------------------------------------- |
+| `extensions/external/src/`      | Vendor-neutral JSON webhook, routing, reply, security, and outbound delivery code. |
+| `scripts/operator/`             | Local-brain training, eval, governance, doctor, radar, and promotion tools.        |
+| `src/agents/`                   | Agent runtime, system prompt, tools, routing, and review surfaces.                 |
+| `src/auto-reply/`               | User-visible command replies, truth surfaces, and reply-flow evidence.             |
+| `ops/local-brain/`              | Operator runbook for local-brain training, eval, guard, and recovery.              |
+| `Swabble/`                      | Bundled Swift helper package for Apple-platform surfaces (native app shell).       |
+| `apps/web/lcx-trading-console/` | The public read-only ledger: whitelisted projection, signed push, web UI.          |
+| `evals/agent/`                  | Graded eval suites: static honesty rubrics and portal-discipline cases.            |
+| `ops/probes/`                   | Executable probes, including the capability benchmark and its judge adapter.       |
+| `docs/`                         | LCX Agent documentation and compatibility notes.                                   |
 
 ## Identity and compatibility
 
