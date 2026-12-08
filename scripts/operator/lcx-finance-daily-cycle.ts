@@ -391,6 +391,14 @@ type Options = {
   tradeDecisionReview?: boolean;
   /** 1-based attempt number for the same trading day; each attempt gets its own run id. */
   authorizationAttempt?: number;
+  /**
+   * A run-scoped authorization id, when the caller needs an unbounded number of runs per day.
+   *
+   * The attempt ordinal is capped at 5 by the cycle's own contract, which made a sixth
+   * on-demand request in one ET day impossible; the claim the execution-safety gate keys on
+   * includes this id, so a unique run id is enough to keep two runs distinct.
+   */
+  authorizationId?: string;
   checkExecution: boolean;
   /** Refresh reconciliation/marks/protection without proposing or placing new exposure. */
   maintenanceOnly: boolean;
@@ -473,6 +481,7 @@ function parseArgs(argv: readonly string[]): Options {
     allowUnreadyPaper: undefined as boolean | undefined,
     tradeDecisionReview: undefined as boolean | undefined,
     authorizationAttempt: 1,
+    authorizationId: undefined as string | undefined,
     executionQuoteFeed: undefined as AlpacaExecutionQuoteFeed | undefined,
     executionMaxAgeMs: undefined as number | undefined,
     researchPairs: undefined as string | undefined,
@@ -575,6 +584,15 @@ function parseArgs(argv: readonly string[]): Options {
         throw new Error("--authorization-attempt must be an integer in [1,5]");
       }
       options.authorizationAttempt = attempt;
+      index += 1;
+    } else if (arg === "--authorization-id") {
+      const id = String(next ?? "").trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9:._#-]{7,119}$/u.test(id)) {
+        throw new Error(
+          "--authorization-id must be 8-120 characters of [A-Za-z0-9:._#-], starting alphanumeric",
+        );
+      }
+      options.authorizationId = id;
       index += 1;
     } else if (arg === "--no-trade-decision-review") {
       // The reviewer binds an exact quote; when execution re-reads a moving quote every order
@@ -2186,9 +2204,11 @@ export async function runFinanceDailyCycleOperator(
         ...(options.venue === "moomoo" && options.moomooMode === "paper"
           ? { indexHedge: true }
           : {}),
-        runAuthorizationId: `daily-cycle:${options.asOf.slice(0, 10)}${
-          (options.authorizationAttempt ?? 1) > 1 ? `#${options.authorizationAttempt}` : ""
-        }`,
+        runAuthorizationId:
+          options.authorizationId ??
+          `daily-cycle:${options.asOf.slice(0, 10)}${
+            (options.authorizationAttempt ?? 1) > 1 ? `#${options.authorizationAttempt}` : ""
+          }`,
         rebalanceBand: options.band,
         ...(peakEquity === undefined ? {} : { peakEquity }),
         ...(declaredDrawdownHalt === undefined

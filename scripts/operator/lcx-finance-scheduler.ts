@@ -3939,25 +3939,15 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   // A queued intent gets its own run authorization in either lane: the slot attempt already
   // holds `daily-cycle:<date>`, and the execution-safety ledger must not read a deliberate
   // second request as a replay of the first one.
-  const intentAttempt =
-    pendingIntent === undefined
-      ? undefined
-      : await nextFinanceAuthorizationAttempt(directory, attempt.etDate, context.signal);
-  if (pendingIntent !== undefined && intentAttempt !== undefined && "exhausted" in intentAttempt) {
-    process.stderr.write(
-      `finance intent ${pendingIntent.intent.intentId}: no free run authorization left today (used ${intentAttempt.exhausted.join(",")}); the request waits for the next ET day\n`,
-    );
-    completeFinanceIntent(directory, pendingIntent, {
-      status: "refused",
-      detail: `authorization_attempts_exhausted:${intentAttempt.exhausted.join(",")}`,
-      placements: 0,
-    });
-    return false;
-  }
+  // A run-scoped authorization, not the 1..5 attempt ordinal: the ordinal made a sixth
+  // on-demand request in one ET day impossible, which is the opposite of "act any time".
   const intentAuthorizationArgs =
-    intentAttempt === undefined || "exhausted" in intentAttempt
+    pendingIntent === undefined
       ? []
-      : ["--authorization-attempt", String(intentAttempt.attempt)];
+      : [
+          "--authorization-id",
+          `daily-cycle:${attempt.etDate}#intent-${pendingIntent.intent.intentId.slice(0, 8)}`,
+        ];
   if (researchAccepted && venueUsable) {
     result = await runScheduledCycleProcess(context, "execution", {
       argv: [

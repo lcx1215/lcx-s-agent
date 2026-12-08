@@ -645,10 +645,9 @@ describe("on-demand rebalance intents", () => {
     expect(argv).not.toContain("--portfolio-plan");
     // The attempt is resolved against the receipts already filed today, so a repeat request
     // cannot collide with the claim an earlier attempt holds.
-    const attemptIndex = argv.indexOf("--authorization-attempt");
-    expect(attemptIndex).toBeGreaterThan(-1);
-    expect(Number(argv[attemptIndex + 1])).toBeGreaterThanOrEqual(1);
-    expect(Number(argv[attemptIndex + 1])).toBeLessThanOrEqual(5);
+    const idIndex = argv.indexOf("--authorization-id");
+    expect(idIndex).toBeGreaterThan(-1);
+    expect(argv[idIndex + 1]).toContain("daily-cycle:2026-09-22#intent-");
     // The intent left the queue with its outcome, so it cannot be replayed.
     expect(readPendingFinanceIntent(root)).toBeUndefined();
     const consumed = fs.readdirSync(path.join(root, "intents", "consumed"));
