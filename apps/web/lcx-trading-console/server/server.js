@@ -1,3 +1,9 @@
+/*
+ * COHERENCE GATE: before treating a 404 / stale snapshot / status as a bug, read
+ * ops/architecture/SYSTEM-COHERENCE-CONTRACT.md. Some omissions are deliberate
+ * (e.g. data.json is intentionally absent from the live site so a stale snapshot
+ * can never masquerade as live data). Verify intent before changing behaviour.
+ */
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';

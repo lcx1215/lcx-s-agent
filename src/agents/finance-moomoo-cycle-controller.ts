@@ -59,7 +59,7 @@ import {
 import { financeOutcomeFeedbackPolicySchema } from "./finance-outcome-feedback.js";
 import { readFinanceAccountPositionLedger } from "./finance-position-ledger.js";
 
-const financeMoomooCyclePolicySchema = z
+export const financeMoomooCyclePolicySchema = z
   .object({
     schemaVersion: z.literal("lcx_moomoo_cycle_policy_v1"),
     accountId: z.string().trim().min(1),

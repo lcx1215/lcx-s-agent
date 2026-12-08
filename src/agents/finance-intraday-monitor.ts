@@ -1,3 +1,9 @@
+/**
+ * COHERENCE GATE: see ops/architecture/SYSTEM-COHERENCE-CONTRACT.md. A missing bar
+ * or a `no_closed_session_bar` can be an intentional session boundary or a dead data
+ * source — verify with a live read before changing the gate. The bar source is
+ * injected via `options.sync` (moomoo in production); the Alpaca default is legacy.
+ */
 import {
   AlpacaIntradayBarsUnavailableError,
   syncAlpacaIntradayBars,

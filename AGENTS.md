@@ -52,6 +52,12 @@ Both this assistant and prior agents have reported "verified" work that never ra
 These are recurring shapes, recorded so the next pass recognises them early. They are
 not a request for more caution; each names a concrete check.
 
+**System-coherence gate:** before treating any venue/schema/status mismatch as a bug,
+read `ops/architecture/SYSTEM-COHERENCE-CONTRACT.md`. It records the 2026-12-08 cases
+where a correct system was nearly modified because a signal was read without asking
+"intentional or broken?" — and the case where the same excuse hid a real 39-day outage.
+The contract is a gate against mis-fixing, not a licence to explain away zero output.
+
 - **Reporting is not delivery.** "I committed to main" or "I did not restart" describes
   an action taken, not an outcome reached. A repair is delivered only when the resident
   process demonstrably uses it: compare process start time against commit time.

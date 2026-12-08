@@ -3,6 +3,10 @@
  * veto review; model output never replaces execution gates.
  * Scheduling uses America/New_York wall clock.
  *
+ * COHERENCE GATE: before treating any venue/schema/status mismatch as a bug, read
+ * ops/architecture/SYSTEM-COHERENCE-CONTRACT.md. Alpaca is retired; verify a path is
+ * active (not a compatibility layer) before changing it, and grep every sibling literal.
+ *
  * --once day|night | --loop | --detach | --status
  * --dir PATH pins the book for all child processes.
  * --cycle-timeout-ms N bounds each cycle (default 25 minutes).
@@ -84,6 +88,7 @@ import {
 import { MoomooBridgeClient } from "../../src/agents/finance-moomoo-bridge.js";
 import {
   createFinanceMoomooCycleController,
+  financeMoomooCyclePolicySchema,
   type FinanceMoomooCycleController,
 } from "../../src/agents/finance-moomoo-cycle-controller.js";
 import { syncMoomooHistory } from "../../src/agents/finance-moomoo-history-sync.js";
@@ -4127,10 +4132,21 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
         throw new Error("retired exits require an execution policy");
       }
       const policy: unknown = JSON.parse(fs.readFileSync(args[policyIndex + 1], "utf8"));
-      const parsedPolicy = financeAlpacaCyclePolicySchema.parse(policy);
+      // The retired-exit lane used to parse every policy with the Alpaca schema.
+      // Under moomoo that schema rejects `lcx_moomoo_cycle_policy_v1`, so the whole
+      // exit lane failed on every open session (caught by the outer try, but it
+      // left retired positions unmanaged). Parse with the schema that matches the
+      // declared venue; both schemas carry `accountId`.
+      const venueArg = args[args.indexOf("--venue") + 1] ?? "paper";
+      const broker = venueArg === "paper" ? "alpaca" : venueBroker(venueArg);
+      const accountId =
+        broker === "moomoo"
+          ? financeMoomooCyclePolicySchema.parse(policy).accountId
+          : financeAlpacaCyclePolicySchema.parse(policy).accountId;
+      const venueLabel = broker === "moomoo" ? venueArg : "alpaca:paper";
       const retiredTargets = await readFinanceRetiredIntradayExitTargets(
         context.root.directory,
-        parsedPolicy.accountId,
+        accountId,
       );
       const dynamicTargets =
         context.options.intraday?.instrumentSource === "system_universe" &&
@@ -4153,23 +4169,34 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
         if (context.signal.aborted) {
           break;
         }
-        let exitController: ReturnType<typeof createFinanceAlpacaCycleController>;
+        let exitController: IntradayController;
         let result: Awaited<ReturnType<typeof runFinanceIntradayMonitorTick>>;
         try {
-          exitController = createFinanceAlpacaCycleController({
-            directory: context.root.directory,
-            ...(args.includes("--place")
-              ? {
-                  protectedReductionRecoveryTransport: createFinanceWriteTransport({
-                    directory: context.root.directory,
-                  }),
-                }
-              : {}),
-            policy,
-            instruments: [target.instrument],
-            feed: target.contract.feed,
-            maxAgeMs: numericExtra(args, "--execution-max-age-ms"),
-          });
+          // The exit must use the venue that owns the position. Under moomoo the
+          // Alpaca controller would seek a 401 quote and place on the wrong book.
+          exitController =
+            broker === "moomoo"
+              ? createFinanceMoomooCycleController({
+                  directory: context.root.directory,
+                  policy,
+                  instruments: [target.instrument],
+                  mode: venueArg === "moomoo:live" ? "live" : "paper",
+                  maxAgeMs: numericExtra(args, "--execution-max-age-ms"),
+                })
+              : createFinanceAlpacaCycleController({
+                  directory: context.root.directory,
+                  ...(args.includes("--place")
+                    ? {
+                        protectedReductionRecoveryTransport: createFinanceWriteTransport({
+                          directory: context.root.directory,
+                        }),
+                      }
+                    : {}),
+                  policy,
+                  instruments: [target.instrument],
+                  feed: target.contract.feed,
+                  maxAgeMs: numericExtra(args, "--execution-max-age-ms"),
+                });
           result = await runFinanceIntradayMonitorTick({
             directory: context.root.directory,
             accountId: exitController.accountId,
@@ -4205,7 +4232,7 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
             workspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
             directory: context.root.directory,
             accountId: exitController.accountId,
-            venue: "alpaca:paper",
+            venue: venueLabel,
             decision: result.decision,
             outcome: result.outcome,
             signal: context.signal,
@@ -4240,7 +4267,7 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
               workspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
               directory: context.root.directory,
               accountId: exitController.accountId,
-              venue: "alpaca:paper",
+              venue: venueLabel,
               decision: result.decision,
               outcome: execution.outcome,
               signal: context.signal,
@@ -4868,6 +4895,17 @@ async function runTradingTickOnAccountLane(
   context: CycleContext,
   shouldYield?: () => boolean,
 ): Promise<void> {
+  // Result records must be labelled with the venue that actually produced them.
+  // Hardcoding alpaca:paper here used to file moomoo paper outcomes into the
+  // Alpaca learning book, silently corrupting the feedback loop.
+  const tickArgs = context.options.extraArgs;
+  const tickVenueArg = tickArgs[tickArgs.indexOf("--venue") + 1] ?? "paper";
+  const tickVenueLabel =
+    tickVenueArg === "paper"
+      ? "alpaca:paper"
+      : venueBroker(tickVenueArg) === "moomoo"
+        ? tickVenueArg
+        : "alpaca:paper";
   await refreshActiveIntradayBinding(context);
   await reconcileIdleAccountIfDue(context);
   await runFinanceRetiredIntradayExitTick(context);
@@ -4951,7 +4989,7 @@ async function runTradingTickOnAccountLane(
             workspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
             directory: context.root.directory,
             accountId: context.intradayController.accountId,
-            venue: "alpaca:paper",
+            venue: tickVenueLabel,
             decision: result.decision,
             outcome: result.outcome,
             signal: context.signal,
@@ -5022,7 +5060,7 @@ async function runTradingTickOnAccountLane(
                 workspaceDir: process.env.OPENCLAW_WORKSPACE_DIR?.trim() || DEFAULT_WORKSPACE_DIR,
                 directory: context.root.directory,
                 accountId: context.intradayController.accountId,
-                venue: "alpaca:paper",
+                venue: tickVenueLabel,
                 decision: result.decision,
                 outcome: execution.outcome,
                 signal: context.signal,

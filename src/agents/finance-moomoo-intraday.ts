@@ -3,6 +3,9 @@ import {
   type FinanceIntradayAppendInput,
 } from "./finance-intraday-ledger.js";
 /**
+ * COHERENCE GATE: see ops/architecture/SYSTEM-COHERENCE-CONTRACT.md before changing
+ * venue / schema / status handling. Verify a path is active vs legacy with a live read.
+ *
  * Moomoo-backed minute-bar sync for the resident intraday monitor.
  *
  * Alpaca was retired as a venue (2026-11-16, owner decision) and its market-data
