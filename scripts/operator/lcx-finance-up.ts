@@ -44,7 +44,7 @@ const value = (flag: string): string | undefined => {
 if (argv.includes("--help")) {
   process.stdout.write(
     "Usage: node --import tsx scripts/operator/lcx-finance-up.ts [--dir PATH] [--json] " +
-      "[--no-restart] [--wait-ms N]\n",
+      "[--no-restart] [--restart] [--wait-ms N]\n",
   );
   process.exit(0);
 }
@@ -53,6 +53,12 @@ const directory = path.resolve(
 );
 const json = argv.includes("--json");
 const noRestart = argv.includes("--no-restart");
+/**
+ * A running system is left alone by default: `up` attaches a supervisor, it does not bounce a
+ * process that is already serving. `--restart` is the deliberate way to load new code, and it
+ * is the only path that stops a live resident.
+ */
+const forceRestart = argv.includes("--restart");
 const waitMs = Number(value("--wait-ms") ?? "45000");
 
 const fail = (reason: string, detail?: string): never => {
@@ -94,10 +100,10 @@ if (!noRestart) {
       fail("launchd refused to load the job", attempt.out.slice(0, 300));
     }
     action = "bootstrapped";
-  } else {
+  } else if (forceRestart) {
     action = "restarted";
   }
-  if ((await launchedPid()) === undefined) {
+  if (action !== "already_running" || (await launchedPid()) === undefined) {
     const started = await launchctl(["kickstart", "-k", `${domain}/${LABEL}`]);
     if (!started.ok) {
       fail("launchd refused to start the job", started.out.slice(0, 300));
