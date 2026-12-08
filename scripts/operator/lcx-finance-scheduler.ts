@@ -60,6 +60,10 @@ import { refreshFinanceEodBarsAndMarks } from "../../src/agents/finance-daily-cy
 import { FINANCE_RISK_BUDGET_ANY_INSTRUMENT } from "../../src/agents/finance-execution-adapter.js";
 import { FinanceExecutionSafetyFactsError } from "../../src/agents/finance-execution-safety.js";
 import { runFinanceHistoricalPositionMaintenance } from "../../src/agents/finance-historical-position-maintenance.js";
+import {
+  completeFinanceIntent,
+  readPendingFinanceIntent,
+} from "../../src/agents/finance-intent-queue.js";
 import { initializeFinanceIntradayControlLedger } from "../../src/agents/finance-intraday-control-ledger.js";
 import { runFinanceIntradayEdgeRetirement } from "../../src/agents/finance-intraday-edge-retirement.js";
 import { executeFinanceIntradayDecision } from "../../src/agents/finance-intraday-execution.js";
@@ -746,6 +750,22 @@ export function inspectFinanceResearchReceiptPersistence(stdout: string): boolea
     );
   } catch {
     return false;
+  }
+}
+
+/**
+ * How many orders the cycle reported placing. Null (not zero) when the payload cannot be
+ * read: an unreadable receipt is unknown, and the intent queue records it as such.
+ */
+export function financeCyclePlacementCount(stdout: string): number | null {
+  try {
+    const payload: unknown = JSON.parse(stdout);
+    if (!isObjectRecord(payload) || !Array.isArray(payload.placed)) {
+      return null;
+    }
+    return payload.placed.length;
+  } catch {
+    return null;
   }
 }
 
@@ -3634,6 +3654,7 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     );
     writeFinanceSchedulerState(directory, state);
   }
+  const intentPending = mode === "day" && readPendingFinanceIntent(directory) !== undefined;
   const retry =
     mode === "day" && state.lastFired.day === firedEtDate
       ? financeDayRetryEligibility(state, firedEtDate, startedAt)
@@ -3664,7 +3685,7 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     );
     return false;
   }
-  if (state.lastFired[mode] === attempt.etDate && !(retry?.allowed === true)) {
+  if (state.lastFired[mode] === attempt.etDate && !(retry?.allowed === true) && !intentPending) {
     process.stderr.write(
       retry === undefined
         ? `cycle blocked: ${mode} already completed for ET ${attempt.etDate}; the next attempt is the next ET trading day\n`
@@ -3701,8 +3722,18 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     dayPreflightProgressFailure = { error };
   }
   const portfolioPlanPath = path.join(directory, FINANCE_RESEARCH_PORTFOLIO_PLAN_FILENAME);
+  // An on-demand rebalance request carries no new market view: it asks the deterministic
+  // drift lane to bring the book back to the target the active rule already declares. It runs
+  // now, not at the next slot, and skips the research preflight that would spend minutes (and
+  // model budget) re-deriving a view nobody asked for.
+  const pendingIntent = mode === "day" ? readPendingFinanceIntent(directory) : undefined;
+  if (pendingIntent !== undefined) {
+    process.stderr.write(
+      `finance intent ${pendingIntent.intent.intentId}: deterministic rebalance (${pendingIntent.intent.reason})\n`,
+    );
+  }
   const research =
-    mode === "day" && context.options.researchPlan
+    mode === "day" && context.options.researchPlan && pendingIntent === undefined
       ? dayPreflightProgressFailure
         ? failedDayResearchPreflight("read_failed", dayPreflightProgressFailure.error)
         : await runDayResearchPreflight({
@@ -3849,16 +3880,27 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   // what makes a first run with no cash a safe rehearsal instead of a silent no-op.
   const venueUsable = research?.venueUnavailable !== true;
   const ruleExecutionEligible =
-    mode === "day" &&
-    venueUsable &&
-    !context.signal.aborted &&
-    research !== undefined &&
-    !researchAccepted &&
-    researchAbstention === undefined &&
-    researchPayload === undefined &&
-    research.controllerEvidenceStatus === undefined &&
-    (researchDelivered !== undefined ||
-      researchChildFailedOnInfrastructure(research.stdout, research.stderr));
+    // A queued rebalance intent is the resident's own request for the deterministic lane;
+    // it needs no research verdict, and waiting for one is exactly the "has to run the whole
+    // thing before it may act" rigidity the owner called out on 2026-12-08.
+    (pendingIntent !== undefined && mode === "day" && venueUsable && !context.signal.aborted) ||
+    (mode === "day" &&
+      venueUsable &&
+      !context.signal.aborted &&
+      research !== undefined &&
+      !researchAccepted &&
+      researchAbstention === undefined &&
+      researchPayload === undefined &&
+      research.controllerEvidenceStatus === undefined &&
+      (researchDelivered !== undefined ||
+        researchChildFailedOnInfrastructure(research.stdout, research.stderr)));
+  // A queued intent gets its own run authorization in either lane: the slot attempt already
+  // holds `daily-cycle:<date>`, and the execution-safety ledger must not read a deliberate
+  // second request as a replay of the first one.
+  const intentAuthorizationArgs =
+    pendingIntent === undefined
+      ? []
+      : ["--authorization-attempt", String(pendingIntent.intent.authorizationAttempt)];
   if (researchAccepted && venueUsable) {
     result = await runScheduledCycleProcess(context, "execution", {
       argv: [
@@ -3870,6 +3912,7 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
         mode,
         "--dir",
         directory,
+        ...intentAuthorizationArgs,
         ...(research
           ? [
               "--portfolio-plan",
@@ -3905,6 +3948,7 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
         "day",
         "--dir",
         directory,
+        ...intentAuthorizationArgs,
         ...context.options.extraArgs,
       ],
       cwd: REPO_ROOT,
@@ -3992,6 +4036,28 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     : ruleExecutionEligible
       ? ruleExecutionAccepted || maintenanceAccepted
       : maintenanceAccepted;
+  if (pendingIntent !== undefined) {
+    // The queue is the durability: the intent leaves it only once its run has an outcome,
+    // so a crash mid-run re-enters as a *running* cycle instead of a lost request.
+    try {
+      completeFinanceIntent(directory, pendingIntent, {
+        status: cycleAccepted ? "completed" : "failed",
+        runId: attempt.runId,
+        placements: financeCyclePlacementCount(result.stdout),
+        detail: describeFinanceCycleExecution(result.stdout, context.options.extraArgs, mode)
+          .outcome,
+      });
+      process.stderr.write(
+        `finance intent ${pendingIntent.intent.intentId}: ${cycleAccepted ? "completed" : "failed"}\n`,
+      );
+    } catch (error) {
+      process.stderr.write(
+        `finance intent ${pendingIntent.intent.intentId}: could not record its outcome (${
+          error instanceof Error ? error.message : String(error)
+        })\n`,
+      );
+    }
+  }
   let settlement: PinnedNightSettlement | undefined;
   let nightSettlementFailure: { status: "invalid"; reason: string } | undefined;
   if (mode === "night" && cycleAccepted) {
@@ -5380,7 +5446,8 @@ function scheduledCycleDue(context: CycleContext): boolean {
       // not start an order while the retrying day cycle is about to read the same book.
       (slot.mode === "day" &&
         clock.minutes >= slot.hour * 60 + slot.minute &&
-        financeDayRetryEligibility(state, clock.date, Date.now()).allowed),
+        financeDayRetryEligibility(state, clock.date, Date.now()).allowed) ||
+      (slot.mode === "day" && readPendingFinanceIntent(context.root.directory) !== undefined),
   );
 }
 
@@ -5591,12 +5658,16 @@ async function tick(context: CycleContext): Promise<void> {
     // be admitted here as well — otherwise the rule that makes a lost slot recoverable would
     // never be consulted (2026-12-08: the 10:00 ET attempt degraded to maintenance and the
     // session stayed at zero until a human ran the cycle).
+    const intentDue =
+      slot.mode === "day" &&
+      !isFinanceCycleSlotDue(slot, clock, state.lastFired) &&
+      readPendingFinanceIntent(context.root.directory) !== undefined;
     const retryDue =
       slot.mode === "day" &&
       !isFinanceCycleSlotDue(slot, clock, state.lastFired) &&
       clock.minutes >= slot.hour * 60 + slot.minute &&
       financeDayRetryEligibility(state, clock.date, Date.now()).allowed;
-    if (retryDue || isFinanceCycleSlotDue(slot, clock, state.lastFired)) {
+    if (intentDue || retryDue || isFinanceCycleSlotDue(slot, clock, state.lastFired)) {
       await fire(context, slot.mode);
     }
   }

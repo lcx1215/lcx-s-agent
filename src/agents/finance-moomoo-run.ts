@@ -203,7 +203,15 @@ export async function runFinanceMoomooOrder(
   // match, so the value is taken from the compiled intent rather than the looser conclusion type.
   const instrument = compiled.intent.instrument;
   const day = (request.recordedAt ?? new Date().toISOString()).slice(0, 10);
-  const guard = await assertNotPlacedToday({ instrument, day });
+  const guard = await assertNotPlacedToday({
+    instrument,
+    day,
+    // Prove the earlier order's outcome before treating it as a reason to refuse. Without
+    // the directory the guard cannot see the receipt and keeps its conservative refusal.
+    ...(request.credentialStateDirectory === undefined
+      ? {}
+      : { settlementDirectory: request.credentialStateDirectory }),
+  });
   if (!guard.ok) {
     return Object.freeze({
       ok: false,

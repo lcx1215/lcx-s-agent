@@ -24,6 +24,7 @@ import {
   resolvePortfolioStrategyIds,
   runFinanceScheduler,
 } from "../../scripts/operator/lcx-finance-scheduler.js";
+import { enqueueFinanceIntent, readPendingFinanceIntent } from "./finance-intent-queue.js";
 import { readFinancePaperPromotions } from "./finance-paper-promotion.js";
 import { financePortfolioPlanSchema } from "./finance-portfolio-composition.js";
 import {
@@ -606,5 +607,65 @@ describe("autonomous retry of a day attempt that died before the venue", () => {
       allowed: false,
       reason: "previous_run_not_this_day",
     });
+  });
+});
+
+describe("on-demand rebalance intents", () => {
+  it("runs a queued intent today even though the day slot already completed", async () => {
+    // 2026-12-08: the day's slot had already been consumed, so any later request had to wait
+    // for the next ET day. A queued intent is the resident's own request and carries no new
+    // market view, so it runs now and skips the research preflight.
+    fs.writeFileSync(
+      path.join(root, "daily-cycle-scheduler.json"),
+      JSON.stringify({
+        lastFired: { day: "2026-09-22", night: "2026-09-21" },
+        lastStatus: { day: "succeeded", night: "succeeded" },
+        lastSucceeded: { day: "2026-09-22" },
+      }),
+    );
+    mocks.run.mockResolvedValue({
+      exitCode: 0,
+      signal: null,
+      status: "succeeded",
+      ok: true,
+      stdout: JSON.stringify({ ok: true, placed: [{ instrument: "SPY" }, { instrument: "QQQ" }] }),
+      stderr: "",
+      outputTruncated: false,
+    });
+    const queued = enqueueFinanceIntent(root, {
+      kind: "rebalance",
+      reason: "owner asked for the book to be back on target",
+      requestedBy: "test",
+      authorizationAttempt: 2,
+    });
+    expect(await runFinanceScheduler(["--once", "day", "--dir", root])).toBe(0);
+    expect(mocks.run).toHaveBeenCalledOnce();
+    const argv = mocks.run.mock.calls[0][0].argv as string[];
+    // Deterministic lane: no portfolio plan, its own authorization attempt.
+    expect(argv).not.toContain("--portfolio-plan");
+    expect(argv).toEqual(expect.arrayContaining(["--authorization-attempt", "2"]));
+    // The intent left the queue with its outcome, so it cannot be replayed.
+    expect(readPendingFinanceIntent(root)).toBeUndefined();
+    const consumed = fs.readdirSync(path.join(root, "intents", "consumed"));
+    expect(consumed).toHaveLength(1);
+    const receipt = JSON.parse(
+      fs.readFileSync(path.join(root, "intents", "consumed", consumed[0]), "utf8"),
+    );
+    expect(receipt.outcome).toMatchObject({ status: "completed", placements: 2 });
+    expect(queued.intentId).toBe(receipt.intentId);
+  });
+
+  it("does not run the day cycle a second time when nothing is queued", async () => {
+    fs.writeFileSync(
+      path.join(root, "daily-cycle-scheduler.json"),
+      JSON.stringify({
+        lastFired: { day: "2026-09-22" },
+        lastStatus: { day: "succeeded" },
+        lastSucceeded: { day: "2026-09-22" },
+      }),
+    );
+    // Refused, not run: the slot is spent and nothing asked for another attempt.
+    expect(await runFinanceScheduler(["--once", "day", "--dir", root])).toBe(1);
+    expect(mocks.run).not.toHaveBeenCalled();
   });
 });

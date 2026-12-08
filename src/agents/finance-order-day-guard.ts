@@ -19,6 +19,7 @@
 
 import fs from "node:fs/promises";
 import path from "node:path";
+import { readFinancePositionLedger } from "./finance-position-ledger.js";
 import { resolveFinanceStateDir } from "./finance-state-dir.js";
 
 const PLACED_FILENAME = "placed-orders.jsonl";
@@ -104,9 +105,64 @@ export async function assertNotPlacedToday(params: {
   instrument: string;
   day: string;
   workspaceDir?: string;
+  /**
+   * The finance state directory, when the caller can prove the earlier order's outcome.
+   *
+   * The guard exists so a *possible* venue action is never replayed. That reason disappears
+   * once the earlier order is proven terminal and fully filled: the book moved, and the
+   * remaining distance to the declared target is a new decision about a new quantity, not a
+   * replay of the old one. Without this, a deterministic rebalance could trade each symbol at
+   * most once per day (2026-12-08: an on-demand rebalance was refused for SPY, QQQ, EEM, EFA
+   * and IWM purely because the morning cycle had already touched each of them), which makes
+   * "act at any time" mean "act once at 10:00".
+   *
+   * A partial fill, an open order, an unknown status or an unreadable receipt keeps the
+   * refusal: replaying those is exactly what the guard is for.
+   */
+  settlementDirectory?: string;
 }): Promise<{ ok: true } | { ok: false; existing: PlacedRecord }> {
   const existing = await placedToday(params.instrument, params.day, params.workspaceDir);
-  return existing ? { ok: false, existing } : { ok: true };
+  if (!existing) {
+    return { ok: true };
+  }
+  if (params.settlementDirectory !== undefined) {
+    const settled = await priorPlacementIsTerminalFill(
+      params.settlementDirectory,
+      existing.receiptId,
+    );
+    if (settled) {
+      return { ok: true };
+    }
+  }
+  return { ok: false, existing };
+}
+
+/**
+ * Whether a recorded receipt is a complete, terminal fill.
+ *
+ * Deliberately strict: the receipt must name the order, the fill must cover the ordered
+ * quantity exactly, and the venue must have reported the order terminal. Anything else
+ * (no receipt, partial, unknown) returns false so the guard keeps its refusal.
+ */
+export async function priorPlacementIsTerminalFill(
+  directory: string,
+  receiptId: string,
+): Promise<boolean> {
+  try {
+    const { receipts } = await readFinancePositionLedger(directory);
+    const receipt = receipts.find((row) => row.receiptId === receiptId);
+    if (receipt === undefined) {
+      return false;
+    }
+    const fill = receipt.fill;
+    return (
+      fill !== undefined &&
+      fill.terminalOrderIdentity?.terminal === true &&
+      fill.filledQuantity === receipt.quantity
+    );
+  } catch {
+    return false;
+  }
 }
 
 export async function markPlaced(params: {
