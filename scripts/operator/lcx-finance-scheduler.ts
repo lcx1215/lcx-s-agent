@@ -4343,7 +4343,16 @@ async function resolveIntradayRuntimeOptions(
       let executionInstruments: readonly string[] = [];
       let scope: FinanceIntradayMonitorScope | undefined;
       let universeUnavailable = false;
-      if (options.intraday.instrumentSource === "active_rule") {
+      // A dynamic-universe rule (paperUniverseScope=fresh_us_equity_selection_v1)
+      // cannot run under a `strategy_universe` scope: the monitor rejects that
+      // combination as blocked_invalid_monitor_scope. It must take the snapshot
+      // path below, which binds selectedInstruments and executionInstruments from
+      // the validated universe. Without this, an active_rule + dynamic rule book
+      // silently produces zero decisions forever (measured 2026-12-08).
+      const hasDynamicUniverseRule = contracts.some(
+        (contract) => contract.paperUniverseScope === "fresh_us_equity_selection_v1",
+      );
+      if (options.intraday.instrumentSource === "active_rule" && !hasDynamicUniverseRule) {
         instruments = union(contracts.map((contract) => contract.instruments));
         executionInstruments = instruments;
         scope = { kind: "strategy_universe" };
