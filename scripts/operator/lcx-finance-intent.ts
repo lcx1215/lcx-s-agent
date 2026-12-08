@@ -17,8 +17,8 @@ import {
 } from "../../src/agents/finance-intent-queue.js";
 
 const USAGE =
-  "Usage: node --import tsx scripts/operator/lcx-finance-intent.ts [--dir PATH] [--kind rebalance] " +
-  "[--reason TEXT] [--by NAME] [--attempt N] [--list] [--json]";
+  "Usage: node --import tsx scripts/operator/lcx-finance-intent.ts [--dir PATH] [--kind rebalance|research] " +
+  "[--reason TEXT] [--by NAME] [--list] [--json]";
 
 function value(argv: readonly string[], flag: string): string | undefined {
   const index = argv.indexOf(flag);
@@ -44,13 +44,8 @@ if (argv.includes("--list")) {
 }
 
 const kind = value(argv, "--kind") ?? "rebalance";
-if (kind !== "rebalance") {
+if (kind !== "rebalance" && kind !== "research") {
   process.stderr.write(`unknown intent kind: ${kind}\n${USAGE}\n`);
-  process.exit(2);
-}
-const attempt = Number(value(argv, "--attempt") ?? "2");
-if (!Number.isSafeInteger(attempt) || attempt < 1 || attempt > 5) {
-  process.stderr.write("--attempt must be an integer in [1,5]\n");
   process.exit(2);
 }
 if (!fs.existsSync(directory)) {
@@ -59,9 +54,12 @@ if (!fs.existsSync(directory)) {
 }
 const record = enqueueFinanceIntent(directory, {
   kind,
-  reason: value(argv, "--reason") ?? "on-demand rebalance requested by the operator",
+  reason:
+    value(argv, "--reason") ??
+    (kind === "rebalance"
+      ? "on-demand rebalance requested by the operator"
+      : "on-demand research run requested by the operator"),
   requestedBy: value(argv, "--by") ?? "operator",
-  authorizationAttempt: attempt,
 });
 process.stdout.write(
   json

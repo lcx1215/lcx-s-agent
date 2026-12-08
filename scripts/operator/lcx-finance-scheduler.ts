@@ -3774,8 +3774,11 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
       `finance intent ${pendingIntent.intent.intentId}: deterministic rebalance (${pendingIntent.intent.reason})\n`,
     );
   }
+  // A rebalance request forms no new market view, so it skips the preflight; a research
+  // request is exactly the opposite and must run it.
+  const intentSkipsResearch = pendingIntent?.intent.kind === "rebalance";
   const research =
-    mode === "day" && context.options.researchPlan && pendingIntent === undefined
+    mode === "day" && context.options.researchPlan && !intentSkipsResearch
       ? dayPreflightProgressFailure
         ? failedDayResearchPreflight("read_failed", dayPreflightProgressFailure.error)
         : await runDayResearchPreflight({
@@ -3925,7 +3928,7 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     // A queued rebalance intent is the resident's own request for the deterministic lane;
     // it needs no research verdict, and waiting for one is exactly the "has to run the whole
     // thing before it may act" rigidity the owner called out on 2026-12-08.
-    (pendingIntent !== undefined && mode === "day" && venueUsable && !context.signal.aborted) ||
+    (intentSkipsResearch && mode === "day" && venueUsable && !context.signal.aborted) ||
     (mode === "day" &&
       venueUsable &&
       !context.signal.aborted &&

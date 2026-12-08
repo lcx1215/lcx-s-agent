@@ -30,8 +30,13 @@ export const financeIntentSchema = z
   .object({
     schemaVersion: z.literal("lcx_finance_intent_v1"),
     intentId: z.string().min(8),
-    /** `rebalance` runs the deterministic drift lane; it forms no new market view. */
-    kind: z.enum(["rebalance"]),
+    /**
+     * `rebalance` runs the deterministic drift lane and forms no new market view.
+     * `research` runs the full day decision on demand: evidence, model, review gates, and
+     * placement only if a plan is adopted. It costs model budget, which is why it is a
+     * separate kind rather than the default.
+     */
+    kind: z.enum(["rebalance", "research"]),
     requestedAt: z.string().min(1),
     requestedBy: z.string().min(1).max(120),
     reason: z.string().min(1).max(400),

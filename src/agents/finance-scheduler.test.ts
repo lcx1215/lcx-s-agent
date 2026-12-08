@@ -673,3 +673,39 @@ describe("on-demand rebalance intents", () => {
     expect(mocks.run).not.toHaveBeenCalled();
   });
 });
+
+describe("research intents", () => {
+  it("runs the preflight for a research request and the deterministic lane for a rebalance", async () => {
+    fs.writeFileSync(
+      path.join(root, "daily-cycle-scheduler.json"),
+      JSON.stringify({
+        lastFired: { day: "2026-09-22" },
+        lastStatus: { day: "succeeded" },
+        lastSucceeded: { day: "2026-09-22" },
+      }),
+    );
+    const contextPath = writeResearchContext();
+    enqueueFinanceIntent(root, {
+      kind: "rebalance",
+      reason: "rebalance only",
+      requestedBy: "test",
+    });
+    expect(
+      await runFinanceScheduler([
+        "--once",
+        "day",
+        "--dir",
+        root,
+        "--research-portfolio-context",
+        contextPath,
+        "--research-ask",
+        "objective",
+      ]),
+    ).toBe(0);
+    // A rebalance never spends a research child: the first child is the placing cycle.
+    expect(mocks.run.mock.calls[0][0].argv).toEqual(
+      expect.arrayContaining(["--mode", "day", "--authorization-id"]),
+    );
+    expect(JSON.stringify(mocks.run.mock.calls[0][0].argv)).not.toContain("finance-research-run");
+  });
+});
