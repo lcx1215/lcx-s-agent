@@ -28,6 +28,12 @@ const EDITOR = path.join(REPO_ROOT, "scripts", "operator", "lcx-gated-edit.ts");
 const VERIFIER = path.join(REPO_ROOT, "scripts", "operator", "lcx-verification-runner.ts");
 const ANALYZER = path.join(REPO_ROOT, "scripts", "operator", "lcx-analysis-run.ts");
 const SELF_AUDITOR = path.join(REPO_ROOT, "scripts", "operator", "lcx-self-audit.ts");
+const BUSINESS_STATUS = path.join(
+  REPO_ROOT,
+  "scripts",
+  "operator",
+  "lcx-finance-resident-status.ts",
+);
 const NODE = process.execPath;
 
 const TOOLS = [
@@ -168,6 +174,16 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "business_status",
+    description:
+      "Read-only business status of the resident finance system: account equity/cash/exposure, current positions, broker reconciliation, day/night cycle slots, last run outcome and recent fills. Use this BEFORE claiming any business progress, and after any edit that touches the trading path: code/tests/verification are NOT business results, this is the closest live read of whether money actually moved. Never edits, never places orders. If a cycle is 'not_due', that is a normal time window, not a failure.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
 ];
 
 function send(frame) {
@@ -256,6 +272,9 @@ async function callTool(name, args) {
     stdinPayload = code;
   } else if (name === "self_audit") {
     script = SELF_AUDITOR;
+    argsForEditor = ["--json"];
+  } else if (name === "business_status") {
+    script = BUSINESS_STATUS;
     argsForEditor = ["--json"];
   } else if (name === "gated_edit") {
     argsForEditor = ["--apply"];

@@ -87,6 +87,10 @@ function parseArgs(args: string[]): Record<string, string | boolean | number> {
     maxCycles: 5,
     resident: false,
     residentIntervalMinutes: 60,
+    // Cost controls for the resident heartbeat. Default to the cheap flash tier and a single
+    // brain call per cycle so "very light" is the safe default, not an opt-in the owner has to
+    // discover after the balance is gone.
+    maxCalls: 1,
   };
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -127,9 +131,21 @@ function parseArgs(args: string[]): Record<string, string | boolean | number> {
         throw new ParseError("resident-interval-minutes must be in (0, 1440]");
       }
       out.residentIntervalMinutes = value;
+    } else if (arg === "--max-calls") {
+      const value = Number(args[++i]);
+      if (!Number.isSafeInteger(value) || value < 1 || value > 12) {
+        throw new ParseError("max-calls must be an integer in [1, 12]");
+      }
+      out.maxCalls = value;
+    } else if (arg === "--model-ref") {
+      const value = args[++i];
+      if (!value || value.startsWith("--") || !value.includes("/")) {
+        throw new ParseError("model-ref requires provider/model");
+      }
+      out.modelRef = value;
     } else if (arg === "--help" || arg === "-h") {
       throw new ParseError(
-        "Usage: node --import tsx scripts/operator/lcx-central-agent.ts [--duration-minutes N] [--max-cycles N] [--plan-only] [--dry-run] [--json] [--resident] [--resident-interval-minutes N] [--objective TEXT] [--focus general|finance] [--governance-input PATH]",
+        "Usage: node --import tsx scripts/operator/lcx-central-agent.ts [--duration-minutes N] [--max-cycles N] [--plan-only] [--dry-run] [--json] [--resident] [--resident-interval-minutes N] [--max-calls N] [--model-ref provider/model] [--objective TEXT] [--focus general|finance] [--governance-input PATH]",
       );
     } else {
       throw new ParseError(`unknown argument: ${arg}`);
@@ -1059,7 +1075,16 @@ async function main(): Promise<void> {
     ? {
         propose: async () => ({ kind: "blocked_no_provider" as const, reason: "dry_run_no_llm" }),
       }
-    : createCentralBrain(config, { tools: [...registry.values()] });
+    : createCentralBrain(config, {
+        tools: [...registry.values()],
+        maxCalls:
+          typeof options.maxCalls === "number" && Number.isSafeInteger(options.maxCalls)
+            ? options.maxCalls
+            : 1,
+        ...(typeof options.modelRef === "string" && options.modelRef.includes("/")
+          ? { modelRef: options.modelRef }
+          : {}),
+      });
 
   const deadline = Date.now() + durationMinutes * 60_000;
   let runs = 0;

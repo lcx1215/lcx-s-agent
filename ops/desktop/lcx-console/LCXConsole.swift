@@ -1,12 +1,18 @@
 import Cocoa
 import WebKit
 
-// Native LCX Console: a real WKWebView window, not a Chrome --app shell.
-// System WebKit only — no Electron, no bundled Chromium, no separate browser process.
+// LCX 驾驶舱 — the single native app for the LCX system.
+//
+// Front-end: DeepSeek Harness Web UI (runs on 127.0.0.1:3080), which is an agent
+// interface that plans, calls tools and edits files. Back-end: the harness process's
+// WorkingDirectory is the LCX repository, so every conversation here drives the
+// owner's own system. System WebKit only — no Electron, no bundled Chromium.
+//
+// The read-only loopback dashboard (8789) is opt-in only:
+//   LCX_COCKPIT_URL=1 open   or   open <app> --args cockpit
+// It is never the silent default: opening the cockpit used to land on a gauge page
+// with nothing to talk to, which is why the app felt unfinished.
 
-// Default to DeepSeek Harness Web UI (the main agent app). Its launch token is
-// exchanged into a signed cookie at "/?token=...". Override with argv[1] for
-// the legacy loopback console on 8789.
 let defaultURL = "http://127.0.0.1:3080/"
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -15,12 +21,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
-        // Bundle identifier selects the front-end: ai.lcx.console.native opens
-        // dsh; ai.lcx.console.dashboard opens the system cockpit on 8789.
-        let bundleId = Bundle.main.bundleIdentifier ?? ""
-        let cockpit = bundleId.contains("dashboard")
+        let cockpitOptIn =
+          ProcessInfo.processInfo.environment["LCX_COCKPIT_URL"] == "1" ||
+          (args.count > 1 && args[1] == "cockpit")
         let cockpitURL = "http://127.0.0.1:8789/"
-        var urlString = args.count > 1 ? args[1] : (cockpit ? cockpitURL : defaultURL)
+        var urlString: String
+        if args.count > 1 && args[1] != "cockpit" {
+          urlString = args[1]
+        } else if cockpitOptIn {
+          urlString = cockpitURL
+        } else {
+          urlString = defaultURL
+        }
+        // Log every launch target — a probe-only log left no evidence that the right
+        // front-end had loaded, so a wrong default looked identical to a correct one.
+        debugLog("launch target=\(urlString)")
         // dsh prints a fresh launch token on every start. Read the current one
         // from its stdout log so the app opens authenticated without a shell.
         if urlString == defaultURL, let token = readDshLaunchToken() {

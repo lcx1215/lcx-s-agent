@@ -7,6 +7,11 @@
  * hand and could drift. This script regenerates the bundle deterministically
  * and refreshes LaunchServices, so a rebuild never repeats that class of bug.
  *
+ * ONE app is built: "LCX 驾驶舱" -> DeepSeek Harness front-end, LCX back-end.
+ * Two variants used to ship (dsh + dashboard) with different bundle ids; that
+ * produced duplicate Dock icons and 17 stale LaunchServices registrations.
+ * Both variants now share one bundle; keep the type only for call compat.
+ *
  * Usage:
  *   node --import tsx scripts/operator/lcx-console-app.ts
  *   node --import tsx scripts/operator/lcx-console-app.ts --target ~/Applications
@@ -23,20 +28,21 @@ const ICON_SRC = path.join(REPO, "ops", "desktop", "lcx-console", "icon.svg");
 // only changes when icon.svg does. Regenerate with --rebuild-icon when needed.
 const ICNS_SRC = path.join(REPO, "ops", "desktop", "lcx-console", "LCXConsole.icns");
 const ICNS_NAME = "LCXConsole.icns";
-const APP_NAME = "LCX Console.app";
 
-/** Two front-ends share one binary; the bundle id picks which URL to open. */
+/** Kept for call-site compatibility; one app now covers both former variants. */
 export type AppVariant = "dsh" | "dashboard";
 
-function infoPlist(variant: AppVariant): string {
-  const dashboard = variant === "dashboard";
+const APP_BUNDLE_ID = "ai.lcx.console.dashboard";
+const APP_DISPLAY_NAME = "LCX 驾驶舱";
+
+function infoPlist(_variant: AppVariant): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>LCX Console</string>
-  <key>CFBundleDisplayName</key><string>${dashboard ? "LCX 驾驶舱" : "LCX"}</string>
-  <key>CFBundleIdentifier</key><string>${dashboard ? "ai.lcx.console.dashboard" : "ai.lcx.console.native"}</string>
+  <key>CFBundleName</key><string>${APP_DISPLAY_NAME}</string>
+  <key>CFBundleDisplayName</key><string>${APP_DISPLAY_NAME}</string>
+  <key>CFBundleIdentifier</key><string>${APP_BUNDLE_ID}</string>
   <key>CFBundleVersion</key><string>1.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>LCXConsole</string>
@@ -119,7 +125,7 @@ export function buildApp(
   register = true,
   variant: AppVariant = "dsh",
 ): string {
-  const appPath = path.join(targetDir, variant === "dashboard" ? "LCX 驾驶舱.app" : APP_NAME);
+  const appPath = path.join(targetDir, `${APP_DISPLAY_NAME}.app`);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-console-icon-"));
   try {
     const icns = buildIcon(tmp, rebuildIcon);
@@ -161,16 +167,11 @@ function main(): void {
   const target =
     index === -1 ? path.join(os.homedir(), "Desktop") : path.resolve(args[index + 1] ?? "");
   const rebuildIcon = args.includes("--rebuild-icon");
-  const only = args.includes("--only-dashboard")
-    ? "dashboard"
-    : args.includes("--only-dsh")
-      ? "dsh"
-      : null;
-  const variants: AppVariant[] = only ? [only] : ["dsh", "dashboard"];
-  for (const variant of variants) {
-    const appPath = buildApp(target, rebuildIcon, true, variant);
-    process.stdout.write(`LCX Console [${variant}] built: ${appPath}\n`);
-  }
+  // Formerly built two variant bundles (dsh + dashboard), which duplicated Dock icons.
+  // Both flags still work but now resolve to the single unified app.
+  const variant: AppVariant = args.includes("--only-dsh") ? "dsh" : "dashboard";
+  const appPath = buildApp(target, rebuildIcon, true, variant);
+  process.stdout.write(`LCX 驾驶舱 built: ${appPath}\n`);
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : null;

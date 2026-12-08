@@ -25,6 +25,30 @@ existing [daemon-free HTTP entry](docs/cli/serve.md) when that entry fits the ta
 it does not require a Gateway. Model providers and local Qwen/MLX training are
 optional adapters, not system-wide prerequisites.
 
+## Current operating shape
+
+The system is a single resident process on this machine, not a set of scheduled
+one-shot scripts. `serve` (loopback HTTP) and the finance `scheduler` stay alive
+under launchd; the scheduler owns the day/night cycles, the book, reconciliation
+and the shared execution gate. Alpaca was retired as a trading venue and remains
+a read-only market-data source where useful; moomoo is the only execution venue
+(`moomoo:paper` for verification, `moomoo:live` for real money).
+
+The interactive front-end is DeepSeek Harness (DSH) on loopback:3080. It is a
+front-end only — its working directory is this repository and it reaches the
+system through a read/gated-edit MCP bridge. In particular, the bridge exposes a
+read-only `business_status` tool so an agent can see equity, positions, cycle
+slots and real fills before claiming progress; code-layer success is never
+presented as a business result. The native `LCX 驾驶舱.app` is a single WKWebView
+window that opens DSH with the launch key injected at runtime.
+
+Options are wired end to end through the same gate: Alpaca supplies option chain
+evidence (IV, greeks, two-sided quote), candidates go through the research sleeve,
+and a declared 2% paper option sleeve can be injected into the daily plan when a
+current option candidate exists. Option capability being present does not mean
+an option was traded — a cycle that emits no candidate is an honest outcome, not
+a silent failure.
+
 ## What It Does
 
 | Layer        | Role                                                                     |

@@ -144,6 +144,23 @@ describe("verify_run through the MCP surface", () => {
     );
   });
 
+  it("business_status gives the model a read-only business verdict, not code-layer evidence", async () => {
+    // DSH can edit and verify code through this bridge but had no way to see whether
+    // money actually moved, so it kept reporting tool success while the business
+    // judgment stayed at zero. This tool must stay read-only and expose live fields.
+    const result = await callServer("business_status", {});
+    expect(result.boundary).toBe("read_only_status_not_execution_authority");
+    expect(result.executionAuthority).toBe("none");
+    expect(typeof result.asOf).toBe("string");
+    expect(result.venue).toBe("moomoo:paper");
+    expect(typeof (result.account as Record<string, unknown>)?.equity).toBe("number");
+    expect(Array.isArray(result.positions)).toBe(true);
+    expect(Array.isArray(result.slots)).toBe(true);
+    // Passing write-like arguments must not change the read-only contract.
+    const withWriteArg = await callServer("business_status", { write: true, apply: true });
+    expect(withWriteArg.boundary).toBe("read_only_status_not_execution_authority");
+  });
+
   it("keeps verify_run output under the bridge cap so the model can parse it", async () => {
     // Four audit owners produce ~50k of raw output; the bridge truncates at 20k,
     // which used to hand the model broken JSON it could not read.
