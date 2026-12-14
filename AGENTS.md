@@ -3,6 +3,11 @@
 This file is the canonical repository contract. `CLAUDE.md` is a symlink to
 this file — edit here only.
 
+**New here? Read `ORIENTATION.md` first** — a short entry card with the goal,
+read order, current verified breakpoint, and the "do not re-do" list. Also read
+`RE-VERIFY-GATE.md` — the mandatory re-measure rule for conflicting signals.
+Both point back here; neither replaces this contract.
+
 LCX Agent is the standalone product at https://github.com/lcx1215/lcx-s-agent.
 Historical runtime identifiers are compatibility-only; upstream is lineage, not
 another source or release authority. Global collaboration rules apply; this file

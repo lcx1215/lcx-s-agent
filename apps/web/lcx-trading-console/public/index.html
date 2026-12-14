@@ -17,7 +17,7 @@
       <span class="ticker-item">数据 <b id="connection-label">快照</b></span>
       <span class="ticker-item">更新 <b id="snap-time">—</b></span>
       <span class="ticker-spacer"></span>
-      <span class="ticker-status" id="ticker-status"><i class="dot"></i> 最近周期失败</span>
+      <span class="ticker-status" id="ticker-status"><i class="dot"></i> RUN / —</span>
     </div>
   </header>
 
@@ -33,6 +33,25 @@
           <span id="masthead-date">—</span>
         </div>
       </div>
+    </section>
+
+    <section class="telemetry" aria-label="实时遥测">
+      <div><span>SCHEMA</span><b>lcx_public_console_v1</b></div>
+      <div><span>SNAPSHOT</span><b id="telemetry-snapshot">—</b></div>
+      <div><span>AGE</span><b id="telemetry-age">—</b></div>
+      <div><span>SSE</span><b id="telemetry-sse">—</b></div>
+      <div><span>RUN</span><b id="telemetry-run">—</b></div>
+      <div><span>RECON</span><b id="telemetry-recon">—</b></div>
+    </section>
+
+    <section class="pipeline" aria-label="数据链路">
+      <div class="pipe-step"><span>01 / LEDGER</span><b id="pipe-ledger">—</b></div>
+      <div class="pipe-link"></div>
+      <div class="pipe-step"><span>02 / PROJECTION</span><b id="pipe-projection">—</b></div>
+      <div class="pipe-link"></div>
+      <div class="pipe-step"><span>03 / SIGNED PUSH</span><b id="pipe-push">—</b></div>
+      <div class="pipe-link"></div>
+      <div class="pipe-step"><span>04 / API · SSE</span><b id="pipe-api">—</b></div>
     </section>
 
     <div class="connection-banner" id="connection-banner" hidden></div>
@@ -56,7 +75,7 @@
       <aside class="panel status-panel">
         <header class="panel-head">
           <h2>运行状态</h2>
-          <span class="pill pill-fail" id="run-pill">最近周期失败</span>
+          <span class="pill pill-fail" id="run-pill">RUN / —</span>
         </header>
         <p class="status-headline" id="status-headline">—</p>
         <p class="status-note" id="status-note">—</p>
@@ -65,6 +84,14 @@
     </section>
 
     <section class="kpi-grid" id="kpis" aria-label="关键指标"></section>
+
+    <section class="panel">
+      <header class="panel-head">
+        <h2>交付进度</h2>
+        <span class="asof" id="delivery-asof">—</span>
+      </header>
+      <div class="delivery-grid" id="delivery-grid"></div>
+    </section>
 
     <section class="split-grid">
       <article class="panel">
@@ -143,7 +170,7 @@
         <div class="table-wrap">
           <table id="runs-table">
             <thead>
-              <tr><th>周期</th><th>模式</th><th>状态</th><th>结果</th><th class="num">拒单</th><th>阻塞原因</th></tr>
+              <tr><th>周期</th><th>模式</th><th>状态</th><th>结果</th><th class="num">下单 / 意向</th><th>阻塞原因</th></tr>
             </thead>
             <tbody></tbody>
           </table>
@@ -158,6 +185,15 @@
         <ul class="rule-list" id="strategy-rules"></ul>
         <p class="panel-foot">样本量为 0 的活跃规则处于观察期，未产生可归因结果；权重倍数为公开归因代理。</p>
       </aside>
+    </section>
+
+    <section class="panel" id="research-panel">
+      <header class="panel-head">
+        <h2>回测证据</h2>
+        <span class="asof" id="research-asof">—</span>
+      </header>
+      <div class="research-grid" id="research-grid"></div>
+      <p class="panel-foot" id="research-foot"></p>
     </section>
 
     <section class="panel" id="alpha-panel">

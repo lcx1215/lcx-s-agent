@@ -104,6 +104,14 @@ export function insiderSentimentSignal(
   if (!Number.isFinite(period.mspr)) {
     return silent("no usable mspr");
   }
+  // A month whose end is still in the future is in progress: its mspr is a partial
+  // aggregate that will keep changing before the month closes. Finnhub returns the
+  // current month as its newest row, so taking the latest period without this check
+  // turns half a month into a full-strength vote. insiderFlowSignal drops negative
+  // ages for the same reason; the monthly form must agree.
+  if (ageDays < 0) {
+    return silent("the described month has not ended");
+  }
   if (ageDays > options.window.lookbackDays) {
     return silent("older than the " + options.window.lookbackDays + "-day window");
   }

@@ -20,6 +20,7 @@ import {
   FINANCE_TRADING_WEEKDAYS,
   type FinanceEtClock,
 } from "./finance-cycle-schedule.js";
+import { hasEarningsWithin, readFinanceEarningsCalendar } from "./finance-earnings-calendar.js";
 import { readFinanceExecutionSafetyClaims } from "./finance-execution-safety.js";
 import {
   appendFinanceIntradayDecision,
@@ -40,10 +41,12 @@ import {
   receiptsForIntradayStrategy,
 } from "./finance-intraday-position.js";
 import { evaluateFinanceIntradaySignal } from "./finance-intraday-signal.js";
+import { MoomooIntradayBarsUnavailableError } from "./finance-moomoo-intraday.js";
 import { readFinanceResearchPortfolioPlan } from "./finance-portfolio-composition.js";
 import { readFinancePositionRecords } from "./finance-position-ledger.js";
 import { readFinanceResearchEquityUniverseSnapshot } from "./finance-research-runner.js";
 import { readFinanceStrategyRuleLedger } from "./finance-strategy-rule-ledger.js";
+import { TwelveDataIntradayBarsUnavailableError } from "./finance-twelvedata-intraday.js";
 import {
   normalizeUsEquityProtectionPrices,
   type UsEquityPriceNormalizationProvenance,
@@ -380,7 +383,11 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
   while (syncStart + intervalMs <= now.getTime() && starts.has(syncStart)) {
     syncStart += intervalMs;
   }
-  let syncReceipt: Awaited<ReturnType<typeof syncAlpacaIntradayBars>> | null;
+  let syncReceipt:
+    | Awaited<ReturnType<typeof syncAlpacaIntradayBars>>
+    | MoomooIntradayBarsUnavailableError["observation"]
+    | TwelveDataIntradayBarsUnavailableError["observation"]
+    | null;
   try {
     syncReceipt =
       syncStart + intervalMs > now.getTime()
@@ -397,7 +404,16 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
           });
   } catch (error) {
     options.signal?.throwIfAborted();
-    if (!(error instanceof AlpacaIntradayBarsUnavailableError)) {
+    // Both venue adapters signal "no usable fresh bars" with their own typed error.
+    // Recognising both keeps a venue data outage (including a broker history-kline
+    // quota refusal) a clean degradation instead of an uncaught tick crash.
+    if (
+      !(
+        error instanceof AlpacaIntradayBarsUnavailableError ||
+        error instanceof MoomooIntradayBarsUnavailableError ||
+        error instanceof TwelveDataIntradayBarsUnavailableError
+      )
+    ) {
       throw error;
     }
     // Stop this tick even if cached bars exist. An empty fresh read cannot admit
@@ -684,6 +700,27 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
     contract.preCloseExitEnabled && now.getTime() >= preCloseBarStartAtMs;
   const positionPreCloseDue =
     (owningContract?.preCloseExitEnabled ?? false) && now.getTime() >= preCloseBarStartAtMs;
+  // A held position is exited ahead of a scheduled report: the gap is not something the price
+  // rules can stop out of. Fails open (no exit) when the calendar cannot be read, because
+  // forcing an exit on a data outage is the worse error.
+  const positionEarningsDue = await (async () => {
+    if (!position) {
+      return false;
+    }
+    try {
+      const asOf = new Date(now.getTime()).toISOString();
+      const calendar = await readFinanceEarningsCalendar({
+        directory: options.directory,
+        from: asOf,
+        to: new Date(now.getTime() + 7 * 86_400_000).toISOString(),
+        symbols: [instrument],
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      return hasEarningsWithin(calendar.get(instrument) ?? [], asOf, 2) !== undefined;
+    } catch {
+      return false;
+    }
+  })();
   const preCloseBarAvailable =
     positionPreCloseDue &&
     sessionBars.some((bar) => Date.parse(bar.startAt) === preCloseBarStartAtMs);
@@ -708,6 +745,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
           }
         : {}),
       preCloseExit: positionPreCloseDue && preCloseBarAvailable,
+      earningsExit: positionEarningsDue,
     });
     return { ...evaluated, signalId: financeIntradayBoundSignalId(evaluated.signalId, contract) };
   };

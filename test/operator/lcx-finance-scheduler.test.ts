@@ -23,6 +23,7 @@ import {
   inspectFinanceResearchReceiptPersistence,
   describeFinanceCycleExecution,
   parseFinanceSchedulerArgs,
+  withPaperReadinessOverride,
   resolveActiveIntradayRule,
   resolveActiveIntradayRules,
   runFinanceRetiredIntradayExitTick,
@@ -1081,6 +1082,42 @@ it("keeps provider heartbeat off by default and supports an explicit diagnostic 
   expect(
     parseFinanceSchedulerArgs(["--loop", "--no-source-heartbeat"]).sourceHeartbeatEnabled,
   ).toBe(false);
+});
+
+describe("paper day execution forwards the owner-explicit readiness override; live never does", () => {
+  const dayPlaceArgv = [
+    "--json",
+    "--mode",
+    "day",
+    "--place",
+    "--venue",
+    "moomoo:paper",
+    "--dir",
+    "state/finance",
+  ];
+  const allowFlag = "--allow-unready-paper";
+  const apply = (argv: string[], stage: "execution" | "research_preflight" = "execution") =>
+    withPaperReadinessOverride(stage, { argv }).argv;
+
+  it("injects the flag exactly once for a paper day execution with placement", () => {
+    expect(apply(dayPlaceArgv).filter((a) => a === allowFlag)).toHaveLength(1);
+  });
+
+  it("never injects for live, bare moomoo, night, non-execution stages, or no placement", () => {
+    for (const argv of [
+      dayPlaceArgv.map((a) => (a === "moomoo:paper" ? "moomoo:live" : a)),
+      dayPlaceArgv.map((a) => (a === "moomoo:paper" ? "moomoo" : a)),
+      dayPlaceArgv.map((a) => (a === "day" ? "night" : a)),
+      dayPlaceArgv.filter((a) => a !== "--place"),
+    ]) {
+      expect(apply(argv)).not.toContain(allowFlag);
+    }
+    expect(apply(dayPlaceArgv, "research_preflight")).not.toContain(allowFlag);
+  });
+
+  it("respects an explicit declaration without duplicating it", () => {
+    expect(apply([...dayPlaceArgv, allowFlag]).filter((a) => a === allowFlag)).toHaveLength(1);
+  });
 });
 
 it("parses a resident event-driven intraday monitor without granting placement", () => {
@@ -6675,6 +6712,38 @@ it("reads a premarket attempt's outcome from the stdout it captured", () => {
   expect(attempt.failureClass).toBe("provider_billing");
   // No record for a date that never ran is null, not a fabricated attempt zero.
   expect(readPremarketResearchAttempt(directory, "2026-10-27")).toBeNull();
+});
+
+it("marks a dead child with an empty stdout as failed, but leaves a live one pending", () => {
+  // 2026-12-14: an attempt whose child died at startup left a 0-byte stdout, so
+  // JSON.parse threw and the outcome stayed unset forever — recharge could never resume.
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-premarket-empty-stdout-"));
+  const etDate = "2026-12-14";
+  // A pid that cannot be alive: far beyond any real process on this host.
+  const deadPid = 2_147_483_647;
+  fs.writeFileSync(
+    path.join(directory, `premarket-research-${etDate}.json`),
+    `${JSON.stringify({ startedAt: "2026-12-14T05:00:49.249Z", pid: deadPid, etDate, attempts: 1 })}\n`,
+  );
+  fs.writeFileSync(path.join(directory, `premarket-research-${etDate}.attempt-1.stdout.json`), "");
+  const failed = readPremarketResearchAttempt(directory, etDate)!;
+  expect(failed.outcome).toBe("failed");
+  expect(failed.failureClass).toBe("child_exited_without_receipt");
+  expect(typeof failed.completedAt).toBe("string");
+  // An abort with no receipt is visible but must NOT enter the quota-replay whitelist,
+  // otherwise a crash would become an unbounded retry loop.
+  expect(premarketResearchResumeDue(failed, new Date(Date.now() + 86_400_000))).toBe(false);
+
+  // A live child with an empty stdout is still running, not a failure.
+  const liveDir = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-premarket-live-stdout-"));
+  fs.writeFileSync(
+    path.join(liveDir, `premarket-research-${etDate}.json`),
+    `${JSON.stringify({ startedAt: "2026-12-14T05:00:49.249Z", pid: process.pid, etDate, attempts: 1 })}\n`,
+  );
+  fs.writeFileSync(path.join(liveDir, `premarket-research-${etDate}.attempt-1.stdout.json`), "");
+  const pending = readPremarketResearchAttempt(liveDir, etDate)!;
+  expect(pending.outcome).toBeUndefined();
+  expect(pending.failureClass).toBeUndefined();
 });
 
 it("reads a provider stop out of a needs_review receipt's committee role errors", () => {

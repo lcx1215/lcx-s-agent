@@ -17,6 +17,7 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { BRAND_EN, ICON_SVG, loadHtml } from "./lcx-console-ui.ts";
+import { DEFAULT_WORKSPACE_LOG_DIR } from "./lcx-local-paths.ts";
 
 export const DEFAULT_PORT = 8789;
 export const BACKEND = "http://127.0.0.1:8788";
@@ -113,13 +114,34 @@ export async function readSystemStatus(): Promise<SystemStatus> {
   const fin =
     financeRaw && typeof financeRaw === "object" ? (financeRaw as Record<string, unknown>) : null;
 
-  // Model availability is a live fact, not an assumption. No balance receipt
-  // exists on disk, so report unknown. The dedicated model probe writes one
-  // when it runs; until then this projection must not claim "available".
-  const modelStatus: SystemStatus["model"] = {
-    available: false,
-    note: "unknown (no balance receipt)",
-  };
+  // Model availability is a live fact, not an assumption. `lcx-balance-preflight.ts
+  // --write` is the owner of that fact: it probes the provider's balance endpoint and
+  // writes a receipt. Read the receipt instead of hardcoding "unknown" — the dashboard
+  // showed a question mark forever because this projection never looked at the file the
+  // probe had already written. A missing/stale/unreadable receipt stays `unknown`, and
+  // an unreadable response is never reported as `unfunded`.
+  const balanceRaw = await readJson(
+    path.join(DEFAULT_WORKSPACE_LOG_DIR, "lcx-balance-preflight-latest.json"),
+  );
+  const balance =
+    balanceRaw && typeof balanceRaw === "object" ? (balanceRaw as Record<string, unknown>) : null;
+  const balanceCheckedAt =
+    typeof balance?.checkedAt === "string" ? Date.parse(balance.checkedAt) : Number.NaN;
+  const balanceFresh =
+    Number.isFinite(balanceCheckedAt) && Date.now() - balanceCheckedAt < 24 * 60 * 60_000;
+  const balanceVerdict = typeof balance?.verdict === "string" ? balance.verdict : undefined;
+  const modelStatus: SystemStatus["model"] =
+    balanceFresh && balanceVerdict
+      ? {
+          available: balanceVerdict === "funded",
+          note:
+            balanceVerdict === "funded"
+              ? "funded (balance preflight)"
+              : balanceVerdict === "unfunded"
+                ? "unfunded (balance preflight)"
+                : "unknown (balance unreadable)",
+        }
+      : { available: false, note: "unknown (no fresh balance receipt)" };
 
   return {
     at: new Date().toISOString(),

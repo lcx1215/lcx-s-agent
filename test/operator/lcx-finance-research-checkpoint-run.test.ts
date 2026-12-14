@@ -12,6 +12,7 @@ import {
 } from "../../scripts/operator/lcx-finance-research-run.ts";
 import { FinanceModelStageFailure } from "../../src/agents/finance-model-checkpoints.ts";
 import { runFinanceResearchRun } from "../../src/agents/finance-research-runner.ts";
+import { openFinanceRunCheckpoints } from "../../src/agents/finance-run-checkpoints.ts";
 import { ModelAdapterError } from "../../src/agents/logical-agent-model-router.ts";
 
 let directory: string;
@@ -78,10 +79,86 @@ describe("research CLI checkpoint budget", () => {
       maxModelCalls: 3,
     });
     expect(parseArgs(["--max-model-concurrency", "1"]).maxModelConcurrency).toBe(1);
+    expect(parseArgs(["--resume-run-id", "resume-test-123"]).resumeRunId).toBe("resume-test-123");
+    expect(parseArgs([]).resumeRunId).toBeUndefined();
     expect(() => parseArgs(["--max-model-concurrency", "3"])).toThrow();
     expect(() => parseArgs(["--run-timeout-ms", "0"])).toThrow();
     expect(() => parseArgs(["--max-model-calls", "-1"])).toThrow();
   });
+  it("reuses the exact checkpoint identity on an explicit resume (breakpoint continuation)", async () => {
+    const budget = { ...(await fixture()), runTimeoutMs: 10000 };
+    const seen: Array<{ path: string; runId: string; fingerprint: string }> = [];
+    const capture: typeof runFinanceResearchRun = async (options) => {
+      seen.push({
+        path: String(options.modelCheckpoint?.path),
+        runId: String(options.modelCheckpoint?.runId),
+        fingerprint: String(options.modelCheckpoint?.executionFingerprint),
+      });
+      return runFinanceResearchRun({ ...options, modelCheckpoint: undefined });
+    };
+    const first = await runCheckpointedFinanceResearch(input, budget, capture);
+    const firstRunId = seen[0].runId;
+    // Simulate the durable checkpoint an interrupted real run left behind. The
+    // resume guard requires a real checkpoints.sqlite, not just a run.json.
+    const store = openFinanceRunCheckpoints(
+      {
+        path: path.join(directory, firstRunId, "checkpoints.sqlite"),
+        runId: firstRunId,
+        executionFingerprint: `cli-research-v1:${firstRunId}`,
+      },
+      JSON.stringify(input.input),
+      budget.maxModelCalls,
+    );
+    store.close();
+    // Interrupt-then-resume: same runId, same input, same checkpoint database.
+    const resumed = await runCheckpointedFinanceResearch(
+      input,
+      { ...budget, resumeRunId: firstRunId },
+      capture,
+    );
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toEqual(seen[0]);
+    expect(resumed.status).toBe(first.status);
+    // The run.json identity is stable across the resume, so a restarted process
+    // reads back the same checkpoint directory.
+    expect(
+      JSON.parse(await fs.readFile(path.join(directory, firstRunId, "run.json"), "utf8")),
+    ).toMatchObject({ runId: firstRunId, status: "completed" });
+  });
+
+  it("refuses a resume that has no persisted checkpoint instead of silently restarting", async () => {
+    const budget = { ...(await fixture()), runTimeoutMs: 10000 };
+    const neverRunId = "never-existed-123";
+    await expect(
+      runCheckpointedFinanceResearch(input, { ...budget, resumeRunId: neverRunId }, async () => {
+        throw new Error("execute must not run on a fake resume");
+      }),
+    ).rejects.toThrow("no checkpoint");
+    // No directory was created for the fake id: a failed resume is inert.
+    await expect(fs.stat(path.join(directory, neverRunId))).rejects.toThrow();
+  });
+
+  it("keeps fresh random identities when no resume is requested", async () => {
+    const budget = { ...(await fixture()), runTimeoutMs: 10000 };
+    const runIds: string[] = [];
+    const capture: typeof runFinanceResearchRun = async (options) => {
+      runIds.push(String(options.modelCheckpoint?.runId));
+      return runFinanceResearchRun({ ...options, modelCheckpoint: undefined });
+    };
+    await runCheckpointedFinanceResearch(input, budget, capture);
+    await runCheckpointedFinanceResearch(input, budget, capture);
+    expect(new Set(runIds).size).toBe(2);
+  });
+
+  it("rejects an invalid resumeRunId before any checkpoint is touched", async () => {
+    const budget = { ...(await fixture()), runTimeoutMs: 10000 };
+    await expect(
+      runCheckpointedFinanceResearch(input, { ...budget, resumeRunId: "../escape" }, async () => {
+        throw new Error("execute must not run");
+      }),
+    ).rejects.toThrow("invalid research resumeRunId");
+  });
+
   it("wires both existing checkpoint owners and records completion", async () => {
     const budget = { ...(await fixture()), runTimeoutMs: 10000 };
     let deliveredSignal: AbortSignal | undefined;

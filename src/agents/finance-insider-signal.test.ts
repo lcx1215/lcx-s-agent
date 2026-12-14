@@ -32,6 +32,30 @@ describe("insiderSentimentSignal", () => {
     expect(signal.direction).toBe("sell");
   });
 
+  it("falls silent for a month that has not ended, not voting on a partial aggregate", () => {
+    // Finnhub returns the in-progress month as its newest row (observed 2026-12-13:
+    // month=12, mspr=-100). Its period end is in the future, so the reading is a
+    // partial month and must not become a full-strength vote. insiderFlowSignal
+    // already drops negative ages; the monthly form must agree.
+    const inProgress = { year: 2026, month: 12, mspr: -100, change: -50 };
+    const signal = insiderSentimentSignal(inProgress, {
+      observedAt: "2026-12-13T00:00:00.000Z",
+      window,
+    });
+    expect(signal.direction).toBe("hold");
+    expect(signal.confidence).toBe(0);
+    expect(signal.ref).toContain("has not ended");
+  });
+
+  it("still votes on the latest closed month", () => {
+    const closed = { year: 2026, month: 11, mspr: -60, change: -30 };
+    const signal = insiderSentimentSignal(closed, {
+      observedAt: "2026-12-13T00:00:00.000Z",
+      window,
+    });
+    expect(signal.direction).toBe("sell");
+  });
+
   it("falls silent when the reading is older than the window", () => {
     // The real data seen while building this was over a year old. A stale
     // reading looks like evidence and is worse than none.

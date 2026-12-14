@@ -823,6 +823,162 @@ export function createAlpacaOptionsChainCollectionAdapter(options: {
   };
 }
 
+/**
+ * Nasdaq public option-chain endpoint — keyless, delayed, quotes only.
+ *
+ * Alpaca's options snapshot is retired (401) and MASSIVE's needs a paid plan, so the options
+ * plane had no working chain source (2026-12-12: MASSIVE snapshot NOT_AUTHORIZED, Alpaca 401,
+ * moomoo "no US options quote permission"). Nasdaq's public JSON answers without a key over
+ * plain HTTPS (verified from this host: 200, ~1750 contracts for SPY). It carries
+ * bid/ask/last/volume/open interest per strike but NOT implied volatility or greeks; those are
+ * reported null rather than fabricated — a chain with real quotes and no greeks is still more
+ * than the empty chain the plane had.
+ *
+ * The endpoint splits ETFs (`assetclass=etf`) from single stocks (`assetclass=stocks`) and the
+ * request does not distinguish them, so this tries `etf` first and retries `stocks` only when
+ * the first returns no strikes.
+ */
+export function createNasdaqOptionsChainCollectionAdapter(
+  options: { fetchImpl?: FetchImpl } = {},
+): FinanceMarketCollectionAdapter {
+  const providerName = "nasdaq-us-equity-options-chain";
+  const fetchRows = async (
+    underlying: string,
+    assetClass: "etf" | "stocks",
+    limit: number,
+  ): Promise<readonly Record<string, unknown>[]> => {
+    const url =
+      `https://api.nasdaq.com/api/quote/${encodeURIComponent(underlying)}/option-chain` +
+      `?assetclass=${assetClass}&limit=${limit}`;
+    const payload = (await fetchJson(resolveFinanceFetch(options.fetchImpl), url, {
+      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+    })) as { data?: { table?: { rows?: readonly Record<string, unknown>[] } } };
+    return payload.data?.table?.rows ?? [];
+  };
+  return {
+    id: "nasdaq_us_equity_options_chain",
+    providerName,
+    providerRole: "cross_check_market_data",
+    priority: 11,
+    supports: (request) => massMarketRequest(request) && request.collection === "options_chain",
+    collect: async (request) => {
+      const underlying = request.instrument.toUpperCase();
+      const limit = Math.min(request.limit ?? 50, 2_000);
+      const asOfDate = /^\d{4}-\d{2}-\d{2}/u.test(request.asOf)
+        ? request.asOf.slice(0, 10)
+        : new Date().toISOString().slice(0, 10);
+      let rows = await fetchRows(underlying, "etf", limit);
+      if (!rows.some((row) => nasdaqNumber(row.strike) !== null)) {
+        rows = await fetchRows(underlying, "stocks", limit);
+      }
+      const items: FinanceMarketCollectionItem[] = [];
+      for (const row of rows) {
+        const strike = nasdaqNumber(row.strike);
+        const expiry = nasdaqExpiryToIso(textValue(row.expiryDate), asOfDate);
+        if (strike === null || strike <= 0 || expiry === undefined) {
+          continue;
+        }
+        for (const side of ["call", "put"] as const) {
+          const prefix = side === "call" ? "c_" : "p_";
+          const bid = nasdaqNumber(row[`${prefix}Bid`]);
+          const ask = nasdaqNumber(row[`${prefix}Ask`]);
+          const last = nasdaqNumber(row[`${prefix}Last`]);
+          const openInterest = nasdaqNumber(row[`${prefix}Openinterest`]);
+          if (bid === null && ask === null && last === null) {
+            continue;
+          }
+          const ticker = nasdaqOccTicker(underlying, expiry, side, strike);
+          items.push(
+            buildItem(request, {
+              itemId: ticker,
+              providerName,
+              providerRole: "cross_check_market_data",
+              sourceFamily: "market_data_api",
+              sourceTimestamp: sourceTimestamp(request.asOf, request.asOf),
+              delayStatus: "delayed",
+              sourceUrlOrArtifact: `nasdaq:options:${underlying}:${ticker}`,
+              data: {
+                details: {
+                  ticker,
+                  contract_type: side,
+                  strike_price: strike,
+                  expiration_date: expiry,
+                  implied_volatility: null,
+                  open_interest: openInterest,
+                },
+                greeks: null,
+                last_quote: { bid, ask, last, last_updated: request.asOf },
+              },
+            }),
+          );
+        }
+      }
+      return items.slice(0, limit);
+    },
+  };
+}
+
+/** Nasdaq prints `--` and empty strings for "no quote"; neither is zero. */
+function nasdaqNumber(value: unknown): number | null {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (text === "" || text === "--") {
+    return null;
+  }
+  const parsed = Number(text.replace(/,/gu, ""));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+const NASDAQ_MONTHS: Readonly<Record<string, number>> = Object.freeze({
+  Jan: 1,
+  Feb: 2,
+  Mar: 3,
+  Apr: 4,
+  May: 5,
+  Jun: 6,
+  Jul: 7,
+  Aug: 8,
+  Sep: 9,
+  Oct: 10,
+  Nov: 11,
+  Dec: 12,
+});
+
+/** Nasdaq prints `Dec 14` without a year; roll forward when that date is already past. */
+function nasdaqExpiryToIso(label: string, asOfDate: string): string | undefined {
+  const match = /^([A-Z][a-z]{2})\s+(\d{1,2})$/u.exec(label.trim());
+  if (match === null) {
+    return undefined;
+  }
+  const month = NASDAQ_MONTHS[match[1]];
+  const day = Number(match[2]);
+  if (month === undefined || !Number.isInteger(day) || day < 1 || day > 31) {
+    return undefined;
+  }
+  const asOfYear = Number(asOfDate.slice(0, 4));
+  const asOfMonth = Number(asOfDate.slice(5, 7));
+  const asOfDay = Number(asOfDate.slice(8, 10));
+  if (!Number.isFinite(asOfYear) || !Number.isFinite(asOfMonth) || !Number.isFinite(asOfDay)) {
+    return undefined;
+  }
+  const year =
+    month < asOfMonth || (month === asOfMonth && day < asOfDay) ? asOfYear + 1 : asOfYear;
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+/** Build the OCC symbol Nasdaq's own drill-down URL uses: `SPY261218C00600000`. */
+function nasdaqOccTicker(
+  underlying: string,
+  expiryIso: string,
+  side: "call" | "put",
+  strike: number,
+): string {
+  const yy = expiryIso.slice(2, 4);
+  const mm = expiryIso.slice(5, 7);
+  const dd = expiryIso.slice(8, 10);
+  const strikePart = String(Math.round(strike * 1_000)).padStart(8, "0");
+  return `${underlying}${yy}${mm}${dd}${side === "call" ? "C" : "P"}${strikePart}`;
+}
+
 /** `AAPL261211C00345000` -> `call`; anything else -> undefined (the row is then dropped). */
 function optionRightFromTicker(ticker: string): "call" | "put" | undefined {
   const match = /^[A-Z]{1,6}\d{6}([CP])\d{8}$/u.exec(ticker);
@@ -1709,6 +1865,10 @@ export function createFinanceMarketCollectionRegistry(
       }),
     );
   }
+  // Keyless, delayed options quotes. Registered unconditionally: it is the only options chain
+  // source that answers without a paid plan or a venue options permission (2026-12-12), and a
+  // provider that is entitled may still fail, so it belongs in the fallback order.
+  adapters.push(createNasdaqOptionsChainCollectionAdapter({ fetchImpl: options.fetchImpl }));
   if (options.massiveApiKey?.trim()) {
     adapters.push(
       createMassiveNewsCollectionAdapter({

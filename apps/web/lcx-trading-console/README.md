@@ -10,7 +10,7 @@ LCX Agent 的公开只读交易前端。它把本地金融系统的状态投影�
 | 实时站点 | https://37n90lk8w51noqtuzzo.traesite.cn |
 | 自定义域名 | https://bot.lcxagentxyzclawagentxyzliubotxyzopenclawbot.uk |
 | 实时 Site ID | `37n90lk8w51noqtuzzo` |
-| 当前部署 | `dep_6b0fc970ad6e9e4ce05722b3`（v6，FunctionWeb，succeeded） |
+| 当前部署 | `dep_6b17dae98c710f8c98a964fd`（v9，FunctionWeb，succeeded） |
 | 静态回退站 | https://37n8xd5mq9brzslh04l.traesite.cn |
 | 静态 Site ID | `37n8xd5mq9brzslh04l`（v2，StaticWeb，succeeded） |
 | 可见性 | 所有人可见（public） |
@@ -96,9 +96,17 @@ SSE 是主通道，前端同时每 30 秒轮询一次作为兜底；任一通道
 `schemaVersion = lcx_public_console_v1`。顶层字段固定为：
 
 ```text
-schemaVersion, snapshotId, publishedAt, meta, status, equityHistory,
-pnl, moneyLoop, runs, strategy, alpha, market, roles
+schemaVersion, snapshotId, publishedAt, meta, status, account,
+positions, fills, reconciliation, performance, activity, research,
+equityHistory, pnl, moneyLoop, runs, strategy, alpha, market, roles
 ```
+
+- `performance`：初始权益、当前权益、累计盈亏/收益率、峰值与最大回撤。
+- `activity`：总周期数、近 7 日周期/成功数、下单数、意向数、成交数、最近成交与最近下单。
+- `research`：最新回测记录摘要（规则/基准 CAGR、最大回撤、试验数、PBO、结论）；
+  无记录时为 `null`。只作策略激活/退役证据，不构成收益预测。
+- `pnl` / `moneyLoop` 为历史兼容字段，当前前端不再使用；新消费者应读
+  `performance` / `activity`。
 
 - `strategy`：规则状态、样本量、已实现盈亏、平均收益、标准误、证据强度、
   建议权重倍数；不含退役原因或内部推理。
@@ -230,29 +238,32 @@ npm test
   RECONNECTING/WAITING；绝不编造数据；
 - 缓存：TMPDIR 文件只是重启恢复缓存，不是持久数据库；持久化需接入外部存储。
 
-## 系统现状与对接结论（2026-12-02 14:40 CST）
+## 系统现状与对接结论（2026-12-08 18:30 CST）
 
 ### 内部推进到哪一步
 
-- OpenD `127.0.0.1:11111` 已监听，moomoo readiness `ready:true`；但最近一次日间周期
-  仍是 `failed / maintenance / venue unavailable`，下一轮为 23:00 CST。
-- 真实成交：BRK.B 67 股 @ 578.54，金额 38,762.18，2026-11-24；券商回执已入账。
-- 当前账本：权益 997,211.45，现金 793,781，总敞口 203,430.45；6 个持仓
-  （SPY / BRK.B / IEFA / EFA / XLP / XLF）。
-- 当前对账：现金差异 6.93 美元。G7 容差 `max(1, 净值×0.0001)=99.72`，本应在容差内；
-  底层对账原语曾按 1 美分判成 `cash_difference`，导致新开仓暂停。修复已把容差传入
-  对账原语，常驻调度器已干净重启（pid 15076）；最新两轮记录为
-  `status=reconciled`、`differences=0`、`issues=[]`、`cashBasis=activity_reconciled`，
-  差额仍保留为诊断字段。
-- 研究层：DeepSeek 仍 402（11-20 起），需充值；研究恢复前策略样本不会增长。
+- OpenD `127.0.0.1:11111` 已监听；12-07 日间周期成功但 `blocked_by_readiness`
+  （0 下单），夜间结算成功；下一轮为 12-08 23:00 CST。
+- 真实执行：12-04 日轮 28 笔下单 / 35 意向；12-07 组合轮换（卖出 BRK.B/SPY/EFA 等，
+  买入 DBC 6,331 股）；账本累计 130 个周期。
+- 当前账本：权益 990,836.16，现金 788,635.58，总敞口 202,201.11；11 个持仓
+  （DBC 6,331、EWT 148，以及 9 个零碎/残余仓位）。
+- 对账：`status=reconciled`、`differences=0`；此前 6.93 美元差额在 G7 容差内，
+  修复已生效，当前无对账阻塞。
+- 研究层：DeepSeek 仍 402，需充值；研究恢复前策略样本不会增长。
+- 最新回测：8-ETF v2 top1 vol18，2016-02..2026-12；规则 CAGR 7.68% /
+  最大回撤 -29.47%，SPY 基准 11.79% / -34.10%，PBO 33.3%，基准领先；
+  该规则已退役。回测证据闸门按设计拒绝用跑输基准的规则激活。
 - 账本口径：以 `position-ledger` 的 `broker_history` / `receipt` 为准；
   `per-instrument-pnl-latest` 是 10-29 的旧快照，只作历史。
 
 ### 前端放什么、不放什么
 
 - 已上：账户权益/现金/总敞口、当前持仓（数量/均价/最新价/市值/未实现）、
-  最近成交、资金对账状态、运行周期、策略规则、Alpha 观察信号、市场状态。
-- 应继续上：净值回撤与风险预算、数据新鲜度、成交归属策略（公开级）。
+  最近成交、资金对账状态、运行周期、策略规则、Alpha 观察信号、市场状态、
+  交付进度（130 周期 / 40 笔下单 / 90 笔成交）、回测证据、累计收益/最大回撤、
+  实时遥测与数据链路。
+- 应继续上：更细的风险预算与仓位归因；保持只读。
 - 不要上：账户 ID、券商名、密钥、内部推理/研究原文、保护单缺口、
   模型/Provider 状态、原始日志。这些留在本地或受认证的内部端点。
 
@@ -272,11 +283,10 @@ npm test
 - 百度：代码里已有 Qianfan/ERNIE provider（`qianfan.baidubce.com`），
   但插件市场没有百度插件；是否已配置 key 需现场检查。它是模型通道，不是数据库，
   也不应直接进公开前端。
-- 网站/域名：Cloudflare Tunnel `openclaw` 指向 `http://127.0.0.1:3011`，
-  hostname `bot.lcxagentxyzclawagentxyzliubotxyzopenclawbot.uk`，DNS 解析到
-  Cloudflare，但隧道当前无活动连接、本地 3011 无服务。这很可能就是
-  “很久前买的网站/域名”；要恢复需先启动本地 3011 服务并重新拉起
-  `com.openclaw.cloudflared`。
+- 网站/域名：Cloudflare Tunnel `openclaw` 指向 `http://127.0.0.1:3012` 的
+  只读边缘代理（`scripts/operator/lcx-console-edge-proxy.mjs`），hostname
+  `bot.lcxagentxyzclawagentxyzliubotxyzopenclawbot.uk`，curl 返回 200；
+  浏览器若被 Cloudflare WAF 拒绝，使用实时站原 URL。3011 的旧 Feishu 服务保留未动。
 
 ## 进度日志
 
@@ -305,8 +315,16 @@ npm test
   `127.0.0.1:3012`，由 `ai.lcx.console.edge-proxy` 只读代理到实时前端；
   `com.openclaw.cloudflared` 常驻。域名验证 200、SSE、健康检查通过，
   ingest 在域名上返回 403。旧 3011 Feishu 服务保留未动。
-- 当前数据：权益 997,211.45 USD（12-02 07:33Z 推送），持仓 6，最近成交
-  BRK.B 67 @ 578.54；资金对账正常（差额 6.93 在 G7 容差内）。
+- **2026-12-08 · 数据同步 v7**：策略改用 12-08 归因，新增 `performance` /
+  `activity` / `research`；页面显示 130 周期、40 笔下单、90 笔成交、11 持仓、
+  回测证据（规则 CAGR 7.68% vs SPY 11.79%）。
+- **2026-12-08 · 技术感 v8**：深色仪表头、实时遥测、数据链路、工程网格与
+  技术状态码；移除“最近周期正常”类话术。
+- **2026-12-08 · 动态修复 v9**：补回 `connection` 声明，修复渲染中断；
+  10 秒轮询 + SSE + 页面可见即刷新 + 更新闪动/LIVE 脉冲。浏览器实测
+  AGE 14s→3s、SNAPSHOT 变化，全部 KPI 与技术状态码正常。
+- 当前数据：权益 990,836 USD（12-08 18:25 CST），累计 -0.92%，最大回撤 -1.02%，
+  11 持仓，近 7 日 40 笔下单 / 90 笔成交，对账 CLEAR。
 
 ## 未来衔接
 

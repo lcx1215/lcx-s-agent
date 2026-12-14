@@ -16,6 +16,10 @@ import {
 
 let tempDir: string;
 
+/** Default gate stub: the backtest passed. Individual tests override to probe refusal. */
+const allowValidation = async () => ({ ok: true as const });
+const refuseValidation = async () => ({ ok: false as const, reason: "test backtest loser" });
+
 function economics(overrides: {
   returnPct: number;
   drawdownPct: number;
@@ -156,6 +160,7 @@ describe("runStrategyIteration", () => {
     const result = await runStrategyIteration({
       directory: tempDir,
       apply: true,
+      validateCandidate: allowValidation,
       economics: economics({ returnPct: -0.1, drawdownPct: 0.5 }),
       now: new Date("2026-12-06T10:00:00Z"),
     });
@@ -181,12 +186,49 @@ describe("runStrategyIteration", () => {
     expect(successor.instruments).toHaveLength(8);
   });
 
+  it("refuses a parameter change when the backtest gate finds a loser", async () => {
+    await seedRule("trend_risk_normalised_v1");
+
+    const result = await runStrategyIteration({
+      directory: tempDir,
+      apply: true,
+      validateCandidate: refuseValidation,
+      economics: economics({ returnPct: -0.1, drawdownPct: 0.5 }),
+      now: new Date("2026-12-06T10:00:00Z"),
+    });
+    expect(result.action).toBe("backtest_refused");
+    expect(result.applied).toBe(false);
+    expect(result.toRuleId).toBeNull();
+    // No rule may have been declared or activated: the ledger stays untouched.
+    expect(await activeRuleIds()).toEqual(["trend_risk_normalised_v1"]);
+    expect(result.notes?.join(" ")).toContain("test backtest loser");
+  });
+
+  it("fails closed when the backtest gate itself is unavailable", async () => {
+    await seedRule("trend_risk_normalised_v1");
+
+    const result = await runStrategyIteration({
+      directory: tempDir,
+      apply: true,
+      validateCandidate: async () => {
+        throw new Error("bar ledger unreadable");
+      },
+      economics: economics({ returnPct: -0.1, drawdownPct: 0.5 }),
+      now: new Date("2026-12-06T10:00:00Z"),
+    });
+    expect(result.action).toBe("backtest_refused");
+    expect(result.applied).toBe(false);
+    expect(await activeRuleIds()).toEqual(["trend_risk_normalised_v1"]);
+    expect(result.notes?.join(" ")).toContain("bar ledger unreadable");
+  });
+
   it("changes nothing when already at the planned parameters", async () => {
     await seedRule("trend_risk_normalised_v2_top1_vol20", 1, 0.2);
 
     const result = await runStrategyIteration({
       directory: tempDir,
       apply: true,
+      validateCandidate: allowValidation,
       // drawdown 0.5 / return -0.1 -> too_conservative -> topN stays 1, vol would rise;
       // here we only assert it does not re-declare the identical rule.
       economics: economics({ returnPct: -0.1, drawdownPct: 0.5 }),
@@ -204,6 +246,7 @@ describe("runStrategyIteration", () => {
     const result = await runStrategyIteration({
       directory: tempDir,
       apply: true,
+      validateCandidate: allowValidation,
       maxIterations: 0,
       economics: economics({ returnPct: -0.1, drawdownPct: 0.5 }),
       now: new Date("2026-12-06T10:00:00Z"),
@@ -219,6 +262,7 @@ describe("runStrategyIteration", () => {
     const result = await runStrategyIteration({
       directory: tempDir,
       apply: true,
+      validateCandidate: allowValidation,
       economics: economics({ returnPct: 0, drawdownPct: 0, fills: 0 }),
       now: new Date("2026-12-06T10:00:00Z"),
     });
@@ -232,6 +276,7 @@ describe("runStrategyIteration", () => {
     const result = await runStrategyIteration({
       directory: tempDir,
       apply: true,
+      validateCandidate: allowValidation,
       economics: economics({ returnPct: -0.1, drawdownPct: 0.5 }),
       now: new Date("2026-12-06T10:00:00Z"),
     });
@@ -272,6 +317,7 @@ describe("runStrategyIteration", () => {
     const result = await runStrategyIteration({
       directory: tempDir,
       apply: true,
+      validateCandidate: allowValidation,
       economics: economics({ returnPct: -5, drawdownPct: 1 }),
       now: new Date("2026-12-06T10:00:00Z"),
     });
@@ -300,6 +346,7 @@ describe("runStrategyIteration", () => {
     const result = await runStrategyIteration({
       directory: tempDir,
       apply: true,
+      validateCandidate: allowValidation,
       // better than before, inside bounds -> no rollback
       economics: economics({ returnPct: 1.5, drawdownPct: 2 }),
       now: new Date("2026-12-06T10:00:00Z"),
@@ -314,6 +361,7 @@ describe("runStrategyIteration", () => {
     await runStrategyIteration({
       directory: tempDir,
       apply: true,
+      validateCandidate: allowValidation,
       economics: economics({ returnPct: -0.1, drawdownPct: 0.5 }),
       now: new Date("2026-12-06T10:00:00Z"),
     });

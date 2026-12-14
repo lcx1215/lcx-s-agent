@@ -71,41 +71,122 @@ const readLatestReconciliation = (stateDir) => {
   }
 };
 
-const readRecentFills = (stateDir, limit = 5) => {
-  const rows = readLedgerJson(
-    stateDir,
-    `select body from finance_position_records
-     where kind = 'receipt'
-     order by sequence desc limit 40`,
-  );
-  const fills = [];
-  for (const row of rows) {
-    let receipt;
-    try {
-      receipt = JSON.parse(row.body)?.body?.receipt;
-    } catch {
-      continue;
-    }
+const parseFill = (row) => {
+  try {
+    const receipt = JSON.parse(row.body)?.body?.receipt;
     if (!receipt || !receipt.instrument) {
-      continue;
+      return null;
     }
     const fill = receipt.fill || {};
     if (fill.fillPrice == null) {
-      continue;
+      return null;
     }
-    fills.push({
+    return {
       instrument: receipt.instrument,
       side: receipt.side,
       quantity: finite(fill.filledQuantity ?? receipt.quantity),
       price: finite(fill.fillPrice),
       filledAt: fill.filledAt || receipt.recordedAt || null,
       notional: finite(receipt.notional),
-    });
-    if (fills.length >= limit) {
-      break;
+    };
+  } catch {
+    return null;
+  }
+};
+
+const readFillActivity = (stateDir, displayLimit = 8) => {
+  const rows = readLedgerJson(
+    stateDir,
+    `select body from finance_position_records
+     where kind = 'receipt'
+     order by sequence desc limit 300`,
+  );
+  const fills = rows.map(parseFill).filter(Boolean);
+  const cutoff = Date.now() - 7 * 24 * 3600 * 1000;
+  const recent = fills.filter((fill) => fill.filledAt && Date.parse(fill.filledAt) >= cutoff);
+  const firstRows = readLedgerJson(
+    stateDir,
+    `select body from finance_position_records
+     where kind = 'receipt'
+     order by sequence asc limit 200`,
+  );
+  const firstFill = firstRows.map(parseFill).filter(Boolean)[0] ?? null;
+  return {
+    fills: fills.slice(0, displayLimit),
+    fills7d: recent.length,
+    notional7d: recent.reduce((sum, fill) => sum + (fill.notional ?? 0), 0),
+    firstFill,
+    lastFill: fills[0] ?? null,
+    total: fills.length,
+  };
+};
+
+const readLatestBacktest = (stateDir) => {
+  const dir = path.join(stateDir, "backtest-records");
+  let files = [];
+  try {
+    files = fs
+      .readdirSync(dir)
+      .filter((file) => file.endsWith(".json"))
+      .map((file) => ({
+        file,
+        mtime: fs.statSync(path.join(dir, file)).mtimeMs,
+      }))
+      .toSorted((a, b) => b.mtime - a.mtime);
+  } catch {
+    return null;
+  }
+  for (const { file } of files.slice(0, 10)) {
+    try {
+      const record = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
+      if (!record?.ruleTrialId || !record?.benchmarkTrialId || !Array.isArray(record.trials)) {
+        continue;
+      }
+      const byId = new Map(record.trials.map((trial) => [trial.trialId, trial.metric || {}]));
+      const rule = byId.get(record.ruleTrialId);
+      const benchmark = byId.get(record.benchmarkTrialId);
+      if (!rule || !benchmark) {
+        continue;
+      }
+      const ruleCagr = finite(rule.cagr);
+      const benchmarkCagr = finite(benchmark.cagr);
+      return {
+        recordId: record.recordId ?? null,
+        recordedAt: record.recordedAt ?? null,
+        ruleId: record.ruleId ?? null,
+        ruleTrialId: record.ruleTrialId,
+        benchmarkTrialId: record.benchmarkTrialId,
+        fromDate: record.fromDate ?? null,
+        toDate: record.toDate ?? null,
+        instruments: Array.isArray(record.instruments) ? record.instruments.length : null,
+        trials: record.trials.length,
+        rule: {
+          cagr: ruleCagr,
+          maxDrawdown: finite(rule.maxDrawdown),
+          volatility: finite(rule.volatility),
+          sharpe: finite(rule.sharpe),
+        },
+        benchmark: {
+          cagr: benchmarkCagr,
+          maxDrawdown: finite(benchmark.maxDrawdown),
+          volatility: finite(benchmark.volatility),
+          sharpe: finite(benchmark.sharpe),
+        },
+        pbo: finite(record.verdict?.probabilityOfBacktestOverfitting),
+        winnerTrialId: record.verdict?.winnerTrialId ?? null,
+        selectionLikelyNoise: record.verdict?.selectionLikelyNoise ?? null,
+        verdict:
+          ruleCagr != null && benchmarkCagr != null
+            ? ruleCagr > benchmarkCagr
+              ? "rule_ahead"
+              : "benchmark_ahead"
+            : "unknown",
+      };
+    } catch {
+      continue;
     }
   }
-  return fills;
+  return null;
 };
 
 const venueClass = (venue) => {
@@ -142,7 +223,9 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
   const regime = readJson(stateDir, "market-regime-brief-latest.json");
   const perf = readJson(stateDir, "strategy-rule-performance-latest.json");
   const ledger = readLatestReconciliation(stateDir);
-  const fills = readRecentFills(stateDir);
+  const fillActivity = readFillActivity(stateDir);
+  const fills = fillActivity.fills;
+  const latestBacktest = readLatestBacktest(stateDir);
   const roleByInstrument = new Map((roles.entries || []).map((entry) => [entry.instrument, entry]));
 
   const equityHistory = readJsonl(stateDir, "venue-equity-history.jsonl").map((d) => ({
@@ -163,6 +246,8 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
       completedAt: r.completedAt,
       outcome: ex.outcome,
       placementEnabled: ex.placementEnabled,
+      reportedPlacements: finite(ex.reportedPlacements),
+      tradeIntentCount: finite(ex.tradeIntentCount),
       refusalCount: ex.refusalCount,
       blockReason: ex.blockReason,
       research: rp.status,
@@ -182,22 +267,20 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
       closed: r.closed,
     }));
 
-  const perfRules = new Map((perf.rules || []).map((r) => [r.ruleId, r]));
-  const strategyRules = (money.outcomes?.rules || []).map((r) => {
-    const pr = perfRules.get(r.ruleId) || {};
-    const wins = finite(pr.winningCount);
-    const losses = finite(pr.losingCount);
+  const strategyRules = (perf.rules || []).map((r) => {
+    const wins = finite(r.winningCount);
+    const losses = finite(r.losingCount);
     const closed = (wins ?? 0) + (losses ?? 0);
     return {
       ruleId: r.ruleId,
       state: r.state,
-      form: pr.form ?? null,
+      form: r.form ?? null,
       sampleSize: finite(r.sampleSize) ?? 0,
       realizedPnl: finite(r.realizedPnl) ?? 0,
-      meanReturn: finite(pr.meanReturn),
-      returnStandardError: finite(pr.returnStandardError),
-      evidenceStrength: pr.evidenceStrength ?? null,
-      weightMultiplier: finite(pr.suggestedWeightMultiplier),
+      meanReturn: finite(r.meanReturn),
+      returnStandardError: finite(r.returnStandardError),
+      evidenceStrength: r.evidenceStrength ?? null,
+      weightMultiplier: finite(r.suggestedWeightMultiplier),
       winningCount: wins,
       losingCount: losses,
       winRate: closed > 0 ? (wins ?? 0) / closed : null,
@@ -242,7 +325,7 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
     };
   });
 
-  const anyMeasured = strategyRules.some((r) => (r.sampleSize ?? 0) > 0);
+  const anyMeasured = strategyRules.some((r) => r.state === "active" && (r.sampleSize ?? 0) > 0);
   const generatedAt = new Date().toISOString();
   const runMode = venueClass(lastOut.venue);
   const publicMode = runMode !== "unknown" ? runMode : venueClass(resident.venue);
@@ -301,6 +384,90 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
               : (reconciliationIssues[0] ?? null),
         asOf: iso(ledger.observedAt),
       };
+
+  const cutoff7d = Date.now() - 7 * 24 * 3600 * 1000;
+  const runs7d = runs.filter((r) => r.firedAt && Date.parse(r.firedAt) >= cutoff7d);
+  const placementDays = new Set(
+    runs7d.filter((r) => (finite(r.execution?.reportedPlacements) ?? 0) > 0).map((r) => r.etDate),
+  );
+  const placements7d = runs7d.reduce(
+    (sum, r) => sum + (finite(r.execution?.reportedPlacements) ?? 0),
+    0,
+  );
+  const intents7d = runs7d.reduce(
+    (sum, r) => sum + (finite(r.execution?.tradeIntentCount) ?? 0),
+    0,
+  );
+  const refused7d = runs7d.reduce((sum, r) => sum + (finite(r.execution?.refusalCount) ?? 0), 0);
+  const success7d = runs7d.filter((r) => r.ok === true).length;
+  const lastPlacementRun =
+    runs7d
+      .slice()
+      .toReversed()
+      .find((r) => (finite(r.execution?.reportedPlacements) ?? 0) > 0) ?? null;
+  const activity = {
+    runsTotal: runs.length,
+    runs7d: runs7d.length,
+    success7d,
+    placementDays7d: placementDays.size,
+    placements7d,
+    intents7d,
+    refused7d,
+    fills7d: fillActivity.fills7d,
+    notional7d: finite(fillActivity.notional7d),
+    firstFill: fillActivity.firstFill,
+    lastFill: fillActivity.lastFill,
+    lastPlacement: lastPlacementRun
+      ? {
+          etDate: lastPlacementRun.etDate,
+          mode: lastPlacementRun.mode,
+          placements: finite(lastPlacementRun.execution?.reportedPlacements),
+          intents: finite(lastPlacementRun.execution?.tradeIntentCount),
+        }
+      : null,
+  };
+
+  const baseline = finite(resident.account?.equity) ?? 1000000;
+  const currentEquity = finite(ledger?.equity) ?? finite(equityHistoryPoints.at(-1)?.equity);
+  const totalPnl = currentEquity != null && baseline != null ? currentEquity - baseline : null;
+  const totalReturnPct = totalPnl != null && baseline ? totalPnl / baseline : null;
+  let peak = null;
+  let peakAt = null;
+  let maxDrawdownPct = 0;
+  for (const point of equityHistoryPoints) {
+    if (point.equity == null) {
+      continue;
+    }
+    if (peak == null || point.equity > peak) {
+      peak = point.equity;
+      peakAt = point.at;
+    }
+    const drawdown = (point.equity - peak) / peak;
+    if (drawdown < maxDrawdownPct) {
+      maxDrawdownPct = drawdown;
+    }
+  }
+  const performance = {
+    startEquity: baseline,
+    equity: currentEquity,
+    totalPnl,
+    totalReturnPct,
+    peakEquity: peak,
+    peakAt,
+    maxDrawdownPct: peak ? maxDrawdownPct : null,
+    asOf: iso(ledger?.observedAt) ?? iso(equityHistoryPoints.at(-1)?.at),
+  };
+
+  const research = latestBacktest
+    ? {
+        ...latestBacktest,
+        activation: latestBacktest.selectionLikelyNoise
+          ? "selection_likely_noise"
+          : latestBacktest.verdict === "benchmark_ahead"
+            ? "benchmark_ahead"
+            : "rule_ahead",
+      }
+    : null;
   const clampText = (value, max = 300) => (typeof value === "string" ? value.slice(0, max) : null);
 
   const hedgeRaw = lastOut.positionRoles?.hedge ?? null;
@@ -352,15 +519,15 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
           label: "调度状态",
           asOf: mtimeIso(stateDir, "daily-cycle-scheduler.json"),
         },
-        { key: "equity", label: "账户权益", asOf: iso(equityHistory.at(-1)?.at) },
-        { key: "ledger", label: "持仓账本", asOf: iso(ledger?.observedAt) },
         {
-          key: "pnl",
-          label: "历史平仓",
-          asOf: mtimeIso(stateDir, "per-instrument-pnl-latest.json"),
+          key: "equity",
+          label: "账户权益",
+          asOf: iso(ledger?.observedAt) ?? iso(equityHistory.at(-1)?.at),
         },
-        { key: "money", label: "资金循环", asOf: iso(money.generatedAt) },
+        { key: "ledger", label: "持仓账本", asOf: iso(ledger?.observedAt) },
+        { key: "activity", label: "成交与周期", asOf: iso(fillActivity.lastFill?.filledAt) },
         { key: "strategy", label: "策略归因", asOf: iso(perf.asOf) },
+        { key: "research", label: "回测证据", asOf: iso(latestBacktest?.recordedAt) },
         { key: "market", label: "市场状态", asOf: iso(regime.asOf) },
         { key: "roles", label: "组合暴露", asOf: iso(roles.asOf) },
       ],
@@ -377,6 +544,8 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
           ? {
               placementEnabled: last.execution.placementEnabled,
               outcome: last.execution.outcome,
+              reportedPlacements: finite(last.execution.reportedPlacements),
+              tradeIntentCount: finite(last.execution.tradeIntentCount),
               refusalCount: last.execution.refusalCount,
               blockReason: last.execution.blockReason,
             }
@@ -404,6 +573,9 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
     positions,
     fills,
     reconciliation,
+    performance,
+    activity,
+    research,
     equityHistory: equityHistoryPoints,
     pnl: {
       closedCount: finite(pnl.closedCount),
@@ -473,7 +645,12 @@ if (isMain) {
         positions: data.positions.length,
         fills: data.fills.length,
         reconciliation: data.reconciliation.status,
-        orders: data.moneyLoop.orders,
+        activity: {
+          runs7d: data.activity.runs7d,
+          placements7d: data.activity.placements7d,
+          fills7d: data.activity.fills7d,
+          lastFill: data.activity.lastFill,
+        },
         strategy: data.strategy.rules.map((r) => `${r.ruleId}:${r.state}`),
         alphaStatus: data.alpha.status,
         marketRows: data.market.rows.length,

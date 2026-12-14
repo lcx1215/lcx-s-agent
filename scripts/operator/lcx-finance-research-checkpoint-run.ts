@@ -5,7 +5,7 @@
  * invokes the read-only owner subset declared in tool-registry.ts.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { FinanceModelStageFailure } from "../../src/agents/finance-model-checkpoints.ts";
 import { runFinanceResearchRun } from "../../src/agents/finance-research-runner.ts";
@@ -113,7 +113,20 @@ function classifyFinanceResearchFailure(
 /** The scheduler remains the hard process deadline owner; this deadline cancels the DAG. */
 export async function runCheckpointedFinanceResearch(
   input: Parameters<typeof runFinanceResearchRun>[0],
-  budget: { directory: string; runTimeoutMs: number; maxModelCalls: number },
+  budget: {
+    directory: string;
+    runTimeoutMs: number;
+    maxModelCalls: number;
+    /**
+     * Explicit resume of a previous interrupted run. When set, the same runId,
+     * checkpoint database and execution fingerprint are reused so the SQLite
+     * checkpoint store skips stages already completed before the interruption.
+     * Pair this with the SAME research input: the store rejects a fingerprint
+     * mismatch, so a changed question/config can never inherit stale results.
+     * Omitted => a fresh random identity, exactly as before.
+     */
+    resumeRunId?: string;
+  },
   execute = runFinanceResearchRun,
 ) {
   if (
@@ -125,13 +138,28 @@ export async function runCheckpointedFinanceResearch(
   ) {
     throw new Error("invalid research run budget");
   }
-  const runId = randomUUID();
+  const resumeRunId = budget.resumeRunId?.trim();
+  if (resumeRunId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,119}$/u.test(resumeRunId)) {
+    throw new Error("invalid research resumeRunId");
+  }
+  const runId = resumeRunId ?? randomUUID();
   const directory = path.join(budget.directory, runId);
+  const checkpointPath = path.join(directory, "checkpoints.sqlite");
+  if (resumeRunId !== undefined) {
+    // A resume without an already-persisted checkpoint is a fresh run wearing a
+    // resume label: it silently restarts from zero while the caller believes the
+    // breakpoint was picked up. Refuse it, so "resume" always means a real resume.
+    if (!existsSync(checkpointPath)) {
+      throw new Error(`research resume has no checkpoint: ${resumeRunId}`);
+    }
+  }
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const checkpoint = {
-    path: path.join(directory, "checkpoints.sqlite"),
+    path: checkpointPath,
     runId,
-    // Fresh identities deliberately forbid accidental reuse across CLI invocations.
+    // The identity is derived only from runId, so an explicit resume of the same
+    // runId reaches the same checkpoint records. Fresh random runIds still make
+    // accidental cross-invocation reuse impossible by construction.
     executionFingerprint: `cli-research-v1:${runId}`,
   };
   const startedAt = new Date().toISOString();

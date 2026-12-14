@@ -20,6 +20,7 @@ import {
   type FinanceDailyCycleExecutionQuote,
 } from "./finance-daily-cycle.js";
 import { readFinanceDailyDecisionHistory } from "./finance-daily-decision-history.js";
+import { hasEarningsWithin, readFinanceEarningsCalendar } from "./finance-earnings-calendar.js";
 import {
   accountCeilingCaps,
   capacityFundingBudget,
@@ -703,6 +704,40 @@ export async function measuredEdgeRiskFraction(
   return measured && measured.multiplier < 1 ? measured.multiplier : undefined;
 }
 
+/**
+ * Refuse a *new* position when the instrument reports inside the window. Closes and legacy
+ * reduce-only sells are never gated. A provider failure returns undefined (allow) so a data
+ * outage cannot freeze the book.
+ */
+async function earningsWindowRefusal(params: {
+  directory: string;
+  instrument: string;
+  positionEffect?: "open" | "close";
+  asOf: string;
+  signal?: AbortSignal;
+}): Promise<string | undefined> {
+  if (params.positionEffect !== "open") {
+    return undefined;
+  }
+  const asOfMs = Date.parse(params.asOf);
+  if (!Number.isFinite(asOfMs)) {
+    return undefined;
+  }
+  try {
+    const calendar = await readFinanceEarningsCalendar({
+      directory: params.directory,
+      from: params.asOf,
+      to: new Date(asOfMs + 7 * 86_400_000).toISOString(),
+      symbols: [params.instrument],
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+    const hit = hasEarningsWithin(calendar.get(params.instrument) ?? [], params.asOf, 2);
+    return hit === undefined ? undefined : `earnings_window:${hit.date}`;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function executeFinanceIntradayDecision(params: {
   directory: string;
   decision: FinanceIntradayDecisionRecord;
@@ -766,6 +801,26 @@ export async function executeFinanceIntradayDecision(params: {
   const input = params.decision.input;
   // A supplied caller owns the total budget. Only the legacy default is a total deadline.
   const signal = params.signal ?? AbortSignal.timeout(120_000);
+  // A new position opened across an earnings release carries a gap risk the price rules cannot
+  // see, so refuse fresh exposure inside the window. Only `positionEffect:"open"` is gated:
+  // closing an existing position must stay possible right up to the report. A calendar that
+  // cannot be read is not evidence of no earnings, so this fails open (allow) rather than
+  // freezing the book on a data outage.
+  const earningsRefusal = await earningsWindowRefusal({
+    directory: params.directory,
+    instrument: input.instrument,
+    positionEffect: input.positionEffect,
+    asOf: params.decision.recordedAt,
+    signal,
+  });
+  if (earningsRefusal !== undefined) {
+    const refused = await appendOutcome({
+      signalId: input.signalId,
+      status: "refused",
+      reasons: [earningsRefusal],
+    });
+    return Object.freeze({ status: "refused" as const, outcome: refused.input });
+  }
   const startedAt = performance.now();
   let stage: NonNullable<FinanceIntradayOutcomeInput["executionFailure"]>["stage"] =
     "position_receipts";

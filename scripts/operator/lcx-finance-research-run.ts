@@ -118,6 +118,8 @@ type Options = {
   maxTokens?: number;
   timeoutMs: number;
   runTimeoutMs: number;
+  /** Explicit checkpoint resume: reuse this runId's completed stages instead of starting fresh. */
+  resumeRunId?: string;
   maxModelCalls: number;
   maxModelConcurrency: 1 | 2;
   maxApiCalls: number;
@@ -167,6 +169,7 @@ function usage(): string {
     `  --max-tokens N                     explicit workflow output tokens (default: declared model capacity)`,
     `  --timeout-ms N                     bounded workflow model timeout (max: ${MAX_MODEL_TIMEOUT_MS})`,
     "  --run-timeout-ms N                 source + model cancellation deadline (default: 840000)",
+    "  --resume-run-id ID                 resume an interrupted run's completed stages (same question required)",
     "  --max-model-concurrency N          model DAG slots, 1 or 2 (default: 2)",
     "  --max-model-calls N                whole-run model attempt budget (default: 48)",
     "  --max-api-calls N                  hard source-attempt budget (default: 48, max: 10000)",
@@ -235,6 +238,7 @@ export function parseArgs(args: readonly string[]): Options {
     controllerResearchScope: false,
     timeoutMs: 120_000,
     runTimeoutMs: 840_000,
+    resumeRunId: undefined as string | undefined,
     maxModelCalls: 48,
     maxModelConcurrency: 2,
     // A broad US-equity ask discovers up to the capped universe and costs roughly
@@ -294,6 +298,9 @@ export function parseArgs(args: readonly string[]): Options {
         arg,
         MAX_MODEL_TIMEOUT_MS,
       );
+      index += 1;
+    } else if (arg === "--resume-run-id") {
+      options.resumeRunId = readValue(args, index, arg);
       index += 1;
     } else if (arg === "--max-model-concurrency") {
       options.maxModelConcurrency = positiveInteger(readValue(args, index, arg), arg, 2) as 1 | 2;
@@ -1551,6 +1558,7 @@ export async function run(options: Options): Promise<{
       directory: path.join(WORKSPACE_DIR(), "state", "finance-research-checkpoints"),
       runTimeoutMs: options.runTimeoutMs,
       maxModelCalls: options.maxModelCalls,
+      ...(options.resumeRunId ? { resumeRunId: options.resumeRunId } : {}),
     },
   );
   const written = options.write ? await writeReceipt(receipt, asOf) : undefined;

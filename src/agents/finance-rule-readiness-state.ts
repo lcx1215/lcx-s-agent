@@ -25,7 +25,7 @@ import type { FinanceStrategyRule } from "./finance-strategy-rule-ledger.js";
  * conflicts) feeds `rule.barConflicts`. If the declared basis is absent from a book, the
  * reader falls back to the unfiltered ledger rather than reporting an empty book as calm.
  */
-const READINESS_BAR_ORIGIN = "sina-us-eod-history";
+export const READINESS_BAR_ORIGIN = "sina-us-eod-history";
 
 /** A verified read shared only within one observation, never across books or cutoffs. */
 export type FinancePositionLedgerObservation = Readonly<{

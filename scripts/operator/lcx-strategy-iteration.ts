@@ -25,6 +25,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateCandidateForActivation } from "../../src/agents/finance-backtest-lab.js";
 import { resolveFinanceStateDir } from "../../src/agents/finance-state-dir.js";
 import { activateImplementedFinanceStrategyRule } from "../../src/agents/finance-strategy-implementation.js";
 import {
@@ -81,7 +82,9 @@ export type IterationAction =
   /** The previous change made things worse; parameters were moved back. */
   | "rolled_back"
   /** Regression detected but the change is not applied (dry run). */
-  | "would_roll_back";
+  | "would_roll_back"
+  /** Fresh backtest measured the successor as a loser; no parameter change was made. */
+  | "backtest_refused";
 
 type CurrentParams = { topN: number | null; volTarget: number | null };
 
@@ -266,6 +269,9 @@ function buildSuccessorDeclaration(
   };
 }
 
+/** Backtest gate result. `ok:false` carries the reason the parameter change was refused. */
+export type CandidateValidation = Readonly<{ ok: boolean; reason?: string }>;
+
 export async function runStrategyIteration(options: {
   directory: string;
   apply?: boolean;
@@ -273,6 +279,18 @@ export async function runStrategyIteration(options: {
   cooldownDays?: number;
   maxIterations?: number;
   economics?: Economics;
+  /**
+   * Injectable backtest gate. Production uses the real full-history validation; tests
+   * inject a controlled verdict so the gate's accept/refuse branches are deterministic
+   * without needing a populated bar ledger.
+   */
+  validateCandidate?: (params: {
+    ruleId: string;
+    candidateId: string;
+    topN: number;
+    volTarget: number;
+    at: string;
+  }) => Promise<CandidateValidation>;
 }): Promise<StrategyIterationResult> {
   const at = (options.now ?? new Date()).toISOString();
   const notes: string[] = [];
@@ -493,6 +511,85 @@ export async function runStrategyIteration(options: {
       appliedIterations: appliedCount,
       applied: false,
       notes: ["no active daily-trend rule to iterate from"],
+    };
+  }
+
+  // BACKTEST GATE: before declaring a new parameter set, validate it against the
+  // benchmark on the full local history and persist the ruleId-tagged record. The
+  // activation call below already reads that record and refuses a measured loser;
+  // running the validation here is what makes this path always carry evidence
+  // (the old iteration never produced a backtest record for its successors).
+  // A backtest infrastructure failure is NOT silently treated as a pass — that
+  // would recreate the exact "switch with no evidence" hole. It refuses the change.
+  let validationIssue: string | undefined;
+  try {
+    const successorRuleId = String(buildSuccessorDeclaration(currentRule, planned, at).ruleId);
+    const candidateId = successorRuleId.slice(successorRuleId.lastIndexOf("_") + 1);
+    const validate =
+      options.validateCandidate ??
+      (async (params: {
+        ruleId: string;
+        candidateId: string;
+        topN: number;
+        volTarget: number;
+        at: string;
+      }): Promise<CandidateValidation> => {
+        const validation = await validateCandidateForActivation({
+          directory: options.directory,
+          ruleId: params.ruleId,
+          candidateId: params.candidateId,
+          topN: params.topN,
+          volTarget: params.volTarget,
+          now: () => new Date(params.at),
+        });
+        const ruleTrial = validation.record.trials.find(
+          (trial) => trial.trialId === params.candidateId,
+        );
+        const benchmark = validation.record.trials.find(
+          (trial) => trial.trialId === "spy_buy_and_hold",
+        );
+        if (!ruleTrial || !benchmark) {
+          return { ok: false, reason: "backtest record missing its rule or benchmark trial" };
+        }
+        if (!(ruleTrial.metric.cagr > 0)) {
+          return {
+            ok: false,
+            reason: `non-positive CAGR ${(ruleTrial.metric.cagr * 100).toFixed(2)}%`,
+          };
+        }
+        if (!(ruleTrial.metric.sharpe > benchmark.metric.sharpe)) {
+          return {
+            ok: false,
+            reason: `Sharpe ${ruleTrial.metric.sharpe.toFixed(3)} does not beat benchmark ${benchmark.metric.sharpe.toFixed(3)}`,
+          };
+        }
+        if (validation.record.verdict?.selectionLikelyNoise === true) {
+          return { ok: false, reason: "winner selection likely noise (PBO >= 0.5)" };
+        }
+        return { ok: true };
+      });
+    const verdict = await validate({
+      ruleId: successorRuleId,
+      candidateId,
+      topN: planned.topN,
+      volTarget: planned.volTarget,
+      at,
+    });
+    if (!verdict.ok) {
+      validationIssue = verdict.reason ?? "backtest gate refused without a reason";
+    }
+  } catch (error) {
+    validationIssue = `backtest validation unavailable: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  if (validationIssue !== undefined) {
+    return {
+      ...base,
+      action: "backtest_refused",
+      toRuleId: null,
+      planned,
+      appliedIterations: await readAppliedIterations(options.directory),
+      applied: false,
+      notes: [`backtest gate refused the parameter change: ${validationIssue}`],
     };
   }
 
