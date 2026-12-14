@@ -1,5 +1,5 @@
 # Builds the primary LCX Agent gateway and CLI container image.
-FROM node:26-bookworm@sha256:a856ae5e25d498bbe5ec85fde88f00f5ed99908fda803ba39d7735ab8574f58c
+FROM node:26-bookworm@sha256:b355f0cc26c413eda7a4e04be3d14a992b5aa37ee2a5d772f626f01f77c47255
 
 # OCI base-image metadata for downstream image consumers.
 # If you change these annotations, also update:
