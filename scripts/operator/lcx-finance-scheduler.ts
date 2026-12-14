@@ -6214,6 +6214,17 @@ const PREMARKET_RESEARCH_SCRIPT = path.join(
 
 const WORLD_RESEARCH_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-world-research.ts");
 
+const ARTIFACT_ARCHIVE_SCRIPT = path.join(
+  REPO_ROOT,
+  "scripts",
+  "operator",
+  "lcx-finance-artifact-archive.ts",
+);
+/** Weekly cadence; must stay above the 30-day settlement horizon the archiver enforces. */
+const ARTIFACT_ARCHIVE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Guards against re-spawning within one long-lived process; the manifest mtime guards restarts. */
+let artifactArchiveStartedAtMs: number | null = null;
+
 /** ET date whose world digest this process already started; survives a failed marker write. */
 let worldResearchStartedDate: string | null = null;
 
@@ -6280,6 +6291,80 @@ function startWorldResearch(root: FinanceStateDir, options: SchedulerOptions): v
     );
   } finally {
     // The child inherited this descriptor; the parent's copy would leak per spawn.
+    fs.closeSync(log);
+  }
+}
+
+/**
+ * The factory's waste-recovery step: once a week, outside the cash session, move dated
+ * daily artifacts into state/archive. Runs the same operator an owner can run by hand,
+ * so automation and manual invocation cannot drift. The operator is dry-run by default,
+ * so the child is spawned with --apply; it is idempotent and verifies every gzip before
+ * removing a source. Cadence is gated by the newest archive manifest's mtime (survives a
+ * restart) plus an in-process guard (prevents re-spawn within this loop). A failed start
+ * is reported and never affects scheduling — the next tick retries.
+ */
+function startArtifactArchiveIfDue(root: FinanceStateDir): void {
+  const now = Date.now();
+  if (
+    artifactArchiveStartedAtMs !== null &&
+    now - artifactArchiveStartedAtMs < ARTIFACT_ARCHIVE_INTERVAL_MS
+  ) {
+    return;
+  }
+  const clock = financeEtClock(new Date());
+  const idleWindow =
+    !FINANCE_TRADING_WEEKDAYS.includes(clock.weekday) ||
+    clock.minutes < 9 * 60 + 30 ||
+    clock.minutes >= 16 * 60;
+  if (!idleWindow) {
+    return;
+  }
+  // Newest archive manifest is the durable "last run" record across restarts.
+  const archiveDir = path.join(path.dirname(root.directory), "archive");
+  let lastRunMs = 0;
+  try {
+    for (const entry of fs.readdirSync(archiveDir)) {
+      if (!entry.startsWith("daily-manifest-") || !entry.endsWith(".json")) {
+        continue;
+      }
+      const m = fs.statSync(path.join(archiveDir, entry)).mtimeMs;
+      if (m > lastRunMs) {
+        lastRunMs = m;
+      }
+    }
+  } catch {
+    // No archive dir yet: treat as never run and let the operator create it.
+  }
+  if (now - lastRunMs < ARTIFACT_ARCHIVE_INTERVAL_MS) {
+    return;
+  }
+  const log = fs.openSync(path.join(root.directory, "artifact-archive.log"), "a", 0o600);
+  try {
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", ARTIFACT_ARCHIVE_SCRIPT, "--dir", root.directory, "--apply"],
+      {
+        cwd: REPO_ROOT,
+        detached: true,
+        stdio: ["ignore", log, log],
+      },
+    );
+    child.once("error", (error: Error) => {
+      process.stderr.write(`artifact archive child failed: ${error.message}\n`);
+    });
+    const pid = childPid(child);
+    if (pid === null) {
+      throw new Error("artifact archive spawn returned no pid");
+    }
+    child.unref();
+    artifactArchiveStartedAtMs = now;
+    process.stderr.write(`artifact archive started pid=${pid}\n`);
+  } catch (error) {
+    process.stderr.write(
+      `artifact archive not started: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  } finally {
     fs.closeSync(log);
   }
 }
@@ -7093,6 +7178,7 @@ export async function runFinanceScheduler(
       startUniverseRefreshIfStale(root);
       startPremarketResearch(root, runtimeOptions);
       startWorldResearch(root, runtimeOptions);
+      startArtifactArchiveIfDue(root);
       if (controller.signal.aborted) {
         break;
       }
