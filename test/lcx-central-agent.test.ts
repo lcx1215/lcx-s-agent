@@ -59,6 +59,7 @@ import {
 
 const centralTestRoots: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   await Promise.all(
     centralTestRoots.splice(0).map((root) => {

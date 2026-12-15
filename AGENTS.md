@@ -72,6 +72,18 @@ The contract is a gate against mis-fixing, not a licence to explain away zero ou
 - **A reported error is not a repaired error.** Naming a failure, classifying it or
   repeating a disclaimer leaves the defect in place. Trace it to the owning layer and
   fix that layer, or state plainly that it is unfixed.
+- **Do not manufacture the expensive path to chase a gate (2026-12-15, ~9 CNY burned).**
+  `lcx-finance-research-run` defaults to `directAnswer` (~2-4 model calls). Adding
+  `--full-review` flips `directAnswer=false` and enters a 19-call review DAG. I added it
+  to chase a quality-gate failure and burned most of a fresh top-up on two full-review
+  runs (one killed at 11 min) plus short-call probes. Before any paid `--live` run: read
+  the default architecture in project MEMORY, use the cheapest path that answers the
+  question, and measure model-call count from the receipt (`quality.execution.modelCallCount`
+  / `usage`) — do not assume. Escalating flags changes cost by an order of magnitude;
+  treat every added `--full-review`/`--execute-modules`/`--full` as a spend decision.
+  Two paths can both fail yet fail differently: `quality:false reason=skipped:direct_answer_no_review_requested`
+  means "designed not to review, no execution authority", NOT a quality defect. Read the
+  reason before spending to "fix" it.
 - **Inaction is not the same as care.** Declining to touch a running system preserves
   the appearance of safety while the defect stays live. Choosing not to act is a
   decision that needs the same evidence as acting.

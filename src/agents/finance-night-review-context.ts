@@ -29,6 +29,7 @@ import {
 } from "./finance-position-ledger.js";
 import { buildFinanceMonthlyTrendDerivedEvidence } from "./finance-research-evidence.js";
 import type { FinanceActiveStrategyResearchSource } from "./finance-research-portfolio-plan.js";
+import { READINESS_BAR_ORIGIN } from "./finance-rule-readiness-state.js";
 import { readFinanceSchedulerDatabaseResearchRuns } from "./finance-scheduler-ledger.js";
 import { readFinanceStrategyRuleLedger } from "./finance-strategy-rule-ledger.js";
 import { QUALITY_HARNESS_MAX_EVIDENCE_TEXT_LENGTH } from "./quality-harness-contract.js";
@@ -1087,6 +1088,16 @@ async function readFinanceActiveStrategyResearchEvidenceAndSource(params: {
                 suppliedBarCount: window.length,
                 omittedByLimit: 0,
                 divergentDates,
+                ...(params.barSource === undefined
+                  ? {}
+                  : {
+                      closeHistoryBasis: {
+                        source: params.barSource,
+                        allSourcesDivergentDateCount:
+                          book.sourceSelection?.allSourcesDivergentDateCount ?? 0,
+                        note: "month-end close series projected from one declared adjustment basis; cross-source divergences are counted, not mixed into the series",
+                      },
+                    }),
                 divergentCloseObservations: divergentDates.map((key) => {
                   const sessionDate = key.slice(key.lastIndexOf("@") + 1);
                   return {
@@ -2105,6 +2116,9 @@ export async function buildFinanceNightReviewEvidence(params: {
             directory: params.directory,
             asOf: params.asOf,
             strategyIds: activeRules.map((rule) => rule.ruleId),
+            // Same declared adjustment basis as the readiness gate; see
+            // readFinanceActiveStrategyResearchEvidenceAndSource(barSource).
+            barSource: { origin: READINESS_BAR_ORIGIN },
             ...(researchScope
               ? {
                   instrumentIds: researchScope.instruments

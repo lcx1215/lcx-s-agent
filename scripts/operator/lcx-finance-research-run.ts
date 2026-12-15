@@ -73,6 +73,7 @@ import {
   recordFinanceResearchResult,
   type FinanceResultRecordingHost,
 } from "../../src/agents/finance-result-recording.ts";
+import { READINESS_BAR_ORIGIN } from "../../src/agents/finance-rule-readiness-state.ts";
 import { isFinanceSourceAccessScope } from "../../src/agents/finance-source-heartbeat-state.ts";
 import {
   readFinanceSourceHeartbeat,
@@ -1354,6 +1355,13 @@ export async function run(options: Options): Promise<{
           directory: resolveFinanceStateDir({ directory: options.financeStateDir }).directory,
           asOf,
           strategyIds: portfolioContext.activeStrategyIds,
+          // Same declared adjustment basis the readiness gate uses: the ledger holds both
+          // Sina's series and Eastmoney's forward-adjusted series, and Eastmoney's fqt=1
+          // history is revised on later dividends (observed 2026-11-09: SPY 2025-11-03 moved
+          // 683.34 -> 676.047). Mixing bases makes the 12-month month-end signal ambiguous
+          // and the 2026-12-15 quality review failed on exactly that conflict. All-source
+          // divergence is still counted in sourceSelection.allSourcesDivergentDateCount.
+          barSource: { origin: READINESS_BAR_ORIGIN },
         })
       : undefined;
   const controllerPortfolioContext =

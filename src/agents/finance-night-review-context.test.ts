@@ -1144,6 +1144,73 @@ it("preserves numerical inputs while compressing controller history for model co
   }
 });
 
+it("projects one declared adjustment basis when barSource is supplied", async () => {
+  // 2026-12-15: the ledger holds Sina's series and Eastmoney's revised forward-adjusted
+  // series for the same sessions (SPY 2025-11-03: 683.34 vs 676.047). Supplying the
+  // declared basis keeps the month-end series single-valued; the cross-source divergence
+  // stays counted in closeHistoryBasis rather than being hidden.
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "finance-controller-basis-"));
+  try {
+    await declareFinanceStrategyRule(directory, {
+      kind: "declared",
+      ruleId: "trend",
+      form: "cross_asset_trend",
+      formVersion: "1",
+      instruments: ["SPY"],
+      emits: "target_weights",
+      schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
+      body: { frozenRule: { lookbackMonths: 12 } },
+      observedAt: "2026-09-01T00:00:00Z",
+    });
+    await activateFinanceStrategyRule(directory, {
+      kind: "activated",
+      ruleId: "trend",
+      reason: "paper test",
+      observedAt: "2026-09-02T00:00:00Z",
+    });
+    const bars = Array.from({ length: 365 }, (_, index) => {
+      const date = new Date(Date.UTC(2025, 8, 1 + index)).toISOString().slice(0, 10);
+      const close = 100 + index;
+      return { date, open: close, high: close, low: close, close };
+    });
+    await appendFinanceBars(directory, {
+      instrument: "SPY",
+      derivation: "ohlcv",
+      provenance: { origin: "sina-us-eod-history" },
+      observedAt: "2026-09-04T20:00:00Z",
+      bars,
+    });
+    await appendFinanceBars(directory, {
+      instrument: "SPY",
+      derivation: "ohlcv",
+      provenance: { origin: "eastmoney-us-eod-history" },
+      observedAt: "2026-09-04T21:00:00Z",
+      bars: [{ date: "2026-08-31", open: 470, high: 470, low: 470, close: 470 }],
+    });
+    const evidence = await buildFinanceActiveStrategyResearchEvidence({
+      directory,
+      asOf: "2026-09-05T12:00:00.000Z",
+      strategyIds: ["trend"],
+      barSource: { origin: "sina-us-eod-history" },
+    });
+    const history = JSON.parse(
+      evidence.find((item) => item.id === "finance-controller:eod:SPY")!.text,
+    );
+    expect(history.divergentDates).toEqual([]);
+    expect(history.monthlyCloseObservations.at(-1)).toMatchObject({
+      month: "2026-08",
+      sessionDate: "2026-08-31",
+      closeValues: [464],
+    });
+    expect(history.closeHistoryBasis).toMatchObject({
+      source: { origin: "sina-us-eod-history" },
+      allSourcesDivergentDateCount: 1,
+    });
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 it.each([12, 24, 120])(
   "retains the %s-month anchor through a dense controller-to-research handoff",
   async (lookbackMonths) => {

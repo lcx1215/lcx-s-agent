@@ -25,7 +25,7 @@ def bootstrap_repo_path():
 
 def load_moomoo():
     bootstrap_repo_path()
-    from moomoo import OpenQuoteContext, RET_OK
+    from moomoo import RET_OK, OpenQuoteContext
 
     return OpenQuoteContext, RET_OK
 

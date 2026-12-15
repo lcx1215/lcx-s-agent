@@ -186,6 +186,53 @@ describe("runStrategyIteration", () => {
     expect(successor.instruments).toHaveLength(8);
   });
 
+  it("does not carry parameter-bound narrative from the predecessor into a successor", async () => {
+    // Regression: the 12-07 derivation copied displayName and concentrationNote
+    // verbatim from the vol18 rule into vol26, so the active rule body contradicted
+    // itself (riskBudget 0.26 vs a note saying 18%) and the 12-15 quality review
+    // failed the whole gate on that conflict.
+    await declareFinanceStrategyRule(tempDir, {
+      kind: "declared",
+      ruleId: "trend_risk_normalised_v1",
+      form: "cross_asset_trend",
+      formVersion: "1",
+      displayName: "跨资产风险归一化月度趋势（集中 top1 + 18% 波动率预算）",
+      instruments: ["SPY", "QQQ", "IWM", "EFA", "EEM", "TLT", "GLD", "DBC"],
+      emits: "target_weights",
+      schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
+      body: {
+        frozenRule: {
+          lookbackMonths: 12,
+          selection: { mode: "top_n_by_trailing_return", topN: 1, absoluteFilter: true },
+          riskBudget: { mode: "volatility_target", annualisedVolTarget: 0.18, maxExposure: 1 },
+          concentrationNote: "v2 年化波动率预算 18%，依据 top1 x vol18% 的判决。",
+        },
+      },
+      observedAt: "2026-11-01T00:00:00.000Z",
+    });
+    await activateFinanceStrategyRule(tempDir, {
+      kind: "activated",
+      ruleId: "trend_risk_normalised_v1",
+      observedAt: "2026-11-01T00:00:00.000Z",
+    });
+
+    const result = await runStrategyIteration({
+      directory: tempDir,
+      apply: true,
+      validateCandidate: allowValidation,
+      economics: economics({ returnPct: -0.1, drawdownPct: 0.5 }),
+      now: new Date("2026-12-06T10:00:00Z"),
+    });
+    expect(result.action).toBe("declared_and_activated");
+
+    const read = await readFinanceStrategyRuleLedger(tempDir);
+    const successor = read.ledger.rules.find((rule) => rule.state === "active")!;
+    const frozen = (successor.body as { frozenRule: Record<string, unknown> }).frozenRule;
+    expect((frozen.riskBudget as { annualisedVolTarget: number }).annualisedVolTarget).toBe(0.26);
+    expect(frozen.concentrationNote).toBeUndefined();
+    expect(successor.displayName).toBeNull();
+  });
+
   it("refuses a parameter change when the backtest gate finds a loser", async () => {
     await seedRule("trend_risk_normalised_v1");
 

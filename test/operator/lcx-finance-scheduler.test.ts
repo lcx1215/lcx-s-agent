@@ -6832,7 +6832,7 @@ it("resumes a premarket run only when the provider stopped it, after the backoff
   ).toBe(false);
 });
 
-it("spawns premarket attempt 2 only after the quota backoff and captures each attempt separately", () => {
+it("spawns premarket attempt 2 only after the quota backoff and captures each attempt separately", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-10-26T12:00:00.000Z"));
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-premarket-resume-"));
@@ -6846,7 +6846,7 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
     researchResumeEnabled: true,
   } as never;
 
-  startPremarketResearch(root, options);
+  await startPremarketResearch(root, options);
   expect(mocks.spawn).toHaveBeenCalledTimes(1);
   const recordPath = path.join(directory, "premarket-research-2026-10-26.json");
   expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).attempts).toBe(1);
@@ -6856,7 +6856,7 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   ).toBe(true);
 
   // Same tick again: nothing new is spawned while the attempt has no outcome.
-  startPremarketResearch(root, options);
+  await startPremarketResearch(root, options);
   expect(mocks.spawn).toHaveBeenCalledTimes(1);
 
   // The child aborts on billing. Inside the backoff, still no resume. The attempt's
@@ -6869,12 +6869,12 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   );
   const endedAt = new Date("2026-10-26T12:00:00.000Z");
   fs.utimesSync(stdoutPath, endedAt, endedAt);
-  startPremarketResearch(root, options);
+  await startPremarketResearch(root, options);
   expect(mocks.spawn).toHaveBeenCalledTimes(1);
 
   // Past the 30 min backoff the same ET date is replayed as attempt 2.
   vi.setSystemTime(new Date("2026-10-26T12:31:00.000Z"));
-  startPremarketResearch(root, options);
+  await startPremarketResearch(root, options);
   expect(mocks.spawn).toHaveBeenCalledTimes(2);
   expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).attempts).toBe(2);
   expect(stderrMessages.join("")).toContain(
@@ -6905,6 +6905,65 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   // normalizeControllerEvidence rejects timestamps newer than --as-of; both come from
   // the same instant so the hand-off cannot be rejected at the child's boundary.
   expect(spawnedArgs[spawnedArgs.indexOf("--as-of") + 1]).toBe(evidence[0].timestamp);
+});
+
+it("re-points a declared premarket portfolio context to the active same-form successor", async () => {
+  // 2026-12-15: every premarket attempt failed with "portfolio strategies are not active
+  // in the controller ledger at asOf: trend_risk_normalised_v2_top1_vol18" because the
+  // premarket child received the raw declared context while the day preflight resolved it.
+  const contextPath = path.join(directory, "scheduler-research-portfolio-context.json");
+  fs.writeFileSync(
+    contextPath,
+    JSON.stringify({ accountId: "2942168", venue: "moomoo", activeStrategyIds: ["trend_old"] }),
+  );
+  const basis = {
+    form: "cross_asset_trend",
+    instruments: ["SPY"],
+    emits: "target_weights",
+    schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
+    body: { question: "premarket fixture" },
+  } as const;
+  await declareFinanceStrategyRule(directory, {
+    ...basis,
+    kind: "declared",
+    ruleId: "trend_old",
+    observedAt: "2026-11-01T00:00:00Z",
+  });
+  await activateFinanceStrategyRule(directory, {
+    kind: "activated",
+    ruleId: "trend_old",
+    observedAt: "2026-11-01T00:00:00Z",
+  });
+  await declareFinanceStrategyRule(directory, {
+    ...basis,
+    kind: "declared",
+    ruleId: "trend_new",
+    observedAt: "2026-12-01T00:00:00Z",
+  });
+  await activateFinanceStrategyRule(directory, {
+    kind: "activated",
+    ruleId: "trend_new",
+    observedAt: "2026-12-01T00:00:00Z",
+  });
+  await retireFinanceStrategyRule(directory, {
+    kind: "retired",
+    ruleId: "trend_old",
+    reason: "superseded",
+    observedAt: "2026-12-01T00:00:00Z",
+  });
+
+  mocks.spawn.mockImplementation(() => fakeDetachedChild(999_999_991));
+  const options = {
+    researchPlan: { ask: "what matters this week", contextPath },
+    premarketResearchEnabled: true,
+    researchResumeEnabled: true,
+  } as never;
+  await startPremarketResearch({ directory, source: "explicit" as const }, options);
+  expect(mocks.spawn).toHaveBeenCalledTimes(1);
+  const args = mocks.spawn.mock.calls.at(-1)![1] as string[];
+  const handedPath = args[args.indexOf("--portfolio-context") + 1];
+  expect(handedPath).not.toBe(contextPath);
+  expect(JSON.parse(fs.readFileSync(handedPath, "utf8")).activeStrategyIds).toEqual(["trend_new"]);
 });
 
 describe("intraday placement venue boundary", () => {

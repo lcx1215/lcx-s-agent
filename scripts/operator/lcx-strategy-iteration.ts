@@ -220,10 +220,18 @@ async function lastAppliedAt(directory: string): Promise<string | null> {
 /**
  * Copy the current rule and change ONLY selection/riskBudget.
  *
- * Every other field is carried through untouched. If a future edit starts
- * rewriting form or schedule here, the pipeline has silently gained authority
- * it was never granted — that is the failure mode this function's shape
- * prevents by construction.
+ * Every other field is carried through untouched, except two declaration-time
+ * narrative fields that embed the predecessor's concrete parameter values:
+ * `displayName` and `frozenRule.concentrationNote`. Copying them verbatim into a
+ * successor whose parameters differ makes the rule body contradict itself — the
+ * 2026-12-15 quality review flagged `riskBudget.annualisedVolTarget=0.26`
+ * against a copied note that still said "年化波动率预算 18%" and failed the
+ * whole quality gate. Narrative that names parameter values is not carried
+ * over; the successor's own provenance notes record the derivation instead.
+ *
+ * If a future edit starts rewriting form or schedule here, the pipeline has
+ * silently gained authority it was never granted — that is the failure mode
+ * this function's shape prevents by construction.
  */
 function buildSuccessorDeclaration(
   current: FinanceStrategyRule,
@@ -231,6 +239,8 @@ function buildSuccessorDeclaration(
   observedAt: string,
 ): Record<string, unknown> {
   const frozen = (current.body as { frozenRule?: Record<string, unknown> }).frozenRule ?? {};
+  const frozenRest = { ...frozen };
+  delete frozenRest.concentrationNote;
   const suffix = `top${planned.topN}_vol${Math.round(planned.volTarget * 100)}`;
   const baseId = current.ruleId.replace(/_top\d+_vol\d+$/u, "");
   const ruleId = `${baseId}_${suffix}`;
@@ -238,17 +248,17 @@ function buildSuccessorDeclaration(
     kind: "declared",
     ruleId,
     form: current.form,
-    // formVersion/displayName are `string | null` on the ledger type; the
-    // declaration schema accepts a string or nothing, never null.
+    // formVersion is `string | null` on the ledger type; the declaration schema
+    // accepts a string or nothing, never null. displayName is intentionally not
+    // carried over: it may embed the predecessor's parameter values.
     ...(typeof current.formVersion === "string" ? { formVersion: current.formVersion } : {}),
-    ...(typeof current.displayName === "string" ? { displayName: current.displayName } : {}),
     instruments: [...current.instruments],
     emits: current.emits,
     schedule: { ...current.schedule },
     body: {
       ...current.body,
       frozenRule: {
-        ...frozen,
+        ...frozenRest,
         selection: {
           mode: "top_n_by_trailing_return",
           topN: planned.topN,

@@ -6569,7 +6569,10 @@ function writePremarketResearchAttempt(directory: string, record: PremarketResea
  * reported and does not affect scheduling. A run that stopped on provider billing or
  * quota is replayed under the same bounded backoff the day cycle uses.
  */
-export function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions): void {
+export async function startPremarketResearch(
+  root: FinanceStateDir,
+  options: SchedulerOptions,
+): Promise<void> {
   if (!options.premarketResearchEnabled) {
     return;
   }
@@ -6644,6 +6647,49 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
     return;
   }
   const attempt = (record?.attempts ?? 0) + 1;
+  // The day preflight re-points a declared strategy id to the active same-form successor
+  // before handing the context to the research child; premarket used to pass the raw
+  // declared context, so the child's own gate refused after a routine rule rotation
+  // (observed 2026-12-15: "portfolio strategies are not active in the controller ledger
+  // at asOf: trend_risk_normalised_v2_top1_vol18" — every premarket attempt failed).
+  // Resolve the same way here; an unresolvable id still falls through to the child's
+  // refusal rather than a guess.
+  let portfolioContextPath = plan.contextPath;
+  if (portfolioContextPath) {
+    try {
+      const declaredContext = JSON.parse(fs.readFileSync(portfolioContextPath, "utf8")) as {
+        activeStrategyIds?: unknown;
+      };
+      const declaredIds = Array.isArray(declaredContext.activeStrategyIds)
+        ? declaredContext.activeStrategyIds.filter((id): id is string => typeof id === "string")
+        : [];
+      if (declaredIds.length > 0) {
+        const resolution = await resolvePortfolioStrategyIds(
+          root.directory,
+          declaredIds,
+          premarketAsOf,
+        );
+        if (resolution.substitutions.length > 0) {
+          const resolvedPath = path.join(
+            root.directory,
+            `premarket-research-portfolio-context-${etDate}.json`,
+          );
+          fs.writeFileSync(
+            resolvedPath,
+            `${JSON.stringify(
+              { ...declaredContext, activeStrategyIds: [...resolution.ids] },
+              null,
+              2,
+            )}\n`,
+            { mode: 0o600 },
+          );
+          portfolioContextPath = resolvedPath;
+        }
+      }
+    } catch {
+      // Best-effort: the child's activation gate still refuses an unconfirmed id.
+    }
+  }
   const stdoutPath = premarketAttemptStdoutPath(root.directory, etDate, attempt);
   const capture = fs.openSync(stdoutPath, "w", 0o600);
   const log = fs.openSync(path.join(root.directory, "premarket-research.log"), "a", 0o600);
@@ -6681,8 +6727,8 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
     "6",
     "--retry-attempts",
     "2",
-    ...(plan.contextPath
-      ? ["--portfolio-context", plan.contextPath, "--decision-mode", "strategy_candidate"]
+    ...(portfolioContextPath
+      ? ["--portfolio-context", portfolioContextPath, "--decision-mode", "strategy_candidate"]
       : []),
   ];
   try {
@@ -6981,7 +7027,7 @@ export async function runFinanceScheduler(
     writeFinanceRuntimeIdentity(root.directory, options);
     // Universe first: research and intraday scanning both consume it.
     startUniverseRefreshIfStale(root);
-    startPremarketResearch(root, options);
+    await startPremarketResearch(root, options);
     startWorldResearch(root, options);
     initializeFinanceSchedulerDatabase(root.directory);
     if (runtimeOptions.command === "loop" && runtimeOptions.intraday) {
@@ -7176,7 +7222,7 @@ export async function runFinanceScheduler(
       // start-only trigger means research and the universe snapshot never refresh.
       // Both helpers are idempotent per ET date / staleness window.
       startUniverseRefreshIfStale(root);
-      startPremarketResearch(root, runtimeOptions);
+      await startPremarketResearch(root, runtimeOptions);
       startWorldResearch(root, runtimeOptions);
       startArtifactArchiveIfDue(root);
       if (controller.signal.aborted) {

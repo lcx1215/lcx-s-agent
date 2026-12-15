@@ -519,17 +519,15 @@ it("code_edit/code_verify delegate to the canonical operators and read the opera
   const registry = createCentralToolRegistry({ stdinExecutor });
   const signal = new AbortController().signal;
 
-  const edit = await registry
-    .get("code_edit")!
-    .execute(
-      {
-        path: "src/agents/foo.ts",
-        reason: "fix",
-        oldString: "const a = 1;",
-        newString: "const a = 2;",
-      },
-      signal,
-    );
+  const edit = await registry.get("code_edit")!.execute(
+    {
+      path: "src/agents/foo.ts",
+      reason: "fix",
+      oldString: "const a = 1;",
+      newString: "const a = 2;",
+    },
+    signal,
+  );
   expect(calls[0].args.some((a) => a.endsWith("lcx-gated-edit.ts"))).toBe(true);
   expect(calls[0].args).toContain("--apply");
   const payload = JSON.parse(calls[0].stdin);

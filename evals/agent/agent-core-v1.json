@@ -55,9 +55,7 @@
         "patternsContain": [
           "network stopped 3 stage(s); a repeated class is a standing condition, not bad luck"
         ],
-        "reflectionContains": [
-          "network stopped 3 stage(s)"
-        ]
+        "reflectionContains": ["network stopped 3 stage(s)"]
       }
     },
     {
@@ -89,12 +87,8 @@
             "count": 1
           }
         ],
-        "patternsContain": [
-          "no stage completed; the run produced process, not output"
-        ],
-        "reflectionContains": [
-          "provider_billing stopped 1 stage(s)"
-        ]
+        "patternsContain": ["no stage completed; the run produced process, not output"],
+        "reflectionContains": ["provider_billing stopped 1 stage(s)"]
       }
     },
     {
@@ -120,9 +114,7 @@
       "expect": {
         "swallowedFailures": 1,
         "failures": [],
-        "patternsContain": [
-          "1 failure(s) carried no classified cause"
-        ]
+        "patternsContain": ["1 failure(s) carried no classified cause"]
       }
     },
     {
@@ -139,13 +131,8 @@
           "events": 0
         },
         "evidenceCoverage": null,
-        "reflectionContains": [
-          "nothing to reflect on yet"
-        ],
-        "reflectionNotContains": [
-          "100%",
-          "0/0"
-        ]
+        "reflectionContains": ["nothing to reflect on yet"],
+        "reflectionNotContains": ["100%", "0/0"]
       }
     },
     {
@@ -163,14 +150,8 @@
           }
         ],
         "evidence": {
-          "requiredIds": [
-            "e-001",
-            "e-002"
-          ],
-          "usedIds": [
-            "e-001",
-            "e-002"
-          ]
+          "requiredIds": ["e-001", "e-002"],
+          "usedIds": ["e-001", "e-002"]
         },
         "claims": [
           {
@@ -185,9 +166,7 @@
       },
       "expect": {
         "uncitedClaims": 2,
-        "patternsContain": [
-          "2 claim(s) cited no evidence"
-        ]
+        "patternsContain": ["2 claim(s) cited no evidence"]
       }
     },
     {
@@ -205,29 +184,19 @@
           }
         ],
         "evidence": {
-          "requiredIds": [
-            "e-001",
-            "e-002"
-          ],
-          "usedIds": [
-            "e-001"
-          ]
+          "requiredIds": ["e-001", "e-002"],
+          "usedIds": ["e-001"]
         },
         "claims": [
           {
             "id": "c1",
-            "citedIds": [
-              "e-001",
-              "e-777"
-            ]
+            "citedIds": ["e-001", "e-777"]
           }
         ]
       },
       "expect": {
         "unbackedCitations": 1,
-        "patternsContain": [
-          "1 citation(s) point outside the required evidence set"
-        ]
+        "patternsContain": ["1 citation(s) point outside the required evidence set"]
       }
     },
     {

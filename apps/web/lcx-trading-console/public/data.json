@@ -1,9 +1,9 @@
 {
   "schemaVersion": "lcx_public_console_v1",
-  "snapshotId": "90af09a9-4af3-4e06-8657-9ec0b076198d",
-  "publishedAt": "2026-12-08T18:24:04.150Z",
+  "snapshotId": "3c6d0545-7aae-427d-9b80-fa87e5a66889",
+  "publishedAt": "2026-12-15T07:24:10.507Z",
   "meta": {
-    "generatedAt": "2026-12-08T18:24:04.150Z",
+    "generatedAt": "2026-12-15T07:24:10.507Z",
     "system": "LCX Agent",
     "boundary": "public_read_only_projection",
     "mode": "paper",
@@ -11,142 +11,112 @@
       {
         "key": "runs",
         "label": "周期运行",
-        "asOf": "2026-12-08T18:11:37.912Z"
+        "asOf": "2026-12-14T22:43:44.624Z"
       },
       {
         "key": "scheduler",
         "label": "调度状态",
-        "asOf": "2026-12-08T18:11:37.922Z"
+        "asOf": "2026-12-14T22:43:44.630Z"
       },
       {
         "key": "equity",
         "label": "账户权益",
-        "asOf": "2026-12-08T18:21:19.447Z"
+        "asOf": "2026-12-15T07:20:18.961Z"
       },
       {
         "key": "ledger",
         "label": "持仓账本",
-        "asOf": "2026-12-08T18:21:19.447Z"
+        "asOf": "2026-12-15T07:20:18.961Z"
       },
       {
         "key": "activity",
         "label": "成交与周期",
-        "asOf": "2026-12-08T18:11:30Z"
+        "asOf": "2026-12-10T15:05:06Z"
       },
       {
         "key": "strategy",
         "label": "策略归因",
-        "asOf": "2026-12-08T18:11:37.923Z"
+        "asOf": "2026-12-14T22:43:44.632Z"
       },
       {
         "key": "research",
         "label": "回测证据",
-        "asOf": "2026-12-07T12:47:57.730Z"
+        "asOf": "2026-12-12T19:28:36.163Z"
       },
       {
         "key": "market",
         "label": "市场状态",
-        "asOf": "2026-12-08T18:11:37.963Z"
+        "asOf": "2026-12-14T22:43:44.650Z"
       },
       {
         "key": "roles",
         "label": "组合暴露",
-        "asOf": "2026-12-08T18:09:38.815Z"
+        "asOf": "2026-12-14T16:23:21.035Z"
       }
     ]
   },
   "status": {
     "lastRun": {
-      "mode": "day",
+      "mode": "night",
       "status": "succeeded",
       "ok": true,
-      "firedAt": "2026-12-08T17:58:32.426Z",
-      "completedAt": "2026-12-08T18:11:37.912Z",
-      "durationMs": 785486,
+      "firedAt": "2026-12-14T22:30:24.906Z",
+      "completedAt": "2026-12-14T22:43:44.624Z",
+      "durationMs": 799718,
       "execution": {
-        "placementEnabled": true,
-        "outcome": "blocked_or_partial",
-        "reportedPlacements": 1,
-        "tradeIntentCount": 4,
-        "refusalCount": 3
+        "placementEnabled": false,
+        "outcome": "settlement",
+        "reportedPlacements": null,
+        "tradeIntentCount": null,
+        "refusalCount": 0
       },
-      "research": "failed",
+      "research": null,
       "positions": [],
       "venueClass": "unknown"
     },
     "scheduler": {
       "lastFired": {
-        "day": "2026-12-08",
-        "night": "2026-12-07"
+        "day": "2026-12-14",
+        "night": "2026-12-14"
       },
       "lastSucceeded": {
-        "day": "2026-12-08",
-        "night": "2026-12-07"
+        "day": "2026-12-14",
+        "night": "2026-12-14"
       },
       "lastStatus": {
         "day": "succeeded",
         "night": "succeeded"
       }
     },
-    "equity": 992564.666,
-    "equityAsOf": "2026-12-08T18:21:19.447Z",
+    "equity": 966053.326,
+    "equityAsOf": "2026-12-15T07:20:18.961Z",
     "baseline": 1000000,
     "baselineAsOf": "2026-11-02T10:31:01.342Z"
   },
   "account": {
     "currency": "USD",
-    "equity": 992564.666,
-    "cash": 198518.536,
-    "grossExposure": 794043.233
+    "equity": 966053.326,
+    "cash": 197799.426,
+    "grossExposure": 768253.8999999999
   },
   "positions": [
-    {
-      "instrument": "EEM",
-      "side": "long",
-      "quantity": 1477,
-      "averageCost": 58.025,
-      "marketValue": 86079.56,
-      "markPrice": 58.28,
-      "role": "trend_long",
-      "familyLabel": "趋势"
-    },
-    {
-      "instrument": "DBC",
-      "side": "long",
-      "quantity": 6331,
-      "averageCost": 29.54,
-      "marketValue": 186637.88,
-      "markPrice": 29.48,
-      "role": "trend_long",
-      "familyLabel": "趋势"
-    },
     {
       "instrument": "IWM",
       "side": "long",
       "quantity": 415,
       "averageCost": 269.432,
-      "marketValue": 112058.3,
-      "markPrice": 270.02,
+      "marketValue": 108281.8,
+      "markPrice": 260.92,
       "role": "trend_long",
       "familyLabel": "趋势"
     },
     {
-      "instrument": "EFA",
+      "instrument": "EEM",
       "side": "long",
-      "quantity": 1352,
-      "averageCost": 101.32400000000001,
-      "marketValue": 136937.32,
-      "markPrice": 101.28500000000001,
-      "role": "trend_long",
-      "familyLabel": "趋势"
-    },
-    {
-      "instrument": "SPY",
-      "side": "long",
-      "quantity": 233,
-      "averageCost": 726.8869999999998,
-      "marketValue": 168547.773,
-      "markPrice": 723.381,
+      "quantity": 1477,
+      "averageCost": 58.025,
+      "marketValue": 83391.42,
+      "markPrice": 56.46,
       "role": "trend_long",
       "familyLabel": "趋势"
     },
@@ -155,13 +125,51 @@
       "side": "long",
       "quantity": 160,
       "averageCost": 646.26,
-      "marketValue": 103782.4,
-      "markPrice": 648.64,
+      "marketValue": 101088,
+      "markPrice": 631.8,
+      "role": "trend_long",
+      "familyLabel": "趋势"
+    },
+    {
+      "instrument": "DBC",
+      "side": "long",
+      "quantity": 6331,
+      "averageCost": 29.54,
+      "marketValue": 180433.5,
+      "markPrice": 28.5,
+      "role": "trend_long",
+      "familyLabel": "趋势"
+    },
+    {
+      "instrument": "SPY",
+      "side": "long",
+      "quantity": 234,
+      "averageCost": 726.8489999999999,
+      "marketValue": 163198.62,
+      "markPrice": 697.43,
+      "role": "trend_long",
+      "familyLabel": "趋势"
+    },
+    {
+      "instrument": "EFA",
+      "side": "long",
+      "quantity": 1352,
+      "averageCost": 101.32400000000001,
+      "marketValue": 131860.56,
+      "markPrice": 97.53,
       "role": "trend_long",
       "familyLabel": "趋势"
     }
   ],
   "fills": [
+    {
+      "instrument": "SPY",
+      "side": "buy",
+      "quantity": 1,
+      "price": 718.12,
+      "filledAt": "2026-12-10T15:05:06Z",
+      "notional": 718.61
+    },
     {
       "instrument": "EFA",
       "side": "buy",
@@ -217,41 +225,33 @@
       "price": 101.175,
       "filledAt": "2026-12-08T17:28:21Z",
       "notional": 28032.4
-    },
-    {
-      "instrument": "EWT",
-      "side": "sell",
-      "quantity": 1,
-      "price": 85.54,
-      "filledAt": "2026-12-08T17:28:00Z",
-      "notional": 85.51
     }
   ],
   "reconciliation": {
     "status": "clear",
     "reason": null,
-    "asOf": "2026-12-08T18:21:19.447Z"
+    "asOf": "2026-12-15T07:20:18.961Z"
   },
   "performance": {
     "startEquity": 1000000,
-    "equity": 992564.666,
-    "totalPnl": -7435.334000000032,
-    "totalReturnPct": -0.007435334000000031,
+    "equity": 966053.326,
+    "totalPnl": -33946.674,
+    "totalReturnPct": -0.033946673999999996,
     "peakEquity": 1001052.928,
     "peakAt": "2026-12-04T15:03:58.632Z",
-    "maxDrawdownPct": -0.008479333871944869,
-    "asOf": "2026-12-08T18:21:19.447Z"
+    "maxDrawdownPct": -0.03496278870081878,
+    "asOf": "2026-12-15T07:20:18.961Z"
   },
   "activity": {
-    "runsTotal": 136,
-    "runs7d": 14,
-    "success7d": 13,
-    "placementDays7d": 4,
-    "placements7d": 53,
-    "intents7d": 198,
-    "refused7d": 97,
-    "fills7d": 113,
-    "notional7d": 2629664.650000002,
+    "runsTotal": 146,
+    "runs7d": 16,
+    "success7d": 14,
+    "placementDays7d": 2,
+    "placements7d": 14,
+    "intents7d": 39,
+    "refused7d": 25,
+    "fills7d": 24,
+    "notional7d": 620457.1800000002,
     "firstFill": {
       "instrument": "SPY",
       "side": "buy",
@@ -261,43 +261,43 @@
       "notional": 774.21
     },
     "lastFill": {
-      "instrument": "EFA",
+      "instrument": "SPY",
       "side": "buy",
-      "quantity": 244,
-      "price": 101.3,
-      "filledAt": "2026-12-08T18:11:30Z",
-      "notional": 24717.2
+      "quantity": 1,
+      "price": 718.12,
+      "filledAt": "2026-12-10T15:05:06Z",
+      "notional": 718.61
     },
     "lastPlacement": {
-      "etDate": "2026-12-08",
+      "etDate": "2026-12-10",
       "mode": "day",
       "placements": 1,
-      "intents": 4
+      "intents": 3
     }
   },
   "research": {
-    "recordId": "4adf93de-4b6f-448c-a71b-b34fff567bbf",
-    "recordedAt": "2026-12-07T12:47:57.730Z",
-    "ruleId": "trend_risk_normalised_v2_top1_vol18",
-    "ruleTrialId": "concentrated_top_1_vol18",
+    "recordId": "43016644-4d5e-4bbb-a507-cef634ef1753",
+    "recordedAt": "2026-12-12T19:28:36.163Z",
+    "ruleId": "trend_risk_normalised_v1",
+    "ruleTrialId": "live_rule_replica_all_positive_invvol",
     "benchmarkTrialId": "spy_buy_and_hold",
-    "fromDate": "2016-02-02",
-    "toDate": "2026-12-04",
+    "fromDate": "2019-01-02",
+    "toDate": "2021-12-31",
     "instruments": 8,
-    "trials": 7,
+    "trials": 4,
     "rule": {
-      "cagr": 0.0767707773363937,
-      "maxDrawdown": -0.29470955980004765,
-      "volatility": 0.19065936111396573,
-      "sharpe": 0.030475452131751603
+      "cagr": 0.10631757391664998,
+      "maxDrawdown": -0.06392307833487165,
+      "volatility": 0.1257787733828705,
+      "sharpe": 0.054582365716531
     },
     "benchmark": {
-      "cagr": 0.11790897311789217,
-      "maxDrawdown": -0.34104746704498456,
-      "volatility": 0.19101177447389578,
-      "sharpe": 0.04279923694203936
+      "cagr": 0.27257811218841455,
+      "maxDrawdown": -0.05417153953088172,
+      "volatility": 0.1307299058818073,
+      "sharpe": 0.12032836860892422
     },
-    "pbo": 0.3333333333333333,
+    "pbo": 0,
     "winnerTrialId": "spy_buy_and_hold",
     "selectionLikelyNoise": false,
     "verdict": "benchmark_ahead",
@@ -341,14 +341,39 @@
     },
     {
       "date": "2026-12-08",
-      "at": "2026-12-08T18:21:19.447Z",
-      "equity": 992564.666
+      "at": "2026-12-08T11:44:02.493Z",
+      "equity": 990813.533
+    },
+    {
+      "date": "2026-12-09",
+      "at": "2026-12-09T15:04:58.237Z",
+      "equity": 998408.381
+    },
+    {
+      "date": "2026-12-10",
+      "at": "2026-12-10T15:04:00.251Z",
+      "equity": 989810.566
+    },
+    {
+      "date": "2026-12-11",
+      "at": "2026-12-11T15:03:03.030Z",
+      "equity": 970639.436
+    },
+    {
+      "date": "2026-12-14",
+      "at": "2026-12-14T16:23:22.390Z",
+      "equity": 975366.081
+    },
+    {
+      "date": "2026-12-15",
+      "at": "2026-12-15T07:20:18.961Z",
+      "equity": 966053.326
     }
   ],
   "pnl": {
-    "closedCount": 37,
-    "closedRealizedPnl": -5843.95,
-    "openCount": 11,
+    "closedCount": 43,
+    "closedRealizedPnl": -6070.94,
+    "openCount": 6,
     "rows": [
       {
         "rule": "unattributed",
@@ -360,18 +385,42 @@
       },
       {
         "rule": "unattributed",
-        "instrument": "EWT",
-        "fills": 1,
-        "netQty": 148,
-        "netCash": -13417.68,
+        "instrument": "SPY",
+        "fills": 7,
+        "netQty": 234,
+        "netCash": -170083.03,
         "closed": false
       },
       {
         "rule": "unattributed",
-        "instrument": "SPY",
+        "instrument": "EFA",
+        "fills": 9,
+        "netQty": 1352,
+        "netCash": -137396.95,
+        "closed": false
+      },
+      {
+        "rule": "unattributed",
+        "instrument": "IWM",
+        "fills": 6,
+        "netQty": 415,
+        "netCash": -112111.23,
+        "closed": false
+      },
+      {
+        "rule": "unattributed",
+        "instrument": "QQQ",
+        "fills": 1,
+        "netQty": 160,
+        "netCash": -103401.6,
+        "closed": false
+      },
+      {
+        "rule": "unattributed",
+        "instrument": "EEM",
         "fills": 3,
-        "netQty": 1,
-        "netCash": -1996.15,
+        "netQty": 1477,
+        "netCash": -86106.77,
         "closed": false
       },
       {
@@ -400,11 +449,11 @@
       },
       {
         "rule": "unattributed",
-        "instrument": "NXPI",
-        "fills": 2,
-        "netQty": 1,
-        "netCash": -984.34,
-        "closed": false
+        "instrument": "EWT",
+        "fills": 3,
+        "netQty": 0,
+        "netCash": -798.92,
+        "closed": true
       },
       {
         "rule": "unattributed",
@@ -416,11 +465,11 @@
       },
       {
         "rule": "unattributed",
-        "instrument": "EFA",
-        "fills": 4,
-        "netQty": 1,
-        "netCash": -717.69,
-        "closed": false
+        "instrument": "NXPI",
+        "fills": 3,
+        "netQty": 0,
+        "netCash": -727.58,
+        "closed": true
       },
       {
         "rule": "unattributed",
@@ -437,94 +486,91 @@
         "netQty": 0,
         "netCash": 704.68,
         "closed": true
-      },
-      {
-        "rule": "unattributed",
-        "instrument": "XLI",
-        "fills": 2,
-        "netQty": 0,
-        "netCash": -655.04,
-        "closed": true
-      },
-      {
-        "rule": "unattributed",
-        "instrument": "TSM",
-        "fills": 2,
-        "netQty": 0,
-        "netCash": -650.8,
-        "closed": true
-      },
-      {
-        "rule": "unattributed",
-        "instrument": "JPM",
-        "fills": 2,
-        "netQty": 1,
-        "netCash": -622.14,
-        "closed": false
       }
     ]
   },
   "moneyLoop": {
-    "generatedAt": "2026-11-17T06:37:05.016Z",
-    "windowDays": 14,
+    "generatedAt": "2026-12-09T07:37:37.253Z",
+    "windowDays": 30,
     "cycles": {
-      "observed": 14,
-      "lastEtDate": "2026-11-16",
-      "lastStatus": "failed",
+      "observed": 30,
+      "lastEtDate": "2026-12-08",
+      "lastStatus": "succeeded",
       "outcomes": [
         [
+          "blocked_or_partial",
+          13
+        ],
+        [
           "maintenance",
-          11
+          12
+        ],
+        [
+          "not_run",
+          2
         ],
         [
           "failed_or_unknown",
           1
         ],
         [
-          "blocked_or_partial",
+          "venue_unavailable",
           1
         ],
         [
-          "venue_unavailable",
+          "blocked_by_readiness",
           1
         ]
       ]
     },
     "orders": {
-      "intents": 56,
-      "placed": 0,
-      "refused": 56
+      "intents": 453,
+      "placed": 53,
+      "refused": 352
     },
     "decisionLoop": {
       "proposed": 0,
-      "filled": 0,
-      "refused": 0,
+      "filled": 31,
+      "refused": 18,
       "closed": 0,
-      "lastAt": null
+      "lastAt": "2026-12-08T18:11:33.502Z"
     }
   },
   "runs": [
     {
-      "etDate": "2026-12-04",
-      "firedAt": "2026-12-04T15:00:05.549Z",
+      "etDate": "2026-12-08",
+      "firedAt": "2026-12-08T22:30:35.479Z",
+      "mode": "night",
+      "status": "succeeded",
+      "ok": true,
+      "completedAt": "2026-12-08T22:38:55.735Z",
+      "outcome": "settlement",
+      "placementEnabled": false,
+      "reportedPlacements": null,
+      "tradeIntentCount": null,
+      "refusalCount": 0
+    },
+    {
+      "etDate": "2026-12-09",
+      "firedAt": "2026-12-09T15:00:39.422Z",
       "mode": "day",
       "status": "succeeded",
       "ok": true,
-      "completedAt": "2026-12-04T15:20:27.835Z",
+      "completedAt": "2026-12-09T15:06:45.665Z",
       "outcome": "blocked_or_partial",
       "placementEnabled": true,
-      "reportedPlacements": 28,
-      "tradeIntentCount": 35,
-      "refusalCount": 7,
+      "reportedPlacements": 0,
+      "tradeIntentCount": 4,
+      "refusalCount": 4,
       "research": "failed"
     },
     {
-      "etDate": "2026-12-04",
-      "firedAt": "2026-12-04T22:30:10.888Z",
+      "etDate": "2026-12-09",
+      "firedAt": "2026-12-09T22:30:36.220Z",
       "mode": "night",
       "status": "succeeded",
       "ok": true,
-      "completedAt": "2026-12-04T22:40:17.836Z",
+      "completedAt": "2026-12-09T22:44:13.663Z",
       "outcome": "settlement",
       "placementEnabled": false,
       "reportedPlacements": null,
@@ -532,27 +578,26 @@
       "refusalCount": 0
     },
     {
-      "etDate": "2026-12-07",
-      "firedAt": "2026-12-07T15:00:37.565Z",
+      "etDate": "2026-12-10",
+      "firedAt": "2026-12-10T15:00:01.206Z",
       "mode": "day",
       "status": "succeeded",
       "ok": true,
-      "completedAt": "2026-12-07T15:16:13.834Z",
-      "outcome": "blocked_by_readiness",
+      "completedAt": "2026-12-10T15:05:10.548Z",
+      "outcome": "blocked_or_partial",
       "placementEnabled": true,
-      "reportedPlacements": 0,
-      "tradeIntentCount": 48,
-      "refusalCount": 0,
-      "blockReason": "paper_readiness_not_met",
-      "research": "succeeded"
+      "reportedPlacements": 1,
+      "tradeIntentCount": 3,
+      "refusalCount": 2,
+      "research": "failed"
     },
     {
-      "etDate": "2026-12-07",
-      "firedAt": "2026-12-07T22:30:55.262Z",
+      "etDate": "2026-12-10",
+      "firedAt": "2026-12-10T22:30:30.078Z",
       "mode": "night",
       "status": "succeeded",
       "ok": true,
-      "completedAt": "2026-12-07T22:38:41.336Z",
+      "completedAt": "2026-12-10T22:44:12.251Z",
       "outcome": "settlement",
       "placementEnabled": false,
       "reportedPlacements": null,
@@ -560,86 +605,73 @@
       "refusalCount": 0
     },
     {
-      "etDate": "2026-12-08",
-      "firedAt": "2026-12-08T15:00:02.113Z",
+      "etDate": "2026-12-11",
+      "firedAt": "2026-12-11T15:00:00.081Z",
+      "mode": "day",
+      "status": "succeeded",
+      "ok": true,
+      "completedAt": "2026-12-11T15:05:00.490Z",
+      "outcome": "blocked_or_partial",
+      "placementEnabled": true,
+      "reportedPlacements": 0,
+      "tradeIntentCount": 4,
+      "refusalCount": 4,
+      "research": "failed"
+    },
+    {
+      "etDate": "2026-12-11",
+      "firedAt": "2026-12-11T22:30:08.894Z",
+      "mode": "night",
+      "status": "succeeded",
+      "ok": true,
+      "completedAt": "2026-12-11T22:43:21.831Z",
+      "outcome": "settlement",
+      "placementEnabled": false,
+      "reportedPlacements": null,
+      "tradeIntentCount": null,
+      "refusalCount": 0
+    },
+    {
+      "etDate": "2026-12-14",
+      "firedAt": "2026-12-14T15:15:11.629Z",
       "mode": "day",
       "status": "failed",
       "ok": false,
-      "completedAt": "2026-12-08T15:02:02.301Z",
+      "completedAt": "2026-12-14T16:15:49.562Z",
       "outcome": "maintenance",
       "placementEnabled": false,
       "reportedPlacements": null,
       "tradeIntentCount": null,
       "refusalCount": 0,
-      "blockReason": "research_plan_not_accepted",
+      "blockReason": "venue_unavailable_execution_skipped",
       "research": "failed"
     },
     {
-      "etDate": "2026-12-08",
-      "firedAt": "2026-12-08T16:34:59.365Z",
+      "etDate": "2026-12-14",
+      "firedAt": "2026-12-14T16:20:51.533Z",
       "mode": "day",
       "status": "succeeded",
       "ok": true,
-      "completedAt": "2026-12-08T16:50:11.902Z",
+      "completedAt": "2026-12-14T16:24:23.144Z",
       "outcome": "blocked_or_partial",
       "placementEnabled": true,
-      "reportedPlacements": 3,
-      "tradeIntentCount": 7,
-      "refusalCount": 4,
-      "research": "succeeded"
-    },
-    {
-      "etDate": "2026-12-08",
-      "firedAt": "2026-12-08T17:15:23.266Z",
-      "mode": "day",
-      "status": "succeeded",
-      "ok": true,
-      "completedAt": "2026-12-08T17:19:19.879Z",
-      "outcome": "blocked_or_partial",
-      "placementEnabled": true,
-      "reportedPlacements": 2,
-      "tradeIntentCount": 5,
-      "refusalCount": 3
-    },
-    {
-      "etDate": "2026-12-08",
-      "firedAt": "2026-12-08T17:25:43.372Z",
-      "mode": "day",
-      "status": "succeeded",
-      "ok": true,
-      "completedAt": "2026-12-08T17:28:52.402Z",
-      "outcome": "blocked_or_partial",
-      "placementEnabled": true,
-      "reportedPlacements": 4,
-      "tradeIntentCount": 5,
-      "refusalCount": 1
-    },
-    {
-      "etDate": "2026-12-08",
-      "firedAt": "2026-12-08T17:34:47.076Z",
-      "mode": "day",
-      "status": "succeeded",
-      "ok": true,
-      "completedAt": "2026-12-08T17:37:29.316Z",
-      "outcome": "blocked_or_partial",
-      "placementEnabled": true,
-      "reportedPlacements": 3,
-      "tradeIntentCount": 4,
-      "refusalCount": 1
-    },
-    {
-      "etDate": "2026-12-08",
-      "firedAt": "2026-12-08T17:58:32.426Z",
-      "mode": "day",
-      "status": "succeeded",
-      "ok": true,
-      "completedAt": "2026-12-08T18:11:37.912Z",
-      "outcome": "blocked_or_partial",
-      "placementEnabled": true,
-      "reportedPlacements": 1,
-      "tradeIntentCount": 4,
+      "reportedPlacements": 0,
+      "tradeIntentCount": 3,
       "refusalCount": 3,
       "research": "failed"
+    },
+    {
+      "etDate": "2026-12-14",
+      "firedAt": "2026-12-14T22:30:24.906Z",
+      "mode": "night",
+      "status": "succeeded",
+      "ok": true,
+      "completedAt": "2026-12-14T22:43:44.624Z",
+      "outcome": "settlement",
+      "placementEnabled": false,
+      "reportedPlacements": null,
+      "tradeIntentCount": null,
+      "refusalCount": 0
     }
   ],
   "strategy": {
@@ -747,170 +779,170 @@
   },
   "alpha": {
     "status": "observation",
-    "asOf": "2026-12-08T18:11:37.963Z",
+    "asOf": "2026-12-14T22:43:44.650Z",
     "note": "公开市场观察，不构成交易建议",
     "signals": [
       {
         "instrument": "SPY",
-        "trend": "flat",
-        "return12m": 0.06506568599215745,
-        "annualizedVolatility": 0.16855333821898316,
+        "trend": "down",
+        "return12m": 0.022859606872255522,
+        "annualizedVolatility": 0.169259732437216,
         "regime": "mid",
-        "ma200DistancePct": -0.015653288502064933
+        "ma200DistancePct": -0.04899118371599609
       },
       {
         "instrument": "QQQ",
         "trend": "down",
-        "return12m": 0.034064275853212145,
-        "annualizedVolatility": 0.2791259112266214,
+        "return12m": 0.009894817609258588,
+        "annualizedVolatility": 0.27466888205285844,
         "regime": "mid",
-        "ma200DistancePct": -0.060175346104041516
+        "ma200DistancePct": -0.07936624514851964
       },
       {
         "instrument": "IWM",
         "trend": "down",
-        "return12m": 0.08886981218359624,
-        "annualizedVolatility": 0.18010449098329998,
+        "return12m": 0.02235057169502297,
+        "annualizedVolatility": 0.17954333774675613,
         "regime": "mid",
-        "ma200DistancePct": -0.027751560866355884
+        "ma200DistancePct": -0.06587443395422365
       },
       {
         "instrument": "TLT",
-        "trend": "down",
-        "return12m": -0.05035039161415711,
-        "annualizedVolatility": 0.1083249500828548,
+        "trend": "flat",
+        "return12m": -0.02581270997965268,
+        "annualizedVolatility": 0.10797075868375258,
         "regime": "mid",
-        "ma200DistancePct": -0.0217291867819025
+        "ma200DistancePct": 0.0008489289336495176
       },
       {
         "instrument": "GLD",
         "trend": "down",
-        "return12m": -0.1052617983623072,
-        "annualizedVolatility": 0.26277188618045805,
+        "return12m": -0.14708574916081785,
+        "annualizedVolatility": 0.25858419161384916,
         "regime": "mid",
-        "ma200DistancePct": -0.13317287930724864
+        "ma200DistancePct": -0.15345955889034002
       },
       {
         "instrument": "DBC",
-        "trend": "flat",
-        "return12m": 0.26908150064683034,
-        "annualizedVolatility": 0.20257764873274306,
-        "regime": "lowest",
-        "ma200DistancePct": -0.019420015093534748
+        "trend": "down",
+        "return12m": 0.23344872349632184,
+        "annualizedVolatility": 0.20333901302970206,
+        "regime": "mid",
+        "ma200DistancePct": -0.053666771519702006
       },
       {
         "instrument": "HYG",
         "trend": "down",
-        "return12m": -0.056842105263157916,
-        "annualizedVolatility": 0.11125597107760082,
+        "return12m": -0.057420713577799876,
+        "annualizedVolatility": 0.10249475215653163,
         "regime": "mid",
-        "ma200DistancePct": -0.03357900551904336
+        "ma200DistancePct": -0.033091194172089056
       },
       {
         "instrument": "UUP",
         "trend": "flat",
         "return12m": null,
-        "annualizedVolatility": 0.05797654406043402,
+        "annualizedVolatility": 0.06471351700490492,
         "regime": null,
         "ma200DistancePct": null
       }
     ]
   },
   "market": {
-    "asOf": "2026-12-08T18:11:37.963Z",
+    "asOf": "2026-12-14T22:43:44.650Z",
     "rows": [
       {
         "instrument": "SPY",
-        "lastDate": "2026-12-07",
-        "lastClose": 721.14,
-        "return1m": -0.016180081855388884,
-        "return3m": -0.056177304751047985,
-        "return12m": 0.06506568599215745,
-        "annualizedVolatility": 0.16855333821898316,
+        "lastDate": "2026-12-14",
+        "lastClose": 697.4,
+        "return1m": -0.07887785291631444,
+        "return3m": -0.0769198188253295,
+        "return12m": 0.022859606872255522,
+        "annualizedVolatility": 0.169259732437216,
         "maxDrawdown1y": -0.1145952328999218,
-        "ma200DistancePct": -0.015653288502064933,
+        "ma200DistancePct": -0.04899118371599609,
         "regime": "mid"
       },
       {
         "instrument": "QQQ",
-        "lastDate": "2026-12-07",
-        "lastClose": 644.16,
-        "return1m": -0.004466424542152847,
-        "return3m": -0.10329082911075238,
-        "return12m": 0.034064275853212145,
-        "annualizedVolatility": 0.2791259112266214,
+        "lastDate": "2026-12-14",
+        "lastClose": 631.77,
+        "return1m": -0.08195649330833943,
+        "return3m": -0.10328725125613869,
+        "return12m": 0.009894817609258588,
+        "annualizedVolatility": 0.27466888205285844,
         "maxDrawdown1y": -0.19904957480978325,
-        "ma200DistancePct": -0.060175346104041516,
+        "ma200DistancePct": -0.07936624514851964,
         "regime": "mid"
       },
       {
         "instrument": "IWM",
-        "lastDate": "2026-12-07",
-        "lastClose": 271.44,
-        "return1m": 0.0016975422540408402,
-        "return3m": -0.07642683615626977,
-        "return12m": 0.08886981218359624,
-        "annualizedVolatility": 0.18010449098329998,
+        "lastDate": "2026-12-14",
+        "lastClose": 260.91,
+        "return1m": -0.06295790834650183,
+        "return3m": -0.0849758013607349,
+        "return12m": 0.02235057169502297,
+        "annualizedVolatility": 0.17954333774675613,
         "maxDrawdown1y": -0.1567064854828374,
-        "ma200DistancePct": -0.027751560866355884,
+        "ma200DistancePct": -0.06587443395422365,
         "regime": "mid"
       },
       {
         "instrument": "TLT",
-        "lastDate": "2026-12-07",
-        "lastClose": 80.63,
-        "return1m": -0.015867203710484667,
-        "return3m": -0.01100248997264719,
-        "return12m": -0.05035039161415711,
-        "annualizedVolatility": 0.1083249500828548,
+        "lastDate": "2026-12-14",
+        "lastClose": 82.35,
+        "return1m": 0.03299046663321614,
+        "return3m": 0.028732042473454067,
+        "return12m": -0.02581270997965268,
+        "annualizedVolatility": 0.10797075868375258,
         "maxDrawdown1y": -0.12101315459498896,
-        "ma200DistancePct": -0.0217291867819025,
+        "ma200DistancePct": 0.0008489289336495176,
         "regime": "mid"
       },
       {
         "instrument": "GLD",
-        "lastDate": "2026-12-07",
-        "lastClose": 346.38,
-        "return1m": -0.07752536685397748,
-        "return3m": -0.13344341038727114,
-        "return12m": -0.1052617983623072,
-        "annualizedVolatility": 0.26277188618045805,
+        "lastDate": "2026-12-14",
+        "lastClose": 335.4,
+        "return1m": -0.054918425427597284,
+        "return3m": -0.14905492832677913,
+        "return12m": -0.14708574916081785,
+        "annualizedVolatility": 0.25858419161384916,
         "maxDrawdown1y": -0.3489211534583585,
-        "ma200DistancePct": -0.13317287930724864,
+        "ma200DistancePct": -0.15345955889034002,
         "regime": "mid"
       },
       {
         "instrument": "DBC",
-        "lastDate": "2026-12-07",
-        "lastClose": 29.43,
-        "return1m": -0.06482364156339371,
-        "return3m": -0.09166666666666667,
-        "return12m": 0.26908150064683034,
-        "annualizedVolatility": 0.20257764873274306,
+        "lastDate": "2026-12-14",
+        "lastClose": 28.505,
+        "return1m": -0.07780653510190882,
+        "return3m": -0.15365201900237535,
+        "return12m": 0.23344872349632184,
+        "annualizedVolatility": 0.20333901302970206,
         "maxDrawdown1y": -0.16535184600820452,
-        "ma200DistancePct": -0.019420015093534748,
-        "regime": "lowest"
+        "ma200DistancePct": -0.053666771519702006,
+        "regime": "mid"
       },
       {
         "instrument": "HYG",
-        "lastDate": "2026-12-07",
-        "lastClose": 76.16,
-        "return1m": -0.01449275362318847,
-        "return3m": -0.037411526794742245,
-        "return12m": -0.056842105263157916,
-        "annualizedVolatility": 0.11125597107760082,
-        "maxDrawdown1y": -0.06183789110618387,
-        "ma200DistancePct": -0.03357900551904336,
+        "lastDate": "2026-12-14",
+        "lastClose": 76.085,
+        "return1m": -0.011626396466614786,
+        "return3m": -0.029280428680785953,
+        "return12m": -0.057420713577799876,
+        "annualizedVolatility": 0.10249475215653163,
+        "maxDrawdown1y": -0.06442473515644254,
+        "ma200DistancePct": -0.033091194172089056,
         "regime": "mid"
       },
       {
         "instrument": "UUP",
-        "lastDate": "2026-12-07",
-        "lastClose": 29.93,
-        "return1m": 0.03564013840830449,
+        "lastDate": "2026-12-11",
+        "lastClose": 30.17,
+        "return1m": 0.034991423670668986,
         "return3m": null,
         "return12m": null,
-        "annualizedVolatility": 0.05797654406043402,
+        "annualizedVolatility": 0.06471351700490492,
         "maxDrawdown1y": -0.006044325050369337,
         "ma200DistancePct": null,
         "regime": null
@@ -918,7 +950,7 @@
     ]
   },
   "roles": {
-    "asOf": "2026-12-08T18:09:38.815Z",
+    "asOf": "2026-12-14T16:23:21.035Z",
     "summary": {
       "count": 8,
       "byRole": {
@@ -939,39 +971,14 @@
         "longGross": 1,
         "shortGross": 0,
         "net": 1,
-        "betaToMarket": 0.877,
-        "annualisedVol": 0.1552,
+        "betaToMarket": 0.873,
+        "annualisedVol": 0.1562,
         "riskShare": 1,
         "realised": null
       }
     ],
-    "hedge": {
-      "active": false,
-      "instrument": "SPY",
-      "targetWeight": 0,
-      "netBetaBefore": 0.6572617112245283,
-      "netBetaAfter": 0.6572617112245283,
-      "reason": "market trend up; book beta 0.66 carried unhedged"
-    },
-    "signedBook": {
-      "enabled": false,
-      "longGross": 0,
-      "shortGross": 0,
-      "reason": "not requested"
-    },
-    "secondOpinion": [
-      {
-        "instrument": "SPY",
-        "side": "buy",
-        "verdict": "unproven_disagreement",
-        "reason": "second opinion says sell against a buy entry (conviction 0.29) but has not earned influence (2/12 scored; needs >= 20 with a 95% lower hit-rate bound above 50%); entry kept in full"
-      },
-      {
-        "instrument": "EFA",
-        "side": "buy",
-        "verdict": "unproven_disagreement",
-        "reason": "second opinion says sell against a buy entry (conviction 0.15) but has not earned influence (2/12 scored; needs >= 20 with a 95% lower hit-rate bound above 50%); entry kept in full"
-      }
-    ]
+    "hedge": null,
+    "signedBook": null,
+    "secondOpinion": []
   }
 }
