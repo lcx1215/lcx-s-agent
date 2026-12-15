@@ -1,18 +1,16 @@
 # LCX Agent
 
+[English](README.md) · [简体中文](README.zh-CN.md)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)
 ![TypeScript](https://img.shields.io/badge/built%20with-TypeScript-blue.svg)
 ![Resident agent](https://img.shields.io/badge/runtime-resident%20process-green.svg)
 ![moomoo](https://img.shields.io/badge/venue-moomoo-orange.svg)
 
-![LCX Agent architecture](docs/assets/lcx-agent-architecture.png)
-
-[![LCX Agent progress](docs/assets/lcx-agent-daily-progress-wave.svg)](docs/assets/lcx-agent-daily-progress-wave.svg)
-
-A personal AI research operating system that runs on one machine, stays resident,
-and is built around a single hard rule: **only a real run's business result counts
-as progress.**
+An open-source trading system and personal AI research operating system that runs
+on one machine, stays resident, and is built around a single hard rule: **only a
+real run's business result counts as progress.**
 
 Most agent projects demo a loop that works once. This one is engineered around the
 opposite problem — what happens when a loop silently stops working. Every layer
