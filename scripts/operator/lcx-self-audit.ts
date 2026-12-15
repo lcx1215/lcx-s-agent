@@ -17,6 +17,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { describeUnreadableSource, isAbsentFailure } from "../../src/infra/unreadable-source.js";
 
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
 const WORKSPACE = path.join(process.env.HOME ?? "", ".openclaw", "workspace");
@@ -443,6 +444,53 @@ async function checkFailingCronJobs(findings: Finding[]): Promise<void> {
 }
 
 /**
+ * A detector that cannot read its own evidence is worse than no detector: it returns a
+ * clean report while blind. The individual checkers silently skip unreadable inputs (a
+ * corrupt JSONL line must not hide the others), so this one makes the blind spot visible.
+ * Required paths are those the running system necessarily produced; an absent cron file
+ * is allowed (cron may genuinely be unconfigured) but a present-yet-unreadable one is not.
+ */
+export async function checkEvidenceAvailability(
+  findings: Finding[],
+  options: {
+    required?: readonly string[];
+    optional?: readonly string[];
+  } = {},
+): Promise<void> {
+  const runsPath = path.join(REPO_ROOT, "state", "finance", "daily-cycle-runs.jsonl");
+  const cronPath = path.join(process.env.HOME ?? "", ".openclaw", "cron", "jobs.json");
+  const required = options.required ?? [runsPath];
+  const optional = options.optional ?? [cronPath];
+  for (const [label, paths] of [
+    ["required", required],
+    ["optional", optional],
+  ] as const) {
+    for (const p of paths) {
+      try {
+        // Actually read, not just access(): a path that is a directory, or readable in
+        // name but not content, passes access() yet still blinds the downstream reader.
+        await fs.readFile(p);
+      } catch (err) {
+        const src = describeUnreadableSource(p, err);
+        // A missing optional source can be honest ("never configured"); a source that
+        // exists but cannot be read is never honest, for either class.
+        if (label === "optional" && isAbsentFailure(src)) {
+          continue;
+        }
+        findings.push({
+          id: `evidence-${src.status}:${path.basename(p)}`,
+          severity: "error",
+          kind: "evidence_unavailable",
+          claim: `self-audit can read ${label} evidence ${path.basename(p)}`,
+          reality: `${src.status} (code=${src.code}): the detectors that depend on this file are blind and currently report no finding`,
+          evidence: [{ source: p, detail: `status=${src.status} code=${src.code}` }],
+        });
+      }
+    }
+  }
+}
+
+/**
  * The resident processes load code from disk once; a source commit after their recorded
  * gitHead means the running binaries can still be the old code. Compare the identity's
  * commit to HEAD over the paths the services actually load. Pure docs/cards/state changes
@@ -498,6 +546,7 @@ export async function checkRuntimeCodeDrift(
 
 export async function runSelfAudit(): Promise<AuditReport> {
   const findings: Finding[] = [];
+  await checkEvidenceAvailability(findings);
   await checkRuntimeCodeDrift(findings);
   await checkDeclaredPaths(findings);
   await checkSucceededButEmpty(findings);

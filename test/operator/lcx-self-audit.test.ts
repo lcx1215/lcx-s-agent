@@ -2,7 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { checkRuntimeCodeDrift, runSelfAudit } from "../../scripts/operator/lcx-self-audit.ts";
+import {
+  checkEvidenceAvailability,
+  checkRuntimeCodeDrift,
+  runSelfAudit,
+} from "../../scripts/operator/lcx-self-audit.ts";
 
 const tmpDirs: string[] = [];
 afterEach(() => {
@@ -109,5 +113,46 @@ describe("runtime code drift detection", () => {
     expect(findings[0].kind).toBe("runtime_code_drift");
     expect(findings[0].severity).toBe("warn");
     expect(findings[0].evidence.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("evidence availability detection", () => {
+  function tempPath(name: string): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-evidence-"));
+    tmpDirs.push(dir);
+    return path.join(dir, name);
+  }
+
+  it("flags a missing required evidence file instead of silently going blind", async () => {
+    const missing = tempPath("never-created.jsonl");
+    const findings: Parameters<typeof checkEvidenceAvailability>[0] = [];
+    await checkEvidenceAvailability(findings, { required: [missing], optional: [] });
+    expect(findings).toHaveLength(1);
+    expect(findings[0].kind).toBe("evidence_unavailable");
+    expect(findings[0].severity).toBe("error");
+    expect(findings[0].reality).toContain("blind");
+  });
+
+  it("tolerates an absent optional source but flags one that exists and is unreadable", async () => {
+    const absent = tempPath("no-cron.json");
+    const findingsA: Parameters<typeof checkEvidenceAvailability>[0] = [];
+    await checkEvidenceAvailability(findingsA, { required: [], optional: [absent] });
+    expect(findingsA).toHaveLength(0);
+
+    // A directory read as a file yields EISDIR — present but not readable as JSON.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-evidence-dir-"));
+    tmpDirs.push(dir);
+    const findingsB: Parameters<typeof checkEvidenceAvailability>[0] = [];
+    await checkEvidenceAvailability(findingsB, { required: [dir], optional: [] });
+    expect(findingsB).toHaveLength(1);
+    expect(findingsB[0].evidence[0].detail).toContain("unreadable");
+  });
+
+  it("does not flag evidence that is present and readable", async () => {
+    const present = tempPath("runs.jsonl");
+    fs.writeFileSync(present, "{}\n");
+    const findings: Parameters<typeof checkEvidenceAvailability>[0] = [];
+    await checkEvidenceAvailability(findings, { required: [present], optional: [] });
+    expect(findings).toHaveLength(0);
   });
 });
