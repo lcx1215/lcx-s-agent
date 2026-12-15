@@ -241,6 +241,15 @@ describe("central perception snapshot read feedback", () => {
       if (typeof file === "string" && file.endsWith("lcx-learning-workflow-latest.json")) {
         return JSON.stringify({ schemaVersion: "lcx_learning_workflow_v1", pending: 0 });
       }
+      // finance snapshots are read from the local finance state dir; keep this test
+      // independent of whatever runtime state happens to exist on the machine.
+      if (
+        typeof file === "string" &&
+        (file.endsWith("book-alignment-latest.json") ||
+          file.endsWith("reconciliation-gap-latest.json"))
+      ) {
+        return "{}";
+      }
       return oldRead(file, options);
     });
     try {

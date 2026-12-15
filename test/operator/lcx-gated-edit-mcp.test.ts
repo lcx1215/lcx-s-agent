@@ -1,7 +1,12 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  appendFinanceBrokerHistory,
+  closeFinancePositionLedger,
+} from "../../src/agents/finance-position-ledger.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const probeDir = path.join(repoRoot, "test", "__gated_probe__");
@@ -148,17 +153,75 @@ describe("verify_run through the MCP surface", () => {
     // DSH can edit and verify code through this bridge but had no way to see whether
     // money actually moved, so it kept reporting tool success while the business
     // judgment stayed at zero. This tool must stay read-only and expose live fields.
-    const result = await callServer("business_status", {});
-    expect(result.boundary).toBe("read_only_status_not_execution_authority");
-    expect(result.executionAuthority).toBe("none");
-    expect(typeof result.asOf).toBe("string");
-    expect(result.venue).toBe("moomoo:paper");
-    expect(typeof (result.account as Record<string, unknown>)?.equity).toBe("number");
-    expect(Array.isArray(result.positions)).toBe(true);
-    expect(Array.isArray(result.slots)).toBe(true);
-    // Passing write-like arguments must not change the read-only contract.
-    const withWriteArg = await callServer("business_status", { write: true, apply: true });
-    expect(withWriteArg.boundary).toBe("read_only_status_not_execution_authority");
+    // Seed an isolated finance state dir so the test does not depend on local runtime state.
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "lcx-business-status-"));
+    const previousStateDir = process.env.LCX_FINANCE_STATE_DIR;
+    const now = new Date().toISOString();
+    const accountId = "paper-account";
+    try {
+      await appendFinanceBrokerHistory(stateDir, {
+        kind: "broker_history",
+        accountId,
+        venue: "moomoo:paper",
+        query: `reconciliation:${now}`,
+        cursor: "",
+        payload: [
+          {
+            status: "reconciled",
+            brokerCash: 1000,
+            cash: 1000,
+            equity: 1000,
+            cashBasis: "broker_reported",
+            cashDifference: 0,
+            differences: [],
+            issues: [],
+            positions: [],
+            protection: { coverage: [] },
+            openOrders: [],
+            observedAt: now,
+            accountId,
+            venue: "moomoo:paper",
+          },
+        ],
+      });
+      await fs.writeFile(path.join(stateDir, "daily-cycle-scheduler.pid"), `${process.pid}\n`);
+      await fs.mkdir(path.join(stateDir, "daily-cycle-scheduler.lock"), { recursive: true });
+      await fs.writeFile(
+        path.join(stateDir, "daily-cycle-scheduler.lock", "progress.json"),
+        JSON.stringify({
+          pid: process.pid,
+          observedAt: now,
+          phase: "idle",
+          timeoutMs: 1000,
+          placementEnabled: false,
+          venue: "moomoo:paper",
+        }),
+      );
+      await fs.writeFile(
+        path.join(stateDir, "scheduler-research-portfolio-context.json"),
+        JSON.stringify({ accountId, venue: "moomoo" }),
+      );
+      process.env.LCX_FINANCE_STATE_DIR = stateDir;
+      const result = await callServer("business_status", {});
+      expect(result.boundary).toBe("read_only_status_not_execution_authority");
+      expect(result.executionAuthority).toBe("none");
+      expect(typeof result.asOf).toBe("string");
+      expect(result.venue).toBe("moomoo:paper");
+      expect(typeof (result.account as Record<string, unknown>)?.equity).toBe("number");
+      expect(Array.isArray(result.positions)).toBe(true);
+      expect(Array.isArray(result.slots)).toBe(true);
+      // Passing write-like arguments must not change the read-only contract.
+      const withWriteArg = await callServer("business_status", { write: true, apply: true });
+      expect(withWriteArg.boundary).toBe("read_only_status_not_execution_authority");
+    } finally {
+      if (previousStateDir === undefined) {
+        delete process.env.LCX_FINANCE_STATE_DIR;
+      } else {
+        process.env.LCX_FINANCE_STATE_DIR = previousStateDir;
+      }
+      closeFinancePositionLedger(stateDir);
+      await fs.rm(stateDir, { recursive: true, force: true });
+    }
   });
 
   it("keeps verify_run output under the bridge cap so the model can parse it", async () => {

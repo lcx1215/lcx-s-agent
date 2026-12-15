@@ -194,10 +194,12 @@ describe("strategy loop end to end", () => {
     // dispersed + slightly negative + tiny drawdown -> too conservative
     expect(planStrategyIteration({ economics }).diagnosis).toBe("too_conservative");
 
-    // Iterating is allowed on paper...
+    // Iterating is allowed on paper... (the activation backtest gate is covered in
+    // lcx-strategy-iteration.test.ts; this temp book has no bar ledger to measure.)
     const iteration = await runStrategyIteration({
       directory: tempDir,
       apply: true,
+      validateCandidate: async () => ({ ok: true }),
       now: new Date("2026-12-06T10:00:00Z"),
     });
     expect(iteration.action).toBe("declared_and_activated");

@@ -26,7 +26,9 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const PYTHON = "/usr/bin/python3";
+const PYTHON =
+  process.env.LCX_ANALYSIS_PYTHON?.trim() ||
+  (process.platform === "win32" ? "python" : "/usr/bin/python3");
 const DEFAULT_TIMEOUT_MS = 90_000;
 const MAX_TIMEOUT_MS = 300_000;
 const MAX_CODE_CHARS = 60_000;

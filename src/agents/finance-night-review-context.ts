@@ -1204,6 +1204,7 @@ export async function readFinanceActiveStrategyResearchScope(params: {
   directory: string;
   asOf: string;
   strategyIds: readonly string[];
+  barSource?: FinanceBarSourceFilter;
 }): Promise<
   Readonly<{
     instruments: readonly string[];

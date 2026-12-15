@@ -145,6 +145,33 @@ const PYTHON_POLICIES: Record<string, Omit<PythonFilePolicy, "path">> = {
     plainRole: "保留",
     reason: "Skill 所有权与同步助手的离线回归测试，不持有运行时流程或执行权限。",
   },
+  "python/moomoo_bridge.py": {
+    role: "keep_python_engine",
+    plainRole: "保留",
+    reason: "moomoo 官方 SDK 桥接进程只负责券商协议读写；生命周期、超时与执行闸由 TS owner 控制。",
+    targetTsOwner: "src/agents/finance-moomoo-bridge.ts",
+  },
+  "python/test_moomoo_bridge_order_proof.py": {
+    role: "keep_python_engine",
+    plainRole: "保留",
+    reason: "moomoo 桥接终态证据回归测试跟随桥接引擎保留。",
+    targetTsOwner: "src/agents/finance-moomoo-bridge.ts",
+  },
+  "skills/moomoo-capital-anomaly/scripts/handle_capital_anomaly.py": {
+    role: "keep_python_engine",
+    plainRole: "保留",
+    reason: "moomoo 异常处理技能脚本属于独立技能工具发动机，不持有 LCX 主流程控制。",
+  },
+  "skills/moomoo-derivatives-anomaly/scripts/handle_derivatives_anomaly.py": {
+    role: "keep_python_engine",
+    plainRole: "保留",
+    reason: "moomoo 衍生品异常处理技能脚本属于独立技能工具发动机，不持有 LCX 主流程控制。",
+  },
+  "skills/moomoo-technical-anomaly/scripts/handle_technical_anomaly.py": {
+    role: "keep_python_engine",
+    plainRole: "保留",
+    reason: "moomoo 技术面异常处理技能脚本属于独立技能工具发动机，不持有 LCX 主流程控制。",
+  },
 };
 
 function parseArgs(args: string[]) {

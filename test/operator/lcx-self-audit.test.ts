@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -74,48 +75,50 @@ describe("self audit", () => {
 });
 
 describe("runtime code drift detection", () => {
-  function withIdentity(gitHead: string): { identityPath: string; repoRoot: string } {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-self-audit-identity-"));
-    tmpDirs.push(dir);
-    const identityPath = path.join(dir, "runtime-identity.json");
-    fs.writeFileSync(identityPath, JSON.stringify({ gitHead }));
-    return { identityPath, repoRoot: process.cwd() };
+  function runGit(cwd: string, args: string[]): string {
+    return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  }
+
+  function makeRepo() {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-self-audit-git-"));
+    tmpDirs.push(repoRoot);
+    runGit(repoRoot, ["init", "-q"]);
+    runGit(repoRoot, ["config", "user.email", "fixture@example.com"]);
+    runGit(repoRoot, ["config", "user.name", "Fixture"]);
+    runGit(repoRoot, ["config", "commit.gpgsign", "false"]);
+    const identityPath = path.join(repoRoot, "runtime-identity.json");
+    const commit = (files: Record<string, string>, message: string): string => {
+      for (const [name, content] of Object.entries(files)) {
+        const target = path.join(repoRoot, name);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, content);
+      }
+      runGit(repoRoot, ["add", "-A"]);
+      runGit(repoRoot, ["commit", "-q", "-m", message]);
+      return runGit(repoRoot, ["rev-parse", "HEAD"]);
+    };
+    const options = (gitHead: string) => {
+      fs.writeFileSync(identityPath, JSON.stringify({ gitHead }));
+      return { identityPath, repoRoot };
+    };
+    return { repoRoot, commit, options };
   }
 
   it("does not flag a doc-only commit ahead of the recorded identity", async () => {
-    // HEAD vs itself has no diff at all — the smallest no-drift proof. A docs-only
-    // commit is also tolerated by the path filter, verified by the next test.
+    const repo = makeRepo();
+    const base = repo.commit({ "src/agents/loaded.ts": "export const value = 1;\n" }, "base");
+    repo.commit({ "README.md": "docs only\n" }, "docs");
     const findings: Parameters<typeof checkRuntimeCodeDrift>[0] = [];
-    await checkRuntimeCodeDrift(findings, withIdentity("HEAD"));
+    await checkRuntimeCodeDrift(findings, repo.options(base));
     expect(findings).toHaveLength(0);
   });
 
   it("flags loaded-source changes since the identity commit", async () => {
-    // Find the commit just before the most recent loaded-source change. Using git
-    // history rather than a literal hash keeps the assertion valid as HEAD moves.
-    const { execFileSync } = await import("node:child_process");
-    const repoRoot = process.cwd();
-    const lastSourceCommit = execFileSync(
-      "git",
-      [
-        "log",
-        "-1",
-        "--format=%H",
-        "--",
-        "src/agents/",
-        "scripts/operator/lcx-finance-scheduler.ts",
-      ],
-      { cwd: repoRoot, encoding: "utf8" },
-    ).trim();
-    if (!lastSourceCommit) {
-      return;
-    }
-    const parent = execFileSync("git", ["rev-parse", `${lastSourceCommit}^`], {
-      cwd: repoRoot,
-      encoding: "utf8",
-    }).trim();
+    const repo = makeRepo();
+    const base = repo.commit({ "README.md": "base\n" }, "base");
+    repo.commit({ "src/agents/loaded.ts": "export const value = 2;\n" }, "loaded change");
     const findings: Parameters<typeof checkRuntimeCodeDrift>[0] = [];
-    await checkRuntimeCodeDrift(findings, withIdentity(parent));
+    await checkRuntimeCodeDrift(findings, repo.options(base));
     expect(findings).toHaveLength(1);
     expect(findings[0].kind).toBe("runtime_code_drift");
     expect(findings[0].severity).toBe("warn");
@@ -123,34 +126,11 @@ describe("runtime code drift detection", () => {
   });
 
   it("does not flag a change to an independent operator CLI as resident code drift", async () => {
-    // operator CLIs spawn fresh and read the newest source on launch. Only the
-    // scheduler entry itself is resident; a mind-model/edit must not demand a restart.
-    const { execFileSync } = await import("node:child_process");
-    const repoRoot = process.cwd();
-    const changed = execFileSync("git", ["diff", "--name-only", "HEAD~1..HEAD"], {
-      cwd: repoRoot,
-      encoding: "utf8",
-    })
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean);
-    if (
-      !changed.some(
-        (line) =>
-          line.startsWith("scripts/operator/") && !line.endsWith("lcx-finance-scheduler.ts"),
-      )
-    ) {
-      return; // HEAD~1 did not touch an independent operator; nothing to assert here.
-    }
-    if (changed.some((line) => /^src\/(agents|infra|config)\//.test(line))) {
-      return; // a mixed commit is not a clean assertion of this rule.
-    }
-    const parent = execFileSync("git", ["rev-parse", "HEAD~1"], {
-      cwd: repoRoot,
-      encoding: "utf8",
-    }).trim();
+    const repo = makeRepo();
+    const base = repo.commit({ "README.md": "base\n" }, "base");
+    repo.commit({ "scripts/operator/lcx-mind-model.ts": "export {};\n" }, "operator cli");
     const findings: Parameters<typeof checkRuntimeCodeDrift>[0] = [];
-    await checkRuntimeCodeDrift(findings, withIdentity(parent));
+    await checkRuntimeCodeDrift(findings, repo.options(base));
     expect(findings).toHaveLength(0);
   });
 });
