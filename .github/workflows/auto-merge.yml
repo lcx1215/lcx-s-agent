@@ -11,10 +11,7 @@ permissions:
 jobs:
   enable-auto-merge:
     runs-on: ubuntu-latest
-    if: >-
-      github.event.pull_request.draft == false &&
-      (github.event.pull_request.user.login == 'dependabot[bot]' ||
-       contains(github.event.pull_request.labels.*.name, 'automerge'))
+    if: github.event.pull_request.draft == false && (github.event.pull_request.user.login == 'dependabot[bot]' || contains(github.event.pull_request.labels.*.name, 'automerge'))
     steps:
       - name: Enable squash auto-merge
         env:

@@ -799,7 +799,11 @@ async function prepareNextDirectedInvocation(
     host,
     requestPath,
     requestSha256: hash(bytes),
-    timeoutMs: 10_000,
+    // Slow Windows CI shards took 10-15s here; a 10s budget aborted before the
+    // review-feedback rejection under test was ever produced (gaps contained only
+    // directed_research_deadline). These are behavior tests, not deadline probes —
+    // the budget/cancellation fixtures use their own short 10s limits elsewhere.
+    timeoutMs: 30_000,
     researchOptions: {
       ...original,
       modelInvoker: async (input: unknown, signal: AbortSignal) => {
