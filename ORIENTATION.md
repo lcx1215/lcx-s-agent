@@ -61,6 +61,18 @@ State as of **2026-12-13 17:35 +08**. Re-check live; do not inherit these number
   money. It does not move the criterion.
 - "add more gates / collectors / fields to make progress" — adding capability while
   the chain is at zero builds another unexercised layer.
+- "hand-rolled metrics" — compute CAGR/drawdown/Sharpe with the backtest engine's
+  `metric`, never a local helper. A local `metrics()` reported SPY maxDD −10.9% when
+  the engine says −34.1%; the wrong number nearly declared a fake edge.
+- "a correct safety refusal is a defect" — execution-safety `drift_authorization_exceeded`,
+  `crossSourceDivergentDates=319705` (basis difference, reported not a gate), and
+  macro routes losing in bull years are all intended behaviour. Falsify before fixing.
+- "ledger is empty" from a guessed path — the RSI ledger is at
+  `~/.openclaw/workspace/logs/rsi-ledger`, not `~/workspace/`. Check the path the
+  code actually uses before concluding absence (same family as RE-VERIFY-GATE).
+- "macro timing beats buy-and-hold" — six independent searches (params/universe/price
+  signals/manual macro/system MACRO_ROUTES/blends) found no statistically robust edge;
+  DSR expected-max Sharpe 0.355 vs actual 0.04–0.06. Recent-window wins are regime, not edge.
 
 ## 5. How to continue and improve (the only safe loop)
 
