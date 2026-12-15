@@ -25,6 +25,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateCandidateForActivation } from "../../src/agents/finance-backtest-lab.js";
 import { resolveFinanceStateDir } from "../../src/agents/finance-state-dir.js";
 import { activateImplementedFinanceStrategyRule } from "../../src/agents/finance-strategy-implementation.js";
 import {
@@ -81,7 +82,9 @@ export type IterationAction =
   /** The previous change made things worse; parameters were moved back. */
   | "rolled_back"
   /** Regression detected but the change is not applied (dry run). */
-  | "would_roll_back";
+  | "would_roll_back"
+  /** Fresh backtest measured the successor as a loser; no parameter change was made. */
+  | "backtest_refused";
 
 type CurrentParams = { topN: number | null; volTarget: number | null };
 
@@ -217,10 +220,18 @@ async function lastAppliedAt(directory: string): Promise<string | null> {
 /**
  * Copy the current rule and change ONLY selection/riskBudget.
  *
- * Every other field is carried through untouched. If a future edit starts
- * rewriting form or schedule here, the pipeline has silently gained authority
- * it was never granted — that is the failure mode this function's shape
- * prevents by construction.
+ * Every other field is carried through untouched, except two declaration-time
+ * narrative fields that embed the predecessor's concrete parameter values:
+ * `displayName` and `frozenRule.concentrationNote`. Copying them verbatim into a
+ * successor whose parameters differ makes the rule body contradict itself — the
+ * 2026-12-15 quality review flagged `riskBudget.annualisedVolTarget=0.26`
+ * against a copied note that still said "年化波动率预算 18%" and failed the
+ * whole quality gate. Narrative that names parameter values is not carried
+ * over; the successor's own provenance notes record the derivation instead.
+ *
+ * If a future edit starts rewriting form or schedule here, the pipeline has
+ * silently gained authority it was never granted — that is the failure mode
+ * this function's shape prevents by construction.
  */
 function buildSuccessorDeclaration(
   current: FinanceStrategyRule,
@@ -228,6 +239,8 @@ function buildSuccessorDeclaration(
   observedAt: string,
 ): Record<string, unknown> {
   const frozen = (current.body as { frozenRule?: Record<string, unknown> }).frozenRule ?? {};
+  const frozenRest = { ...frozen };
+  delete frozenRest.concentrationNote;
   const suffix = `top${planned.topN}_vol${Math.round(planned.volTarget * 100)}`;
   const baseId = current.ruleId.replace(/_top\d+_vol\d+$/u, "");
   const ruleId = `${baseId}_${suffix}`;
@@ -235,17 +248,17 @@ function buildSuccessorDeclaration(
     kind: "declared",
     ruleId,
     form: current.form,
-    // formVersion/displayName are `string | null` on the ledger type; the
-    // declaration schema accepts a string or nothing, never null.
+    // formVersion is `string | null` on the ledger type; the declaration schema
+    // accepts a string or nothing, never null. displayName is intentionally not
+    // carried over: it may embed the predecessor's parameter values.
     ...(typeof current.formVersion === "string" ? { formVersion: current.formVersion } : {}),
-    ...(typeof current.displayName === "string" ? { displayName: current.displayName } : {}),
     instruments: [...current.instruments],
     emits: current.emits,
     schedule: { ...current.schedule },
     body: {
       ...current.body,
       frozenRule: {
-        ...frozen,
+        ...frozenRest,
         selection: {
           mode: "top_n_by_trailing_return",
           topN: planned.topN,
@@ -266,6 +279,9 @@ function buildSuccessorDeclaration(
   };
 }
 
+/** Backtest gate result. `ok:false` carries the reason the parameter change was refused. */
+export type CandidateValidation = Readonly<{ ok: boolean; reason?: string }>;
+
 export async function runStrategyIteration(options: {
   directory: string;
   apply?: boolean;
@@ -273,6 +289,18 @@ export async function runStrategyIteration(options: {
   cooldownDays?: number;
   maxIterations?: number;
   economics?: Economics;
+  /**
+   * Injectable backtest gate. Production uses the real full-history validation; tests
+   * inject a controlled verdict so the gate's accept/refuse branches are deterministic
+   * without needing a populated bar ledger.
+   */
+  validateCandidate?: (params: {
+    ruleId: string;
+    candidateId: string;
+    topN: number;
+    volTarget: number;
+    at: string;
+  }) => Promise<CandidateValidation>;
 }): Promise<StrategyIterationResult> {
   const at = (options.now ?? new Date()).toISOString();
   const notes: string[] = [];
@@ -493,6 +521,85 @@ export async function runStrategyIteration(options: {
       appliedIterations: appliedCount,
       applied: false,
       notes: ["no active daily-trend rule to iterate from"],
+    };
+  }
+
+  // BACKTEST GATE: before declaring a new parameter set, validate it against the
+  // benchmark on the full local history and persist the ruleId-tagged record. The
+  // activation call below already reads that record and refuses a measured loser;
+  // running the validation here is what makes this path always carry evidence
+  // (the old iteration never produced a backtest record for its successors).
+  // A backtest infrastructure failure is NOT silently treated as a pass — that
+  // would recreate the exact "switch with no evidence" hole. It refuses the change.
+  let validationIssue: string | undefined;
+  try {
+    const successorRuleId = String(buildSuccessorDeclaration(currentRule, planned, at).ruleId);
+    const candidateId = successorRuleId.slice(successorRuleId.lastIndexOf("_") + 1);
+    const validate =
+      options.validateCandidate ??
+      (async (params: {
+        ruleId: string;
+        candidateId: string;
+        topN: number;
+        volTarget: number;
+        at: string;
+      }): Promise<CandidateValidation> => {
+        const validation = await validateCandidateForActivation({
+          directory: options.directory,
+          ruleId: params.ruleId,
+          candidateId: params.candidateId,
+          topN: params.topN,
+          volTarget: params.volTarget,
+          now: () => new Date(params.at),
+        });
+        const ruleTrial = validation.record.trials.find(
+          (trial) => trial.trialId === params.candidateId,
+        );
+        const benchmark = validation.record.trials.find(
+          (trial) => trial.trialId === "spy_buy_and_hold",
+        );
+        if (!ruleTrial || !benchmark) {
+          return { ok: false, reason: "backtest record missing its rule or benchmark trial" };
+        }
+        if (!(ruleTrial.metric.cagr > 0)) {
+          return {
+            ok: false,
+            reason: `non-positive CAGR ${(ruleTrial.metric.cagr * 100).toFixed(2)}%`,
+          };
+        }
+        if (!(ruleTrial.metric.sharpe > benchmark.metric.sharpe)) {
+          return {
+            ok: false,
+            reason: `Sharpe ${ruleTrial.metric.sharpe.toFixed(3)} does not beat benchmark ${benchmark.metric.sharpe.toFixed(3)}`,
+          };
+        }
+        if (validation.record.verdict?.selectionLikelyNoise === true) {
+          return { ok: false, reason: "winner selection likely noise (PBO >= 0.5)" };
+        }
+        return { ok: true };
+      });
+    const verdict = await validate({
+      ruleId: successorRuleId,
+      candidateId,
+      topN: planned.topN,
+      volTarget: planned.volTarget,
+      at,
+    });
+    if (!verdict.ok) {
+      validationIssue = verdict.reason ?? "backtest gate refused without a reason";
+    }
+  } catch (error) {
+    validationIssue = `backtest validation unavailable: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  if (validationIssue !== undefined) {
+    return {
+      ...base,
+      action: "backtest_refused",
+      toRuleId: null,
+      planned,
+      appliedIterations: await readAppliedIterations(options.directory),
+      applied: false,
+      notes: [`backtest gate refused the parameter change: ${validationIssue}`],
     };
   }
 

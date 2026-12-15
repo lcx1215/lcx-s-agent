@@ -108,6 +108,41 @@ describe("planStrategyIteration", () => {
     expect(plan.next).toBeNull();
   });
 
+  it("refuses to re-tune on fewer than the session floor even with fills", () => {
+    // 2026-12-07 changed top1 vol18→vol26 on a single session's losing streak.
+    // Fills were plentiful; the sample was not. The session floor must hold the
+    // line where fill count alone cannot.
+    const oneSession = planStrategyIteration({
+      economics: economics({ returnPct: -0.86, drawdownPct: 1.12, sessions: 1 }),
+      currentTopN: 1,
+      currentVolTarget: 0.18,
+    });
+    expect(oneSession.diagnosis).toBe("insufficient_data");
+    expect(oneSession.next).toBeNull();
+
+    const twoSessions = planStrategyIteration({
+      economics: economics({ returnPct: -1.66, drawdownPct: 3.01, sessions: 2 }),
+      currentTopN: 1,
+      currentVolTarget: 0.26,
+    });
+    expect(twoSessions.diagnosis).toBe("insufficient_data");
+    expect(twoSessions.next).toBeNull();
+  });
+
+  it("resumes planning once the session floor is reached", () => {
+    const atFloor = planStrategyIteration({
+      economics: economics({
+        returnPct: -0.86,
+        drawdownPct: 1.12,
+        sessions: ITERATION_BOUNDS.minSessions,
+      }),
+      currentTopN: 1,
+      currentVolTarget: 0.18,
+    });
+    expect(atFloor.diagnosis).toBe("too_conservative");
+    expect(atFloor.next).not.toBeNull();
+  });
+
   it("never plans beyond the declared bounds", () => {
     const tiny = planStrategyIteration({
       economics: economics({ returnPct: -1, drawdownPct: 1, instruments: 1000 }),

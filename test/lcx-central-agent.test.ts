@@ -59,6 +59,7 @@ import {
 
 const centralTestRoots: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   await Promise.all(
     centralTestRoots.splice(0).map((root) => {
@@ -240,6 +241,15 @@ describe("central perception snapshot read feedback", () => {
       if (typeof file === "string" && file.endsWith("lcx-learning-workflow-latest.json")) {
         return JSON.stringify({ schemaVersion: "lcx_learning_workflow_v1", pending: 0 });
       }
+      // finance snapshots are read from the local finance state dir; keep this test
+      // independent of whatever runtime state happens to exist on the machine.
+      if (
+        typeof file === "string" &&
+        (file.endsWith("book-alignment-latest.json") ||
+          file.endsWith("reconciliation-gap-latest.json"))
+      ) {
+        return "{}";
+      }
       return oldRead(file, options);
     });
     try {
@@ -300,6 +310,14 @@ const EXPECTED_READ_ONLY_OWNER_IDS = [
   "strategyRulePerformance",
   // The single gated write owner: append-only manual broker reconciliation.
   "ledgerReconcile",
+  // Self-observation surfaces: audit of claims vs reality, why a cycle placed nothing,
+  // recursive self-improvement evidence, and what the factory would archive. All dry-run.
+  "selfAudit",
+  "zeroOutputAttribution",
+  "memorySedimentationCheck",
+  "rsiStatus",
+  "archiveStatus",
+  "linkHealth",
 ] as const;
 
 function perception(overrides: Partial<CentralPerception> = {}): CentralPerception {

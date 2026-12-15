@@ -24,7 +24,8 @@ export type FinanceIntradaySignal = Readonly<{
     | "reward_target"
     | "pre_close"
     | "no_trigger"
-    | "opening_range_flip_exit";
+    | "opening_range_flip_exit"
+    | "earnings_exit";
   referencePrice: number;
   referencePriceAt: string;
   stopPrice?: number;
@@ -49,6 +50,12 @@ export function evaluateFinanceIntradaySignal(params: {
   rewardRisk?: number;
   position?: FinanceIntradayPositionState;
   preCloseExit?: boolean;
+  /**
+   * Close an existing position ahead of a scheduled earnings report. The report is a gap risk
+   * the price rules cannot see, so a held position exits rather than carrying it through. Only
+   * applies when a position is supplied; a flat book is unaffected.
+   */
+  earningsExit?: boolean;
   /** Host calendar binding; legacy callers retain their observed-bar contract. */
   marketOpenAt?: string;
   /**
@@ -110,6 +117,10 @@ export function evaluateFinanceIntradaySignal(params: {
         action = "buy";
         positionEffect = "close";
         reason = "pre_close";
+      } else if (params.earningsExit === true) {
+        action = "buy";
+        positionEffect = "close";
+        reason = "earnings_exit";
       }
     } else if (latest.low <= params.position.stopPrice) {
       action = "sell";
@@ -122,6 +133,9 @@ export function evaluateFinanceIntradaySignal(params: {
     } else if (params.preCloseExit === true) {
       action = "sell";
       reason = "pre_close";
+    } else if (params.earningsExit === true) {
+      action = "sell";
+      reason = "earnings_exit";
     }
   } else {
     let opening = bars.slice(0, openingRangeBars);

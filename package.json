@@ -168,6 +168,7 @@
     "lcx:paper:report": "node --import tsx paper-loop/report.ts",
     "lcx:paper:report:quick": "node --import tsx paper-loop/report.ts --quick",
     "lcx:paper:trend": "node --import tsx paper-loop/loop.ts",
+    "lcx:portal:capability-benchmark": "node ops/probes/conversation-capability.probe.mjs",
     "lcx:projection-reader-audit": "node --import tsx scripts/operator/lcx-projection-reader-audit.ts --json",
     "lcx:research:chart": "node --import tsx scripts/operator/finance-chart-analysis-live-smoke.ts",
     "lcx:research:data": "node --import tsx scripts/operator/research-data-autopilot-live-smoke.ts",
@@ -238,8 +239,7 @@
     "tui:dev": "OPENCLAW_PROFILE=dev CLAWDBOT_PROFILE=dev node scripts/run-node.mjs --dev tui",
     "ui:build": "node scripts/ui.js build",
     "ui:dev": "node scripts/ui.js dev",
-    "ui:install": "node scripts/ui.js install",
-    "lcx:portal:capability-benchmark": "node ops/probes/conversation-capability.probe.mjs"
+    "ui:install": "node scripts/ui.js install"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "0.14.1",

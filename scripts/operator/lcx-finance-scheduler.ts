@@ -64,6 +64,11 @@ import {
   completeFinanceIntent,
   readPendingFinanceIntent,
 } from "../../src/agents/finance-intent-queue.js";
+// Alpaca was retired as a venue; its market-data endpoint now returns 401. The resident
+// intraday monitor's bar source is the composite sync below: Twelve Data first (fast HTTP,
+// wider daily pool) with moomoo OpenD as the fallback, so a tick never pulls a dead endpoint
+// and never stalls on a per-instrument bridge launch.
+import { syncIntradayBarsWithFallback } from "../../src/agents/finance-intraday-bar-sync.js";
 import { initializeFinanceIntradayControlLedger } from "../../src/agents/finance-intraday-control-ledger.js";
 import { runFinanceIntradayEdgeRetirement } from "../../src/agents/finance-intraday-edge-retirement.js";
 import { executeFinanceIntradayDecision } from "../../src/agents/finance-intraday-execution.js";
@@ -96,10 +101,6 @@ import {
   type FinanceMoomooCycleController,
 } from "../../src/agents/finance-moomoo-cycle-controller.js";
 import { syncMoomooHistory } from "../../src/agents/finance-moomoo-history-sync.js";
-// Alpaca was retired as a venue; its market-data endpoint now returns 401. The
-// resident intraday monitor's bar source must come from moomoo OpenD instead, or
-// every tick pulls from a dead endpoint and no decision is ever produced.
-import { syncMoomooIntradayBars } from "../../src/agents/finance-moomoo-intraday.js";
 import {
   FINANCE_NIGHT_REVIEW_CONTEXT_SCHEMA_VERSION,
   buildFinanceBrokerAccountResearchEvidence,
@@ -193,6 +194,7 @@ import {
   type FinanceTradeReviewEvidenceScope,
 } from "../../src/agents/finance-trade-review-evidence.js";
 import { runFinanceTuningLifecycle } from "../../src/agents/finance-tuning-lifecycle.js";
+import { TWELVE_DATA_INTRADAY_BUDGET_PER_MINUTE } from "../../src/agents/finance-twelvedata-intraday.js";
 import { FINANCE_UNIVERSE_SELECTION_SNAPSHOT_FILENAME } from "../../src/agents/finance-universe-selection.js";
 import {
   applyMoomooVenueSwitch,
@@ -209,6 +211,7 @@ import { buildDetachedServeEnv } from "../../src/cli/serve-detach.js";
 import { loadConfig } from "../../src/config/config.js";
 import { applyConfigEnvVars } from "../../src/config/env-vars.js";
 import { killProcessTree } from "../../src/process/kill-tree.js";
+import { isPidAlive } from "../../src/shared/pid-alive.js";
 import { readResearchReceipt, reflectOnResearchRun } from "./lcx-agent-reflect.js";
 import { DEFAULT_WORKSPACE_DIR } from "./lcx-local-paths.js";
 import { runStrategyIteration } from "./lcx-strategy-iteration.ts";
@@ -434,6 +437,7 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
     } else if (
       arg === "--place" ||
       arg === "--no-trade-decision-review" ||
+      arg === "--allow-unready-paper" ||
       arg === "--equity-from-venue" ||
       arg === "--sync-alpaca-history" ||
       arg === "--sync-moomoo-history"
@@ -3191,11 +3195,41 @@ class SchedulerProgressBeforeDispatchError extends Error {
   }
 }
 
+/**
+ * Paper-only owner relaxation (2026-12-09): a brand-new rule must no longer be sized at 20% once
+ * its evidence window is unjudgeable. The readiness gate code is NOT touched — the cycle's own
+ * owner-explicit `--allow-unready-paper` flag is only forwarded for a paper day execution. Live
+ * never matches: `--mode day` + a paper venue + `--place` are all required, and `moomoo:live` /
+ * bare `moomoo` (live default) are not paper venues. *)
+ */
+export function withPaperReadinessOverride<T extends { argv: readonly string[] }>(
+  stage: FinanceSchedulerCycleStage,
+  options: T,
+): T {
+  if (stage !== "execution") {
+    return options;
+  }
+  const argv = options.argv;
+  if (!argv.includes("--mode") || argv[argv.indexOf("--mode") + 1] !== "day") {
+    return options;
+  }
+  if (!argv.includes("--place") || argv.includes("--allow-unready-paper")) {
+    return options;
+  }
+  const venueIndex = argv.indexOf("--venue");
+  const venue = venueIndex < 0 ? "paper" : (argv[venueIndex + 1] ?? "paper");
+  if (!isPaperVenue(venue)) {
+    return options;
+  }
+  return { ...options, argv: [...argv, "--allow-unready-paper"] };
+}
+
 async function runScheduledCycleProcess(
   context: CycleContext,
   stage: FinanceSchedulerCycleStage,
-  options: Parameters<typeof runFinanceCycleProcess>[0],
+  rawOptions: Parameters<typeof runFinanceCycleProcess>[0],
 ): Promise<FinanceCycleProcessResult> {
+  const options = withPaperReadinessOverride(stage, rawOptions);
   try {
     writeSchedulerProgress(context, "cycle", stage);
   } catch (error) {
@@ -3530,7 +3564,7 @@ export async function captureFinanceIntradayCloseBars(options: {
         continue;
       }
       try {
-        await (options.sync ?? syncMoomooIntradayBars)({
+        await (options.sync ?? syncIntradayBarsWithFallback)({
           directory: options.directory,
           instrument,
           start: lastStart,
@@ -3771,7 +3805,11 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   const pendingIntent = mode === "day" ? readPendingFinanceIntent(directory) : undefined;
   if (pendingIntent !== undefined) {
     process.stderr.write(
-      `finance intent ${pendingIntent.intent.intentId}: deterministic rebalance (${pendingIntent.intent.reason})\n`,
+      `finance intent ${pendingIntent.intent.intentId}: ${pendingIntent.intent.kind}` +
+        (pendingIntent.intent.kind === "rebalance"
+          ? " (deterministic lane, no research)"
+          : " (full decision)") +
+        ` reason=${pendingIntent.intent.reason}\n`,
     );
   }
   // A rebalance request forms no new market view, so it skips the preflight; a research
@@ -4552,7 +4590,7 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
                 ? { kind: "managed_position_exit" }
                 : { kind: "strategy_universe" },
             resolveMarketSession: context.resolveMarketSession,
-            sync: syncMoomooIntradayBars,
+            sync: syncIntradayBarsWithFallback,
             signal: context.signal,
           });
         } catch (error) {
@@ -5200,6 +5238,15 @@ export async function* financeIntradayMonitorOrder(options: {
   /** Yield only between completed operations; the caller retains the queue. */
   shouldYield?: () => boolean;
   onYield?: (pending: readonly string[]) => void;
+  /**
+   * Cap how many instruments one tick dispatches. The bar source has a small per-minute
+   * budget (Twelve Data: ~7/min locally), so an uncapped sweep dispatches all ~74 and only
+   * the first few get fresh bars; the rest degrade, and because every tick restarts at the
+   * head of the list the tail never refreshes (2026-12-12: SPY refreshed 6x, tail symbols
+   * starved). Capping the batch and carrying the remainder through `onYield` turns the sweep
+   * into a fair rotation across ticks. 0/undefined keeps the old uncapped behaviour.
+   */
+  maxPerTick?: number;
 }): AsyncGenerator<string> {
   const allowed = new Set(options.instruments);
   let pending = [...allowed];
@@ -5225,9 +5272,15 @@ export async function* financeIntradayMonitorOrder(options: {
       pending = [...new Set([...owned.filter((symbol) => allowed.has(symbol)), ...pending])];
       observedBar = bar;
     }
-    // Keep one initial operation for owned-position monitoring. A due phase or
-    // finished research child can then reclaim scheduling without aborting a trade.
-    if (dispatched > 0 && options.shouldYield?.()) {
+    // Keep one initial operation for owned-position monitoring. A due phase, a full
+    // per-tick batch, or a finished research child can then reclaim scheduling without
+    // aborting a trade. A full batch hands the remainder back so the next tick resumes
+    // from here instead of restarting at the head of the list.
+    const batchFull =
+      options.maxPerTick !== undefined &&
+      options.maxPerTick > 0 &&
+      dispatched >= options.maxPerTick;
+    if (dispatched > 0 && (batchFull || options.shouldYield?.())) {
       options.onYield?.([...pending]);
       return;
     }
@@ -5272,6 +5325,9 @@ async function runTradingTickOnAccountLane(
     const monitorOrder = financeIntradayMonitorOrder({
       instruments: [...new Set([...remaining, ...instruments])],
       shouldYield,
+      // One batch per tick, sized to the bar source's per-minute budget. An uncapped
+      // sweep spent the whole budget on the head of the list and starved the tail.
+      maxPerTick: TWELVE_DATA_INTRADAY_BUDGET_PER_MINUTE,
       onYield: (pending) => {
         yielded = true;
         context.pendingIntradayInstruments = pending;
@@ -5324,7 +5380,7 @@ async function runTradingTickOnAccountLane(
           ...(context.resolveMarketSession
             ? { resolveMarketSession: context.resolveMarketSession }
             : {}),
-          sync: syncMoomooIntradayBars,
+          sync: syncIntradayBarsWithFallback,
           signal: context.signal,
         });
         if (
@@ -6158,6 +6214,17 @@ const PREMARKET_RESEARCH_SCRIPT = path.join(
 
 const WORLD_RESEARCH_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-world-research.ts");
 
+const ARTIFACT_ARCHIVE_SCRIPT = path.join(
+  REPO_ROOT,
+  "scripts",
+  "operator",
+  "lcx-finance-artifact-archive.ts",
+);
+/** Weekly cadence; must stay above the 30-day settlement horizon the archiver enforces. */
+const ARTIFACT_ARCHIVE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Guards against re-spawning within one long-lived process; the manifest mtime guards restarts. */
+let artifactArchiveStartedAtMs: number | null = null;
+
 /** ET date whose world digest this process already started; survives a failed marker write. */
 let worldResearchStartedDate: string | null = null;
 
@@ -6228,6 +6295,80 @@ function startWorldResearch(root: FinanceStateDir, options: SchedulerOptions): v
   }
 }
 
+/**
+ * The factory's waste-recovery step: once a week, outside the cash session, move dated
+ * daily artifacts into state/archive. Runs the same operator an owner can run by hand,
+ * so automation and manual invocation cannot drift. The operator is dry-run by default,
+ * so the child is spawned with --apply; it is idempotent and verifies every gzip before
+ * removing a source. Cadence is gated by the newest archive manifest's mtime (survives a
+ * restart) plus an in-process guard (prevents re-spawn within this loop). A failed start
+ * is reported and never affects scheduling — the next tick retries.
+ */
+function startArtifactArchiveIfDue(root: FinanceStateDir): void {
+  const now = Date.now();
+  if (
+    artifactArchiveStartedAtMs !== null &&
+    now - artifactArchiveStartedAtMs < ARTIFACT_ARCHIVE_INTERVAL_MS
+  ) {
+    return;
+  }
+  const clock = financeEtClock(new Date());
+  const idleWindow =
+    !FINANCE_TRADING_WEEKDAYS.includes(clock.weekday) ||
+    clock.minutes < 9 * 60 + 30 ||
+    clock.minutes >= 16 * 60;
+  if (!idleWindow) {
+    return;
+  }
+  // Newest archive manifest is the durable "last run" record across restarts.
+  const archiveDir = path.join(path.dirname(root.directory), "archive");
+  let lastRunMs = 0;
+  try {
+    for (const entry of fs.readdirSync(archiveDir)) {
+      if (!entry.startsWith("daily-manifest-") || !entry.endsWith(".json")) {
+        continue;
+      }
+      const m = fs.statSync(path.join(archiveDir, entry)).mtimeMs;
+      if (m > lastRunMs) {
+        lastRunMs = m;
+      }
+    }
+  } catch {
+    // No archive dir yet: treat as never run and let the operator create it.
+  }
+  if (now - lastRunMs < ARTIFACT_ARCHIVE_INTERVAL_MS) {
+    return;
+  }
+  const log = fs.openSync(path.join(root.directory, "artifact-archive.log"), "a", 0o600);
+  try {
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", ARTIFACT_ARCHIVE_SCRIPT, "--dir", root.directory, "--apply"],
+      {
+        cwd: REPO_ROOT,
+        detached: true,
+        stdio: ["ignore", log, log],
+      },
+    );
+    child.once("error", (error: Error) => {
+      process.stderr.write(`artifact archive child failed: ${error.message}\n`);
+    });
+    const pid = childPid(child);
+    if (pid === null) {
+      throw new Error("artifact archive spawn returned no pid");
+    }
+    child.unref();
+    artifactArchiveStartedAtMs = now;
+    process.stderr.write(`artifact archive started pid=${pid}\n`);
+  } catch (error) {
+    process.stderr.write(
+      `artifact archive not started: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  } finally {
+    fs.closeSync(log);
+  }
+}
+
 /** ET date whose research this process already started; survives a failed marker write. */
 let premarketResearchStartedDate: string | null = null;
 
@@ -6265,23 +6406,46 @@ function readPremarketAttemptOutcome(
   directory: string,
   etDate: string,
   attempt: number,
+  pid?: number | null,
 ): Pick<PremarketResearchAttempt, "outcome" | "failureClass" | "completedAt"> | null {
   const file = premarketAttemptStdoutPath(directory, etDate, attempt);
+  // A detached child that dies before it can print leaves an empty/absent stdout. Treating
+  // that as "still running" kept the attempt outcome forever unset, so a recharge could
+  // never resume a research day that had actually aborted at startup (measured 2026-12-14:
+  // pid 58587 dead, 0-byte stdout, no completedAt for four consecutive days). A dead pid
+  // distinguishes an aborted child from one that is genuinely still writing. The class is
+  // deliberately NOT in FINANCE_RESEARCH_QUOTA_FAILURE_CLASSES: an abort with no receipt is
+  // made visible, but it is never auto-replayed, so a crash cannot become a retry loop.
+  const exitedWithoutReceipt = (): Pick<
+    PremarketResearchAttempt,
+    "outcome" | "failureClass" | "completedAt"
+  > | null => {
+    if (pid == null || isPidAlive(pid)) {
+      return null;
+    }
+    let completedAt: string;
+    try {
+      completedAt = fs.statSync(file).mtime.toISOString();
+    } catch {
+      completedAt = new Date().toISOString();
+    }
+    return { outcome: "failed", failureClass: "child_exited_without_receipt", completedAt };
+  };
   let raw: string;
   try {
     raw = fs.readFileSync(file, "utf8");
   } catch {
-    // Still running, or the file was never written: no outcome yet, not a failure.
-    return null;
+    // No stdout file yet: still running unless the recorded child has already exited.
+    return exitedWithoutReceipt();
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return null;
+    return exitedWithoutReceipt();
   }
   if (!isObjectRecord(parsed)) {
-    return null;
+    return exitedWithoutReceipt();
   }
   const completedAt = fs.statSync(file).mtime.toISOString();
   const failure = isObjectRecord(parsed.failure) ? parsed.failure : undefined;
@@ -6350,13 +6514,14 @@ export function readPremarketResearchAttempt(
   }
   const attempts = typeof parsed.attempts === "number" ? parsed.attempts : 1;
   const startedAt = typeof parsed.startedAt === "string" ? parsed.startedAt : "";
-  const outcome = readPremarketAttemptOutcome(directory, etDate, attempts);
+  const pid = typeof parsed.pid === "number" ? parsed.pid : null;
+  const outcome = readPremarketAttemptOutcome(directory, etDate, attempts, pid);
   return {
     schemaVersion: PREMARKET_RESEARCH_ATTEMPT_SCHEMA,
     etDate,
     attempts,
     startedAt,
-    pid: typeof parsed.pid === "number" ? parsed.pid : null,
+    pid,
     ...outcome,
   };
 }
@@ -6404,7 +6569,10 @@ function writePremarketResearchAttempt(directory: string, record: PremarketResea
  * reported and does not affect scheduling. A run that stopped on provider billing or
  * quota is replayed under the same bounded backoff the day cycle uses.
  */
-export function startPremarketResearch(root: FinanceStateDir, options: SchedulerOptions): void {
+export async function startPremarketResearch(
+  root: FinanceStateDir,
+  options: SchedulerOptions,
+): Promise<void> {
   if (!options.premarketResearchEnabled) {
     return;
   }
@@ -6479,6 +6647,49 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
     return;
   }
   const attempt = (record?.attempts ?? 0) + 1;
+  // The day preflight re-points a declared strategy id to the active same-form successor
+  // before handing the context to the research child; premarket used to pass the raw
+  // declared context, so the child's own gate refused after a routine rule rotation
+  // (observed 2026-12-15: "portfolio strategies are not active in the controller ledger
+  // at asOf: trend_risk_normalised_v2_top1_vol18" — every premarket attempt failed).
+  // Resolve the same way here; an unresolvable id still falls through to the child's
+  // refusal rather than a guess.
+  let portfolioContextPath = plan.contextPath;
+  if (portfolioContextPath) {
+    try {
+      const declaredContext = JSON.parse(fs.readFileSync(portfolioContextPath, "utf8")) as {
+        activeStrategyIds?: unknown;
+      };
+      const declaredIds = Array.isArray(declaredContext.activeStrategyIds)
+        ? declaredContext.activeStrategyIds.filter((id): id is string => typeof id === "string")
+        : [];
+      if (declaredIds.length > 0) {
+        const resolution = await resolvePortfolioStrategyIds(
+          root.directory,
+          declaredIds,
+          premarketAsOf,
+        );
+        if (resolution.substitutions.length > 0) {
+          const resolvedPath = path.join(
+            root.directory,
+            `premarket-research-portfolio-context-${etDate}.json`,
+          );
+          fs.writeFileSync(
+            resolvedPath,
+            `${JSON.stringify(
+              { ...declaredContext, activeStrategyIds: [...resolution.ids] },
+              null,
+              2,
+            )}\n`,
+            { mode: 0o600 },
+          );
+          portfolioContextPath = resolvedPath;
+        }
+      }
+    } catch {
+      // Best-effort: the child's activation gate still refuses an unconfirmed id.
+    }
+  }
   const stdoutPath = premarketAttemptStdoutPath(root.directory, etDate, attempt);
   const capture = fs.openSync(stdoutPath, "w", 0o600);
   const log = fs.openSync(path.join(root.directory, "premarket-research.log"), "a", 0o600);
@@ -6516,8 +6727,8 @@ export function startPremarketResearch(root: FinanceStateDir, options: Scheduler
     "6",
     "--retry-attempts",
     "2",
-    ...(plan.contextPath
-      ? ["--portfolio-context", plan.contextPath, "--decision-mode", "strategy_candidate"]
+    ...(portfolioContextPath
+      ? ["--portfolio-context", portfolioContextPath, "--decision-mode", "strategy_candidate"]
       : []),
   ];
   try {
@@ -6816,7 +7027,7 @@ export async function runFinanceScheduler(
     writeFinanceRuntimeIdentity(root.directory, options);
     // Universe first: research and intraday scanning both consume it.
     startUniverseRefreshIfStale(root);
-    startPremarketResearch(root, options);
+    await startPremarketResearch(root, options);
     startWorldResearch(root, options);
     initializeFinanceSchedulerDatabase(root.directory);
     if (runtimeOptions.command === "loop" && runtimeOptions.intraday) {
@@ -7011,8 +7222,9 @@ export async function runFinanceScheduler(
       // start-only trigger means research and the universe snapshot never refresh.
       // Both helpers are idempotent per ET date / staleness window.
       startUniverseRefreshIfStale(root);
-      startPremarketResearch(root, runtimeOptions);
+      await startPremarketResearch(root, runtimeOptions);
       startWorldResearch(root, runtimeOptions);
+      startArtifactArchiveIfDue(root);
       if (controller.signal.aborted) {
         break;
       }

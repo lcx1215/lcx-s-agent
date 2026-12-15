@@ -34,6 +34,7 @@ import {
   readFinanceAccountPositionLedger,
   readFinancePositionLedger,
 } from "./finance-position-ledger.js";
+import { READINESS_BAR_ORIGIN } from "./finance-rule-readiness-state.js";
 import { financeSchedulerPidPresent, readFinanceSchedulerPid } from "./finance-scheduler-lock.js";
 import {
   inspectFinanceSchedulerProgress,
@@ -243,16 +244,34 @@ export async function readFinanceLinkHealth(
         : {}),
     },
   });
+  // Rule readiness evaluates against one declared basis (READINESS_BAR_ORIGIN) and only its
+  // own same-basis `divergentDates` feed `rule.barConflicts`; cross-source price differences
+  // are reported separately and never withhold a window. Checking the all-source union here
+  // counted 307778 cross-source price differences as "conflicts" and claimed readiness was
+  // withheld — false: readiness reads sina alone and its own conflict count is 0. Measure the
+  // same basis readiness measures, and report cross-source spread separately so the two are
+  // not conflated again.
+  const readinessBars = await readFinanceBarLedger(directory, {
+    source: { origin: READINESS_BAR_ORIGIN },
+  });
+  // `bars` is read without a source filter, so its `divergentDates` is the all-source union:
+  // same-basis conflicts plus ordinary cross-source price spread.
+  const allSourceDivergent = bars.divergentDates.length;
   checks.push({
     id: "bar_source_consistency",
-    severity: bars.divergentDates.length > 0 ? "warn" : "info",
-    ok: bars.divergentDates.length === 0,
+    severity: readinessBars.divergentDates.length > 0 ? "warn" : "info",
+    ok: readinessBars.divergentDates.length === 0,
     summary:
-      bars.divergentDates.length === 0
-        ? "no instrument/date close conflicts across recorded bar observations"
-        : `${bars.divergentDates.length} instrument/date close conflict(s); affected rule-readiness windows are withheld`,
+      readinessBars.divergentDates.length === 0
+        ? `no same-basis (${READINESS_BAR_ORIGIN}) close conflicts in the readiness window` +
+          (allSourceDivergent > 0
+            ? `; ${allSourceDivergent} all-source price difference(s) are expected and do not withhold readiness`
+            : "")
+        : `${readinessBars.divergentDates.length} same-basis close conflict(s) under ${READINESS_BAR_ORIGIN}; rule-readiness windows are withheld`,
     detail: {
-      conflictCount: bars.divergentDates.length,
+      conflictCount: readinessBars.divergentDates.length,
+      basis: READINESS_BAR_ORIGIN,
+      allSourceDivergentDates: allSourceDivergent,
     },
   });
 
@@ -589,9 +608,16 @@ export async function readFinanceLinkHealth(
       typeof progress.intraday === "object" &&
       "enabled" in progress.intraday &&
       progress.intraday.enabled;
-    const policyStatus = intradayEnabled
+    // `intradayControllerPolicyStatus` is an Alpaca-only projection: for any non-Alpaca venue
+    // (moomoo) it is deliberately "not_applicable", and the binding authorization lives in the
+    // general `executionPolicyStatus`. Treating "not_applicable" as a failure reported the
+    // moomoo scheduler as unready on every check. Fall back to the general policy when the
+    // controller projection does not apply to this venue.
+    const rawPolicyStatus = intradayEnabled
       ? progress.intradayControllerPolicyStatus
       : progress.executionPolicyStatus;
+    const policyStatus =
+      rawPolicyStatus === "not_applicable" ? progress.executionPolicyStatus : rawPolicyStatus;
     const policyCurrent =
       policyStatus === "current" ||
       policyStatus === "until_revoked" ||

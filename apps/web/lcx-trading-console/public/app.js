@@ -6,6 +6,7 @@
   let current = null;
   let lastRenderedId = null;
   let lastPublishedAt = null;
+  let connection = 'snapshot';
   let pollTimer = null;
   let waitTimer = null;
   let eventSource = null;
@@ -55,6 +56,15 @@
     }).format(d).replace(/\//g, '-');
   };
 
+  const fmtClock = (iso) => {
+    if (!iso) {return '—';}
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) {return '—';}
+    return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+    }).format(d);
+  };
+
   const fmtDuration = (ms) => {
     if (!ms) {return '—';}
     const h = Math.floor(ms / 3600000);
@@ -64,11 +74,11 @@
 
   const modeLabel = (m) => m === 'day' ? '日间' : m === 'night' ? '夜间' : (m || '—');
   const statusMeta = (s) => ({
-    succeeded: { label: '成功', cls: 'pill-ok' },
-    failed: { label: '失败', cls: 'pill-fail' },
-    timed_out: { label: '超时', cls: 'pill-warn' },
-    not_run: { label: '未运行', cls: 'pill-idle' }
-  }[s] || { label: s || '—', cls: 'pill-idle' });
+    succeeded: { label: 'OK', cls: 'pill-ok' },
+    failed: { label: 'FAIL', cls: 'pill-fail' },
+    timed_out: { label: 'TIMEOUT', cls: 'pill-warn' },
+    not_run: { label: 'IDLE', cls: 'pill-idle' }
+  }[s] || { label: String(s || '—').toUpperCase(), cls: 'pill-idle' });
 
   const outcomeLabel = (o) => ({
     maintenance: '维护',
@@ -119,24 +129,28 @@
   /* ---------- connection ---------- */
 
   const CONNECTION = {
-    live: { label: '实时', banner: null, cls: 'conn-live' },
+    live: { label: '实时', code: 'LIVE', banner: null, cls: 'conn-live' },
     reconnecting: {
       label: '重连中',
+      code: 'RETRY',
       banner: '实时通道重连中，已启用轮询兜底；当前展示最后一次有效快照。',
       cls: 'conn-warn'
     },
     waiting: {
       label: '等待数据',
+      code: 'WAIT',
       banner: '认证后端已上线，等待本地系统推送第一份签名快照。',
       cls: 'conn-wait'
     },
     snapshot: {
       label: '快照',
+      code: 'SNAP',
       banner: '当前为部署时的静态快照，非实时数据。',
       cls: 'conn-warn'
     },
     offline: {
       label: '离线',
+      code: 'DOWN',
       banner: '实时与快照数据均不可用。',
       cls: 'conn-bad'
     }
@@ -151,6 +165,10 @@
       liveState.textContent = meta.label;
       liveState.className = meta.cls;
     }
+    const telemetrySse = $('#telemetry-sse');
+    if (telemetrySse) {telemetrySse.textContent = meta.code;}
+    const pipeApi = $('#pipe-api');
+    if (pipeApi) {pipeApi.textContent = meta.code;}
     const banner = $('#connection-banner');
     if (banner) {
       if (meta.banner) {
@@ -170,9 +188,13 @@
       if (!el) {return;}
       if (!lastPublishedAt) {
         el.textContent = '—';
+        const emptyAge = $('#telemetry-age');
+        if (emptyAge) {emptyAge.textContent = '—';}
         return;
       }
       const seconds = Math.max(0, Math.round((Date.now() - Date.parse(lastPublishedAt)) / 1000));
+      const ageEl = $('#telemetry-age');
+      if (ageEl) {ageEl.textContent = `${seconds}s`;}
       if (seconds < 5) {el.textContent = '刚刚更新';}
       else if (seconds < 60) {el.textContent = `更新于 ${seconds} 秒前`;}
       else if (seconds < 3600) {el.textContent = `更新于 ${Math.floor(seconds / 60)} 分钟前`;}
@@ -211,6 +233,13 @@
     lastRenderedId = data.snapshotId || null;
     current = data;
     renderAll(data, { animate: false });
+    const telemetry = document.querySelector('.telemetry');
+    if (telemetry) {
+      telemetry.classList.remove('is-fresh');
+      void telemetry.offsetWidth;
+      telemetry.classList.add('is-fresh');
+      setTimeout(() => telemetry.classList.remove('is-fresh'), 900);
+    }
     if (source === 'live') {setConnection('live');}
   }
 
@@ -266,7 +295,7 @@
       } else if (current) {
         setConnection('reconnecting');
       }
-    }, 30000);
+    }, 10000);
   }
 
   function startWaitingLoop() {
@@ -283,6 +312,16 @@
       }
     }, 5000);
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !current) {return;}
+    void fetchApi().then((result) => {
+      if (result.state === 'live') {
+        applyData(result.data, 'live');
+        setConnection('live');
+      }
+    });
+  });
 
   async function bootstrap() {
     startClock();
@@ -328,22 +367,45 @@
     const positions = data.positions || [];
     const fills = data.fills || [];
     const reconciliation = data.reconciliation || {};
+    const performanceData = data.performance || {};
+    const activity = data.activity || {};
+    const research = data.research || null;
     const ledgerSource = sources.find((s) => s.key === 'ledger');
     const pnlSource = sources.find((s) => s.key === 'pnl');
     const recLabel = reconciliation.status === 'blocked'
-      ? '待处理'
+      ? 'BLOCKED'
       : reconciliation.status === 'clear'
-        ? '正常'
+        ? 'CLEAR'
         : reconciliation.status === 'pending'
-          ? '待观察'
-          : '不可用';
+          ? 'PENDING'
+          : 'N/A';
     const recSub = reconciliation.status === 'blocked'
       ? (reconciliation.reason === 'cash_difference'
           ? '现金差异 · 新开仓暂停'
           : '持仓差异 · 新开仓暂停')
       : reconciliation.status === 'clear'
-        ? '可开仓'
-        : '等待对账';
+        ? '无未解释差异'
+        : reconciliation.status === 'pending'
+          ? '等待对账'
+          : '无账本观测';
+
+    const connCode = (CONNECTION[connection] || CONNECTION.snapshot).code;
+    const telemetrySnapshot = $('#telemetry-snapshot');
+    if (telemetrySnapshot) {telemetrySnapshot.textContent = data.snapshotId ? data.snapshotId.slice(0, 8) : '—';}
+    const telemetrySse = $('#telemetry-sse');
+    if (telemetrySse) {telemetrySse.textContent = connCode;}
+    const telemetryRun = $('#telemetry-run');
+    if (telemetryRun) {telemetryRun.textContent = `${String(lastRun.mode || 'RUN').toUpperCase()}-${String(lastRun.status || 'UNKNOWN').toUpperCase()}`;}
+    const telemetryRecon = $('#telemetry-recon');
+    if (telemetryRecon) {telemetryRecon.textContent = recLabel;}
+    const pipeLedger = $('#pipe-ledger');
+    if (pipeLedger) {pipeLedger.textContent = `${fmtClock(ledgerSource?.asOf)} CST`;}
+    const pipeProjection = $('#pipe-projection');
+    if (pipeProjection) {pipeProjection.textContent = `${fmtClock(meta.generatedAt)} CST`;}
+    const pipePush = $('#pipe-push');
+    if (pipePush) {pipePush.textContent = `${fmtClock(data.publishedAt)} CST`;}
+    const pipeApi = $('#pipe-api');
+    if (pipeApi) {pipeApi.textContent = connCode;}
 
     const snapTime = $('#snap-time');
     if (snapTime) {snapTime.textContent = fmtDateTime(meta.generatedAt);}
@@ -354,8 +416,10 @@
 
     const st = statusMeta(lastRun.status);
     const tickerStatus = $('#ticker-status');
-    tickerStatus.innerHTML = `<i class="dot ${lastRun.ok ? 'ok' : ''}"></i> ${lastRun.ok ? '系统正常' : '最近周期' + esc(st.label)}`;
-    tickerStatus.style.color = lastRun.ok ? 'var(--lime)' : '';
+    const runCode = `${String(lastRun.mode || 'RUN').toUpperCase()}-${String(lastRun.status || 'UNKNOWN').toUpperCase()}`;
+    tickerStatus.className = `ticker-status${lastRun.ok ? ' is-ok' : ''}`;
+    tickerStatus.innerHTML = `<i class="dot ${lastRun.ok ? 'ok' : ''}"></i> RUN / ${esc(runCode)}`;
+    tickerStatus.title = `${modeLabel(lastRun.mode)} · ${fmtDateTime(lastRun.completedAt)}`;
 
     /* equity */
     const equity = data.status?.equity;
@@ -396,11 +460,9 @@
     renderEquityChart($('#equity-chart'), data.equityHistory || [], baseline, data.status?.baselineAsOf, animate);
 
     /* status */
-    const headline = lastRun.status === 'failed' || lastRun.status === 'timed_out'
-      ? (execution.outcome === 'maintenance' ? '维护模式 · 执行已跳过' : '最近周期失败 · 需关注')
-      : '最近周期正常';
+    const headline = `${String(lastRun.mode || 'RUN').toUpperCase()} / ${String(execution.outcome || lastRun.status || 'UNKNOWN').toUpperCase()}`;
     $('#status-headline').textContent = headline;
-    $('#run-pill').textContent = '最近周期' + st.label;
+    $('#run-pill').textContent = `RUN / ${String(lastRun.status || 'UNKNOWN').toUpperCase()}`;
     $('#run-pill').className = 'pill ' + st.cls;
 
     const noteBits = [];
@@ -430,22 +492,22 @@
     /* kpis */
     const kpis = [
       {
-        label: '已实现盈亏',
-        value: fmtSignedMoney(data.pnl?.closedRealizedPnl),
-        cls: (data.pnl?.closedRealizedPnl || 0) > 0 ? 'pos' : ((data.pnl?.closedRealizedPnl || 0) < 0 ? 'neg' : ''),
-        sub: `${data.pnl?.closedCount ?? '—'} 笔平仓 · 历史账本 ${fmtShortDate(pnlSource?.asOf)}`
-      },
-      {
-        label: '账户现金',
-        value: account.cash != null ? fmtMoney(account.cash, 0) : '—',
-        cls: '',
-        sub: `总敞口 ${fmtMoney(account.grossExposure, 0)} · 权益 ${fmtMoney(account.equity ?? equity, 0)}`
+        label: '累计收益',
+        value: fmtPct(performanceData.totalReturnPct, 2, true),
+        cls: (performanceData.totalReturnPct || 0) > 0 ? 'pos' : ((performanceData.totalReturnPct || 0) < 0 ? 'neg' : ''),
+        sub: `${fmtSignedMoney(performanceData.totalPnl)} · 最大回撤 ${fmtPct(performanceData.maxDrawdownPct, 2)}`
       },
       {
         label: '当前持仓',
         value: fmtNum(positions.length || (lastRun.positions || []).length),
         cls: '',
-        sub: `账本 ${fmtShortDate(ledgerSource?.asOf)}`
+        sub: `现金 ${fmtMoney(account.cash, 0)} · 敞口 ${fmtMoney(account.grossExposure, 0)}`
+      },
+      {
+        label: '近 7 日成交',
+        value: fmtNum(activity.fills7d),
+        cls: '',
+        sub: `${activity.placements7d ?? 0} 笔下单 · ${activity.intents7d ?? 0} 意向`
       },
       {
         label: '资金对账',
@@ -460,6 +522,74 @@
         <div class="kpi-value ${k.cls}">${esc(k.value)}</div>
         <div class="kpi-sub">${esc(k.sub)}</div>
       </article>`).join('');
+
+    /* delivery */
+    const deliverySource = sources.find((s) => s.key === 'activity');
+    const activeRuleCount = strategyRules.filter((r) => r.state === 'active').length;
+    const testedRules = strategyRules.filter((r) => (r.sampleSize ?? 0) > 0);
+    const testedPnl = testedRules.reduce((sum, r) => sum + (r.realizedPnl ?? 0), 0);
+    $('#delivery-asof').textContent = '更新于 ' + fmtDateTime(deliverySource?.asOf);
+    const delivery = [
+      {
+        label: '周期运行',
+        value: fmtNum(activity.runsTotal),
+        sub: `${activity.runs7d ?? 0} 个 / 7天 · ${activity.success7d ?? 0} 成功`
+      },
+      {
+        label: '真实下单',
+        value: fmtNum(activity.placements7d),
+        sub: `${activity.intents7d ?? 0} 意向 · ${activity.refused7d ?? 0} 拒绝`
+      },
+      {
+        label: '策略证据',
+        value: `${activeRuleCount} / ${strategyRules.length}`,
+        sub: `${testedRules.length} 条有样本 · ${fmtSignedMoney(testedPnl)}`
+      },
+      {
+        label: '回测闸门',
+        value: research
+          ? research.activation === 'benchmark_ahead'
+            ? '基准领先'
+            : research.activation === 'selection_likely_noise'
+              ? '疑似噪声'
+              : '规则领先'
+          : '—',
+        sub: research ? `${research.ruleId} · PBO ${fmtPct(research.pbo, 1)}` : '暂无记录'
+      }
+    ];
+    $('#delivery-grid').innerHTML = delivery.map((item) => `
+      <div class="delivery-item">
+        <div class="delivery-label">${esc(item.label)}</div>
+        <div class="delivery-value">${esc(item.value)}</div>
+        <div class="delivery-sub">${esc(item.sub)}</div>
+      </div>`).join('');
+
+    /* research */
+    const researchPanel = $('#research-panel');
+    if (research) {
+      researchPanel.hidden = false;
+      $('#research-asof').textContent = '记录 ' + fmtDateTime(research.recordedAt);
+      const ruleState = strategyRules.find((r) => r.ruleId === research.ruleId)?.state;
+      const cells = [
+        ['规则', research.ruleId, research.ruleTrialId || ''],
+        ['窗口', `${research.fromDate || '—'} — ${research.toDate || '—'}`, `${research.instruments ?? '—'} 个标的 · ${research.trials ?? '—'} 组试验`],
+        ['规则 CAGR', fmtPct(research.rule?.cagr, 2), `最大回撤 ${fmtPct(research.rule?.maxDrawdown, 2)}`],
+        ['SPY 基准', fmtPct(research.benchmark?.cagr, 2), `最大回撤 ${fmtPct(research.benchmark?.maxDrawdown, 2)}`],
+        ['过拟合概率', fmtPct(research.pbo, 1), research.selectionLikelyNoise ? '判定为噪声' : '未判定为噪声'],
+        ['结论', research.activation === 'benchmark_ahead' ? '基准领先' : research.activation === 'selection_likely_noise' ? '疑似噪声' : '规则领先', ruleState === 'retired' ? '规则已退役' : '规则仍在册']
+      ];
+      $('#research-grid').innerHTML = cells.map(([label, value, note]) => `
+        <div class="research-cell">
+          <div class="research-label">${esc(label)}</div>
+          <div class="research-value">${esc(value)}</div>
+          <div class="research-note">${esc(note)}</div>
+        </div>`).join('');
+      $('#research-foot').textContent = research.activation === 'benchmark_ahead'
+        ? '规则跑输同市场 SPY 基准，未获得激活依据；回测记录只作证据，不构成收益预测。'
+        : '回测记录只作策略激活/退役证据，不构成收益预测。';
+    } else {
+      researchPanel.hidden = true;
+    }
 
     /* positions */
     if (positions.length > 0) {
@@ -596,7 +726,7 @@
         <td>${modeLabel(r.mode)}</td>
         <td><span class="pill ${s.cls}">${esc(s.label)}</span></td>
         <td>${esc(outcomeLabel(r.outcome))}</td>
-        <td class="num">${r.refusalCount == null ? '—' : r.refusalCount}</td>
+        <td class="num">${r.reportedPlacements ?? '—'} / ${r.tradeIntentCount ?? '—'}<br><span class="sub">拒 ${r.refusalCount ?? 0}</span></td>
         <td><span class="sub">${esc(blockLabel(r.blockReason))}</span></td>
       </tr>`;
     }).join('');

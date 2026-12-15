@@ -42,6 +42,15 @@ export const ITERATION_BOUNDS = Object.freeze({
   timidDrawdownPct: 3,
   /** Above this drawdown, the book is taking too much risk. */
   aggressiveDrawdownPct: 20,
+  /**
+   * A parameter change is a decision made from past results; one or two sessions
+   * cannot distinguish an edge from a single day's noise (G6). This is deliberately
+   * far below the 20-session promotion threshold — iterating on Paper must stay
+   * responsive — but it stops a lone lucky/unlucky session from re-tuning the book.
+   * 2026-12-07 changed top1 vol18→vol26 on a single session; that is the case this
+   * floor exists to prevent.
+   */
+  minSessions: 3,
 });
 
 export type IterationDiagnosis =
@@ -101,14 +110,20 @@ export function planStrategyIteration(input: {
   const notes: string[] = [];
 
   const hasEvidence = economics.trades.fills > 0 && ret !== null && dd !== null;
+  const enoughSessions = economics.window.sessions >= ITERATION_BOUNDS.minSessions;
   let diagnosis: IterationDiagnosis;
   let rationale: string;
   let nextTopN: number | null = null;
   let nextVol: number | null = null;
 
-  if (!hasEvidence) {
+  if (!hasEvidence || !enoughSessions) {
     diagnosis = "insufficient_data";
-    rationale = "no fills or no equity series; nothing to iterate on yet";
+    rationale = !hasEvidence
+      ? "no fills or no equity series; nothing to iterate on yet"
+      : `only ${economics.window.sessions} session(s) since activation; need ${ITERATION_BOUNDS.minSessions} before re-tuning on a single day's noise`;
+    notes.push(
+      `session floor ${ITERATION_BOUNDS.minSessions} keeps parameter changes from being driven by one lucky/unlucky session`,
+    );
   } else if (dd < ITERATION_BOUNDS.timidDrawdownPct && ret <= 0) {
     // The book barely moved and still lost money. That is not a strategy that
     // needs tuning; it is a strategy that never took a position worth taking.

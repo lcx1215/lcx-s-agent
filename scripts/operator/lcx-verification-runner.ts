@@ -113,12 +113,13 @@ function classifyCommand(raw: string): CommandVerdict {
   }
 
   // Family 2: local node/vitest/tsgo/tsx/oxlint/oxfmt verification binaries.
-  // They must resolve under the repo's node_modules/.bin or be the node binary
-  // invoking a repo-local script — never a global PATH lookup.
-  const localBin = path.join(REPO_ROOT, "node_modules", ".bin", bin);
-  const isLocalBin = Boolean(bin) && fsSyncExists(localBin);
+  // They must resolve inside the repo's node_modules or be the node binary
+  // invoking a repo-local script — never a global PATH lookup. Resolving the
+  // package bin entry (and running it with process.execPath) works on Windows
+  // too, where `.bin` shims are `.cmd` wrappers that execFile cannot start.
+  const toolArgv = repoLocalToolArgv(bin, rest);
   const isNode = bin === "node" || bin.endsWith("/node");
-  if (!isLocalBin && !isNode) {
+  if (!toolArgv && !isNode) {
     return { runnable: false, command, reason: "binary_not_repo_local" };
   }
 
@@ -143,14 +144,41 @@ function classifyCommand(raw: string): CommandVerdict {
     };
   }
 
-  // Pin to the repo-local binary by absolute path. Strip a leading `-` flag
-  // from `.bin` shims only when present (none of the accepted tools need it).
   return {
     runnable: true,
     command,
-    argv: [localBin, ...rest],
+    argv: toolArgv as string[],
     stdoutTail: "repo-local verification",
   };
+}
+
+const REPO_LOCAL_TOOL_PACKAGES: Record<string, string> = {
+  vitest: "vitest",
+  tsx: "tsx",
+  tsgo: "@typescript/native-preview",
+  oxlint: "oxlint",
+  oxfmt: "oxfmt",
+};
+
+function repoLocalToolArgv(bin: string, rest: string[]): string[] | null {
+  const packageName = REPO_LOCAL_TOOL_PACKAGES[bin];
+  if (!packageName) {
+    return null;
+  }
+  try {
+    const packageDir = path.join(REPO_ROOT, "node_modules", packageName);
+    const manifest = JSON.parse(
+      fsSync.readFileSync(path.join(packageDir, "package.json"), "utf8"),
+    ) as { bin?: string | Record<string, string> };
+    const relative = typeof manifest.bin === "string" ? manifest.bin : manifest.bin?.[bin];
+    if (!relative) {
+      return null;
+    }
+    const entry = path.resolve(packageDir, relative);
+    return fsSyncExists(entry) ? [process.execPath, entry, ...rest] : null;
+  } catch {
+    return null;
+  }
 }
 
 // Sync existence is used only for an allowlist decision, not for reading state.

@@ -130,7 +130,8 @@ export type FinanceIntradayTradeDecisionCandidate = Readonly<{
     | "opening_range_stop"
     | "reward_target"
     | "pre_close"
-    | "opening_range_flip_exit";
+    | "opening_range_flip_exit"
+    | "earnings_exit";
   signalReferencePrice: number;
   signalReferencePriceAt: string;
   stopPrice?: number;

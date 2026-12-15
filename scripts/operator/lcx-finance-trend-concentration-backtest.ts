@@ -36,127 +36,21 @@ import {
   collectFinanceBacktestCloses,
   runFinanceBacktestTrials,
   appendFinanceBacktestRecord,
-  type FinanceBacktestSignal,
 } from "../../src/agents/finance-backtest-engine.js";
-import {
-  annualisedVol,
-  FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES,
-} from "../../src/agents/finance-daily-strategy.js";
 import { createChinaReachableUsEodHistoryCollectionAdapter } from "../../src/agents/finance-free-market-collection-adapters.js";
 import { resolveFinanceStateDir } from "../../src/agents/finance-state-dir.js";
+import {
+  makeTrendSignal,
+  spyBuyAndHoldSignal,
+  TREND_BACKTEST_WARMUP_CLOSES,
+} from "../../src/agents/finance-trend-backtest-signal.js";
 
 const LIVE_UNIVERSE = ["SPY", "QQQ", "IWM", "EFA", "EEM", "TLT", "GLD", "DBC"] as const;
-const LOOKBACK_MONTHS = 12;
 
 function valueAfter(args: readonly string[], flag: string): string | undefined {
   const index = args.indexOf(flag);
   return index >= 0 ? args[index + 1] : undefined;
 }
-
-function monthKey(date: string): string {
-  return date.slice(0, 7);
-}
-
-function addMonths(key: string, delta: number): string {
-  const [year, month] = key.split("-").map(Number);
-  const total = year * 12 + (month - 1) - delta;
-  const newYear = Math.floor(total / 12);
-  const newMonth = (total % 12) + 1;
-  return `${newYear}-${String(newMonth).padStart(2, "0")}`;
-}
-
-type MonthEndBar = Readonly<{ date: string; close: number; index: number }>;
-
-/** One bar per calendar month: the last available (date, close, index) pair in that month. */
-function monthEndBars(dates: readonly string[], closes: readonly number[]): MonthEndBar[] {
-  const byMonth = new Map<string, MonthEndBar>();
-  for (let index = 0; index < dates.length; index += 1) {
-    const key = monthKey(dates[index]);
-    const existing = byMonth.get(key);
-    if (!existing || dates[index] > existing.date) {
-      byMonth.set(key, { date: dates[index], close: closes[index], index });
-    }
-  }
-  return [...byMonth.values()].toSorted((a, b) => a.date.localeCompare(b.date));
-}
-
-/**
- * Exact replication of `financeMonthlyTrendReturn` + `lastCompletedMonthEnd` for one
- * instrument's available history (already sliced to the signal's visibility boundary by the
- * caller). Returns undefined when either anchor month is missing -- never a nearest-month
- * substitute, matching production's refusal to fill a missing calendar month with a proxy.
- */
-function monthlyTrendSignal(
-  availableDates: readonly string[],
-  availableCloses: readonly number[],
-  asOfDate: string,
-): Readonly<{ totalReturn: number; vol: number }> | undefined {
-  const months = monthEndBars(availableDates, availableCloses);
-  const asOfMonth = monthKey(asOfDate);
-  const anchor = months.toReversed().find((bar) => monthKey(bar.date) < asOfMonth);
-  if (!anchor) {
-    return undefined;
-  }
-  const priorMonthKey = addMonths(monthKey(anchor.date), LOOKBACK_MONTHS);
-  const prior = months.find((bar) => monthKey(bar.date) === priorMonthKey);
-  if (!prior || !(prior.close > 0) || !(anchor.close > 0)) {
-    return undefined;
-  }
-  const totalReturn = anchor.close / prior.close - 1;
-  const volWindow = availableCloses.slice(-FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES);
-  const vol = annualisedVol(volWindow);
-  if (!Number.isFinite(vol) || vol <= 0) {
-    return undefined;
-  }
-  return { totalReturn, vol };
-}
-
-/**
- * `topN === undefined` replicates the live rule exactly: every instrument with a positive
- * signal holds, weighted by inverse volatility. `topN` ranks positive-signal instruments by
- * total-return strength and keeps only the strongest `topN`, still inverse-vol weighted among
- * those kept -- the concentrated variant under test.
- */
-function makeTrendSignal(topN: number | undefined, volTarget?: number): FinanceBacktestSignal {
-  return ({ dates, closesByInstrument, index }) => {
-    const asOfDate = dates[index];
-    const availableDates = dates.slice(0, index);
-    const signals: { instrument: string; totalReturn: number; vol: number }[] = [];
-    for (const instrument of closesByInstrument.keys()) {
-      const availableCloses = (closesByInstrument.get(instrument) ?? []).slice(0, index);
-      const signal = monthlyTrendSignal(availableDates, availableCloses, asOfDate);
-      if (signal && signal.totalReturn > 0) {
-        signals.push({ instrument, totalReturn: signal.totalReturn, vol: signal.vol });
-      }
-    }
-    const held =
-      topN === undefined
-        ? signals
-        : signals.toSorted((a, b) => b.totalReturn - a.totalReturn).slice(0, topN);
-    const inverseSum = held.reduce((sum, row) => sum + 1 / row.vol, 0);
-    // The live riskBudget scales the whole selected basket down to an annualised volatility
-    // target. For the top-1 variant that is exactly the chosen instrument's own vol; for a
-    // multi-name basket this script would need the basket correlation, so it stays unscaled
-    // and the caller is told that the target applies to the top-1 trial only.
-    const exposure =
-      volTarget === undefined
-        ? 1
-        : held.length === 1 && Number.isFinite(held[0].vol) && held[0].vol > 0
-          ? Math.min(1, volTarget / held[0].vol)
-          : 1;
-    const weights = new Map<string, number>();
-    for (const row of held) {
-      weights.set(row.instrument, inverseSum > 0 ? (1 / row.vol / inverseSum) * exposure : 0);
-    }
-    return weights;
-  };
-}
-
-/** SPY buy-and-hold: the same honest baseline the 2026-11-24 note compared against. */
-const spyBuyAndHoldSignal: FinanceBacktestSignal = ({ closesByInstrument }) =>
-  new Map(
-    [...closesByInstrument.keys()].map((instrument) => [instrument, instrument === "SPY" ? 1 : 0]),
-  );
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -199,10 +93,7 @@ async function main(): Promise<void> {
   console.log(`aligned trading days: ${dates.length} (${dates[0]} .. ${dates.at(-1)})`);
   // The monthly signal needs a real 253-close vol window plus 12 months of month-end history
   // before it can say anything; start evaluating only once that warm-up has passed.
-  const evaluationStartIndex = Math.min(
-    dates.length - 1,
-    FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES + 260,
-  );
+  const evaluationStartIndex = Math.min(dates.length - 1, TREND_BACKTEST_WARMUP_CLOSES);
 
   const trials = [
     { trialId: "live_rule_replica_all_positive_invvol", signal: makeTrendSignal(undefined) },

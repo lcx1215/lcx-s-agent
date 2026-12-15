@@ -7,11 +7,7 @@
     "node --import tsx scripts/operator/lcx-zero-output-attribution.ts --json --limit 10",
     "node --import tsx scripts/operator/lcx-self-audit.ts --json"
   ],
-  "allowedPaths": [
-    "scripts/operator/",
-    "src/agents/",
-    "test/operator/"
-  ],
+  "allowedPaths": ["scripts/operator/", "src/agents/", "test/operator/"],
   "maxIterations": 2,
   "maxConsecutiveFailures": 2
 }

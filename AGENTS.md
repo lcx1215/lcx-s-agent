@@ -3,6 +3,11 @@
 This file is the canonical repository contract. `CLAUDE.md` is a symlink to
 this file — edit here only.
 
+**New here? Read `ORIENTATION.md` first** — a short entry card with the goal,
+read order, current verified breakpoint, and the "do not re-do" list. Also read
+`RE-VERIFY-GATE.md` — the mandatory re-measure rule for conflicting signals.
+Both point back here; neither replaces this contract.
+
 LCX Agent is the standalone product at https://github.com/lcx1215/lcx-s-agent.
 Historical runtime identifiers are compatibility-only; upstream is lineage, not
 another source or release authority. Global collaboration rules apply; this file
@@ -67,6 +72,18 @@ The contract is a gate against mis-fixing, not a licence to explain away zero ou
 - **A reported error is not a repaired error.** Naming a failure, classifying it or
   repeating a disclaimer leaves the defect in place. Trace it to the owning layer and
   fix that layer, or state plainly that it is unfixed.
+- **Do not manufacture the expensive path to chase a gate (2026-12-15, ~9 CNY burned).**
+  `lcx-finance-research-run` defaults to `directAnswer` (~2-4 model calls). Adding
+  `--full-review` flips `directAnswer=false` and enters a 19-call review DAG. I added it
+  to chase a quality-gate failure and burned most of a fresh top-up on two full-review
+  runs (one killed at 11 min) plus short-call probes. Before any paid `--live` run: read
+  the default architecture in project MEMORY, use the cheapest path that answers the
+  question, and measure model-call count from the receipt (`quality.execution.modelCallCount`
+  / `usage`) — do not assume. Escalating flags changes cost by an order of magnitude;
+  treat every added `--full-review`/`--execute-modules`/`--full` as a spend decision.
+  Two paths can both fail yet fail differently: `quality:false reason=skipped:direct_answer_no_review_requested`
+  means "designed not to review, no execution authority", NOT a quality defect. Read the
+  reason before spending to "fix" it.
 - **Inaction is not the same as care.** Declining to touch a running system preserves
   the appearance of safety while the defect stays live. Choosing not to act is a
   decision that needs the same evidence as acting.
@@ -227,7 +244,11 @@ thought about, not about any one file.
 - _Measuring the system with the system's own instruments._ Self-graded quality gates,
   self-assessment that reported `events=0` while events existed, detectors that can go
   blind. For a trading system the only external ground truth is a fill and a change in
-  cash. Everything else is self-referential.
+  cash. Everything else is self-referential. A detector can also fail the other way:
+  flagging healthy state as a fault. When it names a path or object, first confirm that
+  path is actually loaded by the process it claims to watch — an independent CLI that
+  spawns fresh never leaves a resident process on old code, so demanding a restart for
+  its edit is noise that teaches you to ignore the detector.
 
 **Wrong logic.**
 

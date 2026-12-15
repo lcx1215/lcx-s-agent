@@ -13,9 +13,11 @@
  * Usage:
  *   node --import tsx scripts/operator/lcx-self-audit.ts --json [--write]
  */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { describeUnreadableSource, isAbsentFailure } from "../../src/infra/unreadable-source.js";
 
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
 const WORKSPACE = path.join(process.env.HOME ?? "", ".openclaw", "workspace");
@@ -441,8 +443,119 @@ async function checkFailingCronJobs(findings: Finding[]): Promise<void> {
   }
 }
 
+/**
+ * A detector that cannot read its own evidence is worse than no detector: it returns a
+ * clean report while blind. The individual checkers silently skip unreadable inputs (a
+ * corrupt JSONL line must not hide the others), so this one makes the blind spot visible.
+ * Required paths are those the running system necessarily produced; an absent cron file
+ * is allowed (cron may genuinely be unconfigured) but a present-yet-unreadable one is not.
+ */
+export async function checkEvidenceAvailability(
+  findings: Finding[],
+  options: {
+    required?: readonly string[];
+    optional?: readonly string[];
+  } = {},
+): Promise<void> {
+  const runsPath = path.join(REPO_ROOT, "state", "finance", "daily-cycle-runs.jsonl");
+  const cronPath = path.join(process.env.HOME ?? "", ".openclaw", "cron", "jobs.json");
+  const required = options.required ?? [runsPath];
+  const optional = options.optional ?? [cronPath];
+  for (const [label, paths] of [
+    ["required", required],
+    ["optional", optional],
+  ] as const) {
+    for (const p of paths) {
+      try {
+        // Actually read, not just access(): a path that is a directory, or readable in
+        // name but not content, passes access() yet still blinds the downstream reader.
+        await fs.readFile(p);
+      } catch (err) {
+        const src = describeUnreadableSource(p, err);
+        // A missing optional source can be honest ("never configured"); a source that
+        // exists but cannot be read is never honest, for either class.
+        if (label === "optional" && isAbsentFailure(src)) {
+          continue;
+        }
+        findings.push({
+          id: `evidence-${src.status}:${path.basename(p)}`,
+          severity: "error",
+          kind: "evidence_unavailable",
+          claim: `self-audit can read ${label} evidence ${path.basename(p)}`,
+          reality: `${src.status} (code=${src.code}): the detectors that depend on this file are blind and currently report no finding`,
+          evidence: [{ source: p, detail: `status=${src.status} code=${src.code}` }],
+        });
+      }
+    }
+  }
+}
+
+/**
+ * The resident processes load code from disk once; a source commit after their recorded
+ * gitHead means the running binaries can still be the old code. Compare the identity's
+ * commit to HEAD over the paths the services actually load. Pure docs/cards/state changes
+ * are excluded — flagging those would be a false alarm that disables the whole check.
+ */
+export async function checkRuntimeCodeDrift(
+  findings: Finding[],
+  options: { identityPath?: string; repoRoot?: string } = {},
+): Promise<void> {
+  const identityPath =
+    options.identityPath ?? path.join(REPO_ROOT, "state", "finance", "runtime-identity.json");
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+  let gitHead: string;
+  try {
+    const identity = JSON.parse(await fs.readFile(identityPath, "utf8")) as { gitHead?: string };
+    if (typeof identity.gitHead !== "string" || identity.gitHead.length === 0) {
+      return;
+    }
+    gitHead = identity.gitHead;
+  } catch {
+    return;
+  }
+  let out: string;
+  try {
+    out = execFileSync("git", ["diff", "--name-only", `${gitHead}..HEAD`], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+  } catch {
+    return;
+  }
+  // Only paths the resident processes import into memory need a restart. operator CLIs
+  // are spawned fresh per use (they read the newest source on launch), so including every
+  // scripts/operator file made an independent-tool edit raise a false "restart required".
+  // The scheduler entry itself is the exception: it IS the resident process.
+  const loadedSource = out
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        /^src\/(agents|infra|config)\//.test(line) ||
+        line === "scripts/operator/lcx-finance-scheduler.ts",
+    );
+  if (loadedSource.length === 0) {
+    return;
+  }
+  findings.push({
+    id: "runtime-code-drift",
+    severity: "warn",
+    kind: "runtime_code_drift",
+    claim: "the resident scheduler/serve run the code recorded in their runtime-identity",
+    reality:
+      `${loadedSource.length} loaded-source path(s) changed since identity gitHead ` +
+      `${gitHead.slice(0, 12)}; a restart may be required for the running process to use them`,
+    evidence: [
+      { source: identityPath, detail: `identity gitHead=${gitHead}` },
+      { source: "git diff", detail: loadedSource.slice(0, 20).join(", ") },
+    ],
+  });
+}
+
 export async function runSelfAudit(): Promise<AuditReport> {
   const findings: Finding[] = [];
+  await checkEvidenceAvailability(findings);
+  await checkRuntimeCodeDrift(findings);
   await checkDeclaredPaths(findings);
   await checkSucceededButEmpty(findings);
   await checkDeclaredTools(findings);

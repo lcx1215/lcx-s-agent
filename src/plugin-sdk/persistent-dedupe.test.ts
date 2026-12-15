@@ -25,7 +25,9 @@ describe("createPersistentDedupe", () => {
     const filePath = path.join(root, "dedupe.json");
     await fs.writeFile(
       `${filePath}.lock`,
-      JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+      // Another live process owns the lock: a lock naming this very process is
+      // treated by file-lock as an orphan left by a failed unlink.
+      JSON.stringify({ pid: process.ppid, createdAt: new Date().toISOString() }),
     );
     const compatibility = createPersistentDedupe({
       ttlMs: 10_000,
@@ -64,7 +66,7 @@ describe("createPersistentDedupe", () => {
     const before = await fs.readFile(filePath, "utf8");
     await fs.writeFile(
       `${filePath}.lock`,
-      JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+      JSON.stringify({ pid: process.ppid, createdAt: new Date().toISOString() }),
     );
     const compatibility = createPersistentDedupe(options);
     await expect(compatibility.checkAndRecord("unknown")).rejects.toThrow();

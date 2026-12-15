@@ -161,11 +161,15 @@ describe("readFinanceLinkHealth bar source consistency", () => {
       ok: true,
       severity: "info",
     });
+    // Two different sources disagreeing on one close is ordinary cross-source spread, not a
+    // same-basis conflict: rule readiness reads a single basis and is not withheld by it. The
+    // check passes and reports the spread separately (see the 307778-false-FAIL case fixed
+    // 2026-12-12).
     expect(health.checks.find((check) => check.id === "bar_source_consistency")).toMatchObject({
-      ok: false,
-      severity: "warn",
-      summary: expect.stringContaining("1 instrument/date close conflict"),
-      detail: { conflictCount: 1 },
+      ok: true,
+      severity: "info",
+      summary: expect.stringContaining("all-source price difference"),
+      detail: { conflictCount: 0, allSourceDivergentDates: 1 },
     });
   });
 

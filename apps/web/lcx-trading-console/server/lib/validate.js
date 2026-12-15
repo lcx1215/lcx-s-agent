@@ -8,6 +8,9 @@ const TOP_LEVEL_KEYS = new Set([
   'positions',
   'fills',
   'reconciliation',
+  'performance',
+  'activity',
+  'research',
   'equityHistory',
   'pnl',
   'moneyLoop',
@@ -125,9 +128,13 @@ export function validatePublicSnapshot(data, { now = Date.now(), checkClock = tr
     }
   }
 
-  for (const key of ['meta', 'status', 'account', 'pnl', 'moneyLoop', 'strategy', 'alpha', 'market', 'roles', 'reconciliation']) {
+  for (const key of ['meta', 'status', 'account', 'performance', 'activity', 'pnl', 'moneyLoop', 'strategy', 'alpha', 'market', 'roles', 'reconciliation']) {
     if (!isObject(data[key])) {errors.push(`root.${key}:not_object`);}
   }
+  if (data.research !== null && !isObject(data.research)) {
+    errors.push('root.research:not_object');
+  }
+  if (!('research' in data)) {errors.push('root.research:missing');}
   for (const key of ['equityHistory', 'positions', 'fills', 'runs']) {
     if (!Array.isArray(data[key])) {errors.push(`root.${key}:not_array`);}
   }

@@ -19,6 +19,11 @@ import path from "node:path";
 import { readFinanceBarLedger, type FinanceBar } from "./finance-bar-ledger.js";
 import { latestCompletedWeekdaySessionDate } from "./finance-cycle-schedule.js";
 import {
+  adjustClosesForSplits,
+  readFinanceStockSplits,
+  type FinanceStockSplit,
+} from "./finance-massive-corporate-actions.js";
+import {
   detectFinanceMarketRegime,
   type FinanceMarketRegimeReadout,
 } from "./finance-regime-detection.js";
@@ -197,9 +202,15 @@ function instrumentBrief(params: {
   instrument: string;
   role: FinanceMarketRegimeBriefInstrument["role"];
   bars: readonly FinanceBar[];
+  /** Splits used to forward-adjust the series so a split is not read as a loss. */
+  splits?: readonly FinanceStockSplit[];
 }): { brief: FinanceMarketRegimeBriefInstrument; divergentDates: number } {
   const { closes, divergentDates } = closesByDate(params.bars);
-  const values = closes.map((entry) => entry.close);
+  // The ledger stores unadjusted closes; forward-adjust so a 1:4 split (CRWD -74.9%) does not
+  // enter returns, volatility or the 200-day average as a crash. Splits at/after the latest
+  // date leave the latest close untouched, so `lastClose` still equals the tape.
+  const adjustedCloses = adjustClosesForSplits(closes, params.splits ?? []);
+  const values = adjustedCloses.map((entry) => entry.close);
   const returns = values
     .slice(-(126 + 1))
     .flatMap((value, index, window) =>
@@ -285,6 +296,28 @@ export async function buildFinanceMarketRegimeBrief(params: {
   const entries: FinanceMarketRegimeBriefInstrument[] = [];
   const stale: { instrument: string; lastDate: string }[] = [];
   let divergentDates = 0;
+  // Only instruments whose recent window contains a >35% one-day move can be a split. Query
+  // splits for those alone: the MASSIVE free tier is 5/min, and a full-universe sweep would
+  // cost minutes every pass for a handful of real corporate actions.
+  const splitSuspects: string[] = [];
+  for (const instrument of requested) {
+    const bars = byInstrument.get(instrument) ?? [];
+    if (bars.length < 2) {
+      continue;
+    }
+    const tail = closesByDate(bars).closes.slice(-128);
+    for (let index = 1; index < tail.length; index += 1) {
+      const prev = tail[index - 1].close;
+      const cur = tail[index].close;
+      if (prev > 0 && cur > 0 && Math.abs(cur / prev - 1) > 0.35) {
+        splitSuspects.push(instrument);
+        break;
+      }
+    }
+  }
+  const splitsByInstrument = await readFinanceStockSplits(splitSuspects, {
+    directory: params.directory,
+  });
   for (const instrument of requested) {
     const bars = byInstrument.get(instrument) ?? [];
     if (bars.length === 0) {
@@ -295,9 +328,11 @@ export async function buildFinanceMarketRegimeBrief(params: {
         ? ("core+active_rule" as const)
         : ("core" as const)
       : ("active_rule" as const);
+    const splits = splitsByInstrument.get(instrument);
     const result = instrumentBrief({
       instrument,
       role,
+      ...(splits === undefined ? {} : { splits }),
       bars,
     });
     entries.push(result.brief);
@@ -307,7 +342,15 @@ export async function buildFinanceMarketRegimeBrief(params: {
     }
   }
   const eligibleBreadth = [...byInstrument.entries()]
-    .map(([instrument, bars]) => ({ instrument, closes: closesByDate(bars).closes }))
+    .map(([instrument, bars]) => ({
+      instrument,
+      // Same split adjustment as instrumentBrief: an unadjusted split drags the 200-day
+      // average down and miscounts "above200" for a symbol that merely split.
+      closes: adjustClosesForSplits(
+        closesByDate(bars).closes,
+        splitsByInstrument.get(instrument) ?? [],
+      ),
+    }))
     .filter(({ closes }) => closes.length >= 200);
   const lastDates = new Map<string, number>();
   for (const entry of eligibleBreadth) {

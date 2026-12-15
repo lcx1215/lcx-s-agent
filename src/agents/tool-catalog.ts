@@ -511,6 +511,33 @@ const CORE_TOOL_DEFINITIONS: CoreToolDefinition[] = [
     includeInOpenClawGroup: true,
   },
   {
+    id: "finance_context_pack",
+    label: "finance_context_pack",
+    description:
+      "Read a bounded, compressed view of the active finance book: account, positions, protection, open orders, unresolved claims, realized-outcome feedback, active rules, recent runs and next actions. Raw ledgers stay in SQLite; a failed section is reported as unavailable instead of aborting the pack. Read-only; no order, policy or credential change",
+    sectionId: "memory",
+    profiles: ["coding"],
+    includeInOpenClawGroup: true,
+  },
+  {
+    id: "finance_trade_intent",
+    label: "finance_trade_intent",
+    description:
+      "Compile one agent trade intent (instrument, side, size/notional, stop, thesis) with the same owner the daily cycle uses, and report the size it would take plus every refusal. Proposal only: it never places an order and holds no execution authority. Never changes policy, credentials, budget or provider config; never invents a fill",
+    sectionId: "memory",
+    profiles: ["coding"],
+    includeInOpenClawGroup: true,
+  },
+  {
+    id: "finance_wake",
+    label: "finance_wake",
+    description:
+      "Schedule one bounded follow-up for the resident finance scheduler, or read the retained wake queue. A wake is a durable request, not an order: day/night still run through the normal cycle and its safety gate, and maintenance only observes the book. Max 7 days ahead; failed wakes retry at most three times",
+    sectionId: "memory",
+    profiles: ["coding"],
+    includeInOpenClawGroup: true,
+  },
+  {
     id: "finance_market_regime_read",
     label: "finance_market_regime_read",
     description:

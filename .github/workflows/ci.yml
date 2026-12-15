@@ -120,6 +120,9 @@ jobs:
     if: needs.docs-scope.outputs.docs_only != 'true' && (github.event_name == 'push' || needs.changed-scope.outputs.run_node == 'true')
     env:
       LCX_TEST_BUILT_SDK: "1"
+      # vmForks accumulates module state across hundreds of files and OOM'd at the
+      # 6 GB heap cap on CI; forks resets per file and reports failures reliably.
+      OPENCLAW_TEST_VM_FORKS: "0"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

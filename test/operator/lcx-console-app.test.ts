@@ -8,7 +8,7 @@ import { buildApp } from "../../scripts/operator/lcx-console-app.ts";
 // undouble-clickable: Info.plist must declare CFBundleExecutable and the binary
 // must exist. Now native WKWebView (not a Chrome --app shell), so no browser
 // process should be spawned when the owner opens the app.
-describe("LCX Console app bundle", () => {
+describe.skipIf(process.platform !== "darwin")("LCX Console app bundle", () => {
   const built: string[] = [];
 
   afterEach(() => {

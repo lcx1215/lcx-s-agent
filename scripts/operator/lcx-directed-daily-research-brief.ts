@@ -1036,7 +1036,16 @@ export async function readDirectedDailyCases(options: {
         section.contentAcceptance = "review_required";
       }
     } catch (error) {
-      section.gaps.push(error instanceof Error ? error.message : "case_read_failed");
+      // fs/VM errors can come from another realm under vmForks, where `instanceof Error`
+      // is false and the concrete cause (e.g. ENOENT) would be lost.
+      const message =
+        error !== null &&
+        typeof error === "object" &&
+        "message" in error &&
+        typeof (error as { message?: unknown }).message === "string"
+          ? (error as { message: string }).message
+          : "case_read_failed";
+      section.gaps.push(message);
     }
   }
   options.signal?.throwIfAborted();

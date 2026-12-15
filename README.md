@@ -28,7 +28,7 @@ of the code that produced it:
   bridge. The bridge exposes a read-only `business_status` tool so an agent must see
   real equity, positions and fills _before_ claiming progress.
 
-### What is verifiable today
+## What is verifiable today
 
 Rather than describe capabilities, the repo ships the checks:
 
@@ -63,7 +63,7 @@ detector.
 
 ## A live public ledger you can open
 
-**https://37n90lk8w51noqtuzzo.traesite.cn** — a read-only projection of the running
+**[https://37n90lk8w51noqtuzzo.traesite.cn](https://37n90lk8w51noqtuzzo.traesite.cn)** — a read-only projection of the running
 paper book: equity curve, day/night cycle status, current positions, recent fills,
 reconciliation state, closed P&L and active rules. It is the closest thing to a
 public window into the system, and it is deliberately one-way.

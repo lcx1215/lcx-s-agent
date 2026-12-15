@@ -23,6 +23,21 @@ import { MoomooBridgeClient } from "./finance-moomoo-bridge.js";
 
 export type MoomooIntradayFeed = "iex" | "sip";
 
+/**
+ * The broker caps history-kline reads at 100/day with a rolling release. Once it says the
+ * allowance is spent, retrying every tick only burns bridge round-trips (2026-12-10: 896
+ * failed ticks). Remember the UTC day that was refused in-process so subsequent ticks
+ * degrade immediately; a process restart clears this, and if the broker still has no
+ * allowance the next real read re-arms it. This is a request throttle, not a trade gate —
+ * no order path reads it.
+ */
+let historyQuotaExhaustedOn: string | undefined;
+const HISTORY_QUOTA_TOKENS = ["额度不足", "quota", "limit exceeded", "100/100"];
+function isHistoryQuotaRefusal(message: string): boolean {
+  const lower = message.toLowerCase();
+  return HISTORY_QUOTA_TOKENS.some((token) => lower.includes(token.toLowerCase()));
+}
+
 export class MoomooIntradayBarsUnavailableError extends Error {
   constructor(
     readonly observation: {
@@ -77,13 +92,53 @@ export async function syncMoomooIntradayBars(options: {
   const ownsClient = options.client === undefined;
 
   try {
-    const response = await client.getKlines(
-      instrument,
-      options.start,
-      options.end,
-      options.intervalSeconds,
-      signal,
-    );
+    const utcDay = observedAt.slice(0, 10);
+    let response: Awaited<ReturnType<MoomooBridgeClient["getKlines"]>>;
+    if (historyQuotaExhaustedOn === utcDay) {
+      // Same UTC day already refused allowance: degrade without another bridge call.
+      throw new MoomooIntradayBarsUnavailableError({
+        instrument,
+        intervalSeconds: options.intervalSeconds,
+        feed: options.feed,
+        start: options.start,
+        end: options.end,
+        observedAt,
+        barsReceived: 0,
+        closedBarsAccepted: 0,
+      });
+    }
+    try {
+      response = await client.getKlines(
+        instrument,
+        options.start,
+        options.end,
+        options.intervalSeconds,
+        signal,
+      );
+    } catch (error) {
+      // The venue quota / OpenD failure arrives as a plain bridge RuntimeError, not as
+      // this module's typed "no bars" error. The monitor's degradation path recognises
+      // only the typed class, so an unwrapped quota refusal aborted the whole tick
+      // (2026-12-10: 896 `tick failed` from the 100/day history-kline cap). Carry the
+      // cause into the typed observation so the tick degrades instead of crashing.
+      // Abort is never swallowed: it must still stop the resident.
+      if (signal.aborted) {
+        throw error;
+      }
+      if (error instanceof Error && isHistoryQuotaRefusal(error.message)) {
+        historyQuotaExhaustedOn = utcDay;
+      }
+      throw new MoomooIntradayBarsUnavailableError({
+        instrument,
+        intervalSeconds: options.intervalSeconds,
+        feed: options.feed,
+        start: options.start,
+        end: options.end,
+        observedAt,
+        barsReceived: 0,
+        closedBarsAccepted: 0,
+      });
+    }
     signal.throwIfAborted();
 
     // Only keep bars whose interval has fully closed at observation time; an

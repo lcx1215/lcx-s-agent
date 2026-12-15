@@ -21,9 +21,18 @@ import { dirname } from "node:path";
 import { readFinanceBarLedger, type FinanceBar } from "./finance-bar-ledger.js";
 import { chartStructureSignal, computeChartStructure } from "./finance-chart-structure.js";
 import { resolveFinanceCredentialEnv } from "./finance-credential-env.js";
-import { parseAvPublishedAgeDays, type NewsItem } from "./finance-evidence-window.js";
+import {
+  defaultEvidenceWindow,
+  parseAvPublishedAgeDays,
+  type NewsItem,
+} from "./finance-evidence-window.js";
 import { createFmpFreeBasicEodCollectionAdapter } from "./finance-free-market-collection-adapters.js";
 import { analystTargetSignal } from "./finance-fundamental-signal.js";
+import {
+  insiderPeriodAgeDays,
+  insiderSentimentSignal,
+  type InsiderSentimentPeriod,
+} from "./finance-insider-signal.js";
 import {
   MACRO_LOOKBACK_OBSERVATIONS,
   createPublicFredMacroSeriesSupplier,
@@ -282,6 +291,69 @@ function defaultNewsFor(
 }
 
 /**
+ * Insider sentiment from Finnhub's monthly mspr series (free tier: verified 2026-12-12,
+ * AAPL returned month-by-month `{year, month, change, mspr}`). The signal generator existed
+ * but was never wired into the batch, so insider flow was a capability the plane owned and
+ * never used. Returns the latest month only: mspr is a monthly aggregate, and an older month
+ * would describe a regime the price bars no longer match.
+ */
+function defaultInsiderFor(
+  env: Record<string, unknown>,
+): ((instrument: string) => Promise<InsiderSentimentPeriod | undefined>) | undefined {
+  const apiKey = keyFrom(env, "FINNHUB_API_KEY");
+  if (apiKey.length === 0) {
+    return undefined;
+  }
+  return async (instrument) => {
+    const fetchImpl = createFinanceUncachedFetch();
+    const to = new Date().toISOString().slice(0, 10);
+    const from = new Date(Date.now() - 120 * 86_400_000).toISOString().slice(0, 10);
+    const url =
+      "https://finnhub.io/api/v1/stock/insider-sentiment?symbol=" +
+      encodeURIComponent(instrument) +
+      "&from=" +
+      from +
+      "&to=" +
+      to +
+      "&token=" +
+      encodeURIComponent(apiKey);
+    const response = await fetchImpl(url, { headers: {} });
+    const payload = JSON.parse(response.body) as {
+      data?: Array<{ year?: unknown; month?: unknown; change?: unknown; mspr?: unknown }>;
+    };
+    const rows = Array.isArray(payload.data) ? payload.data : [];
+    const nowMs = Date.now();
+    const candidates = rows.flatMap((row) => {
+      const year = Number(row.year);
+      const month = Number(row.month);
+      const mspr = Number(row.mspr);
+      if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(mspr)) {
+        return [];
+      }
+      const change = Number(row.change);
+      const period: InsiderSentimentPeriod = {
+        year,
+        month,
+        mspr,
+        change: Number.isFinite(change) ? change : 0,
+      };
+      // The newest row is often the month still in progress; its mspr is a partial
+      // aggregate. Skip months whose end is in the future and take the latest closed
+      // month, otherwise insiderSentimentSignal would silence this whole source.
+      const ageDays = insiderPeriodAgeDays(period, nowMs);
+      if (ageDays === null || ageDays < 0) {
+        return [];
+      }
+      return [period];
+    });
+    const latest = candidates
+      .toSorted((left, right) => left.year * 100 + left.month - (right.year * 100 + right.month))
+      .at(-1);
+    return latest === undefined ? undefined : latest;
+  };
+}
+
+/**
  * Bars the system already recorded, used when a live provider will not serve the instrument.
  *
  * This is the loop reading back what it persisted. Free tiers are entitled to a subset of symbols
@@ -372,6 +444,12 @@ async function collectOne(params: {
    * one fewer source. Injectable so sampling is testable without the network.
    */
   newsFor?: (instrument: string) => Promise<NewsReading>;
+  /**
+   * Insider sentiment supplier (Finnhub monthly mspr). The signal generator already existed but
+   * was never wired into the batch, so the plane only ever had price/macro/analyst sources.
+   * Absent without a key; the instrument then simply has one fewer source.
+   */
+  insiderFor?: (instrument: string) => Promise<InsiderSentimentPeriod | undefined>;
   warn: (message: string) => void;
 }): Promise<BatchRecord> {
   const { instrument, asOf } = params;
@@ -526,6 +604,31 @@ async function collectOne(params: {
     }
   }
 
+  // Insider flow: management buying their own stock is a view the price, macro and analyst
+  // sources do not contain. Only a non-`hold` reading is pushed — the generator already
+  // returns hold inside its deadband, and a hold adds a source without adding information.
+  if (params.insiderFor !== undefined) {
+    try {
+      const period = await params.insiderFor(instrument);
+      if (period !== undefined) {
+        // mspr is a monthly aggregate, so the window is a month: a 30-day horizon gives a
+        // 120-day lookback, which admits the current and previous month without reaching
+        // into a stale regime.
+        const signal = insiderSentimentSignal(period, {
+          observedAt: asOf,
+          window: defaultEvidenceWindow({ horizonDays: 30 }),
+        });
+        if (signal.direction !== "hold") {
+          signals.push(signal);
+        }
+      }
+    } catch (error) {
+      params.warn(
+        "insider leg failed for " + instrument + ": " + scrub(String(error)).slice(0, 120),
+      );
+    }
+  }
+
   // News: a third independent source, and the only one that reacts to events rather than to
   // price or to a published series. It is also the weakest, and says nothing at all on a thin
   // or neutral cohort.
@@ -588,6 +691,8 @@ export async function runResearchBatch(
     macroFor?: (seriesId: string) => Promise<readonly MacroObservation[]>;
     /** News supplier. Defaults to Alpha Vantage when a key is configured, otherwise no news source. */
     newsFor?: (instrument: string) => Promise<NewsReading>;
+    /** Insider sentiment supplier. Defaults to Finnhub when a key is configured, otherwise no insider source. */
+    insiderFor?: (instrument: string) => Promise<InsiderSentimentPeriod | undefined>;
     /** Bars already in the book. Defaults to the finance bar ledger; the last resort when no provider serves an instrument. */
     barFor?: (instrument: string) => Promise<readonly FinanceBar[]>;
     warn?: (message: string) => void;
@@ -662,6 +767,7 @@ export async function runResearchBatch(
       targetAdapters,
       macroFor: params.macroFor ?? defaultMacroFor(env),
       newsFor: params.newsFor ?? defaultNewsFor(env),
+      insiderFor: params.insiderFor ?? defaultInsiderFor(env),
       barFor,
       warn,
     });

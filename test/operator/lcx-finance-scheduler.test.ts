@@ -23,6 +23,7 @@ import {
   inspectFinanceResearchReceiptPersistence,
   describeFinanceCycleExecution,
   parseFinanceSchedulerArgs,
+  withPaperReadinessOverride,
   resolveActiveIntradayRule,
   resolveActiveIntradayRules,
   runFinanceRetiredIntradayExitTick,
@@ -1081,6 +1082,42 @@ it("keeps provider heartbeat off by default and supports an explicit diagnostic 
   expect(
     parseFinanceSchedulerArgs(["--loop", "--no-source-heartbeat"]).sourceHeartbeatEnabled,
   ).toBe(false);
+});
+
+describe("paper day execution forwards the owner-explicit readiness override; live never does", () => {
+  const dayPlaceArgv = [
+    "--json",
+    "--mode",
+    "day",
+    "--place",
+    "--venue",
+    "moomoo:paper",
+    "--dir",
+    "state/finance",
+  ];
+  const allowFlag = "--allow-unready-paper";
+  const apply = (argv: string[], stage: "execution" | "research_preflight" = "execution") =>
+    withPaperReadinessOverride(stage, { argv }).argv;
+
+  it("injects the flag exactly once for a paper day execution with placement", () => {
+    expect(apply(dayPlaceArgv).filter((a) => a === allowFlag)).toHaveLength(1);
+  });
+
+  it("never injects for live, bare moomoo, night, non-execution stages, or no placement", () => {
+    for (const argv of [
+      dayPlaceArgv.map((a) => (a === "moomoo:paper" ? "moomoo:live" : a)),
+      dayPlaceArgv.map((a) => (a === "moomoo:paper" ? "moomoo" : a)),
+      dayPlaceArgv.map((a) => (a === "day" ? "night" : a)),
+      dayPlaceArgv.filter((a) => a !== "--place"),
+    ]) {
+      expect(apply(argv)).not.toContain(allowFlag);
+    }
+    expect(apply(dayPlaceArgv, "research_preflight")).not.toContain(allowFlag);
+  });
+
+  it("respects an explicit declaration without duplicating it", () => {
+    expect(apply([...dayPlaceArgv, allowFlag]).filter((a) => a === allowFlag)).toHaveLength(1);
+  });
 });
 
 it("parses a resident event-driven intraday monitor without granting placement", () => {
@@ -6677,6 +6714,38 @@ it("reads a premarket attempt's outcome from the stdout it captured", () => {
   expect(readPremarketResearchAttempt(directory, "2026-10-27")).toBeNull();
 });
 
+it("marks a dead child with an empty stdout as failed, but leaves a live one pending", () => {
+  // 2026-12-14: an attempt whose child died at startup left a 0-byte stdout, so
+  // JSON.parse threw and the outcome stayed unset forever — recharge could never resume.
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-premarket-empty-stdout-"));
+  const etDate = "2026-12-14";
+  // A pid that cannot be alive: far beyond any real process on this host.
+  const deadPid = 2_147_483_647;
+  fs.writeFileSync(
+    path.join(directory, `premarket-research-${etDate}.json`),
+    `${JSON.stringify({ startedAt: "2026-12-14T05:00:49.249Z", pid: deadPid, etDate, attempts: 1 })}\n`,
+  );
+  fs.writeFileSync(path.join(directory, `premarket-research-${etDate}.attempt-1.stdout.json`), "");
+  const failed = readPremarketResearchAttempt(directory, etDate)!;
+  expect(failed.outcome).toBe("failed");
+  expect(failed.failureClass).toBe("child_exited_without_receipt");
+  expect(typeof failed.completedAt).toBe("string");
+  // An abort with no receipt is visible but must NOT enter the quota-replay whitelist,
+  // otherwise a crash would become an unbounded retry loop.
+  expect(premarketResearchResumeDue(failed, new Date(Date.now() + 86_400_000))).toBe(false);
+
+  // A live child with an empty stdout is still running, not a failure.
+  const liveDir = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-premarket-live-stdout-"));
+  fs.writeFileSync(
+    path.join(liveDir, `premarket-research-${etDate}.json`),
+    `${JSON.stringify({ startedAt: "2026-12-14T05:00:49.249Z", pid: process.pid, etDate, attempts: 1 })}\n`,
+  );
+  fs.writeFileSync(path.join(liveDir, `premarket-research-${etDate}.attempt-1.stdout.json`), "");
+  const pending = readPremarketResearchAttempt(liveDir, etDate)!;
+  expect(pending.outcome).toBeUndefined();
+  expect(pending.failureClass).toBeUndefined();
+});
+
 it("reads a provider stop out of a needs_review receipt's committee role errors", () => {
   // Real 2026-11-09..11 shape: the child emits a full `needs_review` receipt with no
   // top-level `failure`; only the committee role error says the provider refused us.
@@ -6763,7 +6832,7 @@ it("resumes a premarket run only when the provider stopped it, after the backoff
   ).toBe(false);
 });
 
-it("spawns premarket attempt 2 only after the quota backoff and captures each attempt separately", () => {
+it("spawns premarket attempt 2 only after the quota backoff and captures each attempt separately", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-10-26T12:00:00.000Z"));
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-premarket-resume-"));
@@ -6777,7 +6846,7 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
     researchResumeEnabled: true,
   } as never;
 
-  startPremarketResearch(root, options);
+  await startPremarketResearch(root, options);
   expect(mocks.spawn).toHaveBeenCalledTimes(1);
   const recordPath = path.join(directory, "premarket-research-2026-10-26.json");
   expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).attempts).toBe(1);
@@ -6787,7 +6856,7 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   ).toBe(true);
 
   // Same tick again: nothing new is spawned while the attempt has no outcome.
-  startPremarketResearch(root, options);
+  await startPremarketResearch(root, options);
   expect(mocks.spawn).toHaveBeenCalledTimes(1);
 
   // The child aborts on billing. Inside the backoff, still no resume. The attempt's
@@ -6800,12 +6869,12 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   );
   const endedAt = new Date("2026-10-26T12:00:00.000Z");
   fs.utimesSync(stdoutPath, endedAt, endedAt);
-  startPremarketResearch(root, options);
+  await startPremarketResearch(root, options);
   expect(mocks.spawn).toHaveBeenCalledTimes(1);
 
   // Past the 30 min backoff the same ET date is replayed as attempt 2.
   vi.setSystemTime(new Date("2026-10-26T12:31:00.000Z"));
-  startPremarketResearch(root, options);
+  await startPremarketResearch(root, options);
   expect(mocks.spawn).toHaveBeenCalledTimes(2);
   expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).attempts).toBe(2);
   expect(stderrMessages.join("")).toContain(
@@ -6836,6 +6905,65 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   // normalizeControllerEvidence rejects timestamps newer than --as-of; both come from
   // the same instant so the hand-off cannot be rejected at the child's boundary.
   expect(spawnedArgs[spawnedArgs.indexOf("--as-of") + 1]).toBe(evidence[0].timestamp);
+});
+
+it("re-points a declared premarket portfolio context to the active same-form successor", async () => {
+  // 2026-12-15: every premarket attempt failed with "portfolio strategies are not active
+  // in the controller ledger at asOf: trend_risk_normalised_v2_top1_vol18" because the
+  // premarket child received the raw declared context while the day preflight resolved it.
+  const contextPath = path.join(directory, "scheduler-research-portfolio-context.json");
+  fs.writeFileSync(
+    contextPath,
+    JSON.stringify({ accountId: "2942168", venue: "moomoo", activeStrategyIds: ["trend_old"] }),
+  );
+  const basis = {
+    form: "cross_asset_trend",
+    instruments: ["SPY"],
+    emits: "target_weights",
+    schedule: { kind: "monthly", at: "last_trading_day", timezone: "America/New_York" },
+    body: { question: "premarket fixture" },
+  } as const;
+  await declareFinanceStrategyRule(directory, {
+    ...basis,
+    kind: "declared",
+    ruleId: "trend_old",
+    observedAt: "2026-11-01T00:00:00Z",
+  });
+  await activateFinanceStrategyRule(directory, {
+    kind: "activated",
+    ruleId: "trend_old",
+    observedAt: "2026-11-01T00:00:00Z",
+  });
+  await declareFinanceStrategyRule(directory, {
+    ...basis,
+    kind: "declared",
+    ruleId: "trend_new",
+    observedAt: "2026-12-01T00:00:00Z",
+  });
+  await activateFinanceStrategyRule(directory, {
+    kind: "activated",
+    ruleId: "trend_new",
+    observedAt: "2026-12-01T00:00:00Z",
+  });
+  await retireFinanceStrategyRule(directory, {
+    kind: "retired",
+    ruleId: "trend_old",
+    reason: "superseded",
+    observedAt: "2026-12-01T00:00:00Z",
+  });
+
+  mocks.spawn.mockImplementation(() => fakeDetachedChild(999_999_991));
+  const options = {
+    researchPlan: { ask: "what matters this week", contextPath },
+    premarketResearchEnabled: true,
+    researchResumeEnabled: true,
+  } as never;
+  await startPremarketResearch({ directory, source: "explicit" as const }, options);
+  expect(mocks.spawn).toHaveBeenCalledTimes(1);
+  const args = mocks.spawn.mock.calls.at(-1)![1] as string[];
+  const handedPath = args[args.indexOf("--portfolio-context") + 1];
+  expect(handedPath).not.toBe(contextPath);
+  expect(JSON.parse(fs.readFileSync(handedPath, "utf8")).activeStrategyIds).toEqual(["trend_new"]);
 });
 
 describe("intraday placement venue boundary", () => {

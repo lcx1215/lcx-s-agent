@@ -1216,8 +1216,11 @@ describe("finance market collection registry", () => {
   });
 
   it("returns a blocked receipt when no optional collection provider is configured", async () => {
+    // options_chain is no longer a valid probe for "no provider configured": the keyless Nasdaq
+    // chain adapter now serves it without any credential (2026-12-12). company_profile still
+    // depends on a keyed provider, so with no keys the registry must report blocked, not ready.
     const receipt = await runFinanceMarketCollectionRefresh({
-      request: { ...EQUITY_REQUEST, collection: "options_chain" },
+      request: { ...EQUITY_REQUEST, collection: "company_profile" },
       adapters: createFinanceMarketCollectionRegistry(),
     });
     expect(receipt.status).toBe("blocked");
