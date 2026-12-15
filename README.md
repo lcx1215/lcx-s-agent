@@ -1,10 +1,10 @@
 # LCX Agent
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](#)
-[![TypeScript](https://img.shields.io/badge/built%20with-TypeScript-blue.svg)](#)
-[![Resident agent](https://img.shields.io/badge/runtime-resident%20process-green.svg)](#)
-[![moomoo](https://img.shields.io/badge/venue-moomoo-orange.svg)](#)
+![macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)
+![TypeScript](https://img.shields.io/badge/built%20with-TypeScript-blue.svg)
+![Resident agent](https://img.shields.io/badge/runtime-resident%20process-green.svg)
+![moomoo](https://img.shields.io/badge/venue-moomoo-orange.svg)
 
 ![LCX Agent architecture](docs/assets/lcx-agent-architecture.png)
 
