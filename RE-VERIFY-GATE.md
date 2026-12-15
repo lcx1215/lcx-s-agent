@@ -57,6 +57,11 @@ log line names an object the ledger says is retired; an explanation needs a
    `~/.openclaw/workspace/logs/rsi-ledger`; a hand-rolled CAGR/drawdown showed SPY
    maxDD −10.9% vs the engine's −34.1%. Read the path and metric the code actually
    uses; a number from the wrong source is not evidence, it is noise with a unit.
+7. **A detector's path set does not match its subject** — a drift check that scanned all
+   of `scripts/operator/` demanded a restart after editing a tool that spawns fresh per
+   use. Before believing a detector's alarm, confirm the thing it flagged is actually
+   held by the process it watches. A false alarm is not harmless: it trains you to
+   ignore the detector when the real fault arrives.
 
 ## One question before every conclusion
 

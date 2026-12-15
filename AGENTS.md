@@ -232,7 +232,11 @@ thought about, not about any one file.
 - _Measuring the system with the system's own instruments._ Self-graded quality gates,
   self-assessment that reported `events=0` while events existed, detectors that can go
   blind. For a trading system the only external ground truth is a fill and a change in
-  cash. Everything else is self-referential.
+  cash. Everything else is self-referential. A detector can also fail the other way:
+  flagging healthy state as a fault. When it names a path or object, first confirm that
+  path is actually loaded by the process it claims to watch — an independent CLI that
+  spawns fresh never leaves a resident process on old code, so demanding a restart for
+  its edit is noise that teaches you to ignore the detector.
 
 **Wrong logic.**
 
