@@ -13,6 +13,7 @@
  * Usage:
  *   node --import tsx scripts/operator/lcx-self-audit.ts --json [--write]
  */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -441,8 +442,63 @@ async function checkFailingCronJobs(findings: Finding[]): Promise<void> {
   }
 }
 
+/**
+ * The resident processes load code from disk once; a source commit after their recorded
+ * gitHead means the running binaries can still be the old code. Compare the identity's
+ * commit to HEAD over the paths the services actually load. Pure docs/cards/state changes
+ * are excluded — flagging those would be a false alarm that disables the whole check.
+ */
+export async function checkRuntimeCodeDrift(
+  findings: Finding[],
+  options: { identityPath?: string; repoRoot?: string } = {},
+): Promise<void> {
+  const identityPath =
+    options.identityPath ?? path.join(REPO_ROOT, "state", "finance", "runtime-identity.json");
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+  let gitHead: string;
+  try {
+    const identity = JSON.parse(await fs.readFile(identityPath, "utf8")) as { gitHead?: string };
+    if (typeof identity.gitHead !== "string" || identity.gitHead.length === 0) {
+      return;
+    }
+    gitHead = identity.gitHead;
+  } catch {
+    return;
+  }
+  let out: string;
+  try {
+    out = execFileSync("git", ["diff", "--name-only", `${gitHead}..HEAD`], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+  } catch {
+    return;
+  }
+  const loadedSource = out
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => /^(src\/agents|src\/infra|src\/config|scripts\/operator)\//.test(line));
+  if (loadedSource.length === 0) {
+    return;
+  }
+  findings.push({
+    id: "runtime-code-drift",
+    severity: "warn",
+    kind: "runtime_code_drift",
+    claim: "the resident scheduler/serve run the code recorded in their runtime-identity",
+    reality:
+      `${loadedSource.length} loaded-source path(s) changed since identity gitHead ` +
+      `${gitHead.slice(0, 12)}; a restart may be required for the running process to use them`,
+    evidence: [
+      { source: identityPath, detail: `identity gitHead=${gitHead}` },
+      { source: "git diff", detail: loadedSource.slice(0, 20).join(", ") },
+    ],
+  });
+}
+
 export async function runSelfAudit(): Promise<AuditReport> {
   const findings: Finding[] = [];
+  await checkRuntimeCodeDrift(findings);
   await checkDeclaredPaths(findings);
   await checkSucceededButEmpty(findings);
   await checkDeclaredTools(findings);

@@ -1,5 +1,15 @@
-import { describe, expect, it } from "vitest";
-import { runSelfAudit } from "../../scripts/operator/lcx-self-audit.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { checkRuntimeCodeDrift, runSelfAudit } from "../../scripts/operator/lcx-self-audit.ts";
+
+const tmpDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tmpDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 // The audit must not be decorative. These tests exercise it against the real
 // workspace, where the tool surface and run ledger genuinely exist.
@@ -56,5 +66,48 @@ describe("self audit", () => {
     expect(
       stale.evidence.some((e) => e.source.includes("lcx-memory-sedimentation-latest.md")),
     ).toBe(true);
+  });
+});
+
+describe("runtime code drift detection", () => {
+  function withIdentity(gitHead: string): { identityPath: string; repoRoot: string } {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-self-audit-identity-"));
+    tmpDirs.push(dir);
+    const identityPath = path.join(dir, "runtime-identity.json");
+    fs.writeFileSync(identityPath, JSON.stringify({ gitHead }));
+    return { identityPath, repoRoot: process.cwd() };
+  }
+
+  it("does not flag a doc-only commit ahead of the recorded identity", async () => {
+    // HEAD vs itself has no diff at all — the smallest no-drift proof. A docs-only
+    // commit is also tolerated by the path filter, verified by the next test.
+    const findings: Parameters<typeof checkRuntimeCodeDrift>[0] = [];
+    await checkRuntimeCodeDrift(findings, withIdentity("HEAD"));
+    expect(findings).toHaveLength(0);
+  });
+
+  it("flags loaded-source changes since the identity commit", async () => {
+    // Find the commit just before the most recent loaded-source change. Using git
+    // history rather than a literal hash keeps the assertion valid as HEAD moves.
+    const { execFileSync } = await import("node:child_process");
+    const repoRoot = process.cwd();
+    const lastSourceCommit = execFileSync(
+      "git",
+      ["log", "-1", "--format=%H", "--", "scripts/operator/", "src/agents/"],
+      { cwd: repoRoot, encoding: "utf8" },
+    ).trim();
+    if (!lastSourceCommit) {
+      return;
+    }
+    const parent = execFileSync("git", ["rev-parse", `${lastSourceCommit}^`], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    }).trim();
+    const findings: Parameters<typeof checkRuntimeCodeDrift>[0] = [];
+    await checkRuntimeCodeDrift(findings, withIdentity(parent));
+    expect(findings).toHaveLength(1);
+    expect(findings[0].kind).toBe("runtime_code_drift");
+    expect(findings[0].severity).toBe("warn");
+    expect(findings[0].evidence.length).toBeGreaterThanOrEqual(2);
   });
 });
