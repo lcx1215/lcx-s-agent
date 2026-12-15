@@ -149,6 +149,9 @@ const WORKFLOW_SURFACES = [
   "src/agents/tools/module-learning-pipeline-plan-tool.ts",
   "src/agents/tools/module-learning-pipeline-review-tool.ts",
   "scripts/operator/lcx-external-channel-status.ts",
+  "scripts/operator/lcx-self-audit.ts",
+  "scripts/operator/lcx-rsi-loop.ts",
+  "scripts/operator/lcx-finance-artifact-archive.ts",
 ] as const;
 
 const PROOF_SURFACES = [
@@ -561,7 +564,14 @@ const MIND_MODEL_LANES: MindModelLane[] = [
       "Make the agent's own macro architecture visible enough for future Codex or Claude sessions.",
     headTerms: ["LCX Agent Mind Model", "god-view", "workflow closure"],
     workflowTerms: ["lcx-mind-model", "mind-model-consistency", "MIND_MODEL_LANES"],
-    proofTerms: ["lcx-mind-model", "mind-model-consistency"],
+    proofTerms: [
+      "lcx-mind-model",
+      "mind-model-consistency",
+      "runtime_code_drift",
+      "evidence_unavailable",
+      "lcx-rsi-loop",
+      "lcx-finance-artifact-archive",
+    ],
     boundaryTerms: ["local_mind_model_only", "liveTouched", "providerConfigTouched"],
     nextAction:
       "Run lcx-mind-model when a future edit risks forgetting adjacent workflows or proof surfaces.",
