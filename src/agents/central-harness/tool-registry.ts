@@ -203,6 +203,30 @@ const SYSTEM_HEALTH_OWNERS: readonly OwnerCommand[] = [
     args: ["--json"],
     boundary: ["research_only", "self_audit_read_only"],
   },
+  // Read-only view of the recursive self-improvement loop's evidence and ledger.
+  // Dry-run only: the planner and gated_edit carry write authority, this owner does not.
+  {
+    id: "rsiStatus",
+    script: "scripts/operator/lcx-rsi-loop.ts",
+    args: ["--config", "ops/architecture/rsi-config.json", "--dry-run", "--json"],
+    boundary: ["research_only", "rsi_observation_dry_run_only"],
+  },
+  // What the factory would archive. Dry-run by default: the archiver is applied weekly
+  // by the scheduler, never by a model-reachable owner call.
+  {
+    id: "archiveStatus",
+    script: "scripts/operator/lcx-finance-artifact-archive.ts",
+    args: ["--dir", "state/finance", "--json"],
+    boundary: ["research_only", "artifact_archive_dry_run_only"],
+  },
+  // Venue-aware data-link health: bar supply, source consistency, rule universe,
+  // holdings priceability and settlement supply. Read-only, never places an order.
+  {
+    id: "linkHealth",
+    script: "scripts/operator/lcx-finance-link-health.ts",
+    args: ["--json"],
+    boundary: ["research_only", "finance_link_health_read_only"],
+  },
   // Why a cycle produced no trades. Turns `ok:true` + zero output into a named
   // cause, so the brain can see that a "successful" night placed nothing.
   {

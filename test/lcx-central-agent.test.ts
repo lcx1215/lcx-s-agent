@@ -300,6 +300,14 @@ const EXPECTED_READ_ONLY_OWNER_IDS = [
   "strategyRulePerformance",
   // The single gated write owner: append-only manual broker reconciliation.
   "ledgerReconcile",
+  // Self-observation surfaces: audit of claims vs reality, why a cycle placed nothing,
+  // recursive self-improvement evidence, and what the factory would archive. All dry-run.
+  "selfAudit",
+  "zeroOutputAttribution",
+  "memorySedimentationCheck",
+  "rsiStatus",
+  "archiveStatus",
+  "linkHealth",
 ] as const;
 
 function perception(overrides: Partial<CentralPerception> = {}): CentralPerception {
