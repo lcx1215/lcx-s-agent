@@ -13,8 +13,8 @@ let package = Package(
         .executable(name: "swabble", targets: ["SwabbleCLI"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/steipete/Commander.git", exact: "0.3.0"),
-        .package(url: "https://github.com/apple/swift-testing", exact: "6.2.0"),
+        .package(url: "https://github.com/steipete/Commander.git", exact: "0.3.1"),
+        .package(url: "https://github.com/apple/swift-testing", exact: "6.4.3"),
     ],
     targets: [
         .target(
