@@ -481,3 +481,28 @@ jobs:
 
       - name: Run ${{ matrix.task }} (${{ matrix.runtime }})
         run: ${{ matrix.command }}
+
+  # Single aggregate gate for branch protection and auto-merge: succeeds only when
+  # every CI job (including all matrix shards) succeeded or was skipped by scope.
+  ci-gate:
+    name: ci-gate
+    if: always()
+    needs:
+      - docs-scope
+      - changed-scope
+      - build-artifacts
+      - release-check
+      - checks
+      - check
+      - deadcode
+      - check-docs
+      - skills-python
+      - secrets
+      - checks-windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when any CI job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: |
+          echo "A CI job failed or was cancelled"
+          exit 1
