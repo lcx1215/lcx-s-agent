@@ -522,10 +522,18 @@ export async function checkRuntimeCodeDrift(
   } catch {
     return;
   }
+  // Only paths the resident processes import into memory need a restart. operator CLIs
+  // are spawned fresh per use (they read the newest source on launch), so including every
+  // scripts/operator file made an independent-tool edit raise a false "restart required".
+  // The scheduler entry itself is the exception: it IS the resident process.
   const loadedSource = out
     .split("\n")
     .map((line) => line.trim())
-    .filter((line) => /^(src\/agents|src\/infra|src\/config|scripts\/operator)\//.test(line));
+    .filter(
+      (line) =>
+        /^src\/(agents|infra|config)\//.test(line) ||
+        line === "scripts/operator/lcx-finance-scheduler.ts",
+    );
   if (loadedSource.length === 0) {
     return;
   }

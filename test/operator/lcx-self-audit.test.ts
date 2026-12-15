@@ -97,7 +97,14 @@ describe("runtime code drift detection", () => {
     const repoRoot = process.cwd();
     const lastSourceCommit = execFileSync(
       "git",
-      ["log", "-1", "--format=%H", "--", "scripts/operator/", "src/agents/"],
+      [
+        "log",
+        "-1",
+        "--format=%H",
+        "--",
+        "src/agents/",
+        "scripts/operator/lcx-finance-scheduler.ts",
+      ],
       { cwd: repoRoot, encoding: "utf8" },
     ).trim();
     if (!lastSourceCommit) {
@@ -113,6 +120,38 @@ describe("runtime code drift detection", () => {
     expect(findings[0].kind).toBe("runtime_code_drift");
     expect(findings[0].severity).toBe("warn");
     expect(findings[0].evidence.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("does not flag a change to an independent operator CLI as resident code drift", async () => {
+    // operator CLIs spawn fresh and read the newest source on launch. Only the
+    // scheduler entry itself is resident; a mind-model/edit must not demand a restart.
+    const { execFileSync } = await import("node:child_process");
+    const repoRoot = process.cwd();
+    const changed = execFileSync("git", ["diff", "--name-only", "HEAD~1..HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    })
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (
+      !changed.some(
+        (line) =>
+          line.startsWith("scripts/operator/") && !line.endsWith("lcx-finance-scheduler.ts"),
+      )
+    ) {
+      return; // HEAD~1 did not touch an independent operator; nothing to assert here.
+    }
+    if (changed.some((line) => /^src\/(agents|infra|config)\//.test(line))) {
+      return; // a mixed commit is not a clean assertion of this rule.
+    }
+    const parent = execFileSync("git", ["rev-parse", "HEAD~1"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    }).trim();
+    const findings: Parameters<typeof checkRuntimeCodeDrift>[0] = [];
+    await checkRuntimeCodeDrift(findings, withIdentity(parent));
+    expect(findings).toHaveLength(0);
   });
 });
 
