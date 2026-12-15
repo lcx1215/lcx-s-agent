@@ -431,7 +431,10 @@ async function prepareBatch(
       },
     },
     controllerEvidence: native.nativeOptions.controllerEvidence,
-    timeoutMs: 10_000,
+    // Execution budget for behavior fixtures, not a deadline probe. Slow Windows
+    // runners exceeded 10s before reaching the assertion. Cancellation fixtures
+    // that deliberately test the deadline override this with their own short limit.
+    timeoutMs: 30_000,
   };
   return { native, host, manifest, options };
 }
@@ -447,7 +450,7 @@ it("holds the original third task before Caseflow persistence when generic Quali
       ...native.nativeOptions,
       taskId: request.taskId,
       requestSha256: hash(bytes),
-      timeoutMs: 10_000,
+      timeoutMs: 30_000,
     });
     expect(result.taskExecution).toMatchObject({
       status: "held",
@@ -504,7 +507,7 @@ it("keeps a healthy private 35ms source eligible while the explicit timeout faul
     const batch = native.nativeOptions.researchOptions.batchOptions;
     const result = await executeDirectedDailyResearchTask({
       ...native.nativeOptions,
-      timeoutMs: 10_000,
+      timeoutMs: 30_000,
       researchOptions: {
         ...native.nativeOptions.researchOptions,
         batchOptions: {
@@ -578,7 +581,7 @@ async function preparePublishedDirectedReview(
           : {}),
         ...(missingWatchlist ? { researchOptions: native.nativeOptions.researchOptions } : {}),
       })
-    : await executeDirectedDailyResearchTask({ ...native.nativeOptions, timeoutMs: 10_000 });
+    : await executeDirectedDailyResearchTask({ ...native.nativeOptions, timeoutMs: 30_000 });
   if (!execution.caseBindingsSource) {
     await saveBatchProof("whole-admission-execution-held", workspace, execution);
     throw new Error(
