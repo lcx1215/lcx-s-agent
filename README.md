@@ -8,8 +8,9 @@
 ![Resident agent](https://img.shields.io/badge/runtime-resident%20process-green.svg)
 ![moomoo](https://img.shields.io/badge/venue-moomoo-orange.svg)
 
-> Most AI trading demos run once and call it a win. This one runs every day on
-> your own machine — and publishes the receipts, including the days it made nothing.
+> Just like a trader needs a desk they can trust, an AI agent needs a system it
+> can verify. This one runs every day on your own machine — and publishes the
+> receipts, including the days it made nothing.
 
 **LCX Agent** is an open-source trading system and personal AI research
 operating system that stays resident on one machine. Every decision leaves a
@@ -43,6 +44,18 @@ node --import tsx scripts/operator/lcx-finance-resident-status.ts --json
 Requires Node.js 22+ and pnpm 10+. See [Development](#development) for more.
 You can also just [open the public ledger](#a-live-public-ledger-you-can-open) — no install needed.
 
+## Bring your own agent
+
+Have your AI agent read [`skills/lcx-agent/SKILL.md`](skills/lcx-agent/SKILL.md)
+to connect in seconds — one message, no manual setup:
+
+> Read skills/lcx-agent/SKILL.md from this repository and follow it to observe
+> the LCX Agent system.
+
+It teaches the agent the real read-only surfaces (`business_status`, the resident
+status command, the public ledger) and the hard boundary: an outside agent
+observes and reports, it never places orders or calls a green test a result.
+
 ## Who it's for
 
 - **Want to own your stack?** Data and investment logic stay local; changing
@@ -57,6 +70,7 @@ You can also just [open the public ledger](#a-live-public-ledger-you-can-open) �
 | Looking for                 | Go to                                                                   |
 | --------------------------- | ----------------------------------------------------------------------- |
 | Checks you can run today    | [What is verifiable today](#what-is-verifiable-today)                   |
+| Connect your own agent      | [Bring your own agent](#bring-your-own-agent)                           |
 | The live public ledger      | [A live public ledger you can open](#a-live-public-ledger-you-can-open) |
 | How research is disciplined | [Finance research discipline](#finance-research-discipline)             |
 | Commands and setup          | [Development](#development)                                             |
