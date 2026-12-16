@@ -8,29 +8,58 @@
 ![Resident agent](https://img.shields.io/badge/runtime-resident%20process-green.svg)
 ![moomoo](https://img.shields.io/badge/venue-moomoo-orange.svg)
 
-An open-source trading system and personal AI research operating system that runs
-on one machine, stays resident, and is built around a single hard rule: **only a
-real run's business result counts as progress.**
+> Most AI trading demos run once and call it a win. This one runs every day on
+> your own machine — and publishes the receipts, including the days it made nothing.
 
-Most agent projects demo a loop that works once. This one is engineered around the
-opposite problem — what happens when a loop silently stops working. Every layer
-keeps a durable receipt, and every claim has to survive a check that is independent
-of the code that produced it:
+**LCX Agent** is an open-source trading system and personal AI research
+operating system that stays resident on one machine. Every decision leaves a
+durable, independently checked record, and a read-only public ledger shows what
+the system actually did — not what its tests claim.
 
-- **A resident process, not a cron of one-shot scripts.** `serve` (loopback HTTP)
-  and the finance `scheduler` stay alive under launchd; the scheduler owns the
-  day/night cycles, the position book, reconciliation and one shared execution gate.
-- **Evidence gates between every layer.** A green test is not a business result, a
-  stored source is not learned capability, and a receipt is not model-weight
-  absorption. Those distinctions are enforced in code, not in prose.
-- **One execution venue, one authority path.** moomoo is the only trading venue
-  (`:paper` for verification, `:live` for real money). Paper authorization never
-  grants live authority; live needs separate authorization for the declared venue,
-  instrument, size and run.
-- **A conversation front-end that is not the system.** The interactive UI is
-  DeepSeek Harness on loopback, reaching the system through a read/gated-edit MCP
-  bridge. The bridge exposes a read-only `business_status` tool so an agent must see
-  real equity, positions and fills _before_ claiming progress.
+## Features
+
+- **Self-hosted, one machine** — your data, rules and receipts stay on your
+  computer; no vendor cloud owns your investment logic.
+- **Every decision leaves a receipt** — from data to order, each layer is checked
+  by something independent of the code that produced it.
+- **A public ledger you can open** — live equity, positions, fills and active rules
+  in one read-only window. What you see is what actually ran.
+- **Swap the model, keep the logic** — the model is one replaceable layer; your
+  data, rule ledger and receipts survive a model change.
+- **Research is not execution** — research output has no authority to place orders
+  by default; authorization and fills are recorded separately.
+- **Built to keep running** — designed around the problem of a loop that silently
+  stops working, not the demo that works once.
+
+## Quick start
+
+```bash
+git clone https://github.com/lcx1215/lcx-s-agent.git
+cd lcx-s-agent && pnpm install
+node --import tsx scripts/operator/lcx-finance-resident-status.ts --json
+```
+
+Requires Node.js 22+ and pnpm 10+. See [Development](#development) for more.
+You can also just [open the public ledger](#a-live-public-ledger-you-can-open) — no install needed.
+
+## Who it's for
+
+- **Want to own your stack?** Data and investment logic stay local; changing
+  models doesn't cost you your rules or history.
+- **Want it to actually run?** A resident process runs real day/night cycles, with
+  a public ledger showing exactly what happened.
+- **Just looking?** The read-only ledger is open — watch a real run before you
+  clone anything.
+
+## Find your way
+
+| Looking for                 | Go to                                                                   |
+| --------------------------- | ----------------------------------------------------------------------- |
+| Checks you can run today    | [What is verifiable today](#what-is-verifiable-today)                   |
+| The live public ledger      | [A live public ledger you can open](#a-live-public-ledger-you-can-open) |
+| How research is disciplined | [Finance research discipline](#finance-research-discipline)             |
+| Commands and setup          | [Development](#development)                                             |
+| Repository layout           | [Repository map](#repository-map)                                       |
 
 ## What is verifiable today
 
