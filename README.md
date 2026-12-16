@@ -6,32 +6,33 @@
 ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)
 ![TypeScript](https://img.shields.io/badge/built%20with-TypeScript-blue.svg)
 ![Resident agent](https://img.shields.io/badge/runtime-resident%20process-green.svg)
-![moomoo](https://img.shields.io/badge/venue-moomoo-orange.svg)
+[![Live ledger](https://img.shields.io/badge/Live%20ledger-public%20read--only-brightgreen.svg)](https://37n90lk8w51noqtuzzo.traesite.cn)
 
 > Just like a trader needs a desk they can trust, an AI agent needs a system it
 > can verify. This one runs every day on your own machine — and publishes the
 > receipts, including the days it made nothing.
 
-**LCX Agent** is an open-source trading system and personal AI research
-operating system that stays resident on one machine. Every decision leaves a
-durable, independently checked record, and a read-only public ledger shows what
-the system actually did — not what its tests claim.
+**LCX Agent is the whole loop, not a pile of parts.** One machine, one install:
+data in, research that runs every day, decisions with reasons, risk limits that
+hold, real fills, receipts you can audit, and a public ledger you can watch —
+from zero to a verifiable result without assembling the pieces yourself.
 
-## Features
+**[Watch the live ledger](https://37n90lk8w51noqtuzzo.traesite.cn)** · [Quick start](#quick-start) · [Bring your agent](#bring-your-own-agent)
 
-- **Self-hosted, one machine** — your data, rules and receipts stay authoritative
-  on your machine; only a whitelisted, read-only projection of equity, positions
-  and fills is ever published.
-- **Every decision leaves a receipt** — from data to order, each layer is checked
-  by something independent of the code that produced it.
-- **A public ledger you can open** — live equity, positions, fills and active rules
-  in one read-only window. What you see is what actually ran.
-- **Swap the model, keep the logic** — the model is one replaceable layer; your
-  data, rule ledger and receipts survive a model change.
-- **Research is not execution** — research output has no authority to place orders
-  by default; authorization and fills are recorded separately.
-- **Built to keep running** — designed around the problem of a loop that silently
-  stops working, not the demo that works once.
+## From zero to one — all included
+
+| What you get             | In plain terms                                                                                                       |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| Data with provenance     | Prices, fundamentals, macro and options — every number carries its source before it reaches a decision.              |
+| Research that runs daily | Day/night cycles run on their own: fundamentals filter, technicals time, macro gives context.                        |
+| Decisions with reasons   | A replaceable model produces research input; a separate review signs off before anything is proposed.                |
+| Risk limits that hold    | Declared rules, a drawdown ceiling and volatility targets — losing results are reported as losses.                   |
+| Real execution, gated    | Orders go through one gated path; research alone can't place them; paper and real money are separate authorizations. |
+| Receipts you can audit   | Every layer leaves a durable receipt, checked by something independent of the code that wrote it.                    |
+| A public ledger          | A read-only window shows equity, positions, fills and active rules — including the days nothing happened.            |
+| An agent that observes   | One message lets your own agent connect read-only and report what actually ran.                                      |
+
+The model is one replaceable layer: swap it, and your data, rules and receipts stay.
 
 ## Quick start
 
