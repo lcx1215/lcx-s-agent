@@ -12,27 +12,34 @@
 > can verify. This one runs every day on your own machine — and publishes the
 > receipts, including the days it made nothing.
 
-**LCX Agent is the whole loop, not a pile of parts.** One machine, one install:
-data in, research that runs every day, decisions with reasons, risk limits that
-hold, real fills, receipts you can audit, and a public ledger you can watch —
-from zero to a verifiable result without assembling the pieces yourself.
+**LCX Agent is not a thin wrapper around a price API — it is a full research
+system running locally.** One machine, one install: multi-source data, research
+that runs every day, a deep strategy library, real risk controls and fills,
+auditable receipts, and a public ledger you can watch — the internal capability
+of a small quant desk, all in one place.
 
 **[Watch the live ledger](https://37n90lk8w51noqtuzzo.traesite.cn)** · [Quick start](#quick-start) · [Bring your agent](#bring-your-own-agent)
 
-## From zero to one — all included
+## Inside the engine
 
-| What you get             | In plain terms                                                                                                       |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------- |
-| Data with provenance     | Prices, fundamentals, macro and options — every number carries its source before it reaches a decision.              |
-| Research that runs daily | Day/night cycles run on their own: fundamentals filter, technicals time, macro gives context.                        |
-| Decisions with reasons   | A replaceable model produces research input; a separate review signs off before anything is proposed.                |
-| Risk limits that hold    | Declared rules, a drawdown ceiling and volatility targets — losing results are reported as losses.                   |
-| Real execution, gated    | Orders go through one gated path; research alone can't place them; paper and real money are separate authorizations. |
-| Receipts you can audit   | Every layer leaves a durable receipt, checked by something independent of the code that wrote it.                    |
-| A public ledger          | A read-only window shows equity, positions, fills and active rules — including the days nothing happened.            |
-| An agent that observes   | One message lets your own agent connect read-only and report what actually ran.                                      |
+This is not a thin wrapper around a price API. It ships a deep, multi-source
+financial research stack — the internal capability of a small quant desk,
+running locally.
 
-The model is one replaceable layer: swap it, and your data, rules and receipts stay.
+| Capability domain     | What's actually built in                                                                                                                                                                      |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Market data           | US equities, ETFs, crypto and options from independent providers (Alpha Vantage, Finnhub, Alpaca, FMP, SEC, massive, yfinance and more), with redundant sources and point-in-time provenance. |
+| Fundamentals          | Financial statements, valuation, analyst estimates, earnings calendars, SEC filings, transcripts, dividends, ownership and insider activity.                                                  |
+| Signals & context     | Fundamental, technical, macro, news-sentiment and chart-structure signals, market-regime detection, and cross-source signal fusion.                                                           |
+| Options & derivatives | Indicative options chains, IV/greeks evidence, gamma-scalping replay, protective exits and a declared paper option sleeve.                                                                    |
+| Strategy library      | 13 codified research methods (trend, macro, risk-premium, valuation, event, mean-reversion and more) with explicit hypotheses, invalidation rules and minimum-evidence checks.                |
+| Backtesting & rules   | A backtest lab, an append-only strategy-rule ledger, volatility-target and drawdown budgets, and a declared baseline on every run.                                                            |
+| Portfolio & execution | Portfolio compilation, position sizing, gated multi-venue routing, reconciliation, and separate paper/live authorization.                                                                     |
+| Feedback & learning   | Trade/account economic feedback, outcome attribution, reflection and correction cycles, thesis and rule retirement — a system that re-reads its own ledger.                                   |
+
+Every number passes a data gateway with a source before it reaches a model or a
+visible answer. The model is one replaceable layer: swap it, and the data, rules,
+receipts and research logic stay.
 
 ## Quick start
 
