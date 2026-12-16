@@ -18,8 +18,9 @@ the system actually did — not what its tests claim.
 
 ## Features
 
-- **Self-hosted, one machine** — your data, rules and receipts stay on your
-  computer; no vendor cloud owns your investment logic.
+- **Self-hosted, one machine** — your data, rules and receipts stay authoritative
+  on your machine; only a whitelisted, read-only projection of equity, positions
+  and fills is ever published.
 - **Every decision leaves a receipt** — from data to order, each layer is checked
   by something independent of the code that produced it.
 - **A public ledger you can open** — live equity, positions, fills and active rules
