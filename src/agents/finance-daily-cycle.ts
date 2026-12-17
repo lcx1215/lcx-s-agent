@@ -975,14 +975,27 @@ export function financeShouldEmitExitTarget(params: {
 }
 
 /**
- * Weight difference a rebalance is allowed to act on.
+ * The band actually applied to a held position: the absolute band capped at a share of
+ * the target weight. Shared by the excess calculation and the execution authorization so
+ * the order the cycle plans is the order the safety gate permits. The two ends must use the
+ * identical value; passing the raw absolute band downstream made proportional rebalances
+ * (commit 0fac762491) get refused again at the safety gate.
  *
- * `band` alone is an absolute weight tolerance. On a diversified book it can exceed every
- * position's entire weight — 46 names at 0.8%–3.9% against a 5% band meant `|delta| - band`
- * was zero for every held name, so the rebalance never traded and no position was ever
- * trimmed. `bandFraction` caps the tolerance at a share of the target weight, which keeps
- * the wide absolute room for concentrated names and makes small weights tradable.
+ * An absolute band alone cannot work on a diversified book: 46 names at 0.8%–3.9% against a
+ * 5% band made `|delta| - band` zero for every held name, so no position could be trimmed.
  */
+export function financeRebalanceEffectiveBand(params: {
+  goal: number;
+  band: number;
+  bandFraction?: number;
+}): number {
+  const fraction = params.bandFraction;
+  return fraction !== undefined && fraction > 0 && Math.abs(params.goal) > 0
+    ? Math.min(params.band, Math.abs(params.goal) * fraction)
+    : params.band;
+}
+
+/** Weight difference a rebalance is allowed to act on, using the shared effective band. */
 export function financeRebalanceExcess(params: {
   delta: number;
   goal: number;
@@ -998,12 +1011,7 @@ export function financeRebalanceExcess(params: {
   if (params.bypass) {
     return magnitude;
   }
-  const fraction = params.bandFraction;
-  const effectiveBand =
-    fraction !== undefined && fraction > 0 && Math.abs(params.goal) > 0
-      ? Math.min(params.band, Math.abs(params.goal) * fraction)
-      : params.band;
-  return Math.max(0, magnitude - effectiveBand);
+  return Math.max(0, magnitude - financeRebalanceEffectiveBand(params));
 }
 
 /**
@@ -3248,9 +3256,18 @@ export async function runFinanceDailyCycle(
               })),
             })
           : undefined;
+      // Use the same effective band the excess calculation used, otherwise the safety gate
+      // subtracts a wider absolute band and refuses the very order this cycle just planned
+      // (the proportional-band fix at 0fac762491 was cancelled here). Exits and fresh entries
+      // still bypass the band on the safety side via its currentValue/targetValue === 0 rule.
+      const authorizationBand = financeRebalanceEffectiveBand({
+        goal: target.weight,
+        band,
+        bandFraction,
+      });
       const targetWeightAuthorization = financeExecutionTargetWeightAuthorizationSchema.parse({
         targetWeight: target.weight,
-        driftBandFraction: band,
+        driftBandFraction: authorizationBand,
         maxOrderNotional: item.notional,
       });
       const baseThesis =

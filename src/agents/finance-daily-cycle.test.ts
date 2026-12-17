@@ -14,6 +14,7 @@ import {
   recordCycleFill,
   refreshFinanceEodBarsAndMarks,
   financeBulkLiquidationFraction,
+  financeRebalanceEffectiveBand,
   financeRebalanceExcess,
   financeShouldEmitExitTarget,
   selectPendingAgentDecision,
@@ -142,6 +143,37 @@ describe("rebalance band", () => {
         bypass: true,
       }),
     ).toBeCloseTo(0.02, 9);
+  });
+
+  it("uses the same effective band for excess and for the execution authorization", () => {
+    // Regression: 2026-12-16 paper book. IWM goal 17.62%, current 11.07% (delta 6.55pp).
+    // The cycle planned 20552 notional with a 4.41% proportional band, but the safety gate
+    // received the raw 5% absolute band and refused it for authorization_exceeded. The two
+    // ends must share one band value or the proportional-band fix never reaches an order.
+    const goal = 0.1762;
+    const band = 0.05;
+    const bandFraction = 0.25;
+    const delta = 0.0655;
+    const effectiveBand = financeRebalanceEffectiveBand({ goal, band, bandFraction });
+
+    expect(effectiveBand).toBeCloseTo(Math.min(band, goal * bandFraction), 9);
+
+    const plannedExcess = financeRebalanceExcess({
+      delta,
+      goal,
+      band,
+      bandFraction,
+      bypass: false,
+    });
+    // Safety gate computes bandValue = driftBandFraction * equity and subtracts it from the
+    // signed gap. With the shared band, the whole planned excess clears the gate; with the
+    // raw absolute band it does not.
+    const equity = 959536.084;
+    const safetyCeiling = Math.max(0, delta * equity - effectiveBand * equity);
+    expect(plannedExcess * equity).toBeLessThanOrEqual(safetyCeiling + 0.01);
+
+    const staleAbsoluteCeiling = Math.max(0, delta * equity - band * equity);
+    expect(plannedExcess * equity).toBeGreaterThan(staleAbsoluteCeiling + 0.01);
   });
 });
 import type { FinanceExecutionReceipt } from "./finance-execution-adapter.js";
