@@ -90,4 +90,11 @@ describe("finance_reflection_read time window", () => {
     expect(result.ok).toBe(false);
     expect(String(result.error)).toContain("ISO 8601");
   });
+
+  it("refuses a calendar-invalid date that Date.parse would normalize", async () => {
+    const result = (await createFinanceReflectionReadTool().execute("c4", { from: "2026-02-30" }))
+      .details as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("calendar");
+  });
 });

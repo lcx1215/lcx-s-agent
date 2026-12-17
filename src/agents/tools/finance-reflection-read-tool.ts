@@ -4,6 +4,7 @@ import { buildReflection, renderReflection, type ScoredSample } from "../finance
 import { financeResearchScoredPath, resolveFinanceStateDir } from "../finance-state-dir.js";
 import type { AnyAgentTool } from "./common.js";
 import { jsonResult, readStringParam } from "./common.js";
+import { parseIsoBound } from "./finance-history-replay-tool.js";
 
 /**
  * Read-only recall of the system's own track record, rendered for a model.
@@ -136,13 +137,13 @@ export function createFinanceReflectionReadTool(): AnyAgentTool {
       // silently ignored — a typo here would quietly widen the window and distort the hit rate.
       const fromRaw = readStringParam(params, "from");
       const toRaw = readStringParam(params, "to");
-      const fromMs = fromRaw === undefined ? null : Date.parse(fromRaw);
-      const toMs = toRaw === undefined ? null : Date.parse(toRaw);
-      if (
-        (fromRaw !== undefined && !Number.isFinite(fromMs)) ||
-        (toRaw !== undefined && !Number.isFinite(toMs))
-      ) {
-        return jsonResult({ ok: false, error: "from/to must be parseable ISO 8601 timestamps" });
+      const fromMs = parseIsoBound(fromRaw);
+      const toMs = parseIsoBound(toRaw);
+      if ((fromRaw !== undefined && fromMs === null) || (toRaw !== undefined && toMs === null)) {
+        return jsonResult({
+          ok: false,
+          error: "from/to must be calendar-valid ISO 8601 instants or YYYY-MM-DD days",
+        });
       }
       const scored =
         fromMs === null && toMs === null

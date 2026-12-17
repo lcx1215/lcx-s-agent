@@ -35,6 +35,9 @@ export const FINANCE_HISTORY_REPLAY_SCHEMA_VERSION = "lcx_finance_history_replay
 const DEFAULT_SOURCE_LIMIT = 25;
 const MAX_SOURCE_LIMIT = 100;
 const MAX_LINE_BYTES = 512_000;
+// Tool results are capped near 400,000 characters. Bound the aggregate serialized replay too,
+// so a few large accepted rows cannot produce a truncated/invalid JSON payload for the caller.
+const MAX_REPLAY_OUTPUT_BYTES = 300_000;
 
 const HistoryReplaySchema = Type.Object({
   workspaceDir: Type.Optional(
@@ -74,13 +77,31 @@ const HistoryReplaySchema = Type.Object({
 
 type Range = { fromMs: number | null; toMs: number | null; atMode: boolean };
 
-function parseBound(raw: string | undefined): number | null {
+/** Strict ISO bound parsing: reject calendar-invalid dates that Date.parse silently normalizes.
+ * `2026-02-30` parses to `2026-03-02`, which would replay a different period than requested.
+ * Full instants are left to Date.parse (which already rejects invalid calendar days); only the
+ * date-only form needs a round-trip check because that is the one JS normalizes. */
+export function parseIsoBound(raw: string | undefined): number | null {
   if (raw === undefined || raw.trim().length === 0) {
     return null;
   }
-  const value = Date.parse(raw);
-  return Number.isFinite(value) ? value : null;
+  const text = raw.trim();
+  const value = Date.parse(text);
+  if (!Number.isFinite(value)) {
+    return null;
+  }
+  const dayOnly = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(text);
+  if (dayOnly) {
+    const [year, month, day] = dayOnly.slice(1).map(Number);
+    const d = new Date(value);
+    if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
+      return null;
+    }
+  }
+  return value;
 }
+
+const parseBound = parseIsoBound;
 
 function resolveRange(params: {
   at: string | undefined;
@@ -287,6 +308,7 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
         const missingFiles: string[] = [];
         let scannedRows = 0;
         let skippedOversizedRows = 0;
+        let skippedMalformedRows = 0;
         let matchedRows = 0;
 
         const timeFields = source.directoryScan?.timeFields ?? source.timeFields ?? [];
@@ -309,10 +331,16 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
             try {
               const parsed = JSON.parse(line);
               if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+                // A non-object record cannot yield an observation: count it as a gap rather
+                // than dropping it silently.
+                skippedMalformedRows += 1;
                 return;
               }
               row = parsed as Record<string, unknown>;
             } catch {
+              // A truncated/partial JSONL record is a lost observation. Count it so a source
+              // never reports emptyInRange with a clean coverage while a record was discarded.
+              skippedMalformedRows += 1;
               return;
             }
             scannedRows += 1;
@@ -349,16 +377,30 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
         }
 
         // `found` is bounded to `limit` newest-first entries; no full-file accumulation remains.
-        const rows = found.map((entry) => ({ at: entry.time, value: entry.row }));
+        // Also cap the aggregate serialized size so the tool result stays valid JSON.
+        let outputBytes = 0;
+        let droppedForBytes = 0;
+        const rows: Array<{ at: string; value: Record<string, unknown> }> = [];
+        for (const entry of found) {
+          const rowBytes = Buffer.byteLength(JSON.stringify({ at: entry.time, value: entry.row }));
+          if (outputBytes + rowBytes > MAX_REPLAY_OUTPUT_BYTES) {
+            droppedForBytes += 1;
+            continue;
+          }
+          outputBytes += rowBytes;
+          rows.push({ at: entry.time, value: entry.row });
+        }
         output[source.id] = {
           scannedRows,
           matchedRows,
           returnedRows: rows.length,
           truncated: matchedRows > rows.length,
+          droppedForBytes,
           emptyInRange: matchedRows === 0,
           missingFiles,
           ...(directoryScanError !== null ? { directoryScanError } : {}),
           skippedOversizedRows,
+          skippedMalformedRows,
           rows,
         };
       }

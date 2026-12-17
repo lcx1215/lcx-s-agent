@@ -222,4 +222,54 @@ describe("finance_history_replay", () => {
     const ats = (source.rows as Array<{ at: string }>).map((r) => r.at);
     expect(ats).toEqual(ats.toSorted().toReversed());
   });
+
+  it("rejects a calendar-invalid date that Date.parse would normalize", async () => {
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c11", {
+        from: "2026-02-30",
+        to: "2026-03-05",
+      })
+    ).details as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("parseable");
+  });
+
+  it("counts malformed JSONL records as a coverage gap, not a clean empty range", async () => {
+    fs.writeFileSync(
+      path.join(directory, "daily-cycle-runs.jsonl"),
+      `${JSON.stringify({ firedAt: "2026-12-05T15:00:00Z", mode: "day" })}\n{broken json\n\n`,
+    );
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c12", {
+        from: "2026-12-01T00:00:00Z",
+        to: "2026-12-10T00:00:00Z",
+        sources: ["daily_cycles"],
+      })
+    ).details as Record<string, unknown>;
+    const source = (result.sources as Record<string, Record<string, unknown>>).daily_cycles;
+    expect(source.skippedMalformedRows).toBe(1);
+    expect(source.scannedRows).toBe(1);
+    expect(source.matchedRows).toBe(1);
+  });
+
+  it("caps aggregate output bytes and reports dropped rows", async () => {
+    // One accepted row near the line cap exceeds the aggregate result budget.
+    const big = "x".repeat(310_000);
+    writeJsonl("daily-cycle-runs.jsonl", [
+      { firedAt: "2026-12-05T15:00:00Z", mode: "day", blob: big },
+    ]);
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c13", {
+        from: "2026-12-01T00:00:00Z",
+        to: "2026-12-10T00:00:00Z",
+        sources: ["daily_cycles"],
+      })
+    ).details as Record<string, unknown>;
+    const source = (result.sources as Record<string, Record<string, unknown>>).daily_cycles;
+    expect(source.matchedRows).toBe(1);
+    expect(source.returnedRows).toBe(0);
+    expect(source.droppedForBytes).toBe(1);
+    const serialized = JSON.stringify(result);
+    expect(serialized.length).toBeLessThan(400_000);
+  });
 });
