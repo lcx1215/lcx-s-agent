@@ -1,5 +1,5 @@
 {
-  "originHash" : "cdcf7ef533b0da87e27b251378d128f12f4737bf50c4b4f1008caf48ef45cee3",
+  "originHash" : "8ef4a0be86ad7aa8ab4c9657f7f75755d935691541b524b8f19df960358c0883",
   "pins" : [
     {
       "identity" : "commander",
@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-testing",
       "state" : {
-        "revision" : "ba0861fb203553caf2e21dd0479d2c0169307021",
-        "version" : "6.4.3"
+        "revision" : "e8fb4ac7ece3c3ec57adf70afacbb9ee811290dc",
+        "version" : "6.4.4"
       }
     }
   ],
