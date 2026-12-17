@@ -12,6 +12,7 @@ import { createFinanceBarLedgerTool } from "../tools/finance-bar-ledger-tool.js"
 import { createFinanceCalibrationReadTool } from "../tools/finance-calibration-read-tool.js";
 import { createFinanceContextPackTool } from "../tools/finance-context-pack-tool.js";
 import { createFinanceDataGatewaySnapshotTool } from "../tools/finance-data-gateway-tool.js";
+import { createFinanceHistoryReplayTool } from "../tools/finance-history-replay-tool.js";
 import { createFinancePositionLedgerReadTool } from "../tools/finance-position-ledger-read-tool.js";
 import { createFinanceReflectionReadTool } from "../tools/finance-reflection-read-tool.js";
 import { createFinanceResearchRunTool } from "../tools/finance-research-run-tool.js";
@@ -362,6 +363,7 @@ export const CENTRAL_CAPABILITY_OWNER_IDS = [
   "finance_source_health_read",
   "finance_calibration_read",
   "finance_reflection_read",
+  "finance_history_replay",
   "finance_tuning_proposal",
   "finance_wake",
   "finance_research_runs_read",
@@ -778,6 +780,7 @@ function createCapabilityTools(
     createFinanceSourceHealthReadTool({ workspaceDir }),
     createFinanceCalibrationReadTool(),
     createFinanceReflectionReadTool(),
+    createFinanceHistoryReplayTool(),
     createFinanceResearchRunsReadTool(),
     createFinanceStrategyRuleLedgerReadTool(),
     createFinanceThesisLedgerReadTool({ workspaceDir }),

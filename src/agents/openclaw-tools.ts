@@ -41,6 +41,7 @@ import { createFinanceExternalSourceAdapterTool } from "./tools/finance-external
 import { createFinanceFrameworkCoreInspectTool } from "./tools/finance-framework-core-inspect-tool.js";
 import { createFinanceFrameworkCoreRecordTool } from "./tools/finance-framework-core-record-tool.js";
 import { createFinanceFrameworkDomainProducerTools } from "./tools/finance-framework-domain-producer-tools.js";
+import { createFinanceHistoryReplayTool } from "./tools/finance-history-replay-tool.js";
 import { createFinanceLearningCapabilityApplyTool } from "./tools/finance-learning-capability-apply-tool.js";
 import { createFinanceLearningCapabilityAttachTool } from "./tools/finance-learning-capability-attach-tool.js";
 import { createFinanceLearningCapabilityInspectTool } from "./tools/finance-learning-capability-inspect-tool.js";
@@ -279,6 +280,7 @@ export function createOpenClawTools(options?: {
     createFinanceResearchRunsReadTool(),
     createFinanceCalibrationReadTool(),
     createFinanceReflectionReadTool(),
+    createFinanceHistoryReplayTool(),
     createFinanceSourceSweepReadTool(),
     createFinanceContextPackTool(),
     createFinanceWakeTool(),

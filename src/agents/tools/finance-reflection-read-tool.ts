@@ -44,6 +44,18 @@ const FinanceReflectionReadSchema = Type.Object({
       description: `How many concrete past calls to quote (default ${DEFAULT_INSTANCE_LIMIT}).`,
     }),
   ),
+  from: Type.Optional(
+    Type.String({
+      description:
+        "ISO 8601 lower bound (inclusive) on a scored sample's asOf. Omit for all history.",
+    }),
+  ),
+  to: Type.Optional(
+    Type.String({
+      description:
+        "ISO 8601 upper bound (inclusive) on a scored sample's asOf. Omit for all history.",
+    }),
+  ),
 });
 
 function isOutcome(value: unknown): value is 0 | 1 {
@@ -118,7 +130,31 @@ export function createFinanceReflectionReadTool(): AnyAgentTool {
       const state = resolveFinanceStateDir({ workspaceDir });
       const scoredFile = financeResearchScoredPath(state.directory);
 
-      const scored = await readScored(scoredFile);
+      const allScored = await readScored(scoredFile);
+
+      // Optional [from,to] window on the sample's own asOf. Invalid bounds are reported, not
+      // silently ignored — a typo here would quietly widen the window and distort the hit rate.
+      const fromRaw = readStringParam(params, "from");
+      const toRaw = readStringParam(params, "to");
+      const fromMs = fromRaw === undefined ? null : Date.parse(fromRaw);
+      const toMs = toRaw === undefined ? null : Date.parse(toRaw);
+      if (
+        (fromRaw !== undefined && !Number.isFinite(fromMs)) ||
+        (toRaw !== undefined && !Number.isFinite(toMs))
+      ) {
+        return jsonResult({ ok: false, error: "from/to must be parseable ISO 8601 timestamps" });
+      }
+      const scored =
+        fromMs === null && toMs === null
+          ? allScored
+          : allScored.filter((sample) => {
+              const t = Date.parse(sample.asOf);
+              return (
+                Number.isFinite(t) &&
+                (fromMs === null || t >= fromMs) &&
+                (toMs === null || t <= toMs)
+              );
+            });
 
       const scoped = buildReflection(scored, {
         subject: "signal_sampler",
@@ -132,6 +168,12 @@ export function createFinanceReflectionReadTool(): AnyAgentTool {
         schemaVersion: FINANCE_REFLECTION_READ_SCHEMA_VERSION,
         inspectedFrom: { stateDir: state.directory, resolvedFrom: state.source, scoredFile },
         sampleCount: scored.length,
+        window: {
+          from: fromRaw ?? null,
+          to: toRaw ?? null,
+          totalSamplesBeforeWindow: allScored.length,
+          samplesInWindow: scored.length,
+        },
         scope: instrument ? instrument.toUpperCase() : "pool",
         reflection: renderReflection(scoped),
         poolReflection: instrument ? renderReflection(pool) : undefined,
