@@ -212,7 +212,7 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
     name: "finance_history_replay",
     label: "Finance history replay",
     description:
-      "Read-only replay of the system's own recorded history over an arbitrary instant or [from,to] interval. Streams the timestamped JSONL artifacts (daily cycles, research samples/scores, trade journal, self-reflection, night reflection) and reports each source's in-range rows plus explicit coverage/gaps. Use this to answer 'what did the system do/know at time T or between T0 and T1'. Never writes, places orders, touches a venue, or reads the large sqlite ledgers (use their asOf tools for those). An empty source is reported as emptyInRange, never as 'nothing happened'.",
+      "Read-only replay of recorded history at an instant (at) or over [from,to]. Streams timestamped JSONL (daily cycles, research samples/scores, trade journal, self/night reflection); each source reports in-range rows and coverage/gaps, empty sources as emptyInRange (never 'nothing happened'). No writes, orders, venue access, or sqlite reads.",
     parameters: HistoryReplaySchema,
     execute: async (_toolCallId, args) => {
       const params = args as Record<string, unknown>;
