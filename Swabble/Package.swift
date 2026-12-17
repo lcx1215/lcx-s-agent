@@ -14,7 +14,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/steipete/Commander.git", exact: "0.3.1"),
-        .package(url: "https://github.com/apple/swift-testing", exact: "6.4.3"),
+        .package(url: "https://github.com/apple/swift-testing", exact: "6.4.4"),
     ],
     targets: [
         .target(
