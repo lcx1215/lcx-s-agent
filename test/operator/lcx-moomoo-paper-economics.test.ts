@@ -239,11 +239,11 @@ describe("evaluateMoomooPaperEconomics", () => {
         body: {
           query: "moomoo_snapshot:2026-12-02T14:00:00Z",
           venue: "moomoo:live",
-          accountId: "283445328626195428",
+          accountId: "test-live-account-id",
           payload: [
             {
               kind: "moomoo_snapshot",
-              accountId: "283445328626195428",
+              accountId: "test-live-account-id",
               cash: 50000,
               // A *positive* live equity is the dangerous case: the zero-value
               // guard would drop an equity=0 snapshot by coincidence, not by
