@@ -17,8 +17,10 @@
  *  - Every emitted row keeps its own source timestamp so the caller can re-verify.
  */
 
+import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import readline from "node:readline";
 import { Type } from "@sinclair/typebox";
 import {
   financeResearchSamplesPath,
@@ -182,6 +184,29 @@ function rowTime(row: Record<string, unknown>, timeFields: readonly string[]): n
   return null;
 }
 
+type FoundRow = { timeMs: number; time: string; row: Record<string, unknown> };
+
+/**
+ * Keep only the newest `limit` matches while scanning, so a bounded replay never retains the
+ * whole (possibly large, long-lived) JSONL in memory. `found` stays sorted newest-first and
+ * never exceeds `limit` entries. Returns true when this row made it into the bounded set.
+ */
+function keepNewest(found: FoundRow[], entry: FoundRow, limit: number): boolean {
+  if (found.length === 0 || entry.timeMs <= found[found.length - 1].timeMs) {
+    if (found.length >= limit) {
+      return false;
+    }
+    found.push(entry);
+    return true;
+  }
+  const index = found.findIndex((item) => entry.timeMs > item.timeMs);
+  found.splice(index, 0, entry);
+  if (found.length > limit) {
+    found.pop();
+  }
+  return true;
+}
+
 export function createFinanceHistoryReplayTool(): AnyAgentTool {
   return {
     name: "finance_history_replay",
@@ -209,6 +234,21 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
 
       const state = resolveFinanceStateDir({ workspaceDir });
       const requestedSources = params.sources;
+      const validSourceIds = SOURCES.map((s) => s.id);
+      if (Array.isArray(requestedSources) && requestedSources.length > 0) {
+        const unknown = requestedSources.filter(
+          (id) => typeof id !== "string" || !validSourceIds.includes(id),
+        );
+        if (unknown.length > 0) {
+          // A misspelled source must never look like a successful partial replay.
+          return jsonResult({
+            ok: false,
+            error: "unknown sources requested",
+            unknown,
+            valid: validSourceIds,
+          });
+        }
+      }
       const selected =
         Array.isArray(requestedSources) && requestedSources.length > 0
           ? SOURCES.filter((s) => requestedSources.includes(s.id))
@@ -217,13 +257,14 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
         return jsonResult({
           ok: false,
           error: "no valid sources requested",
-          valid: SOURCES.map((s) => s.id),
+          valid: validSourceIds,
         });
       }
 
       const output: Record<string, unknown> = {};
       for (const source of selected) {
         const files = [...source.files(state.directory)];
+        let directoryScanError: string | null = null;
         if (source.directoryScan) {
           try {
             const names = (await fs.readdir(state.directory))
@@ -236,67 +277,88 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
             for (const n of names) {
               files.push(path.join(state.directory, n));
             }
-          } catch {
-            // Directory unreadable: reported via missingFiles below.
+          } catch (error) {
+            // An unreadable directory is NOT evidence of an empty range. Surface it explicitly.
+            directoryScanError = error instanceof Error ? error.message : String(error);
           }
         }
 
-        const found: Array<{ timeMs: number; time: string; row: Record<string, unknown> }> = [];
+        const found: FoundRow[] = [];
         const missingFiles: string[] = [];
         let scannedRows = 0;
+        let skippedOversizedRows = 0;
+        let matchedRows = 0;
 
+        const timeFields = source.directoryScan?.timeFields ?? source.timeFields ?? [];
         for (const file of files) {
-          let raw: string;
-          try {
-            raw = await fs.readFile(file, "utf8");
-          } catch {
-            missingFiles.push(path.basename(file));
+          if (timeFields.length === 0) {
             continue;
           }
           const isJsonl = file.endsWith(".jsonl");
-          const chunks = isJsonl ? raw.split("\n") : [raw];
-          for (const line of chunks) {
-            if (line.trim().length === 0 || line.length > MAX_LINE_BYTES) {
-              continue;
+          const handleLine = (line: string): void => {
+            if (line.trim().length === 0) {
+              return;
+            }
+            if (line.length > MAX_LINE_BYTES) {
+              // A valid record (e.g. a large receipt) can exceed the cap. Report it instead of
+              // silently omitting coverage.
+              skippedOversizedRows += 1;
+              return;
             }
             let row: Record<string, unknown>;
             try {
               const parsed = JSON.parse(line);
               if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-                continue;
+                return;
               }
               row = parsed as Record<string, unknown>;
             } catch {
-              continue;
+              return;
             }
             scannedRows += 1;
-            const timeFields = source.directoryScan?.timeFields ?? source.timeFields ?? [];
-            if (timeFields.length === 0) {
-              continue;
-            }
             const timeMs = rowTime(row, timeFields);
             if (timeMs === null) {
-              continue;
+              return;
             }
             if (activeRange.fromMs !== null && timeMs < activeRange.fromMs) {
-              continue;
+              return;
             }
             if (activeRange.toMs !== null && timeMs > activeRange.toMs) {
-              continue;
+              return;
             }
-            found.push({ timeMs, time: new Date(timeMs).toISOString(), row });
+            matchedRows += 1;
+            keepNewest(found, { timeMs, time: new Date(timeMs).toISOString(), row }, limit);
+          };
+
+          try {
+            if (isJsonl) {
+              // Stream line by line: a long-lived JSONL is never read fully into memory.
+              const rl = readline.createInterface({
+                input: createReadStream(file, { encoding: "utf8" }),
+                crlfDelay: Infinity,
+              });
+              for await (const line of rl) {
+                handleLine(line);
+              }
+            } else {
+              handleLine(await fs.readFile(file, "utf8"));
+            }
+          } catch {
+            missingFiles.push(path.basename(file));
           }
         }
 
-        const ordered = found.toSorted((a, b) => b.timeMs - a.timeMs);
-        const rows = ordered.slice(0, limit).map((entry) => ({ at: entry.time, value: entry.row }));
+        // `found` is bounded to `limit` newest-first entries; no full-file accumulation remains.
+        const rows = found.map((entry) => ({ at: entry.time, value: entry.row }));
         output[source.id] = {
           scannedRows,
-          matchedRows: found.length,
+          matchedRows,
           returnedRows: rows.length,
-          truncated: found.length > rows.length,
-          emptyInRange: found.length === 0,
+          truncated: matchedRows > rows.length,
+          emptyInRange: matchedRows === 0,
           missingFiles,
+          ...(directoryScanError !== null ? { directoryScanError } : {}),
+          skippedOversizedRows,
           rows,
         };
       }

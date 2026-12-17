@@ -145,4 +145,81 @@ describe("finance_history_replay", () => {
     expect(source.matchedRows).toBe(30);
     expect(source.truncated).toBe(true);
   });
+
+  it("rejects unknown sources even when mixed with valid ones", async () => {
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c8", {
+        at: "2026-12-05T00:00:00Z",
+        sources: ["daily_cycles", "daily_cicle"],
+      })
+    ).details as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("unknown sources");
+    expect(result.unknown as string[]).toContain("daily_cicle");
+  });
+
+  it("reports oversized rows instead of silently dropping coverage", async () => {
+    const huge = "x".repeat(512_001);
+    fs.writeFileSync(
+      path.join(directory, "daily-cycle-runs.jsonl"),
+      `${JSON.stringify({ firedAt: "2026-12-05T15:00:00Z", blob: huge })}\n` +
+        `${JSON.stringify({ firedAt: "2026-12-06T15:00:00Z", ok: true })}\n`,
+    );
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c9", {
+        from: "2026-12-01T00:00:00Z",
+        to: "2026-12-10T00:00:00Z",
+        sources: ["daily_cycles"],
+      })
+    ).details as Record<string, unknown>;
+    const source = (result.sources as Record<string, Record<string, unknown>>).daily_cycles;
+    expect(source.skippedOversizedRows).toBe(1);
+    expect(source.matchedRows).toBe(1);
+  });
+
+  it("surfaces a failed reflection directory scan instead of reporting empty range", async () => {
+    // FINANCE_STATE_DIR_ENV takes precedence over workspaceDir. Point it at a path that
+    // does not exist so readdir fails with ENOENT during the directory scan.
+    const missing = path.join(directory, "no-such-state-dir");
+    process.env[FINANCE_STATE_DIR_ENV] = missing;
+    try {
+      const result = (
+        await createFinanceHistoryReplayTool().execute("c10", {
+          from: "2026-12-01T00:00:00Z",
+          to: "2026-12-10T00:00:00Z",
+          sources: ["agent_reflection"],
+        })
+      ).details as Record<string, unknown>;
+      const source = (result.sources as Record<string, Record<string, unknown>>).agent_reflection;
+      expect(source.directoryScanError).toBeDefined();
+      // A failed scan must not be presented as a clean "no records" result.
+      expect(source.emptyInRange).toBe(true);
+      expect(String(source.directoryScanError)).toContain("ENOENT");
+    } finally {
+      process.env[FINANCE_STATE_DIR_ENV] = directory;
+    }
+  });
+
+  it("keeps only the newest limit rows from a large in-range set", async () => {
+    const rows = Array.from({ length: 200 }, (_, i) => ({
+      firedAt: `2026-12-${String((i % 28) + 1).padStart(2, "0")}T${String(Math.floor(i / 28)).padStart(2, "0")}:00:00Z`,
+      mode: "day",
+      seq: i,
+    }));
+    writeJsonl("daily-cycle-runs.jsonl", rows);
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c8", {
+        from: "2026-12-01T00:00:00Z",
+        to: "2026-12-31T23:59:59Z",
+        sources: ["daily_cycles"],
+        limit: 3,
+      })
+    ).details as Record<string, unknown>;
+    const source = (result.sources as Record<string, Record<string, unknown>>).daily_cycles;
+    expect(source.returnedRows).toBe(3);
+    expect(source.matchedRows).toBe(200);
+    expect(source.truncated).toBe(true);
+    const ats = (source.rows as Array<{ at: string }>).map((r) => r.at);
+    expect(ats).toEqual(ats.toSorted().toReversed());
+  });
 });

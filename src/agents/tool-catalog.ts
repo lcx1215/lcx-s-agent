@@ -394,6 +394,15 @@ const CORE_TOOL_DEFINITIONS: CoreToolDefinition[] = [
     includeInOpenClawGroup: true,
   },
   {
+    id: "finance_history_replay",
+    label: "finance_history_replay",
+    description:
+      "Read-only replay of this system's own recorded history over a time range: what happened between two moments across daily cycles, research samples, trade journal and reflections, with each source's coverage and gaps reported honestly",
+    sectionId: "memory",
+    profiles: ["coding"],
+    includeInOpenClawGroup: true,
+  },
+  {
     id: "finance_research_batch_run",
     label: "finance_research_batch_run",
     description:
