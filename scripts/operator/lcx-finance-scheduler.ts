@@ -1344,6 +1344,7 @@ async function runNightResearchReview(params: {
     // the review, so failures are reported and execution continues.
     try {
       const receipt = readResearchReceipt(result.stdout);
+      const classifiedFailure = readFinanceResearchFailure(result.stdout, result.stderr);
       // Wiring 2026-11-07: a failed research child frequently emits an empty stdout, so
       // `readResearchReceipt` returned undefined and the self-assessment claimed "no
       // recorded events" for a run that demonstrably failed — a false quiet that hid the
@@ -1366,6 +1367,14 @@ async function runNightResearchReview(params: {
                   ? {}
                   : {
                       researchFailure: {
+                        // The child already classified its terminal cause in stdout/stderr.
+                        // Read it instead of leaving the self-assessment to report an
+                        // unclassified failure for a known provider stop (observed 12-14..16:
+                        // three consecutive night reviews said "cannot tell provider stop
+                        // from bug" while the day run carried failureClass=provider_billing).
+                        ...(classifiedFailure?.failureClass
+                          ? { failureClass: classifiedFailure.failureClass }
+                          : {}),
                         reason: `research child ${result.status} (exit=${String(result.exitCode)})${
                           result.signal ? ` signal=${result.signal}` : ""
                         }`,
