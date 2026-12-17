@@ -133,12 +133,19 @@ function readBrokerSnapshots(directory: string): readonly BrokerSnapshot[] {
         accountId,
         venue,
         observedAt: entry.observedAt ?? entry.accountObservation?.observedAt ?? null,
+        // alpaca snapshots nest account facts under accountObservation; moomoo writes them at
+        // the top level. Read both, or a moomoo account with real cash/equity is reported as
+        // `no_broker_cash` — the same "unreadable is not absent" trap the ledger reader guards.
         equity: Number.isFinite(entry.accountObservation?.equity)
           ? entry.accountObservation.equity
-          : null,
+          : Number.isFinite(entry.equity)
+            ? entry.equity
+            : null,
         cash: Number.isFinite(entry.accountObservation?.cash)
           ? entry.accountObservation.cash
-          : null,
+          : Number.isFinite(entry.cash)
+            ? entry.cash
+            : null,
         status: typeof entry.status === "string" ? entry.status : null,
         unsettledCash: Number.isFinite(entry.accountObservation?.unsettledCash)
           ? entry.accountObservation.unsettledCash
