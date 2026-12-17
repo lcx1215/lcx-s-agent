@@ -20,6 +20,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { saveJsonFile } from "../infra/json-file.js";
 
 export const FINANCE_VENUE_SWITCH_FILENAME = "moomoo-venue-switch.json";
 export const FINANCE_VENUE_SWITCH_LOG_FILENAME = "moomoo-venue-switch-log.jsonl";
@@ -112,12 +113,7 @@ export function writeMoomooVenueSwitch(
     setBy: input.setBy,
     reason: input.reason,
   });
-  fs.mkdirSync(directory, { recursive: true });
-  fs.writeFileSync(
-    path.join(directory, FINANCE_VENUE_SWITCH_FILENAME),
-    `${JSON.stringify(record, null, 2)}\n`,
-    { mode: 0o600 },
-  );
+  saveJsonFile(path.join(directory, FINANCE_VENUE_SWITCH_FILENAME), record);
   fs.appendFileSync(
     path.join(directory, FINANCE_VENUE_SWITCH_LOG_FILENAME),
     `${JSON.stringify(record)}\n`,
