@@ -402,6 +402,61 @@ describe("finance_history_replay", () => {
     expect(String(result.error)).toContain("ISO 8601");
   });
 
+  it("treats a date-only upper bound as the whole UTC day", async () => {
+    writeJsonl("daily-cycle-runs.jsonl", [
+      { firedAt: "2026-12-03T00:00:00Z", mode: "day" },
+      { firedAt: "2026-12-03T18:30:00Z", mode: "day" },
+      { firedAt: "2026-12-04T00:00:00Z", mode: "day" },
+    ]);
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c17", {
+        from: "2026-12-01",
+        to: "2026-12-03",
+        sources: ["daily_cycles"],
+      })
+    ).details as Record<string, unknown>;
+    const source = (result.sources as Record<string, Record<string, unknown>>).daily_cycles;
+    expect(source.matchedRows).toBe(2);
+  });
+
+  it("includes adjacent archive years when ET filename and UTC instant differ", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-replay-year-boundary-"));
+    const stateDir = path.join(root, "state", "finance");
+    const archiveDir = path.join(root, "state", "archive", "daily", "2025");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(archiveDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(archiveDir, "agent-self-reflection-2025-12-31.json.gz"),
+      gzipSync(
+        JSON.stringify({
+          etDate: "2025-12-31",
+          assessment: { asOf: "2026-01-01T00:30:00Z" },
+        }),
+      ),
+    );
+    const previous = process.env[FINANCE_STATE_DIR_ENV];
+    process.env[FINANCE_STATE_DIR_ENV] = stateDir;
+    try {
+      const result = (
+        await createFinanceHistoryReplayTool().execute("c18", {
+          from: "2026-01-01",
+          to: "2026-01-02",
+          sources: ["agent_reflection"],
+        })
+      ).details as Record<string, unknown>;
+      const source = (result.sources as Record<string, Record<string, unknown>>).agent_reflection;
+      expect(source.matchedRows).toBe(1);
+      expect(source.archivedFilesScanned).toBe(1);
+    } finally {
+      if (previous === undefined) {
+        delete process.env[FINANCE_STATE_DIR_ENV];
+      } else {
+        process.env[FINANCE_STATE_DIR_ENV] = previous;
+      }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("replays archived reflections from state/archive/daily/<year>/*.json.gz", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-replay-archive-"));
     const stateDir = path.join(root, "state", "finance");

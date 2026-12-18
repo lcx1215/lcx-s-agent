@@ -88,7 +88,10 @@ const ISO_TIME =
 /** Strict ISO parsing: reject non-ISO syntax and calendar-invalid dates that Date.parse
  * normalizes. Both `2026-02-30` and `2026-02-30T00:00:00Z` would otherwise become March 2.
  * Shared with row timestamps so a malformed record cannot land in a different window. */
-export function parseIsoBound(raw: string | undefined): number | null {
+export function parseIsoBound(
+  raw: string | undefined,
+  options?: { endOfDay?: boolean },
+): number | null {
   if (raw === undefined || raw.trim().length === 0) {
     return null;
   }
@@ -117,6 +120,10 @@ export function parseIsoBound(raw: string | undefined): number | null {
     if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
       return null;
     }
+    // A date-only upper bound means the whole UTC day, not its first millisecond.
+    if (options?.endOfDay) {
+      return value + 86_399_999;
+    }
   }
   return value;
 }
@@ -135,9 +142,9 @@ function resolveRange(params: {
   from: string | undefined;
   to: string | undefined;
 }): { range: Range | null; error: string | null } {
-  const atMs = parseBound(params.at);
+  const atMs = parseBound(params.at, { endOfDay: true });
   const fromMs = parseBound(params.from);
-  const toMs = parseBound(params.to);
+  const toMs = parseBound(params.to, { endOfDay: true });
   if (
     (params.at !== undefined && atMs === null) ||
     (params.from !== undefined && fromMs === null) ||
@@ -403,10 +410,15 @@ export function createFinanceHistoryReplayTool(options?: { workspaceDir?: string
                 throw error;
               }
             }
+            // The archive script keys folders by the ET date in the filename, while this tool
+            // filters by UTC record timestamps. Around New Year those differ by one day, so
+            // include adjacent folders and let the per-row timestamp filter decide.
             const fromYear =
-              activeRange.fromMs === null ? null : new Date(activeRange.fromMs).getUTCFullYear();
+              activeRange.fromMs === null
+                ? null
+                : new Date(activeRange.fromMs).getUTCFullYear() - 1;
             const toYear =
-              activeRange.toMs === null ? null : new Date(activeRange.toMs).getUTCFullYear();
+              activeRange.toMs === null ? null : new Date(activeRange.toMs).getUTCFullYear() + 1;
             const inRangeYears = years
               .filter((y) => {
                 const year = Number(y);
