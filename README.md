@@ -6,31 +6,88 @@
 ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)
 ![TypeScript](https://img.shields.io/badge/built%20with-TypeScript-blue.svg)
 ![Resident agent](https://img.shields.io/badge/runtime-resident%20process-green.svg)
-![moomoo](https://img.shields.io/badge/venue-moomoo-orange.svg)
+[![Live ledger](https://img.shields.io/badge/Live%20ledger-public%20read--only-brightgreen.svg)](https://37n90lk8w51noqtuzzo.traesite.cn)
 
-An open-source trading system and personal AI research operating system that runs
-on one machine, stays resident, and is built around a single hard rule: **only a
-real run's business result counts as progress.**
+> Just like a trader needs a desk they can trust, an AI agent needs a system it
+> can verify. This one runs every day on your own machine — and publishes the
+> receipts, including the days it made nothing.
 
-Most agent projects demo a loop that works once. This one is engineered around the
-opposite problem — what happens when a loop silently stops working. Every layer
-keeps a durable receipt, and every claim has to survive a check that is independent
-of the code that produced it:
+**LCX Agent is not a thin wrapper around a price API — it is a full research
+system running locally.** One machine, one install: multi-source data, research
+that runs every day, a deep strategy library, real risk controls and fills,
+auditable receipts, and a public ledger you can watch — the internal capability
+of a small quant desk, all in one place.
 
-- **A resident process, not a cron of one-shot scripts.** `serve` (loopback HTTP)
-  and the finance `scheduler` stay alive under launchd; the scheduler owns the
-  day/night cycles, the position book, reconciliation and one shared execution gate.
-- **Evidence gates between every layer.** A green test is not a business result, a
-  stored source is not learned capability, and a receipt is not model-weight
-  absorption. Those distinctions are enforced in code, not in prose.
-- **One execution venue, one authority path.** moomoo is the only trading venue
-  (`:paper` for verification, `:live` for real money). Paper authorization never
-  grants live authority; live needs separate authorization for the declared venue,
-  instrument, size and run.
-- **A conversation front-end that is not the system.** The interactive UI is
-  DeepSeek Harness on loopback, reaching the system through a read/gated-edit MCP
-  bridge. The bridge exposes a read-only `business_status` tool so an agent must see
-  real equity, positions and fills _before_ claiming progress.
+**[Watch the live ledger](https://37n90lk8w51noqtuzzo.traesite.cn)** · [Quick start](#quick-start) · [Bring your agent](#bring-your-own-agent)
+
+## Inside the engine
+
+This is not a thin wrapper around a price API. It ships a deep, multi-source
+financial research stack — the internal capability of a small quant desk,
+running locally.
+
+| Capability domain     | What's actually built in                                                                                                                                                                      |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Market data           | US equities, ETFs, crypto and options from independent providers (Alpha Vantage, Finnhub, Alpaca, FMP, SEC, massive, yfinance and more), with redundant sources and point-in-time provenance. |
+| Fundamentals          | Financial statements, valuation, analyst estimates, earnings calendars, SEC filings, transcripts, dividends, ownership and insider activity.                                                  |
+| Signals & context     | Fundamental, technical, macro, news-sentiment and chart-structure signals, market-regime detection, and cross-source signal fusion.                                                           |
+| Options & derivatives | Indicative options chains, IV/greeks evidence, gamma-scalping replay, protective exits and a declared paper option sleeve.                                                                    |
+| Strategy library      | 13 codified research methods (trend, macro, risk-premium, valuation, event, mean-reversion and more) with explicit hypotheses, invalidation rules and minimum-evidence checks.                |
+| Backtesting & rules   | A backtest lab, an append-only strategy-rule ledger, volatility-target and drawdown budgets, and a declared baseline on every run.                                                            |
+| Portfolio & execution | Portfolio compilation, position sizing, gated multi-venue routing, reconciliation, and separate paper/live authorization.                                                                     |
+| Feedback & learning   | Trade/account economic feedback, outcome attribution, reflection and correction cycles, thesis and rule retirement — a system that re-reads its own ledger.                                   |
+
+Sourced market and finance inputs pass a data gateway with provenance before
+they reach a model or a visible answer. Account and position figures come from
+the local reconciliation and position ledgers instead. The model is one
+replaceable layer: swap it, and the data, rules, receipts and research logic stay.
+
+## Quick start
+
+```bash
+git clone https://github.com/lcx1215/lcx-s-agent.git
+cd lcx-s-agent && pnpm install
+node --import tsx scripts/operator/lcx-finance-resident-status.ts --json
+```
+
+That last command only reads status — it checks an already configured
+installation; a fresh clone needs the resident runtime set up first (see
+[Development](#development)). Requires Node.js 22.12+ and pnpm 10+. You can also
+just [open the public ledger](#a-live-public-ledger-you-can-open) — no install needed.
+
+## Bring your own agent
+
+Have your AI agent read [`skills/lcx-agent/SKILL.md`](skills/lcx-agent/SKILL.md)
+to connect in seconds — one message, no manual setup:
+
+> Read skills/lcx-agent/SKILL.md from this repository and follow it to observe
+> the LCX Agent system.
+
+It teaches the agent the real read-only surfaces (`business_status`, the resident
+status command, the public ledger) and the hard boundary: an outside agent
+observes and reports, it never places orders or calls a green test a result.
+
+## Who it's for
+
+- **Want to own your stack?** Authoritative state and investment logic stay on
+  your machine; changing models doesn't cost you your rules or history. If you
+  enable the public ledger, it publishes a read-only projection (equity,
+  positions, fills, active rules) — that export is opt-in.
+- **Want it to actually run?** A resident process runs real day/night cycles, with
+  a public ledger showing exactly what happened.
+- **Just looking?** The read-only ledger is open — watch a real run before you
+  clone anything.
+
+## Find your way
+
+| Looking for                 | Go to                                                                   |
+| --------------------------- | ----------------------------------------------------------------------- |
+| Checks you can run today    | [What is verifiable today](#what-is-verifiable-today)                   |
+| Connect your own agent      | [Bring your own agent](#bring-your-own-agent)                           |
+| The live public ledger      | [A live public ledger you can open](#a-live-public-ledger-you-can-open) |
+| How research is disciplined | [Finance research discipline](#finance-research-discipline)             |
+| Commands and setup          | [Development](#development)                                             |
+| Repository layout           | [Repository map](#repository-map)                                       |
 
 ## What is verifiable today
 
