@@ -37,9 +37,10 @@ running locally.
 | Portfolio & execution | Portfolio compilation, position sizing, gated multi-venue routing, reconciliation, and separate paper/live authorization.                                                                     |
 | Feedback & learning   | Trade/account economic feedback, outcome attribution, reflection and correction cycles, thesis and rule retirement — a system that re-reads its own ledger.                                   |
 
-Every number passes a data gateway with a source before it reaches a model or a
-visible answer. The model is one replaceable layer: swap it, and the data, rules,
-receipts and research logic stay.
+Sourced market and finance inputs pass a data gateway with provenance before
+they reach a model or a visible answer. Account and position figures come from
+the local reconciliation and position ledgers instead. The model is one
+replaceable layer: swap it, and the data, rules, receipts and research logic stay.
 
 ## Quick start
 
@@ -49,8 +50,10 @@ cd lcx-s-agent && pnpm install
 node --import tsx scripts/operator/lcx-finance-resident-status.ts --json
 ```
 
-Requires Node.js 22+ and pnpm 10+. See [Development](#development) for more.
-You can also just [open the public ledger](#a-live-public-ledger-you-can-open) — no install needed.
+That last command only reads status — it checks an already configured
+installation; a fresh clone needs the resident runtime set up first (see
+[Development](#development)). Requires Node.js 22.12+ and pnpm 10+. You can also
+just [open the public ledger](#a-live-public-ledger-you-can-open) — no install needed.
 
 ## Bring your own agent
 
@@ -66,8 +69,10 @@ observes and reports, it never places orders or calls a green test a result.
 
 ## Who it's for
 
-- **Want to own your stack?** Data and investment logic stay local; changing
-  models doesn't cost you your rules or history.
+- **Want to own your stack?** Authoritative state and investment logic stay on
+  your machine; changing models doesn't cost you your rules or history. If you
+  enable the public ledger, it publishes a read-only projection (equity,
+  positions, fills, active rules) — that export is opt-in.
 - **Want it to actually run?** A resident process runs real day/night cycles, with
   a public ledger showing exactly what happened.
 - **Just looking?** The read-only ledger is open — watch a real run before you
