@@ -4,6 +4,7 @@ import { buildReflection, renderReflection, type ScoredSample } from "../finance
 import { financeResearchScoredPath, resolveFinanceStateDir } from "../finance-state-dir.js";
 import type { AnyAgentTool } from "./common.js";
 import { jsonResult, readStringParam } from "./common.js";
+import { parseIsoBound, validateReplayWindow } from "./finance-history-replay-tool.js";
 
 /**
  * Read-only recall of the system's own track record, rendered for a model.
@@ -44,16 +45,31 @@ const FinanceReflectionReadSchema = Type.Object({
       description: `How many concrete past calls to quote (default ${DEFAULT_INSTANCE_LIMIT}).`,
     }),
   ),
+  from: Type.Optional(
+    Type.String({
+      description:
+        "ISO 8601 lower bound (inclusive) on a scored sample's asOf. Omit for all history.",
+    }),
+  ),
+  to: Type.Optional(
+    Type.String({
+      description:
+        "ISO 8601 upper bound (inclusive) on a scored sample's asOf. Omit for all history.",
+    }),
+  ),
 });
 
 function isOutcome(value: unknown): value is 0 | 1 {
   return value === 0 || value === 1;
 }
 
-async function readScored(file: string): Promise<ScoredSample[]> {
+type ScoredRead = { samples: ScoredSample[]; rejectedSampleTimestamps: number };
+
+async function readScored(file: string): Promise<ScoredRead> {
+  let rejectedSampleTimestamps = 0;
   try {
     const raw = await fs.readFile(file, "utf8");
-    return raw
+    const samples: ScoredSample[] = raw
       .split("\n")
       .filter((line) => line.trim().length > 0)
       .flatMap((line) => {
@@ -63,12 +79,13 @@ async function readScored(file: string): Promise<ScoredSample[]> {
           const instrument = typeof row.instrument === "string" ? row.instrument : "";
           const asOf = typeof row.asOf === "string" ? row.asOf : "";
           const movePct = Number(row.movePct);
-          if (
-            instrument.length === 0 ||
-            asOf.length === 0 ||
-            !Number.isFinite(conviction) ||
-            !isOutcome(row.outcome)
-          ) {
+          // A calendar-invalid asOf is normalized by Date.parse into another period. Count it
+          // as a rejected sample instead of silently skewing the windowed hit rate.
+          if (parseIsoBound(asOf) === null) {
+            rejectedSampleTimestamps += 1;
+            return [];
+          }
+          if (instrument.length === 0 || !Number.isFinite(conviction) || !isOutcome(row.outcome)) {
             return [];
           }
           return [
@@ -91,12 +108,13 @@ async function readScored(file: string): Promise<ScoredSample[]> {
           return [];
         }
       });
+    return { samples, rejectedSampleTimestamps };
   } catch {
-    return [];
+    return { samples: [], rejectedSampleTimestamps };
   }
 }
 
-export function createFinanceReflectionReadTool(): AnyAgentTool {
+export function createFinanceReflectionReadTool(options?: { workspaceDir?: string }): AnyAgentTool {
   return {
     name: "finance_reflection_read",
     label: "Finance reflection",
@@ -104,7 +122,7 @@ export function createFinanceReflectionReadTool(): AnyAgentTool {
       "Read-only recall of this system's own finance track record, rendered as text ready to reason with: how often calls were right, claimed conviction against delivered accuracy, and concrete past calls. Scope to one instrument or read the whole pool. Reports honestly when there is no scored history yet.",
     parameters: FinanceReflectionReadSchema,
     execute: async (_toolCallId, params) => {
-      const workspaceDir = readStringParam(params, "workspaceDir");
+      const workspaceDir = readStringParam(params, "workspaceDir") ?? options?.workspaceDir;
       const instrument = readStringParam(params, "instrument");
       const rawLimit = params.instanceLimit as number | undefined;
       const instanceLimit =
@@ -118,7 +136,32 @@ export function createFinanceReflectionReadTool(): AnyAgentTool {
       const state = resolveFinanceStateDir({ workspaceDir });
       const scoredFile = financeResearchScoredPath(state.directory);
 
-      const scored = await readScored(scoredFile);
+      const scoredRead = await readScored(scoredFile);
+      const allScored = scoredRead.samples;
+
+      // Optional [from,to] window on the sample's own asOf. Invalid bounds are reported, not
+      // silently ignored — a typo here would quietly widen the window and distort the hit rate.
+      const fromRaw = readStringParam(params, "from");
+      const toRaw = readStringParam(params, "to");
+      const fromMs = parseIsoBound(fromRaw);
+      const toMs = parseIsoBound(toRaw, { endOfDay: true });
+      if ((fromRaw !== undefined && fromMs === null) || (toRaw !== undefined && toMs === null)) {
+        return jsonResult({
+          ok: false,
+          error: "from/to must be calendar-valid ISO 8601 instants or YYYY-MM-DD days",
+        });
+      }
+      const windowError = validateReplayWindow(fromMs, toMs);
+      if (windowError !== null) {
+        return jsonResult({ ok: false, error: windowError });
+      }
+      const scored =
+        fromMs === null && toMs === null
+          ? allScored
+          : allScored.filter((sample) => {
+              const t = parseIsoBound(sample.asOf);
+              return t !== null && (fromMs === null || t >= fromMs) && (toMs === null || t <= toMs);
+            });
 
       const scoped = buildReflection(scored, {
         subject: "signal_sampler",
@@ -132,6 +175,13 @@ export function createFinanceReflectionReadTool(): AnyAgentTool {
         schemaVersion: FINANCE_REFLECTION_READ_SCHEMA_VERSION,
         inspectedFrom: { stateDir: state.directory, resolvedFrom: state.source, scoredFile },
         sampleCount: scored.length,
+        rejectedSampleTimestamps: scoredRead.rejectedSampleTimestamps,
+        window: {
+          from: fromRaw ?? null,
+          to: toRaw ?? null,
+          totalSamplesBeforeWindow: allScored.length,
+          samplesInWindow: scored.length,
+        },
         scope: instrument ? instrument.toUpperCase() : "pool",
         reflection: renderReflection(scoped),
         poolReflection: instrument ? renderReflection(pool) : undefined,
