@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FINANCE_STATE_DIR_ENV } from "../finance-state-dir.js";
 import { createFinanceHistoryReplayTool } from "./finance-history-replay-tool.js";
@@ -389,6 +390,88 @@ describe("finance_history_replay", () => {
     const source = (result.sources as Record<string, Record<string, unknown>>).daily_cycles;
     expect(source.matchedRows).toBe(0);
     expect(source.skippedUnclassifiedRows).toBe(1);
+  });
+
+  it("rejects a date-time bound without a zone", async () => {
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c17", {
+        at: "2026-12-05T12:00",
+      })
+    ).details as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("ISO 8601");
+  });
+
+  it("replays archived reflections from state/archive/daily/<year>/*.json.gz", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-replay-archive-"));
+    const stateDir = path.join(root, "state", "finance");
+    const archiveDir = path.join(root, "state", "archive", "daily", "2024");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(archiveDir, { recursive: true });
+    const reflection = {
+      etDate: "2024-01-05",
+      assessment: { asOf: "2024-01-05T22:00:00Z" },
+    };
+    fs.writeFileSync(
+      path.join(archiveDir, "agent-self-reflection-2024-01-05.json.gz"),
+      gzipSync(JSON.stringify(reflection)),
+    );
+    const previous = process.env[FINANCE_STATE_DIR_ENV];
+    process.env[FINANCE_STATE_DIR_ENV] = stateDir;
+    try {
+      const result = (
+        await createFinanceHistoryReplayTool().execute("c18", {
+          from: "2024-01-01",
+          to: "2024-01-10",
+          sources: ["agent_reflection"],
+        })
+      ).details as Record<string, unknown>;
+      const source = (result.sources as Record<string, Record<string, unknown>>).agent_reflection;
+      expect(source.matchedRows).toBe(1);
+      expect(source.archivedFilesScanned).toBe(1);
+      expect(source.emptyInRange).toBe(false);
+    } finally {
+      if (previous === undefined) {
+        delete process.env[FINANCE_STATE_DIR_ENV];
+      } else {
+        process.env[FINANCE_STATE_DIR_ENV] = previous;
+      }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not double-count a reflection present in both live state and archive", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-replay-dedupe-"));
+    const stateDir = path.join(root, "state", "finance");
+    const archiveDir = path.join(root, "state", "archive", "daily", "2024");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(archiveDir, { recursive: true });
+    const reflection = { etDate: "2024-01-05", assessment: { asOf: "2024-01-05T22:00:00Z" } };
+    const name = "agent-self-reflection-2024-01-05.json";
+    fs.writeFileSync(path.join(stateDir, name), JSON.stringify(reflection));
+    fs.writeFileSync(path.join(archiveDir, `${name}.gz`), gzipSync(JSON.stringify(reflection)));
+    const previous = process.env[FINANCE_STATE_DIR_ENV];
+    process.env[FINANCE_STATE_DIR_ENV] = stateDir;
+    try {
+      const result = (
+        await createFinanceHistoryReplayTool().execute("c19", {
+          from: "2024-01-01",
+          to: "2024-01-10",
+          sources: ["agent_reflection"],
+        })
+      ).details as Record<string, unknown>;
+      const source = (result.sources as Record<string, Record<string, unknown>>).agent_reflection;
+      expect(source.scannedRows).toBe(1);
+      expect(source.matchedRows).toBe(1);
+      expect(source.archivedFilesScanned).toBe(0);
+    } finally {
+      if (previous === undefined) {
+        delete process.env[FINANCE_STATE_DIR_ENV];
+      } else {
+        process.env[FINANCE_STATE_DIR_ENV] = previous;
+      }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("does not double-count the latest reflection alias", async () => {

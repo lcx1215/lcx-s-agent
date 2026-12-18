@@ -115,6 +115,29 @@ describe("finance_reflection_read time window", () => {
     expect(String(result.error)).toContain("ISO 8601");
   });
 
+  it("reports rejected sample timestamps instead of normalizing them into the window", async () => {
+    fs.appendFileSync(
+      path.join(directory, "research-scored.jsonl"),
+      `${JSON.stringify({
+        asOf: "2026-02-30T00:00:00Z",
+        instrument: "SPY",
+        direction: "buy",
+        conviction: 0.7,
+        outcome: 1,
+        movePct: 1,
+      })}\n`,
+    );
+    const result = (
+      await createFinanceReflectionReadTool().execute("c7", {
+        from: "2026-03-01T00:00:00Z",
+        to: "2026-03-05T00:00:00Z",
+      })
+    ).details as Record<string, unknown>;
+    expect(result.ok).toBe(true);
+    expect(result.sampleCount).toBe(0);
+    expect(result.rejectedSampleTimestamps).toBe(1);
+  });
+
   it("refuses an inverted window instead of reporting an empty track record", async () => {
     const result = (
       await createFinanceReflectionReadTool().execute("c6", {

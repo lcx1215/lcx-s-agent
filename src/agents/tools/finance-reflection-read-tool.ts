@@ -63,10 +63,13 @@ function isOutcome(value: unknown): value is 0 | 1 {
   return value === 0 || value === 1;
 }
 
-async function readScored(file: string): Promise<ScoredSample[]> {
+type ScoredRead = { samples: ScoredSample[]; rejectedSampleTimestamps: number };
+
+async function readScored(file: string): Promise<ScoredRead> {
+  let rejectedSampleTimestamps = 0;
   try {
     const raw = await fs.readFile(file, "utf8");
-    return raw
+    const samples: ScoredSample[] = raw
       .split("\n")
       .filter((line) => line.trim().length > 0)
       .flatMap((line) => {
@@ -76,12 +79,13 @@ async function readScored(file: string): Promise<ScoredSample[]> {
           const instrument = typeof row.instrument === "string" ? row.instrument : "";
           const asOf = typeof row.asOf === "string" ? row.asOf : "";
           const movePct = Number(row.movePct);
-          if (
-            instrument.length === 0 ||
-            asOf.length === 0 ||
-            !Number.isFinite(conviction) ||
-            !isOutcome(row.outcome)
-          ) {
+          // A calendar-invalid asOf is normalized by Date.parse into another period. Count it
+          // as a rejected sample instead of silently skewing the windowed hit rate.
+          if (parseIsoBound(asOf) === null) {
+            rejectedSampleTimestamps += 1;
+            return [];
+          }
+          if (instrument.length === 0 || !Number.isFinite(conviction) || !isOutcome(row.outcome)) {
             return [];
           }
           return [
@@ -104,8 +108,9 @@ async function readScored(file: string): Promise<ScoredSample[]> {
           return [];
         }
       });
+    return { samples, rejectedSampleTimestamps };
   } catch {
-    return [];
+    return { samples: [], rejectedSampleTimestamps };
   }
 }
 
@@ -131,7 +136,8 @@ export function createFinanceReflectionReadTool(options?: { workspaceDir?: strin
       const state = resolveFinanceStateDir({ workspaceDir });
       const scoredFile = financeResearchScoredPath(state.directory);
 
-      const allScored = await readScored(scoredFile);
+      const scoredRead = await readScored(scoredFile);
+      const allScored = scoredRead.samples;
 
       // Optional [from,to] window on the sample's own asOf. Invalid bounds are reported, not
       // silently ignored — a typo here would quietly widen the window and distort the hit rate.
@@ -153,12 +159,8 @@ export function createFinanceReflectionReadTool(options?: { workspaceDir?: strin
         fromMs === null && toMs === null
           ? allScored
           : allScored.filter((sample) => {
-              const t = Date.parse(sample.asOf);
-              return (
-                Number.isFinite(t) &&
-                (fromMs === null || t >= fromMs) &&
-                (toMs === null || t <= toMs)
-              );
+              const t = parseIsoBound(sample.asOf);
+              return t !== null && (fromMs === null || t >= fromMs) && (toMs === null || t <= toMs);
             });
 
       const scoped = buildReflection(scored, {
@@ -173,6 +175,7 @@ export function createFinanceReflectionReadTool(options?: { workspaceDir?: strin
         schemaVersion: FINANCE_REFLECTION_READ_SCHEMA_VERSION,
         inspectedFrom: { stateDir: state.directory, resolvedFrom: state.source, scoredFile },
         sampleCount: scored.length,
+        rejectedSampleTimestamps: scoredRead.rejectedSampleTimestamps,
         window: {
           from: fromRaw ?? null,
           to: toRaw ?? null,

@@ -21,6 +21,7 @@ import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline";
+import { gunzipSync } from "node:zlib";
 import { Type } from "@sinclair/typebox";
 import {
   financeResearchSamplesPath,
@@ -79,8 +80,10 @@ type Range = { fromMs: number | null; toMs: number | null; atMode: boolean };
 
 // Only the two shapes this tool documents: a day or an ISO instant. Date.parse accepts many
 // non-ISO strings ("1" becomes 2001-01-01), which would replay a period nobody asked for.
+// A date-time without a zone would be interpreted in the host's local timezone, making the
+// same replay select different history under different TZ settings. Require Z or an offset.
 const ISO_TIME =
-  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:[Zz]|[+-]\d{2}:?\d{2})?)?$/u;
+  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:[Zz]|[+-]\d{2}:?\d{2}))?$/u;
 
 /** Strict ISO parsing: reject non-ISO syntax and calendar-invalid dates that Date.parse
  * normalizes. Both `2026-02-30` and `2026-02-30T00:00:00Z` would otherwise become March 2.
@@ -162,12 +165,15 @@ function resolveRange(params: {
   };
 }
 
+type DatedScan = { prefix: string; suffix: string; timeFields: readonly string[] };
+
 /** A source definition: where to read and which field carries its timestamp. */
 type SourceDef = {
   id: string;
   files: (stateDir: string) => string[];
   timeFields?: readonly string[];
-  directoryScan?: { prefix: string; suffix: string; timeFields: readonly string[] };
+  directoryScan?: DatedScan;
+  archiveScan?: DatedScan;
 };
 
 const SOURCES: readonly SourceDef[] = [
@@ -200,11 +206,21 @@ const SOURCES: readonly SourceDef[] = [
       suffix: ".json",
       timeFields: ["assessment.asOf", "etDate"],
     },
+    archiveScan: {
+      prefix: "agent-self-reflection-",
+      suffix: ".json",
+      timeFields: ["assessment.asOf", "etDate"],
+    },
   },
   {
     id: "night_reflection",
     files: () => [],
     directoryScan: {
+      prefix: "night-reflection-",
+      suffix: ".json",
+      timeFields: ["at", "etDate"],
+    },
+    archiveScan: {
       prefix: "night-reflection-",
       suffix: ".json",
       timeFields: ["at", "etDate"],
@@ -255,6 +271,15 @@ function keepNewest(found: FoundRow[], entry: FoundRow, limit: number): boolean 
     found.pop();
   }
   return true;
+}
+
+function isMissingFileError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "ENOENT"
+  );
 }
 
 /** Measure the payload the caller actually receives: jsonResult pretty-prints with two spaces. */
@@ -336,7 +361,11 @@ export function createFinanceHistoryReplayTool(options?: { workspaceDir?: string
       let outputBytes = 0;
       for (const source of selected) {
         const files = [...source.files(state.directory)];
+        const archiveFiles: string[] = [];
+        const liveNames = new Set<string>();
         let directoryScanError: string | null = null;
+        let archiveScanError: string | null = null;
+        let archivedFilesScanned = 0;
         if (source.directoryScan) {
           const scan = source.directoryScan;
           try {
@@ -349,11 +378,71 @@ export function createFinanceHistoryReplayTool(options?: { workspaceDir?: string
               )
               .toSorted((a, b) => b.localeCompare(a));
             for (const n of names) {
+              liveNames.add(n);
               files.push(path.join(state.directory, n));
             }
           } catch (error) {
             // An unreadable directory is NOT evidence of an empty range. Surface it explicitly.
             directoryScanError = error instanceof Error ? error.message : String(error);
+          }
+        }
+        if (source.archiveScan) {
+          const scan = source.archiveScan;
+          const latestAlias = `${scan.prefix}latest${scan.suffix}`;
+          // The archive script moves dated reflections to state/archive/daily/<year>/*.json.gz.
+          // A missing archive root simply means nothing has been archived yet, not an error.
+          const archiveRoot = path.join(path.dirname(state.directory), "archive", "daily");
+          try {
+            let years: string[];
+            try {
+              years = (await fs.readdir(archiveRoot)).filter((y) => /^\d{4}$/u.test(y));
+            } catch (error) {
+              if (isMissingFileError(error)) {
+                years = [];
+              } else {
+                throw error;
+              }
+            }
+            const fromYear =
+              activeRange.fromMs === null ? null : new Date(activeRange.fromMs).getUTCFullYear();
+            const toYear =
+              activeRange.toMs === null ? null : new Date(activeRange.toMs).getUTCFullYear();
+            const inRangeYears = years
+              .filter((y) => {
+                const year = Number(y);
+                return (
+                  (fromYear === null || year >= fromYear) && (toYear === null || year <= toYear)
+                );
+              })
+              .toSorted()
+              .toReversed();
+            for (const year of inRangeYears) {
+              let names: string[];
+              try {
+                names = await fs.readdir(path.join(archiveRoot, year));
+              } catch (error) {
+                archiveScanError = error instanceof Error ? error.message : String(error);
+                continue;
+              }
+              for (const gzName of names) {
+                if (!gzName.endsWith(".gz")) {
+                  continue;
+                }
+                const base = gzName.slice(0, -3);
+                // A crashed archive run can leave both copies; the live file wins, never both.
+                if (
+                  !base.startsWith(scan.prefix) ||
+                  !base.endsWith(scan.suffix) ||
+                  base === latestAlias ||
+                  liveNames.has(base)
+                ) {
+                  continue;
+                }
+                archiveFiles.push(path.join(archiveRoot, year, gzName));
+              }
+            }
+          } catch (error) {
+            archiveScanError = error instanceof Error ? error.message : String(error);
           }
         }
 
@@ -365,8 +454,16 @@ export function createFinanceHistoryReplayTool(options?: { workspaceDir?: string
         let skippedUnclassifiedRows = 0;
         let matchedRows = 0;
 
-        const timeFields = source.directoryScan?.timeFields ?? source.timeFields ?? [];
-        for (const file of files) {
+        const timeFields =
+          source.directoryScan?.timeFields ??
+          source.archiveScan?.timeFields ??
+          source.timeFields ??
+          [];
+        const inputs = [
+          ...files.map((filePath) => ({ filePath, gzipped: false })),
+          ...archiveFiles.map((filePath) => ({ filePath, gzipped: true })),
+        ];
+        for (const { filePath: file, gzipped } of inputs) {
           if (timeFields.length === 0) {
             continue;
           }
@@ -426,7 +523,13 @@ export function createFinanceHistoryReplayTool(options?: { workspaceDir?: string
                 handleLine(line);
               }
             } else {
-              handleLine(await fs.readFile(file, "utf8"));
+              const raw = gzipped
+                ? gunzipSync(await fs.readFile(file)).toString("utf8")
+                : await fs.readFile(file, "utf8");
+              if (gzipped) {
+                archivedFilesScanned += 1;
+              }
+              handleLine(raw);
             }
           } catch {
             missingFiles.push(path.basename(file));
@@ -455,6 +558,8 @@ export function createFinanceHistoryReplayTool(options?: { workspaceDir?: string
           emptyInRange: matchedRows === 0,
           missingFiles,
           ...(directoryScanError !== null ? { directoryScanError } : {}),
+          ...(archiveScanError !== null ? { archiveScanError } : {}),
+          archivedFilesScanned,
           skippedOversizedRows,
           skippedMalformedRows,
           skippedUnclassifiedRows,
