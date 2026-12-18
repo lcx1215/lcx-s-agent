@@ -234,6 +234,61 @@ describe("finance_history_replay", () => {
     expect(String(result.error)).toContain("parseable");
   });
 
+  it("rejects a full ISO instant whose calendar day is impossible", async () => {
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c14", {
+        from: "2026-02-30T00:00:00Z",
+        to: "2026-03-05T00:00:00Z",
+      })
+    ).details as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("parseable ISO 8601");
+  });
+
+  it("rejects an inverted interval instead of reporting an empty range", async () => {
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c15", {
+        from: "2026-12-10T00:00:00Z",
+        to: "2026-12-01T00:00:00Z",
+        sources: ["daily_cycles"],
+      })
+    ).details as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("from must not be later than to");
+  });
+
+  it("rejects a lower bound later than the 'at' instant", async () => {
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c16", {
+        from: "2026-12-10T00:00:00Z",
+        at: "2026-12-01T00:00:00Z",
+        sources: ["daily_cycles"],
+      })
+    ).details as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("from must not be later than to");
+  });
+
+  it("shares the byte budget across all selected sources", async () => {
+    const blob = "x".repeat(200_000);
+    writeJsonl("daily-cycle-runs.jsonl", [{ firedAt: "2026-12-05T15:00:00Z", mode: "day", blob }]);
+    writeJsonl("research-scored.jsonl", [
+      { asOf: "2026-12-05T15:00:00Z", instrument: "SPY", outcome: 1, blob },
+    ]);
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c17", {
+        from: "2026-12-01T00:00:00Z",
+        to: "2026-12-10T00:00:00Z",
+        sources: ["daily_cycles", "research_scored"],
+      })
+    ).details as Record<string, unknown>;
+    const sources = result.sources as Record<string, Record<string, unknown>>;
+    expect(sources.daily_cycles.returnedRows).toBe(1);
+    expect(sources.research_scored.returnedRows).toBe(0);
+    expect(sources.research_scored.droppedForBytes).toBe(1);
+    expect(JSON.stringify(result).length).toBeLessThan(400_000);
+  });
+
   it("counts malformed JSONL records as a coverage gap, not a clean empty range", async () => {
     fs.writeFileSync(
       path.join(directory, "daily-cycle-runs.jsonl"),

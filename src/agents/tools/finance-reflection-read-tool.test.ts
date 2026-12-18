@@ -97,4 +97,25 @@ describe("finance_reflection_read time window", () => {
     expect(result.ok).toBe(false);
     expect(String(result.error)).toContain("calendar");
   });
+
+  it("refuses a full instant with an impossible calendar day", async () => {
+    const result = (
+      await createFinanceReflectionReadTool().execute("c5", {
+        from: "2026-02-30T00:00:00Z",
+      })
+    ).details as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("calendar");
+  });
+
+  it("refuses an inverted window instead of reporting an empty track record", async () => {
+    const result = (
+      await createFinanceReflectionReadTool().execute("c6", {
+        from: "2026-12-15T00:00:00Z",
+        to: "2026-12-05T00:00:00Z",
+      })
+    ).details as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("from must not be later");
+  });
 });

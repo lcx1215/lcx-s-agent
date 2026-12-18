@@ -4,7 +4,7 @@ import { buildReflection, renderReflection, type ScoredSample } from "../finance
 import { financeResearchScoredPath, resolveFinanceStateDir } from "../finance-state-dir.js";
 import type { AnyAgentTool } from "./common.js";
 import { jsonResult, readStringParam } from "./common.js";
-import { parseIsoBound } from "./finance-history-replay-tool.js";
+import { parseIsoBound, validateReplayWindow } from "./finance-history-replay-tool.js";
 
 /**
  * Read-only recall of the system's own track record, rendered for a model.
@@ -144,6 +144,10 @@ export function createFinanceReflectionReadTool(): AnyAgentTool {
           ok: false,
           error: "from/to must be calendar-valid ISO 8601 instants or YYYY-MM-DD days",
         });
+      }
+      const windowError = validateReplayWindow(fromMs, toMs);
+      if (windowError !== null) {
+        return jsonResult({ ok: false, error: windowError });
       }
       const scored =
         fromMs === null && toMs === null

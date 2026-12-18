@@ -78,9 +78,9 @@ const HistoryReplaySchema = Type.Object({
 type Range = { fromMs: number | null; toMs: number | null; atMode: boolean };
 
 /** Strict ISO bound parsing: reject calendar-invalid dates that Date.parse silently normalizes.
- * `2026-02-30` parses to `2026-03-02`, which would replay a different period than requested.
- * Full instants are left to Date.parse (which already rejects invalid calendar days); only the
- * date-only form needs a round-trip check because that is the one JS normalizes. */
+ * Both `2026-02-30` and `2026-02-30T00:00:00Z` parse to March 2, which would replay a different
+ * period than requested. Validate the leading calendar day independently of Date.parse; for the
+ * date-only form also verify that Date.parse did not shift it. */
 export function parseIsoBound(raw: string | undefined): number | null {
   if (raw === undefined || raw.trim().length === 0) {
     return null;
@@ -90,15 +90,34 @@ export function parseIsoBound(raw: string | undefined): number | null {
   if (!Number.isFinite(value)) {
     return null;
   }
-  const dayOnly = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(text);
-  if (dayOnly) {
-    const [year, month, day] = dayOnly.slice(1).map(Number);
-    const d = new Date(value);
-    if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
+  const calendar = /^(\d{4})-(\d{2})-(\d{2})(?=$|[Tt])/u.exec(text);
+  if (calendar) {
+    const [year, month, day] = calendar.slice(1).map(Number);
+    const utc = new Date(0);
+    utc.setUTCHours(0, 0, 0, 0);
+    utc.setUTCFullYear(year, month - 1, day);
+    if (
+      utc.getUTCFullYear() !== year ||
+      utc.getUTCMonth() + 1 !== month ||
+      utc.getUTCDate() !== day
+    ) {
       return null;
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/u.test(text)) {
+      const d = new Date(value);
+      if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
+        return null;
+      }
     }
   }
   return value;
+}
+
+/** An inverted window is a malformed request, not a legitimate "no history in range" result. */
+export function validateReplayWindow(fromMs: number | null, toMs: number | null): string | null {
+  return fromMs !== null && toMs !== null && fromMs > toMs
+    ? "from must not be later than to (or at)"
+    : null;
 }
 
 const parseBound = parseIsoBound;
@@ -126,6 +145,11 @@ function resolveRange(params: {
       range: null,
       error: "supply at, from, or to — a replay without a time bound would read the whole book",
     };
+  }
+  // When `at` is present, `to` is ignored for point semantics, so `at` supplies the upper bound.
+  const windowError = validateReplayWindow(fromMs, atMs ?? toMs);
+  if (windowError !== null) {
+    return { range: null, error: windowError };
   }
   return {
     range: { fromMs, toMs: atMs !== null ? atMs : toMs, atMode: atMs !== null },
@@ -283,6 +307,9 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
       }
 
       const output: Record<string, unknown> = {};
+      // One shared byte budget for the whole reply: a per-source counter would let each source
+      // emit nearly the cap and still hand the caller a truncated multi-source payload.
+      let outputBytes = 0;
       for (const source of selected) {
         const files = [...source.files(state.directory)];
         let directoryScanError: string | null = null;
@@ -378,7 +405,6 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
 
         // `found` is bounded to `limit` newest-first entries; no full-file accumulation remains.
         // Also cap the aggregate serialized size so the tool result stays valid JSON.
-        let outputBytes = 0;
         let droppedForBytes = 0;
         const rows: Array<{ at: string; value: Record<string, unknown> }> = [];
         for (const entry of found) {
