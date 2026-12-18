@@ -49,8 +49,11 @@ read is not an order, and a green test is not a business result.
   `research_only`. A cycle that emits no candidate is an honest outcome.
 - Never report a stored source, a receipt, or a passing test as a learned
   capability, a real fill, or progress.
-- Market/price/fundamental numbers must carry provenance through the data
-  gateway before reaching any summary.
+- Sourced market inputs (quotes, fundamentals, macro figures) must carry
+  provenance through the data gateway before reaching any summary. Local account
+  and position fields reported by §1 — including `markPrice` — come from the
+  resident reconciliation/position ledgers and are not gateway-sourced; report
+  them as local book state, not as sourced market quotes.
 - Do not place orders, connect wallets, or claim Paper/Live authorization. There
   is no path for an outside agent to gain execution authority here.
 
