@@ -252,6 +252,25 @@ function keepNewest(found: FoundRow[], entry: FoundRow, limit: number): boolean 
   return true;
 }
 
+/** Measure the payload the caller actually receives: jsonResult pretty-prints with two spaces. */
+function prettyResponseBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value, null, 2));
+}
+
+/** Budget a row by its pretty-printed form plus wrapping indentation, not its compact form.
+ *  Compact JSON of a large array can be half the size of the formatted response. */
+function replayRowBudgetBytes(entry: FoundRow): number {
+  const pretty = JSON.stringify({ at: entry.time, value: entry.row }, null, 2);
+  let lines = 1;
+  for (let i = 0; i < pretty.length; i += 1) {
+    if (pretty.charCodeAt(i) === 10) {
+      lines += 1;
+    }
+  }
+  // Covers indentation added by sources.<id>.rows[n] and deeply nested row structures.
+  return Buffer.byteLength(pretty) + 32 * lines;
+}
+
 export function createFinanceHistoryReplayTool(): AnyAgentTool {
   return {
     name: "finance_history_replay",
@@ -314,12 +333,14 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
         const files = [...source.files(state.directory)];
         let directoryScanError: string | null = null;
         if (source.directoryScan) {
+          const scan = source.directoryScan;
           try {
+            // The writer also persists a "latest" pointer with identical content. Replaying it
+            // as a second observation would double-count a single historical reflection.
+            const latestAlias = `${scan.prefix}latest${scan.suffix}`;
             const names = (await fs.readdir(state.directory))
               .filter(
-                (n) =>
-                  n.startsWith(source.directoryScan!.prefix) &&
-                  n.endsWith(source.directoryScan!.suffix),
+                (n) => n.startsWith(scan.prefix) && n.endsWith(scan.suffix) && n !== latestAlias,
               )
               .toSorted((a, b) => b.localeCompare(a));
             for (const n of names) {
@@ -336,6 +357,7 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
         let scannedRows = 0;
         let skippedOversizedRows = 0;
         let skippedMalformedRows = 0;
+        let skippedUnclassifiedRows = 0;
         let matchedRows = 0;
 
         const timeFields = source.directoryScan?.timeFields ?? source.timeFields ?? [];
@@ -373,6 +395,9 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
             scannedRows += 1;
             const timeMs = rowTime(row, timeFields);
             if (timeMs === null) {
+              // The row's time cannot be checked, so "empty in range" would be a false clean bill:
+              // report it as an unclassified coverage gap instead.
+              skippedUnclassifiedRows += 1;
               return;
             }
             if (activeRange.fromMs !== null && timeMs < activeRange.fromMs) {
@@ -408,7 +433,7 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
         let droppedForBytes = 0;
         const rows: Array<{ at: string; value: Record<string, unknown> }> = [];
         for (const entry of found) {
-          const rowBytes = Buffer.byteLength(JSON.stringify({ at: entry.time, value: entry.row }));
+          const rowBytes = replayRowBudgetBytes(entry);
           if (outputBytes + rowBytes > MAX_REPLAY_OUTPUT_BYTES) {
             droppedForBytes += 1;
             continue;
@@ -427,11 +452,14 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
           ...(directoryScanError !== null ? { directoryScanError } : {}),
           skippedOversizedRows,
           skippedMalformedRows,
+          skippedUnclassifiedRows,
           rows,
         };
       }
 
-      return jsonResult({
+      // The per-row estimate is conservative; verify the real formatted payload before
+      // returning, and evict oldest rows if indentation still pushes it over the budget.
+      const payload = {
         ok: true,
         schemaVersion: FINANCE_HISTORY_REPLAY_SCHEMA_VERSION,
         inspectedFrom: { stateDir: state.directory, resolvedFrom: state.source },
@@ -452,7 +480,30 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
         boundary:
           "append-only JSONL artifacts only; emptyInRange means no recorded row in the window, not that nothing happened; sqlite ledgers are intentionally excluded (use their asOf tools)",
         sources: output,
-      });
+      };
+
+      let responseBytes = prettyResponseBytes(payload);
+      while (responseBytes > MAX_REPLAY_OUTPUT_BYTES) {
+        const victim = selected
+          .toReversed()
+          .find((source) => ((output[source.id] as { rows: unknown[] }).rows.length ?? 0) > 0);
+        if (!victim) {
+          break;
+        }
+        const sourceOutput = output[victim.id] as {
+          rows: unknown[];
+          returnedRows: number;
+          droppedForBytes: number;
+          truncated: boolean;
+        };
+        sourceOutput.rows.pop();
+        sourceOutput.returnedRows = sourceOutput.rows.length;
+        sourceOutput.droppedForBytes += 1;
+        sourceOutput.truncated = true;
+        responseBytes = prettyResponseBytes(payload);
+      }
+
+      return jsonResult(payload);
     },
   };
 }

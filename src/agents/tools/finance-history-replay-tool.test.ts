@@ -327,4 +327,69 @@ describe("finance_history_replay", () => {
     const serialized = JSON.stringify(result);
     expect(serialized.length).toBeLessThan(400_000);
   });
+
+  it("counts rows without a parseable timestamp as an unclassified coverage gap", async () => {
+    writeJsonl("daily-cycle-runs.jsonl", [
+      { firedAt: "not-a-timestamp", etDate: "nope", mode: "day" },
+    ]);
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c14", {
+        from: "2026-12-01T00:00:00Z",
+        to: "2026-12-10T00:00:00Z",
+        sources: ["daily_cycles"],
+      })
+    ).details as Record<string, unknown>;
+    const source = (result.sources as Record<string, Record<string, unknown>>).daily_cycles;
+    expect(source.scannedRows).toBe(1);
+    expect(source.matchedRows).toBe(0);
+    expect(source.skippedUnclassifiedRows).toBe(1);
+  });
+
+  it("budgets the pretty-printed response, not just compact row JSON", async () => {
+    // Compact JSON is ~160 KB but two-space formatting of the array exceeds 400 KB.
+    writeJsonl("daily-cycle-runs.jsonl", [
+      {
+        firedAt: "2026-12-05T15:00:00Z",
+        mode: "day",
+        blob: Array.from({ length: 20_000 }, () => ({ a: 1 })),
+      },
+    ]);
+    const toolResult = await createFinanceHistoryReplayTool().execute("c15", {
+      from: "2026-12-01T00:00:00Z",
+      to: "2026-12-10T00:00:00Z",
+      sources: ["daily_cycles"],
+    });
+    const text = (toolResult.content[0] as { text: string }).text;
+    expect(text.length).toBeLessThan(400_000);
+    const result = toolResult.details as Record<string, unknown>;
+    const source = (result.sources as Record<string, Record<string, unknown>>).daily_cycles;
+    expect(source.matchedRows).toBe(1);
+    expect(source.returnedRows).toBe(0);
+    expect(source.droppedForBytes).toBe(1);
+  });
+
+  it("does not double-count the latest reflection alias", async () => {
+    const assessment = {
+      etDate: "2026-12-05",
+      assessment: { asOf: "2026-12-05T22:00:00Z" },
+    };
+    fs.writeFileSync(
+      path.join(directory, "agent-self-reflection-2026-12-05.json"),
+      JSON.stringify(assessment),
+    );
+    fs.writeFileSync(
+      path.join(directory, "agent-self-reflection-latest.json"),
+      JSON.stringify(assessment),
+    );
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c16", {
+        from: "2026-12-04T00:00:00Z",
+        to: "2026-12-06T00:00:00Z",
+        sources: ["agent_reflection"],
+      })
+    ).details as Record<string, unknown>;
+    const source = (result.sources as Record<string, Record<string, unknown>>).agent_reflection;
+    expect(source.scannedRows).toBe(1);
+    expect(source.matchedRows).toBe(1);
+  });
 });
