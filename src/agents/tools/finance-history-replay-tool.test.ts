@@ -368,6 +368,29 @@ describe("finance_history_replay", () => {
     expect(source.droppedForBytes).toBe(1);
   });
 
+  it("rejects a non-ISO string that Date.parse would accept as a bound", async () => {
+    const result = (await createFinanceHistoryReplayTool().execute("c17", { at: "1" }))
+      .details as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("ISO 8601");
+  });
+
+  it("counts a calendar-invalid row timestamp as an unclassified gap", async () => {
+    writeJsonl("daily-cycle-runs.jsonl", [
+      { firedAt: "2026-02-30T00:00:00Z", etDate: "nope", mode: "day" },
+    ]);
+    const result = (
+      await createFinanceHistoryReplayTool().execute("c18", {
+        from: "2026-03-01T00:00:00Z",
+        to: "2026-03-05T00:00:00Z",
+        sources: ["daily_cycles"],
+      })
+    ).details as Record<string, unknown>;
+    const source = (result.sources as Record<string, Record<string, unknown>>).daily_cycles;
+    expect(source.matchedRows).toBe(0);
+    expect(source.skippedUnclassifiedRows).toBe(1);
+  });
+
   it("does not double-count the latest reflection alias", async () => {
     const assessment = {
       etDate: "2026-12-05",

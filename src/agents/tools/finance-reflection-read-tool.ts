@@ -109,7 +109,7 @@ async function readScored(file: string): Promise<ScoredSample[]> {
   }
 }
 
-export function createFinanceReflectionReadTool(): AnyAgentTool {
+export function createFinanceReflectionReadTool(options?: { workspaceDir?: string }): AnyAgentTool {
   return {
     name: "finance_reflection_read",
     label: "Finance reflection",
@@ -117,7 +117,7 @@ export function createFinanceReflectionReadTool(): AnyAgentTool {
       "Read-only recall of this system's own finance track record, rendered as text ready to reason with: how often calls were right, claimed conviction against delivered accuracy, and concrete past calls. Scope to one instrument or read the whole pool. Reports honestly when there is no scored history yet.",
     parameters: FinanceReflectionReadSchema,
     execute: async (_toolCallId, params) => {
-      const workspaceDir = readStringParam(params, "workspaceDir");
+      const workspaceDir = readStringParam(params, "workspaceDir") ?? options?.workspaceDir;
       const instrument = readStringParam(params, "instrument");
       const rawLimit = params.instanceLimit as number | undefined;
       const instanceLimit =

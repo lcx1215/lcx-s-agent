@@ -108,6 +108,13 @@ describe("finance_reflection_read time window", () => {
     expect(String(result.error)).toContain("calendar");
   });
 
+  it("refuses a non-ISO bound that Date.parse would normalize", async () => {
+    const result = (await createFinanceReflectionReadTool().execute("c7", { from: "1" }))
+      .details as Record<string, unknown>;
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("ISO 8601");
+  });
+
   it("refuses an inverted window instead of reporting an empty track record", async () => {
     const result = (
       await createFinanceReflectionReadTool().execute("c6", {

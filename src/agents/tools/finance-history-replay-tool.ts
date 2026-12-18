@@ -77,37 +77,42 @@ const HistoryReplaySchema = Type.Object({
 
 type Range = { fromMs: number | null; toMs: number | null; atMode: boolean };
 
-/** Strict ISO bound parsing: reject calendar-invalid dates that Date.parse silently normalizes.
- * Both `2026-02-30` and `2026-02-30T00:00:00Z` parse to March 2, which would replay a different
- * period than requested. Validate the leading calendar day independently of Date.parse; for the
- * date-only form also verify that Date.parse did not shift it. */
+// Only the two shapes this tool documents: a day or an ISO instant. Date.parse accepts many
+// non-ISO strings ("1" becomes 2001-01-01), which would replay a period nobody asked for.
+const ISO_TIME =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:[Zz]|[+-]\d{2}:?\d{2})?)?$/u;
+
+/** Strict ISO parsing: reject non-ISO syntax and calendar-invalid dates that Date.parse
+ * normalizes. Both `2026-02-30` and `2026-02-30T00:00:00Z` would otherwise become March 2.
+ * Shared with row timestamps so a malformed record cannot land in a different window. */
 export function parseIsoBound(raw: string | undefined): number | null {
   if (raw === undefined || raw.trim().length === 0) {
     return null;
   }
   const text = raw.trim();
+  const iso = ISO_TIME.exec(text);
+  if (!iso) {
+    return null;
+  }
   const value = Date.parse(text);
   if (!Number.isFinite(value)) {
     return null;
   }
-  const calendar = /^(\d{4})-(\d{2})-(\d{2})(?=$|[Tt])/u.exec(text);
-  if (calendar) {
-    const [year, month, day] = calendar.slice(1).map(Number);
-    const utc = new Date(0);
-    utc.setUTCHours(0, 0, 0, 0);
-    utc.setUTCFullYear(year, month - 1, day);
-    if (
-      utc.getUTCFullYear() !== year ||
-      utc.getUTCMonth() + 1 !== month ||
-      utc.getUTCDate() !== day
-    ) {
+  const [year, month, day] = iso.slice(1, 4).map(Number);
+  const utc = new Date(0);
+  utc.setUTCHours(0, 0, 0, 0);
+  utc.setUTCFullYear(year, month - 1, day);
+  if (
+    utc.getUTCFullYear() !== year ||
+    utc.getUTCMonth() + 1 !== month ||
+    utc.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/u.test(text)) {
+    const d = new Date(value);
+    if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
       return null;
-    }
-    if (/^\d{4}-\d{2}-\d{2}$/u.test(text)) {
-      const d = new Date(value);
-      if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
-        return null;
-      }
     }
   }
   return value;
@@ -221,8 +226,8 @@ function rowTime(row: Record<string, unknown>, timeFields: readonly string[]): n
     if (typeof raw !== "string") {
       continue;
     }
-    const value = Date.parse(raw);
-    if (Number.isFinite(value)) {
+    const value = parseIsoBound(raw);
+    if (value !== null) {
       return value;
     }
   }
@@ -271,7 +276,7 @@ function replayRowBudgetBytes(entry: FoundRow): number {
   return Buffer.byteLength(pretty) + 32 * lines;
 }
 
-export function createFinanceHistoryReplayTool(): AnyAgentTool {
+export function createFinanceHistoryReplayTool(options?: { workspaceDir?: string }): AnyAgentTool {
   return {
     name: "finance_history_replay",
     label: "Finance history replay",
@@ -280,7 +285,7 @@ export function createFinanceHistoryReplayTool(): AnyAgentTool {
     parameters: HistoryReplaySchema,
     execute: async (_toolCallId, args) => {
       const params = args as Record<string, unknown>;
-      const workspaceDir = readStringParam(params, "workspaceDir");
+      const workspaceDir = readStringParam(params, "workspaceDir") ?? options?.workspaceDir;
       const at = readStringParam(params, "at");
       const from = readStringParam(params, "from");
       const to = readStringParam(params, "to");
