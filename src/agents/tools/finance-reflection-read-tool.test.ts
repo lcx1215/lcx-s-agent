@@ -115,6 +115,28 @@ describe("finance_reflection_read time window", () => {
     expect(String(result.error)).toContain("ISO 8601");
   });
 
+  it("treats a date-only upper bound as the whole UTC day", async () => {
+    fs.appendFileSync(
+      path.join(directory, "research-scored.jsonl"),
+      `${JSON.stringify({
+        asOf: "2026-12-10T18:30:00Z",
+        instrument: "QQQ",
+        direction: "buy",
+        conviction: 0.7,
+        outcome: 1,
+        movePct: 2,
+      })}\n`,
+    );
+    const result = (
+      await createFinanceReflectionReadTool().execute("c7", {
+        from: "2026-12-10",
+        to: "2026-12-10",
+      })
+    ).details as Record<string, unknown>;
+    expect(result.ok).toBe(true);
+    expect(result.sampleCount).toBe(2);
+  });
+
   it("reports rejected sample timestamps instead of normalizing them into the window", async () => {
     fs.appendFileSync(
       path.join(directory, "research-scored.jsonl"),

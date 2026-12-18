@@ -144,7 +144,7 @@ export function createFinanceReflectionReadTool(options?: { workspaceDir?: strin
       const fromRaw = readStringParam(params, "from");
       const toRaw = readStringParam(params, "to");
       const fromMs = parseIsoBound(fromRaw);
-      const toMs = parseIsoBound(toRaw);
+      const toMs = parseIsoBound(toRaw, { endOfDay: true });
       if ((fromRaw !== undefined && fromMs === null) || (toRaw !== undefined && toMs === null)) {
         return jsonResult({
           ok: false,
