@@ -31,3 +31,23 @@ it("maps completed UTC bars and rejects malformed or unfinished data", async () 
     adapter.collect({ ...request, asOf: "2026-04-01T12:00:00Z" }, new AbortController().signal),
   ).rejects.toThrow("completed days");
 });
+
+it("maps the world digest's BTC/USD instrument to the Binance spot symbol", async () => {
+  // The digest declares crypto topics as BTC/USD and ETH/USD; the adapter used to reject
+  // that form as "invalid spot symbol" (redacted to source_error upstream), so both
+  // crypto topics failed every day. They must resolve to the venue's BTCUSDT pair.
+  const row = [from, "100", "120", "90", "110", "42", from + 86_400_000 - 1];
+  let requested: URL | undefined;
+  const adapter = createBinancePublicEodHistoryCollectionAdapter({
+    fetchImpl: async (url) => {
+      requested = new URL(String(url));
+      return { ok: true, status: 200, text: async () => JSON.stringify([row]) };
+    },
+  });
+  const records = await adapter.collect(
+    { ...request, instrument: "BTC/USD" },
+    new AbortController().signal,
+  );
+  expect(requested?.searchParams.get("symbol")).toBe("BTCUSDT");
+  expect(records[0]?.data).toMatchObject({ date: "2026-04-01", close: 110 });
+});

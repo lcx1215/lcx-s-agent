@@ -40,6 +40,13 @@ import {
 export const WORLD_RESEARCH_SCHEMA = "lcx_world_research_v2";
 
 /**
+ * Prefix of the gap recorded when some — not all — news feeds failed. Consumers that
+ * decide whether a topic's news leg is readable must distinguish this from a total
+ * failure: a partial outage weakens "no headline" evidence, it does not erase it.
+ */
+export const NEWS_PARTIAL_COVERAGE_GAP_PREFIX = "news: partial coverage";
+
+/**
  * What kind of question a topic asks. The kind decides which sources are worth a
  * request, and it is what an operator reasons about when extending the watchlist.
  */
@@ -518,11 +525,18 @@ export function worldResearchRequests(
     });
   }
   if (topic.instrument) {
+    // The Binance history adapter requires an explicit completed-day window; a request
+    // without fromDate/toDate fails with "fromDate must be YYYY-MM-DD" and upstream only
+    // surfaced it as a redacted source_error. End at yesterday UTC so the last bar is a
+    // completed day for any asOf time of day.
+    const toMs = Date.parse(asOf);
     requests.push({
       instrument: topic.instrument,
       assetClass: "crypto",
       collection: "eod_history",
       asOf,
+      fromDate: new Date(toMs - 31 * 86_400_000).toISOString().slice(0, 10),
+      toDate: new Date(toMs - 86_400_000).toISOString().slice(0, 10),
     });
   }
   return requests;
@@ -566,10 +580,16 @@ export async function collectWorldResearch(params: {
       wirePooled = wire.pooled;
       wirePoolBudget = wire.poolBudget;
       for (const source of wire.sources) {
+        // Classify a failed feed the same way a failed collect is classified, or the
+        // nightly assessment counts it as a failure with no cause and cannot tell a
+        // network stop from a bug (measured 2026-12-09..19: ft-world "fetch failed").
+        const failureClass =
+          source.status === "ok" ? undefined : classifyTraceReason(source.error ?? "source failed");
         traceEvents.push({
           kind: "tool_call",
           id: `news_wire:${source.provider}`,
           status: source.status === "ok" ? "completed" : "failed",
+          ...(failureClass ? { failureClass } : {}),
           ...(source.status === "ok"
             ? {}
             : { detail: (source.error ?? "source failed").slice(0, 160) }),
@@ -579,7 +599,7 @@ export async function collectWorldResearch(params: {
       if (failed.length > 0) {
         // Partial coverage is stated, not hidden: a topic with no headline means less
         // when two of five feeds were unreachable.
-        wireGap = `news: partial coverage, ${failed
+        wireGap = `${NEWS_PARTIAL_COVERAGE_GAP_PREFIX}, ${failed
           .map((source) => `${source.provider} ${source.error ?? "failed"}`)
           .join("; ")
           .slice(0, 140)}`;

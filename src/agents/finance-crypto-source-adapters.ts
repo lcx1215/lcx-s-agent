@@ -119,6 +119,16 @@ function cryptoRequest(request: { instrument: string; assetClass: string }): Cry
   return normalizeCryptoInstrument(request.instrument);
 }
 
+/**
+ * Binance spot symbol for an instrument written as `BTC/USD`, `BTC-USD`, or `BTCUSDT`.
+ * The world digest declares its crypto topics as `BTC/USD`; the Binance history adapter
+ * used to validate that raw text against a symbol-only pattern and reject it, so both
+ * crypto topics failed every day with a redacted `source_error`.
+ */
+export function binanceSpotSymbol(instrument: string): string {
+  return normalizeCryptoInstrument(instrument).binance;
+}
+
 function cryptoObservation(options: {
   providerName: string;
   providerRole: FinanceDataGatewayObservationInput["providerRole"];

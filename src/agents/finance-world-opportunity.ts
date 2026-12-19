@@ -25,6 +25,7 @@
  * that would turn our own outage into a fake opportunity.
  */
 
+import { NEWS_PARTIAL_COVERAGE_GAP_PREFIX } from "./finance-world-research.js";
 import type {
   WorldResearchResult,
   WorldResearchTopicDigest,
@@ -122,9 +123,19 @@ function fmt(value: number): string {
   return Math.abs(value) >= 100 ? value.toFixed(2) : value.toFixed(4);
 }
 
-/** True when the topic's news leg failed, so its silence proves nothing. */
+/**
+ * True when the topic's news leg failed as a whole, so its silence proves nothing.
+ *
+ * A partial wire outage is not a dead leg: when most feeds answered, "no headline"
+ * still means something, only less — the coverage block already marks a thin wire.
+ * Treating any failed feed as an unreadable leg suppressed every news-based candidate
+ * for eleven consecutive days (2026-12-09..19: ft-world unreachable while 6/7 feeds
+ * answered 155 headlines).
+ */
 function newsLegUnreadable(digest: WorldResearchTopicDigest): boolean {
-  return digest.gaps.some((gap) => gap.startsWith("news:"));
+  return digest.gaps.some(
+    (gap) => gap.startsWith("news:") && !gap.startsWith(NEWS_PARTIAL_COVERAGE_GAP_PREFIX),
+  );
 }
 
 function seriesEvidence(

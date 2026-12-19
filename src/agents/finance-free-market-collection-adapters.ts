@@ -1,5 +1,6 @@
 import { createApiRateLimiter } from "./api-call-contract.js";
 import { ApiCallError } from "./api-call-contract.js";
+import { binanceSpotSymbol } from "./finance-crypto-source-adapters.js";
 import {
   financeUsEquityRegularCloseInstant,
   isFinanceUsEquityDailyBarComplete,
@@ -1065,7 +1066,9 @@ export function createBinancePublicEodHistoryCollectionAdapter(
       ["crypto", "cryptocurrency"].includes(request.assetClass.toLowerCase()) &&
       request.collection === "eod_history",
     collect: async (request) => {
-      const symbol = request.instrument.toUpperCase();
+      // Accept the digest's `BTC/USD` form as well as a raw Binance symbol: both map to
+      // the venue's `BTCUSDT` pair through the same normalizer the ticker adapters use.
+      const symbol = binanceSpotSymbol(request.instrument);
       if (!/^[A-Z0-9]{5,24}$/u.test(symbol)) {
         throw new FreeMarketCollectionAdapterError("invalid spot symbol");
       }

@@ -1453,6 +1453,49 @@ it("pins historical FRED queries to a completed vintage day and observation wind
   expect(requested?.searchParams.get("observation_end")).toBe("2020-01-31");
 });
 
+it("falls back to the current vintage when FRED rejects a series with no ALFRED archive", async () => {
+  // 2026-12-19: SP500's vintage request returned 400 ("The series does not exist in
+  // ALFRED..."), tripped the shared circuit breaker, and cost all thirteen FRED series
+  // of the world run. Only that series lacked an archive; the adapter must retry it
+  // without the realtime bounds instead of failing the provider.
+  const urls: URL[] = [];
+  const adapter = createFredMacroSeriesCollectionAdapter({
+    apiKey: "fixture",
+    fetchImpl: async (url) => {
+      const requested = new URL(String(url));
+      urls.push(requested);
+      if (requested.searchParams.has("realtime_start")) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () =>
+            JSON.stringify({
+              error_code: 400,
+              error_message:
+                "Bad Request. The series does not exist in ALFRED but may exist in FRED.",
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({ observations: [{ date: "2026-12-17", value: "7196.6" }] }),
+      };
+    },
+  });
+  const records = await adapter.collect(
+    { ...MACRO_REQUEST, instrument: "SP500", seriesId: "SP500", asOf: "2026-12-19T13:22:00Z" },
+    new AbortController().signal,
+  );
+  expect(urls).toHaveLength(2);
+  expect(urls[0]?.searchParams.get("realtime_start")).toBe("2026-12-18");
+  expect(urls[1]?.searchParams.has("realtime_start")).toBe(false);
+  expect(urls[1]?.searchParams.has("realtime_end")).toBe(false);
+  expect(records[0]?.data).toEqual(expect.objectContaining({ seriesId: "SP500" }));
+  expect(records[0]?.sourceUrlOrArtifact).not.toContain("realtime_start");
+});
+
 it.each(["missing", "future", "valid", "live_now"])(
   "keeps %s macro vintage evidence honest",
   async (mode) => {
