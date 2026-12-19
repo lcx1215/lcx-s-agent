@@ -1,16 +1,22 @@
 /**
- * Composite intraday bar sync: moomoo first, Twelve Data when the venue refuses.
+ * Composite intraday bar sync: Alpaca first, Twelve Data next, moomoo last.
  *
- * The moomoo history-kline endpoint allows 100 reads/day and the monitor needs one read
- * per instrument per closed bar, so the venue quota is spent long before the session ends.
- * Twelve Data carries a separate 800/day pool and already has a declared quota policy, so
- * it can keep the monitor fed after moomoo stops answering. Order matters: the venue's own
- * data stays primary, and the fallback only runs when moomoo reports "no usable bars".
+ * The venue's own history-kline endpoint allows 100 reads/day with a seven-day release,
+ * which is structurally too small for one read per instrument per closed bar. Twelve Data's
+ * free tier is 8 calls/min and 760 calls/day, still short of a full 76-instrument sweep.
+ * Alpaca's governed public data API allows 200 calls/min with no daily cap, is already
+ * read-only market data with declared credentials, and has a complete adapter in this
+ * repo (`syncAlpacaIntradayBars`). It carries the session; the other two remain fallbacks
+ * for the data they alone can serve (OCC options on moomoo) and for an Alpaca outage.
  *
- * Both sources write the same `finance_intraday_ledger` with the same bar keys, so the
+ * All three write the same `finance_intraday_ledger` with the same bar keys, so the
  * monitor's `syncStart` resume logic works across a mid-session source switch without
- * replaying or double-counting bars (`conflictPolicy: "skip"` on both).
+ * replaying or double-counting bars (`conflictPolicy: "skip"` on all three).
  */
+import {
+  syncAlpacaIntradayBars,
+  AlpacaIntradayBarsUnavailableError,
+} from "./finance-alpaca-intraday.js";
 import { syncMoomooIntradayBars, type MoomooIntradayFeed } from "./finance-moomoo-intraday.js";
 import { MoomooIntradayBarsUnavailableError } from "./finance-moomoo-intraday.js";
 import {
@@ -39,46 +45,62 @@ export type IntradayBarSyncOptions = Readonly<{
 }>;
 
 /**
- * Try Twelve Data first, fall back to moomoo only when Twelve Data refuses.
+ * Try Alpaca first, then Twelve Data, then moomoo.
  *
- * Order is the opposite of data authority on purpose. The monitor sweeps ~74 instruments
- * per tick, and each moomoo kline read spawns a fresh Python/OpenD bridge process — several
- * seconds apiece even when the venue quota is spent. A whole sweep then overran the tick
- * cadence and the loop stalled mid-sweep (2026-12-11 11:31 ET: one tick, no second). Twelve
- * Data answers over plain HTTPS in ~1.7 s and has a wider daily pool, so it keeps the sweep
- * moving; moomoo stays the fallback for the data it alone can serve (OCC options) and for
- * days Twelve Data is exhausted. Both write the same ledger keys, so a mid-session switch
- * never replays or double-counts a bar.
+ * Alpaca answers over plain HTTPS at 200 calls/min with no daily cap, so a sweep of ~74
+ * instruments does not stall on a per-source day budget (the 2026-12-10 moomoo 100/day
+ * cap and the 2026-12-11 Twelve Data 760/day shortfall both stalled the loop). Twelve Data
+ * is the second HTTPS source; moomoo is last because a refused read spawns a fresh
+ * Python/OpenD bridge process and its quota is already spent. Once moomoo refuses in a
+ * session there is no reason to ask again that UTC day. All three write the same ledger
+ * keys, so a mid-session switch never replays or double-counts a bar.
  */
 export async function syncIntradayBarsWithFallback(options: IntradayBarSyncOptions) {
   try {
-    return await syncTwelveDataIntradayBars({
+    return await syncAlpacaIntradayBars({
       directory: options.directory,
       instrument: options.instrument,
       start: options.start,
       end: options.end,
       intervalSeconds: options.intervalSeconds,
+      feed: options.feed,
       ...(options.now ? { now: options.now } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     });
   } catch (error) {
-    if (!(error instanceof TwelveDataIntradayBarsUnavailableError)) {
+    if (!(error instanceof AlpacaIntradayBarsUnavailableError)) {
       throw error;
     }
     options.signal?.throwIfAborted();
-    const utcDay = new Date().toISOString().slice(0, 10);
-    if (moomooRefusedOn === utcDay) {
-      // Already refused this session: degrade immediately instead of paying a bridge launch.
-      throw error;
-    }
     try {
-      return await syncMoomooIntradayBars(options);
-    } catch (fallbackError) {
-      if (fallbackError instanceof MoomooIntradayBarsUnavailableError) {
-        moomooRefusedOn = utcDay;
-        throw fallbackError;
+      return await syncTwelveDataIntradayBars({
+        directory: options.directory,
+        instrument: options.instrument,
+        start: options.start,
+        end: options.end,
+        intervalSeconds: options.intervalSeconds,
+        ...(options.now ? { now: options.now } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (twelveError) {
+      if (!(twelveError instanceof TwelveDataIntradayBarsUnavailableError)) {
+        throw twelveError;
       }
-      throw error;
+      options.signal?.throwIfAborted();
+      const utcDay = new Date().toISOString().slice(0, 10);
+      if (moomooRefusedOn === utcDay) {
+        // Already refused this session: degrade without another bridge launch.
+        throw twelveError;
+      }
+      try {
+        return await syncMoomooIntradayBars(options);
+      } catch (fallbackError) {
+        if (fallbackError instanceof MoomooIntradayBarsUnavailableError) {
+          moomooRefusedOn = utcDay;
+          throw fallbackError;
+        }
+        throw twelveError;
+      }
     }
   }
 }
