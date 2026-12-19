@@ -135,10 +135,54 @@ describe("broken hand-offs", () => {
     writeScan(new Date(now.getTime() - 3_600_000), [opportunity()]);
     fs.writeFileSync(
       financeThinkingArtifactPath(directory, "premarket_research", etDate),
-      JSON.stringify({ startedAt: now.toISOString() }),
+      JSON.stringify({
+        schemaVersion: "lcx_premarket_research_attempt_v1",
+        etDate,
+        attempts: 1,
+        startedAt: now.toISOString(),
+        pid: 1,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(directory, `premarket-research-${etDate}.attempt-1.stdout.json`),
+      JSON.stringify({ answerDecision: "candidate_for_review" }),
     );
     const plan = planFinanceThinkingCycle({ directory, at: now });
     expect(plan.gaps.some((gap) => gap.includes("has not been taken up by research"))).toBe(false);
+  });
+
+  it("treats a failed premarket attempt as no research output", () => {
+    // 2026-12-16..19: the scheduler wrote an attempt marker on every spawn (five a day),
+    // so the plan showed premarket_research exists=true beside the gap "did not produce
+    // its output". A failed receipt is not an output; the step must stay without one.
+    const now = new Date();
+    const etDate = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/New_York",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(now);
+    writeScan(new Date(now.getTime() - 3_600_000), [opportunity()]);
+    fs.writeFileSync(
+      financeThinkingArtifactPath(directory, "premarket_research", etDate),
+      JSON.stringify({
+        schemaVersion: "lcx_premarket_research_attempt_v1",
+        etDate,
+        attempts: 1,
+        startedAt: now.toISOString(),
+        pid: 1,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(directory, `premarket-research-${etDate}.attempt-1.stdout.json`),
+      JSON.stringify({ answerDecision: "return_failed_reason" }),
+    );
+    const plan = planFinanceThinkingCycle({ directory, at: now });
+    const research = plan.steps.find((step) => step.id === "premarket_research")!;
+    expect(research.produces.find((entry) => entry.key === "premarket_research")!.exists).toBe(
+      false,
+    );
+    expect(plan.gaps.some((gap) => gap.includes("has not been taken up by research"))).toBe(true);
   });
 });
 

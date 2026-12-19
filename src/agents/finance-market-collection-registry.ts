@@ -1432,6 +1432,10 @@ export function createFredMacroSeriesCollectionAdapter(options: {
           : request.asOf.slice(0, 10);
       const params = {
         series_id: seriesId,
+        // live_now reads the current vintage; anything else pins the prior UTC day so a
+        // historical replay sees what was available then. The fallback that retried a
+        // rejected vintage request without these bounds is deliberately absent: it would
+        // let revised values into historical reads (review finding, PR 123).
         ...(request.asOfMode === "live_now"
           ? {}
           : { realtime_start: vintageDate, realtime_end: vintageDate }),

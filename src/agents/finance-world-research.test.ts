@@ -54,8 +54,16 @@ function receipt(
 describe("world research", () => {
   it("collects citations for every topic and records gaps honestly", async () => {
     const calls: string[] = [];
+    let eodWindow: { fromDate?: string; toDate?: string } | undefined;
+    const macroModes = new Set<string | undefined>();
     const collect: WorldResearchCollector = async (request) => {
       calls.push(`${request.instrument}:${request.collection}`);
+      if (request.collection === "eod_history") {
+        eodWindow = { fromDate: request.fromDate, toDate: request.toDate };
+      }
+      if (request.collection === "macro_series") {
+        macroModes.add(request.asOfMode);
+      }
       // News answers for everything; the series only answers for the first FX series.
       if (request.collection === "news") {
         return receipt(2);
@@ -78,6 +86,12 @@ describe("world research", () => {
     expect(usdjpy.gaps).toEqual(["macro_series: no registered source supports this request"]);
     // The crypto topic asks for eod history in addition to news.
     expect(calls).toContain("BTC/USD:eod_history");
+    // The history request carries a completed-day window: without it the Binance adapter
+    // rejects the request ("fromDate must be YYYY-MM-DD"), which was hidden as source_error.
+    expect(eodWindow).toEqual({ fromDate: "2026-09-24", toDate: "2026-10-24" });
+    // Macro series read the current vintage: the digest is a live view, and a pinned FRED
+    // vintage day answers 400 for series without an ALFRED archive (SP500).
+    expect([...macroModes]).toEqual(["live_now"]);
     expect(calls).toContain("euro dollar exchange rate:news");
     // The collection run is graded by the same agent self-reflection.
     expect(result.assessment.totals.events).toBe(result.trace.events.length);
@@ -401,6 +415,32 @@ describe("world research news wire", () => {
     const wireEvent = result.trace.events.find((event) => event.id === "news_wire");
     expect(wireEvent?.status).toBe("failed");
     // The failure is visible as a failure, so it is not counted as swallowed.
+    expect(result.assessment.honesty.swallowedFailures).toBe(0);
+  });
+
+  it("classifies a failed wire source so its cause is not swallowed", async () => {
+    // 2026-12-09..19: ft-world answered "fetch failed" every day. The per-source event
+    // carried only a detail string, so the assessment reported a failure with no cause
+    // and the next run could not tell a network stop from a bug.
+    const result = await collectWorldResearch({
+      asOf: "2026-10-25T00:00:00.000Z",
+      collect: async () => receipt(0),
+      signal: new AbortController().signal,
+      newsSpacingMs: 0,
+      newsWire: async () => ({
+        items: wireItems,
+        sources: [
+          { provider: "alpaca-news", status: "ok" as const, count: wireItems.length },
+          { provider: "ft-world", status: "failed" as const, count: 0, error: "fetch failed" },
+        ],
+        pooled: wireItems.length,
+        poolBudget: 400,
+      }),
+      topics: [WORLD_RESEARCH_TOPICS.find((entry) => entry.id === "wti")!],
+    });
+    const failed = result.trace.events.find((event) => event.id === "news_wire:ft-world");
+    expect(failed?.status).toBe("failed");
+    expect(failed?.failureClass).toBe("network");
     expect(result.assessment.honesty.swallowedFailures).toBe(0);
   });
 });

@@ -235,6 +235,24 @@ function artifactState(
   if (file.endsWith(".json")) {
     try {
       const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (
+        key === "premarket_research" &&
+        typeof parsed === "object" &&
+        parsed !== null &&
+        (parsed as Record<string, unknown>).schemaVersion === PREMARKET_RESEARCH_ATTEMPT_SCHEMA
+      ) {
+        // The scheduler writes this marker when it spawns the research child, before the
+        // child has produced anything: it records an attempt, not an output. Only a
+        // receipt whose answer decision is candidate_for_review counts as the step's
+        // artifact, or exists=true sits beside "did not produce its output" (2026-12-16..19:
+        // five attempts a day, every one return_failed_reason).
+        return premarketResearchReceiptState(
+          directory,
+          etDate,
+          atMs,
+          parsed as Record<string, unknown>,
+        );
+      }
       if (typeof parsed === "object" && parsed !== null) {
         const record = parsed as Record<string, unknown>;
         const candidate = [record.asOf, record.startedAt, record.generatedAt].find(
@@ -259,6 +277,72 @@ function artifactState(
     ageMinutes,
     today: writtenDate === etDate,
     readable,
+    timeSource: asOf === undefined ? "mtime" : "content",
+    ...(asOf === undefined ? {} : { asOf }),
+  };
+}
+
+/** The attempt marker the scheduler writes before spawning the research child. */
+const PREMARKET_RESEARCH_ATTEMPT_SCHEMA = "lcx_premarket_research_attempt_v1";
+
+/**
+ * Whether this ET date's premarket research actually produced an output.
+ *
+ * Reads the attempt marker's latest captured stdout receipt (written by the scheduler's
+ * research child) and accepts only an answer decision of candidate_for_review — the
+ * runner's own success value. A missing, unparseable or failed receipt is reported as no
+ * artifact, so the plan never shows a research output that a failed run did not make.
+ */
+function premarketResearchReceiptState(
+  directory: string,
+  etDate: string,
+  atMs: number,
+  attempt: Record<string, unknown>,
+): FinanceThinkingArtifactState {
+  const absent: FinanceThinkingArtifactState = {
+    key: "premarket_research",
+    exists: false,
+    ageMinutes: null,
+    today: false,
+    readable: true,
+    timeSource: "mtime",
+  };
+  const attempts =
+    typeof attempt.attempts === "number" &&
+    Number.isSafeInteger(attempt.attempts) &&
+    attempt.attempts > 0
+      ? attempt.attempts
+      : 1;
+  const stdoutPath = path.join(
+    directory,
+    `premarket-research-${etDate}.attempt-${attempts}.stdout.json`,
+  );
+  let receipt: unknown;
+  try {
+    receipt = JSON.parse(fs.readFileSync(stdoutPath, "utf8"));
+  } catch {
+    return absent;
+  }
+  if (typeof receipt !== "object" || receipt === null || Array.isArray(receipt)) {
+    return absent;
+  }
+  const record = receipt as Record<string, unknown>;
+  if (record.answerDecision !== "candidate_for_review") {
+    return absent;
+  }
+  const asOf =
+    typeof attempt.startedAt === "string" && Number.isFinite(Date.parse(attempt.startedAt))
+      ? attempt.startedAt
+      : undefined;
+  const effectiveMs = asOf === undefined ? atMs : Date.parse(asOf);
+  const ageMinutes = Math.max(0, Math.round((atMs - effectiveMs) / 60_000));
+  const writtenDate = financeEtClock(new Date(effectiveMs)).date;
+  return {
+    key: "premarket_research",
+    exists: true,
+    ageMinutes,
+    today: writtenDate === etDate,
+    readable: true,
     timeSource: asOf === undefined ? "mtime" : "content",
     ...(asOf === undefined ? {} : { asOf }),
   };

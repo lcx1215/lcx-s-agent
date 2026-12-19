@@ -4,6 +4,7 @@ import {
   renderWorldOpportunities,
   scanWorldOpportunities,
 } from "./finance-world-opportunity.js";
+import { NEWS_PARTIAL_COVERAGE_GAP_PREFIX } from "./finance-world-research.js";
 import type {
   WorldResearchResult,
   WorldResearchTopic,
@@ -121,6 +122,25 @@ describe("world opportunity scan", () => {
       ]),
     );
     expect(unreadable.map((entry) => entry.kind)).not.toContain("unpriced_move");
+  });
+
+  it("keeps a quiet move readable when only part of the news wire failed", () => {
+    // 2026-12-09..19: one of seven feeds (ft-world) was unreachable while the other six
+    // answered 155 headlines. Every topic carried the partial-coverage gap, and the old
+    // prefix-only check read that as a dead news leg, so no news-based candidate could
+    // fire for eleven days. Partial coverage weakens silence; it does not erase it.
+    const values = [100, 100.4, 99.8, 100.2, 99.9, 100.1, 100.3, 99.7, 130];
+    const partial = scanWorldOpportunities(
+      resultOf([
+        digest({
+          id: "copper",
+          values,
+          newsCount: 0,
+          gaps: [`${NEWS_PARTIAL_COVERAGE_GAP_PREFIX}, ft-world fetch failed`],
+        }),
+      ]),
+    );
+    expect(partial.map((entry) => entry.kind)).toContain("unpriced_move");
   });
 
   it("flags heavy coverage on a flat tape as an expectation gap", () => {

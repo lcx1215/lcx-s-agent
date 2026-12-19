@@ -1870,7 +1870,14 @@ async function buildFinanceBrokerAccountResearchEvidenceSnapshot(params: {
       ),
     ]
       .slice(0, 2)
-      .map((accountId) => readFinancePaperEconomicWindow(params.directory, accountId, params.asOf)),
+      .map((accountId) =>
+        readFinancePaperEconomicWindow(
+          params.directory,
+          accountId,
+          params.asOf,
+          params.venue ?? "alpaca:paper",
+        ),
+      ),
   );
   const projected = projectFinanceBrokerAccountResearchSummary({
     asOf: params.asOf,
@@ -2162,7 +2169,12 @@ export async function buildFinanceNightReviewEvidence(params: {
   );
   const accountPerformance = await Promise.all(
     historyAccounts.slice(0, 2).map(async (accountId) => ({
-      ...(await readFinancePaperEconomicWindow(params.directory, accountId, params.asOf)),
+      ...(await readFinancePaperEconomicWindow(
+        params.directory,
+        accountId,
+        params.asOf,
+        preferredVenue ?? "alpaca:paper",
+      )),
       accountId,
     })),
   );
