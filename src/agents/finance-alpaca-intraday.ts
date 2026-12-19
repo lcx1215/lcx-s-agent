@@ -1,4 +1,7 @@
-import { createAlpacaSafetyReadTransport } from "./finance-alpaca-safety-transport.js";
+import {
+  createAlpacaSafetyReadTransport,
+  safeTransportFailureCode,
+} from "./finance-alpaca-safety-transport.js";
 import { resolveFinanceCredentialEnv } from "./finance-credential-env.js";
 import {
   appendFinanceIntradayBars,
@@ -112,14 +115,39 @@ export async function syncAlpacaIntradayBars(options: {
     if (pageToken) {
       url.searchParams.set("page_token", pageToken);
     }
-    const response = await read(url.toString(), {
-      headers: {
-        "APCA-API-KEY-ID": key,
-        "APCA-API-SECRET-KEY": secret,
-        accept: "application/json",
-      },
-      signal,
-    });
+    const requestObservation = {
+      instrument,
+      intervalSeconds: options.intervalSeconds,
+      feed: options.feed,
+      start: options.start,
+      end: options.end,
+      observedAt,
+      pages,
+      barsReceived: collected.length,
+      unclosedBarsSkipped: 0,
+    };
+    let response: Awaited<ReturnType<typeof read>>;
+    try {
+      response = await read(url.toString(), {
+        headers: {
+          "APCA-API-KEY-ID": key,
+          "APCA-API-SECRET-KEY": secret,
+          accept: "application/json",
+        },
+        signal,
+      });
+    } catch (error) {
+      // The safety transport wraps network-layer failures (DNS/socket/timeout) in a
+      // plain Error with a bounded cause code. Those are transient like 429/5xx;
+      // credential, malformed and abort faults stay fatal.
+      if (signal.aborted) {
+        throw error;
+      }
+      if (safeTransportFailureCode(error) !== "transport_cause_unavailable") {
+        throw new AlpacaIntradayTransportError(requestObservation, "transport");
+      }
+      throw error;
+    }
     if (response.status !== 200) {
       // 429/5xx are venue-side stops another source may answer; 401/403/400 are
       // credential or request faults that must stay fatal, not silently degrade.

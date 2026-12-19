@@ -348,3 +348,29 @@ it("classifies 429/5xx as transient and 401 as fatal", async () => {
     }),
   ).rejects.toThrow("HTTP 401");
 });
+
+it("routes network-layer failure to a transport error but keeps malformed reads fatal", async () => {
+  const opts = {
+    directory: "/tmp/unused",
+    instrument: "HWM",
+    start: "2026-10-14T14:35:00Z",
+    end: "2026-10-14T14:40:00Z",
+    intervalSeconds: 300 as const,
+    feed: "iex" as const,
+    credentials: { apiKeyId: "synthetic", apiSecretKey: "synthetic" },
+    now: () => new Date("2026-10-14T14:43:00Z"),
+  };
+  const network = vi
+    .fn()
+    .mockRejectedValue(
+      new Error("Alpaca safety GET transport failed: ETIMEDOUT", { cause: { code: "ETIMEDOUT" } }),
+    );
+  await expect(syncAlpacaIntradayBars({ ...opts, read: network })).rejects.toMatchObject({
+    name: "AlpacaIntradayTransportError",
+    reason: "transport",
+  });
+  const credential = vi.fn().mockRejectedValue(new Error("Alpaca safety read host denied"));
+  await expect(syncAlpacaIntradayBars({ ...opts, read: credential })).rejects.toThrow(
+    "host denied",
+  );
+});
