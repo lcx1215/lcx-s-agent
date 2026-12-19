@@ -266,3 +266,18 @@ describe("whole-account close economics on original owners", () => {
     expect(cancelled).toHaveBeenCalledTimes(1);
   });
 });
+
+it("names an unsupported venue instead of reporting no observation", async () => {
+  // The window is Alpaca-only. A moomoo account asked for it must be told the venue is
+  // unsupported, not that it has no observation — the latter reads as missing data.
+  const result = await readFinancePaperEconomicWindow(
+    "/nonexistent-account-economics-dir",
+    "2942168",
+    new Date().toISOString(),
+    "moomoo:paper",
+  );
+  expect(result).toEqual({
+    status: "unavailable",
+    reason: "account_economics_venue_not_supported",
+  });
+});

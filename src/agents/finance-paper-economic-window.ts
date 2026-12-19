@@ -255,7 +255,14 @@ export async function readFinancePaperEconomicWindow(
   directory: string,
   accountId: string,
   asOf: string,
+  venue?: string,
 ) {
+  // The window is an Alpaca paper-account dataset (Observation.venue is alpaca:paper).
+  // Asking it for another venue can never match; "no observation" would read as missing
+  // data rather than an unsupported venue, so say which it is.
+  if (venue !== undefined && venue !== "alpaca:paper") {
+    return { status: "unavailable", reason: "account_economics_venue_not_supported" };
+  }
   try {
     return await withFinanceBrokerHistorySnapshot(directory, () =>
       readEconomicWindowSnapshot(directory, accountId, asOf),
