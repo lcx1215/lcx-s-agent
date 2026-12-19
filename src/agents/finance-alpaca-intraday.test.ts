@@ -312,3 +312,39 @@ it("keeps a different source's bar on conflict instead of aborting the tick", as
     (await readFinanceIntradayLedger(directory, { instrument: "HWM", feed: "iex" })).bars,
   ).toMatchObject([{ close: 219.39, volume: 1049 }]);
 });
+
+it("classifies 429/5xx as transient and 401 as fatal", async () => {
+  for (const [status, expected] of [
+    [429, "http_429"],
+    [503, "http_5xx"],
+  ] as const) {
+    const read = vi.fn().mockResolvedValue({ status, body: "" });
+    await expect(
+      syncAlpacaIntradayBars({
+        directory: "/tmp/unused",
+        instrument: "HWM",
+        start: "2026-10-14T14:35:00Z",
+        end: "2026-10-14T14:40:00Z",
+        intervalSeconds: 300,
+        feed: "iex",
+        read,
+        credentials: { apiKeyId: "synthetic", apiSecretKey: "synthetic" },
+        now: () => new Date("2026-10-14T14:43:00Z"),
+      }),
+    ).rejects.toMatchObject({ name: "AlpacaIntradayTransportError", reason: expected });
+  }
+  const fatal = vi.fn().mockResolvedValue({ status: 401, body: "" });
+  await expect(
+    syncAlpacaIntradayBars({
+      directory: "/tmp/unused",
+      instrument: "HWM",
+      start: "2026-10-14T14:35:00Z",
+      end: "2026-10-14T14:40:00Z",
+      intervalSeconds: 300,
+      feed: "iex",
+      read: fatal,
+      credentials: { apiKeyId: "synthetic", apiSecretKey: "synthetic" },
+      now: () => new Date("2026-10-14T14:43:00Z"),
+    }),
+  ).rejects.toThrow("HTTP 401");
+});

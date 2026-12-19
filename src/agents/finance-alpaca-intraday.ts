@@ -22,6 +22,17 @@ type UnavailableBarObservation = Readonly<{
   unclosedBarsSkipped: number;
 }>;
 
+/** A transient read failure that another bar source may still answer. */
+export class AlpacaIntradayTransportError extends Error {
+  constructor(
+    readonly observation: UnavailableBarObservation,
+    readonly reason: "http_429" | "http_5xx" | "transport",
+  ) {
+    super(`Alpaca intraday bars transport failed: ${reason}`);
+    this.name = "AlpacaIntradayTransportError";
+  }
+}
+
 /** A successful HTTP read with no closed prices is missing evidence, not corrupt prices. */
 export class AlpacaIntradayBarsUnavailableError extends Error {
   readonly observation;
@@ -110,6 +121,25 @@ export async function syncAlpacaIntradayBars(options: {
       signal,
     });
     if (response.status !== 200) {
+      // 429/5xx are venue-side stops another source may answer; 401/403/400 are
+      // credential or request faults that must stay fatal, not silently degrade.
+      const transient = response.status === 429 || response.status >= 500;
+      if (transient) {
+        throw new AlpacaIntradayTransportError(
+          {
+            instrument,
+            intervalSeconds: options.intervalSeconds,
+            feed: options.feed,
+            start: options.start,
+            end: options.end,
+            observedAt,
+            pages,
+            barsReceived: collected.length,
+            unclosedBarsSkipped: 0,
+          },
+          response.status === 429 ? "http_429" : "http_5xx",
+        );
+      }
       throw new Error(`Alpaca intraday bars returned HTTP ${response.status}`);
     }
     const payload = JSON.parse(response.body) as {

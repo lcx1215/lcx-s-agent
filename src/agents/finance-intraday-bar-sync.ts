@@ -16,6 +16,7 @@
 import {
   syncAlpacaIntradayBars,
   AlpacaIntradayBarsUnavailableError,
+  AlpacaIntradayTransportError,
 } from "./finance-alpaca-intraday.js";
 import { syncMoomooIntradayBars, type MoomooIntradayFeed } from "./finance-moomoo-intraday.js";
 import { MoomooIntradayBarsUnavailableError } from "./finance-moomoo-intraday.js";
@@ -68,7 +69,10 @@ export async function syncIntradayBarsWithFallback(options: IntradayBarSyncOptio
       ...(options.signal ? { signal: options.signal } : {}),
     });
   } catch (error) {
-    if (!(error instanceof AlpacaIntradayBarsUnavailableError)) {
+    if (
+      !(error instanceof AlpacaIntradayBarsUnavailableError) &&
+      !(error instanceof AlpacaIntradayTransportError)
+    ) {
       throw error;
     }
     options.signal?.throwIfAborted();

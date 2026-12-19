@@ -97,3 +97,18 @@ describe("intraday bar source order", () => {
     expect(mocks.moomoo).not.toHaveBeenCalled();
   });
 });
+
+it("routes a transient Alpaca HTTP stop through the fallback chain", async () => {
+  const { AlpacaIntradayTransportError } = await import("./finance-alpaca-intraday.js");
+  mocks.alpaca.mockRejectedValue(
+    new AlpacaIntradayTransportError(
+      { ...base, feed: "iex", pages: 1, unclosedBarsSkipped: 0 },
+      "http_429",
+    ),
+  );
+  mocks.twelve.mockResolvedValue({ closedBarsAccepted: 3 });
+  const result = await syncIntradayBarsWithFallback(options);
+  expect(result).toMatchObject({ closedBarsAccepted: 3 });
+  expect(mocks.twelve).toHaveBeenCalledOnce();
+  expect(mocks.moomoo).not.toHaveBeenCalled();
+});
