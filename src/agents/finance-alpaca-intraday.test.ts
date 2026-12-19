@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { syncAlpacaIntradayBars } from "./finance-alpaca-intraday.js";
-import { readFinanceIntradayLedger } from "./finance-intraday-ledger.js";
+import { appendFinanceIntradayBars, readFinanceIntradayLedger } from "./finance-intraday-ledger.js";
 
 const temporary: string[] = [];
 afterEach(async () => {
@@ -260,3 +260,55 @@ it.each(["wrong_symbol", "cancelled"])(
     }
   },
 );
+
+it("keeps a different source's bar on conflict instead of aborting the tick", async () => {
+  // Review finding: when the composite switched moomoo/Twelve Data bars into Alpaca,
+  // the same key can carry different OHLC values. Without skip, appendFinanceIntradayBars
+  // throws and the instrument's tick dies before the other sources can be tried.
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpaca-cross-source-conflict-"));
+  temporary.push(directory);
+  const start = "2026-10-14T14:35:00.000Z";
+  await appendFinanceIntradayBars(directory, {
+    instrument: "HWM",
+    intervalSeconds: 300,
+    observedAt: "2026-10-14T14:40:00.000Z",
+    provenance: {
+      origin: "moomoo OpenD market data",
+      sourceUrlOrArtifact: "moomoo://OpenD/request_history_kline",
+      feed: "iex",
+    },
+    bars: [
+      {
+        startAt: start,
+        open: 219.71,
+        high: 219.71,
+        low: 219.39,
+        close: 219.39,
+        volume: 1049,
+      },
+    ],
+  });
+  const read = vi.fn().mockResolvedValue({
+    status: 200,
+    body: JSON.stringify({
+      symbol: "HWM",
+      bars: [{ t: start, o: 219.71, h: 220.1, l: 219.0, c: 219.6, v: 1200 }],
+      next_page_token: null,
+    }),
+  });
+  const result = await syncAlpacaIntradayBars({
+    directory,
+    instrument: "HWM",
+    start: "2026-10-14T14:35:00Z",
+    end: "2026-10-14T14:40:00Z",
+    intervalSeconds: 300,
+    feed: "iex",
+    read,
+    credentials: { apiKeyId: "synthetic", apiSecretKey: "synthetic" },
+    now: () => new Date("2026-10-14T14:43:00Z"),
+  });
+  expect(result.closedBarsAccepted).toBe(1);
+  expect(
+    (await readFinanceIntradayLedger(directory, { instrument: "HWM", feed: "iex" })).bars,
+  ).toMatchObject([{ close: 219.39, volume: 1049 }]);
+});

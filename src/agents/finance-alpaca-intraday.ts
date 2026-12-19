@@ -196,6 +196,11 @@ export async function syncAlpacaIntradayBars(options: {
     },
     bars,
     ...(nativeSymbolVerified ? { revisionPolicy: "alpaca_same_feed_cumulative_v1" as const } : {}),
+    // A bar key already filed by another source (moomoo/Twelve Data) can carry different
+    // OHLC values; keep the recorded series and report the divergence rather than throwing
+    // and aborting this instrument's tick. Same-feed cumulative revisions above are still
+    // accepted as updates before this policy applies.
+    conflictPolicy: "skip" as const,
   });
   return Object.freeze({
     boundary: "read_only_market_data_then_local_ledger_write" as const,
