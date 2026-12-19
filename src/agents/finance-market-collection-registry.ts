@@ -1393,17 +1393,6 @@ export function createSecFilingsCollectionAdapter(
   };
 }
 
-/** FRED answers 400 when a series has no ALFRED archive to pin realtime_start/end to. */
-function fredVintageRejected(error: unknown): boolean {
-  if (error instanceof ApiCallError) {
-    return error.httpStatus === 400;
-  }
-  if (error instanceof FinanceMarketCollectionAdapterError) {
-    return error.message.includes("http status 400") || error.message.startsWith("FRED 400");
-  }
-  return false;
-}
-
 export function createFredMacroSeriesCollectionAdapter(options: {
   apiKey: string;
   fetchImpl?: FetchImpl;
@@ -1441,49 +1430,36 @@ export function createFredMacroSeriesCollectionAdapter(options: {
         request.toDate && request.toDate < request.asOf.slice(0, 10)
           ? request.toDate
           : request.asOf.slice(0, 10);
-      const readObservations = async (withVintage: boolean) => {
-        const params = {
-          series_id: seriesId,
-          ...(withVintage ? { realtime_start: vintageDate, realtime_end: vintageDate } : {}),
-          ...(request.fromDate ? { observation_start: request.fromDate } : {}),
-          observation_end: observationEnd,
-          file_type: "json",
-          sort_order: "desc",
-          limit: request.limit ?? 20,
-        };
-        const sourceUrlOrArtifact = safeMassiveUrl(baseUrl, params);
-        const payload = (await fetchJson(
-          resolveFinanceFetch(options.fetchImpl),
-          apiUrl(baseUrl, { ...params, api_key: apiKey }),
-        )) as {
-          observations?: Array<Record<string, unknown>>;
-          error_code?: string;
-          error_message?: string;
-        };
-        if (payload.error_code) {
-          throw new FinanceMarketCollectionAdapterError(
-            `FRED ${payload.error_code}: ${payload.error_message ?? "request failed"}`,
-          );
-        }
-        return { payload, sourceUrlOrArtifact };
+      const params = {
+        series_id: seriesId,
+        // live_now reads the current vintage; anything else pins the prior UTC day so a
+        // historical replay sees what was available then. The fallback that retried a
+        // rejected vintage request without these bounds is deliberately absent: it would
+        // let revised values into historical reads (review finding, PR 123).
+        ...(request.asOfMode === "live_now"
+          ? {}
+          : { realtime_start: vintageDate, realtime_end: vintageDate }),
+        ...(request.fromDate ? { observation_start: request.fromDate } : {}),
+        observation_end: observationEnd,
+        file_type: "json",
+        sort_order: "desc",
+        limit: request.limit ?? 20,
       };
-      const withVintage = request.asOfMode !== "live_now";
-      let read: Awaited<ReturnType<typeof readObservations>>;
-      try {
-        read = await readObservations(withVintage);
-      } catch (error) {
-        // ALFRED — the vintage archive behind realtime_start/end — does not hold every
-        // FRED series. For those the API answers 400 and tells the caller to drop the
-        // realtime bounds; read the current vintage instead of failing the provider.
-        // Measured 2026-12-19: one series without an ALFRED archive (SP500) returned 400,
-        // tripped the shared circuit breaker, and cost all thirteen FRED series of the
-        // world run — only that one actually lacked a vintage.
-        if (!withVintage || !fredVintageRejected(error)) {
-          throw error;
-        }
-        read = await readObservations(false);
+      const sourceUrlOrArtifact = safeMassiveUrl(baseUrl, params);
+      const payload = (await fetchJson(
+        resolveFinanceFetch(options.fetchImpl),
+        apiUrl(baseUrl, { ...params, api_key: apiKey }),
+      )) as {
+        observations?: Array<Record<string, unknown>>;
+        error_code?: string;
+        error_message?: string;
+      };
+      if (payload.error_code) {
+        throw new FinanceMarketCollectionAdapterError(
+          `FRED ${payload.error_code}: ${payload.error_message ?? "request failed"}`,
+        );
       }
-      const data = read.payload.observations ?? [];
+      const data = payload.observations ?? [];
       if (data.length === 0) {
         throw new FinanceMarketCollectionAdapterError(
           `FRED returned no observations for ${seriesId}`,
@@ -1497,7 +1473,7 @@ export function createFredMacroSeriesCollectionAdapter(options: {
           sourceFamily: "official_macro_data",
           sourceTimestamp: isoDate(record.date, "FRED observation date"),
           delayStatus: "official_lagged",
-          sourceUrlOrArtifact: read.sourceUrlOrArtifact,
+          sourceUrlOrArtifact,
           data: { seriesId, ...record },
         }),
       );

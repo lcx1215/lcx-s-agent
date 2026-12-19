@@ -126,6 +126,13 @@ function cryptoRequest(request: { instrument: string; assetClass: string }): Cry
  * crypto topics failed every day with a redacted `source_error`.
  */
 export function binanceSpotSymbol(instrument: string): string {
+  const trimmed = instrument.trim().toUpperCase();
+  // Already a venue symbol (ETHBTC, BTCUSDC, BTCUSDT): pass it through untouched. The
+  // normalizer treats a non-USD(T) quote as part of the base and appends USDT, which
+  // would turn ETHBTC into ETHBTCUSDT.
+  if (/^[A-Z0-9]{5,24}$/u.test(trimmed)) {
+    return trimmed;
+  }
   return normalizeCryptoInstrument(instrument).binance;
 }
 

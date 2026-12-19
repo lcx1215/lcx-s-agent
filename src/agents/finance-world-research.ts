@@ -521,6 +521,10 @@ export function worldResearchRequests(
       assetClass: topic.kind,
       collection: "macro_series",
       asOf,
+      // The digest is a live view, not a historical replay: pinning a FRED vintage day
+      // answers 400 for series without an ALFRED archive (SP500) and tripped the shared
+      // circuit breaker, costing all thirteen FRED series of the run (2026-12-19).
+      asOfMode: "live_now",
       seriesId,
     });
   }

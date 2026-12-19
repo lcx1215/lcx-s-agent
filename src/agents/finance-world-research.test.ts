@@ -55,10 +55,14 @@ describe("world research", () => {
   it("collects citations for every topic and records gaps honestly", async () => {
     const calls: string[] = [];
     let eodWindow: { fromDate?: string; toDate?: string } | undefined;
+    const macroModes = new Set<string | undefined>();
     const collect: WorldResearchCollector = async (request) => {
       calls.push(`${request.instrument}:${request.collection}`);
       if (request.collection === "eod_history") {
         eodWindow = { fromDate: request.fromDate, toDate: request.toDate };
+      }
+      if (request.collection === "macro_series") {
+        macroModes.add(request.asOfMode);
       }
       // News answers for everything; the series only answers for the first FX series.
       if (request.collection === "news") {
@@ -85,6 +89,9 @@ describe("world research", () => {
     // The history request carries a completed-day window: without it the Binance adapter
     // rejects the request ("fromDate must be YYYY-MM-DD"), which was hidden as source_error.
     expect(eodWindow).toEqual({ fromDate: "2026-09-24", toDate: "2026-10-24" });
+    // Macro series read the current vintage: the digest is a live view, and a pinned FRED
+    // vintage day answers 400 for series without an ALFRED archive (SP500).
+    expect([...macroModes]).toEqual(["live_now"]);
     expect(calls).toContain("euro dollar exchange rate:news");
     // The collection run is graded by the same agent self-reflection.
     expect(result.assessment.totals.events).toBe(result.trace.events.length);
