@@ -164,7 +164,7 @@ export async function probeOriginalFinanceLiveCaller(params: {
             resolve();
             return;
           }
-          signal.addEventListener("abort", resolve, { once: true });
+          signal.addEventListener("abort", () => resolve(), { once: true });
         });
         signal.throwIfAborted();
       }
