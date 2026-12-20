@@ -1,4 +1,7 @@
-import { createAlpacaSafetyReadTransport } from "./finance-alpaca-safety-transport.js";
+import {
+  createAlpacaSafetyReadTransport,
+  safeTransportFailureCode,
+} from "./finance-alpaca-safety-transport.js";
 import { resolveFinanceCredentialEnv } from "./finance-credential-env.js";
 import {
   appendFinanceIntradayBars,
@@ -21,6 +24,17 @@ type UnavailableBarObservation = Readonly<{
   barsReceived: number;
   unclosedBarsSkipped: number;
 }>;
+
+/** A transient read failure that another bar source may still answer. */
+export class AlpacaIntradayTransportError extends Error {
+  constructor(
+    readonly observation: UnavailableBarObservation,
+    readonly reason: "http_429" | "http_5xx" | "transport",
+  ) {
+    super(`Alpaca intraday bars transport failed: ${reason}`);
+    this.name = "AlpacaIntradayTransportError";
+  }
+}
 
 /** A successful HTTP read with no closed prices is missing evidence, not corrupt prices. */
 export class AlpacaIntradayBarsUnavailableError extends Error {
@@ -101,15 +115,59 @@ export async function syncAlpacaIntradayBars(options: {
     if (pageToken) {
       url.searchParams.set("page_token", pageToken);
     }
-    const response = await read(url.toString(), {
-      headers: {
-        "APCA-API-KEY-ID": key,
-        "APCA-API-SECRET-KEY": secret,
-        accept: "application/json",
-      },
-      signal,
-    });
+    const requestObservation = {
+      instrument,
+      intervalSeconds: options.intervalSeconds,
+      feed: options.feed,
+      start: options.start,
+      end: options.end,
+      observedAt,
+      pages,
+      barsReceived: collected.length,
+      unclosedBarsSkipped: 0,
+    };
+    let response: Awaited<ReturnType<typeof read>>;
+    try {
+      response = await read(url.toString(), {
+        headers: {
+          "APCA-API-KEY-ID": key,
+          "APCA-API-SECRET-KEY": secret,
+          accept: "application/json",
+        },
+        signal,
+      });
+    } catch (error) {
+      // The safety transport wraps network-layer failures (DNS/socket/timeout) in a
+      // plain Error with a bounded cause code. Those are transient like 429/5xx;
+      // credential, malformed and abort faults stay fatal.
+      if (signal.aborted) {
+        throw error;
+      }
+      if (safeTransportFailureCode(error) !== "transport_cause_unavailable") {
+        throw new AlpacaIntradayTransportError(requestObservation, "transport");
+      }
+      throw error;
+    }
     if (response.status !== 200) {
+      // 429/5xx are venue-side stops another source may answer; 401/403/400 are
+      // credential or request faults that must stay fatal, not silently degrade.
+      const transient = response.status === 429 || response.status >= 500;
+      if (transient) {
+        throw new AlpacaIntradayTransportError(
+          {
+            instrument,
+            intervalSeconds: options.intervalSeconds,
+            feed: options.feed,
+            start: options.start,
+            end: options.end,
+            observedAt,
+            pages,
+            barsReceived: collected.length,
+            unclosedBarsSkipped: 0,
+          },
+          response.status === 429 ? "http_429" : "http_5xx",
+        );
+      }
       throw new Error(`Alpaca intraday bars returned HTTP ${response.status}`);
     }
     const payload = JSON.parse(response.body) as {
@@ -196,6 +254,11 @@ export async function syncAlpacaIntradayBars(options: {
     },
     bars,
     ...(nativeSymbolVerified ? { revisionPolicy: "alpaca_same_feed_cumulative_v1" as const } : {}),
+    // A bar key already filed by another source (moomoo/Twelve Data) can carry different
+    // OHLC values; keep the recorded series and report the divergence rather than throwing
+    // and aborting this instrument's tick. Same-feed cumulative revisions above are still
+    // accepted as updates before this policy applies.
+    conflictPolicy: "skip" as const,
   });
   return Object.freeze({
     boundary: "read_only_market_data_then_local_ledger_write" as const,

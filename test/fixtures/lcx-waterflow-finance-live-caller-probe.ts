@@ -150,8 +150,23 @@ export async function probeOriginalFinanceLiveCaller(params: {
   const historyCollection: collectionRegistry.FinanceMarketCollectionAdapter = {
     ...originalCollection,
     collect: async (request, signal) => {
-      if (params.fault === "missing_source" || params.fault === "source_timeout") {
+      if (params.fault === "missing_source") {
         return originalCollection.collect(request, signal);
+      }
+      if (params.fault === "source_timeout") {
+        // A deterministic source stop: hold until the source deadline aborts this
+        // signal instead of racing a 30ms window against a real collect. The race
+        // finished *before* the deadline on Windows CI, so the scheduler saw a
+        // completed research verdict and emitted ["research","day"] instead of the
+        // rule-lane ["research","day","day"] (PR #125, two Windows failures).
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        signal.throwIfAborted();
       }
       signal.throwIfAborted();
       const records = bars

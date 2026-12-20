@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { syncAlpacaIntradayBars } from "./finance-alpaca-intraday.js";
-import { readFinanceIntradayLedger } from "./finance-intraday-ledger.js";
+import { appendFinanceIntradayBars, readFinanceIntradayLedger } from "./finance-intraday-ledger.js";
 
 const temporary: string[] = [];
 afterEach(async () => {
@@ -260,3 +260,117 @@ it.each(["wrong_symbol", "cancelled"])(
     }
   },
 );
+
+it("keeps a different source's bar on conflict instead of aborting the tick", async () => {
+  // Review finding: when the composite switched moomoo/Twelve Data bars into Alpaca,
+  // the same key can carry different OHLC values. Without skip, appendFinanceIntradayBars
+  // throws and the instrument's tick dies before the other sources can be tried.
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpaca-cross-source-conflict-"));
+  temporary.push(directory);
+  const start = "2026-10-14T14:35:00.000Z";
+  await appendFinanceIntradayBars(directory, {
+    instrument: "HWM",
+    intervalSeconds: 300,
+    observedAt: "2026-10-14T14:40:00.000Z",
+    provenance: {
+      origin: "moomoo OpenD market data",
+      sourceUrlOrArtifact: "moomoo://OpenD/request_history_kline",
+      feed: "iex",
+    },
+    bars: [
+      {
+        startAt: start,
+        open: 219.71,
+        high: 219.71,
+        low: 219.39,
+        close: 219.39,
+        volume: 1049,
+      },
+    ],
+  });
+  const read = vi.fn().mockResolvedValue({
+    status: 200,
+    body: JSON.stringify({
+      symbol: "HWM",
+      bars: [{ t: start, o: 219.71, h: 220.1, l: 219.0, c: 219.6, v: 1200 }],
+      next_page_token: null,
+    }),
+  });
+  const result = await syncAlpacaIntradayBars({
+    directory,
+    instrument: "HWM",
+    start: "2026-10-14T14:35:00Z",
+    end: "2026-10-14T14:40:00Z",
+    intervalSeconds: 300,
+    feed: "iex",
+    read,
+    credentials: { apiKeyId: "synthetic", apiSecretKey: "synthetic" },
+    now: () => new Date("2026-10-14T14:43:00Z"),
+  });
+  expect(result.closedBarsAccepted).toBe(1);
+  expect(
+    (await readFinanceIntradayLedger(directory, { instrument: "HWM", feed: "iex" })).bars,
+  ).toMatchObject([{ close: 219.39, volume: 1049 }]);
+});
+
+it("classifies 429/5xx as transient and 401 as fatal", async () => {
+  for (const [status, expected] of [
+    [429, "http_429"],
+    [503, "http_5xx"],
+  ] as const) {
+    const read = vi.fn().mockResolvedValue({ status, body: "" });
+    await expect(
+      syncAlpacaIntradayBars({
+        directory: "/tmp/unused",
+        instrument: "HWM",
+        start: "2026-10-14T14:35:00Z",
+        end: "2026-10-14T14:40:00Z",
+        intervalSeconds: 300,
+        feed: "iex",
+        read,
+        credentials: { apiKeyId: "synthetic", apiSecretKey: "synthetic" },
+        now: () => new Date("2026-10-14T14:43:00Z"),
+      }),
+    ).rejects.toMatchObject({ name: "AlpacaIntradayTransportError", reason: expected });
+  }
+  const fatal = vi.fn().mockResolvedValue({ status: 401, body: "" });
+  await expect(
+    syncAlpacaIntradayBars({
+      directory: "/tmp/unused",
+      instrument: "HWM",
+      start: "2026-10-14T14:35:00Z",
+      end: "2026-10-14T14:40:00Z",
+      intervalSeconds: 300,
+      feed: "iex",
+      read: fatal,
+      credentials: { apiKeyId: "synthetic", apiSecretKey: "synthetic" },
+      now: () => new Date("2026-10-14T14:43:00Z"),
+    }),
+  ).rejects.toThrow("HTTP 401");
+});
+
+it("routes network-layer failure to a transport error but keeps malformed reads fatal", async () => {
+  const opts = {
+    directory: "/tmp/unused",
+    instrument: "HWM",
+    start: "2026-10-14T14:35:00Z",
+    end: "2026-10-14T14:40:00Z",
+    intervalSeconds: 300 as const,
+    feed: "iex" as const,
+    credentials: { apiKeyId: "synthetic", apiSecretKey: "synthetic" },
+    now: () => new Date("2026-10-14T14:43:00Z"),
+  };
+  const network = vi
+    .fn()
+    .mockRejectedValue(
+      new Error("Alpaca safety GET transport failed: ETIMEDOUT", { cause: { code: "ETIMEDOUT" } }),
+    );
+  await expect(syncAlpacaIntradayBars({ ...opts, read: network })).rejects.toMatchObject({
+    name: "AlpacaIntradayTransportError",
+    reason: "transport",
+  });
+  const credential = vi.fn().mockRejectedValue(new Error("Alpaca safety read host denied"));
+  await expect(syncAlpacaIntradayBars({ ...opts, read: credential })).rejects.toThrow(
+    "host denied",
+  );
+});
