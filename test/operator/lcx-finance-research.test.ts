@@ -247,6 +247,8 @@ it("exposes complete source planning and prevents collection flags on read opera
       "fmp_institutional_ownership_symbol_positions_summary",
       "deribit_public_option_summary",
       "deribit_public_future_summary",
+      // No point-in-time constituent snapshot: planned only for explicit live_now.
+      "sp500_constituents_public",
     ].includes(id),
   );
   expect(inventory.unplannedAdapterIds).toEqual(requiresExplicitScope);

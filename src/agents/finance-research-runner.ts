@@ -1224,6 +1224,8 @@ export function buildDefaultFinanceResearchTargets(
   controllerRealtimeInstruments?: readonly string[],
   /** Controller strategy history requirement; separate from the question's research horizon. */
   controllerHistoryMonths?: number,
+  /** Data-time boundary; relationship reference data has no point-in-time snapshot. */
+  asOfMode?: FinanceAsOfMode,
 ): readonly FinanceResearchBatchTarget[] {
   const normalizedAsk = ask.trim();
   // Explicit slow research needs timestamped history, not an executable quote.
@@ -1407,6 +1409,38 @@ export function buildDefaultFinanceResearchTargets(
         ],
       });
     }
+  }
+  // Relationship data is fetched only when all three hold:
+  //  1. The run is live_now — the public CSV has no point-in-time snapshot, so a
+  //     historical cutoff must never read today's membership as if it were then.
+  //  2. The ask is about membership/sector composition/correlation — things the
+  //     static reference can actually answer. Pure breadth (advancing/declining,
+  //     member returns) is deliberately NOT triggered: this data has no prices,
+  //     and a "ready" reference job cannot support that metric.
+  //  3. The ask is about the S&P 500 specifically — this adapter serves only that
+  //     index; a Nasdaq-100/QQQ ask must not silently get S&P constituents.
+  // One shared target serves the universe; the index-level data ignores the
+  // instrument field, so a tickerless sector question still works.
+  const sp500RelationshipRequested =
+    asOfMode === "live_now" &&
+    /成分股|成分|权重|板块构成|行业轮动|行业配置|sector|constituent|index.?member|成分证券|相关性|correlation|correlations?/iu.test(
+      normalizedAsk,
+    ) &&
+    !/nasdaq|纳指|qqq|ndx|道琼斯|dowjones|\bdji\b|russell|罗素/iu.test(normalizedAsk);
+  if (sp500RelationshipRequested) {
+    targets.push({
+      id: "market-reference-sp500-constituents",
+      instrument: equitySymbols[0] ?? "MARKET",
+      assetClass: "us_equity",
+      realtime: false,
+      collections: [
+        {
+          collection: "market_reference",
+          limit: FINANCE_MARKET_COLLECTION_MAX_RECORDS,
+          freshnessMaxMinutes: 7 * 24 * 60,
+        },
+      ],
+    });
   }
   const sentimentInstrument = equitySymbols[0] ?? cryptoSymbols[0];
   if (sentimentInstrument) {
@@ -1626,6 +1660,30 @@ export function buildAllRegisteredFinanceResearchTargets(
         collections: [collection],
       });
     }
+  }
+  // all_registered enumerates adapters by their sampleRequest / supports against
+  // generated candidates; the S&P 500 reference adapter claims only
+  // market_reference, which none of those candidates include. Add it explicitly
+  // for live-now runs so this planner reaches the same relationship data as the
+  // default planner. Historical cutoffs stay excluded (no point-in-time CSV).
+  if (
+    asOfMode === "live_now" &&
+    collectionAdapters.some((adapter) => adapter.id === "sp500_constituents_public")
+  ) {
+    result.push({
+      id: "market-reference-sp500-constituents",
+      sourceAdapterIds: ["sp500_constituents_public"],
+      instrument: "MARKET",
+      assetClass: "us_equity",
+      realtime: false,
+      collections: [
+        {
+          collection: "market_reference",
+          limit: FINANCE_MARKET_COLLECTION_MAX_RECORDS,
+          freshnessMaxMinutes: 7 * 24 * 60,
+        },
+      ],
+    });
   }
   return result;
 }
@@ -3516,7 +3574,17 @@ export async function runFinanceResearchRun(
           collectionAdapters,
           options.input.asOfMode,
         )
-      : buildDefaultFinanceResearchTargets(ask, horizonMonths, asOf, equityUniverseSnapshot));
+      : buildDefaultFinanceResearchTargets(
+          ask,
+          horizonMonths,
+          asOf,
+          equityUniverseSnapshot,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          options.input.asOfMode,
+        ));
   const executionTargetPlan =
     options.input.executeModules === true
       ? planFinanceBrainOrchestration({

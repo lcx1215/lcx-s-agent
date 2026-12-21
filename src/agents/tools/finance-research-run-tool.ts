@@ -86,6 +86,12 @@ const moduleCompositionSchema = Type.Object(
 const schema = Type.Object({
   ask: Type.String({ minLength: 1, maxLength: 12_000 }),
   asOf: Type.String({ description: "Explicit ISO timestamp for the research evidence window" }),
+  /**
+   * Data-time boundary. Default historical: asOf is a knowledge cutoff. Use
+   * live_now only when asOf is the actual capture time; sources without a
+   * point-in-time snapshot (e.g. public index constituents) require it.
+   */
+  asOfMode: Type.Optional(Type.Union([Type.Literal("historical"), Type.Literal("live_now")])),
   targets: Type.Optional(Type.Array(targetSchema, { maxItems: 64 })),
   /**
    * Answer-authority mode. `research_only` stays the compatibility default; the
@@ -199,6 +205,13 @@ export function createFinanceResearchRunTool(options?: {
       ) {
         throw new ToolInputError("live and executeModules must be booleans");
       }
+      if (
+        params.asOfMode !== undefined &&
+        params.asOfMode !== "historical" &&
+        params.asOfMode !== "live_now"
+      ) {
+        throw new ToolInputError("asOfMode must be historical or live_now");
+      }
       if (params.executeModules === true && params.live !== true) {
         throw new ToolInputError(
           "executeModules requires live=true so module tools receive fetched evidence",
@@ -261,6 +274,7 @@ export function createFinanceResearchRunTool(options?: {
           input: {
             ask,
             asOf,
+            ...(params.asOfMode !== undefined ? { asOfMode: params.asOfMode } : {}),
             ...(targets ? { targets } : {}),
             ...(decisionMode ? { decisionMode } : {}),
             ...(strategyStage ? { strategyStage } : {}),

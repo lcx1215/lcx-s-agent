@@ -635,3 +635,15 @@ it("records the underlying exception in a failed receipt instead of only workflo
   expect(receipt.error).toContain("MODEL_AUTH_INSUFFICIENT_BALANCE");
 });
 import { createHash } from "node:crypto";
+
+it("passes an explicit asOfMode through to the research input", async () => {
+  const executeResearch = vi.fn<typeof runFinanceResearchRun>(async () =>
+    runFinanceResearchRun({ input }),
+  );
+  const tool = createFinanceResearchRunTool({ workspaceDir: await workspace(), executeResearch });
+  await tool.execute("platform-a:message-asofmode", {
+    ...input,
+    asOfMode: "live_now",
+  });
+  expect(executeResearch.mock.calls[0]?.[0].input.asOfMode).toBe("live_now");
+});

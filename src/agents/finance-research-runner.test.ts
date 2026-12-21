@@ -16,15 +16,17 @@ import {
   FINANCE_EXECUTION_RECEIPT_SCHEMA,
   type FinanceExecutionReceipt,
 } from "./finance-execution-adapter.js";
+import { createSp500ConstituentsCollectionAdapter } from "./finance-free-market-collection-adapters.js";
 import {
   appendFinanceIntradayDecision,
   appendFinanceIntradayOutcome,
   readFinanceIntradayAccountHistory,
 } from "./finance-intraday-control-ledger.js";
 import { resolveFinanceFetch } from "./finance-live-market-source.js";
-import type {
-  FinanceMarketCollectionAdapter,
-  FinanceMarketCollectionItem,
+import {
+  FINANCE_MARKET_COLLECTION_MAX_RECORDS,
+  type FinanceMarketCollectionAdapter,
+  type FinanceMarketCollectionItem,
 } from "./finance-market-collection-registry.js";
 import { FinanceModelStageUncertainError } from "./finance-model-checkpoints.js";
 import { deriveFinanceModuleReplanFeedback } from "./finance-module-execution.js";
@@ -784,6 +786,65 @@ describe("finance research runner", () => {
         .filter((target) => target.id.startsWith("us-equity-"))
         .map((target) => target.instrument),
     ).toEqual(["AAPL"]);
+  });
+
+  const relId = "market-reference-sp500-constituents";
+  const liveArgs = [undefined, undefined, undefined, undefined, undefined, "live_now"] as const;
+
+  it("adds one shared market-reference target for live S&P relationship asks", () => {
+    for (const ask of [
+      "Analyze SPY sector concentration and index breadth",
+      "Assess AAPL correlation with the S&P 500 constituents",
+      "板块轮动与行业配置：分析 SPY 与 XLK",
+    ]) {
+      const targets = buildDefaultFinanceResearchTargets(ask, 6, AS_OF, ...liveArgs);
+      const rel = targets.filter((target) => target.id === relId);
+      expect(rel).toHaveLength(1);
+      expect(rel[0]?.collections).toEqual([
+        { collection: "market_reference", limit: 260, freshnessMaxMinutes: 7 * 24 * 60 },
+      ]);
+    }
+  });
+
+  it("plans the index-level target for a tickerless sector question", () => {
+    const targets = buildDefaultFinanceResearchTargets(
+      "S&P 500 sector composition",
+      6,
+      AS_OF,
+      ...liveArgs,
+    );
+    expect(targets.find((target) => target.id === relId)?.instrument).toBe("MARKET");
+  });
+
+  it("does not claim to support a pure breadth metric from static membership", () => {
+    // A member-count reference has no returns or advancing/declining data; planning
+    // it for "market breadth" would present an unsupported metric as answer evidence.
+    const targets = buildDefaultFinanceResearchTargets("market breadth", 6, AS_OF, ...liveArgs);
+    expect(targets.some((target) => target.id === relId)).toBe(false);
+  });
+
+  it("never plans relationship data for a historical cutoff", () => {
+    const targets = buildDefaultFinanceResearchTargets(
+      "Analyze SPY sector concentration",
+      6,
+      AS_OF,
+    );
+    expect(targets.some((target) => target.id === relId)).toBe(false);
+  });
+
+  it("does not route a Nasdaq ask to the S&P 500 constituent list", () => {
+    const targets = buildDefaultFinanceResearchTargets(
+      "QQQ constituent sector concentration",
+      6,
+      AS_OF,
+      ...liveArgs,
+    );
+    expect(targets.some((target) => target.id === relId)).toBe(false);
+  });
+
+  it("does not fetch relationship data for a plain single-stock ask", () => {
+    const targets = buildDefaultFinanceResearchTargets("Analyze AAPL stock", 6, AS_OF, ...liveArgs);
+    expect(targets.some((target) => target.id === relId)).toBe(false);
   });
 
   it("does not treat a currency-pair leg as a US equity ticker", () => {
@@ -3844,6 +3905,9 @@ it("plans every registered source independently and loads configured source cred
       // These adapters require explicit live_now, not this fixed historical cutoff.
       "deribit_public_option_summary",
       "deribit_public_future_summary",
+      // Relationship data is requested only for breadth/sector/concentration asks;
+      // "all financial sources" with no relationship keyword must not plan it.
+      "sp500_constituents_public",
     ]);
     // FMP's key is still stubbed above, but FMP is no longer a registered
     // provider, so it is reported as unavailable rather than planned.
@@ -5301,4 +5365,38 @@ describe("augmentTargetsForFinanceModuleExecution", () => {
     expect(cvs).toContain("sec_filings");
     expect(cvs).toContain("valuation");
   });
+});
+
+it("the relationship target limit stays within the registry cap", () => {
+  const targets = buildDefaultFinanceResearchTargets(
+    "Analyze SPY sector concentration",
+    6,
+    AS_OF,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "live_now",
+  );
+  const rel = targets.find((target) => target.id === "market-reference-sp500-constituents");
+  expect(rel?.collections?.[0]?.limit).toBeLessThanOrEqual(FINANCE_MARKET_COLLECTION_MAX_RECORDS);
+});
+
+it("plans the S&P 500 reference in all_registered only for live-now runs", () => {
+  const adapters = [
+    createSp500ConstituentsCollectionAdapter({
+      fetchImpl: async () => {
+        throw new Error("no fetch in planner");
+      },
+    }),
+  ];
+  const historical = buildAllRegisteredFinanceResearchTargets(AS_OF, 6, [], adapters);
+  expect(historical.some((target) => target.id === "market-reference-sp500-constituents")).toBe(
+    false,
+  );
+  const live = buildAllRegisteredFinanceResearchTargets(AS_OF, 6, [], adapters, "live_now");
+  const rel = live.find((target) => target.id === "market-reference-sp500-constituents");
+  expect(rel?.sourceAdapterIds).toEqual(["sp500_constituents_public"]);
+  expect(rel?.collections?.[0]?.limit).toBe(FINANCE_MARKET_COLLECTION_MAX_RECORDS);
 });

@@ -1987,3 +1987,63 @@ it("keeps a concrete native decision after total-budget pruning with precise ori
   expect(result.qualityFailures).toBeDefined();
   expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBeLessThanOrEqual(2048);
 });
+
+describe("market-reference relationship evidence", () => {
+  it("reports the full GICS distribution and every symbol, not a six-row sample", () => {
+    const asOf = "2026-12-20T00:00:00.000Z";
+    const rows: FinanceMarketCollectionItem[] = Array.from({ length: 8 }, (_, i) => ({
+      itemId: `sp500-constituents-public-S${i}`,
+      collection: "market_reference",
+      providerName: "sp500-constituents-public",
+      providerRole: "cross_check_market_data",
+      sourceFamily: "market_data_api",
+      sourceTimestamp: asOf,
+      observedAt: asOf,
+      delayStatus: "official_lagged",
+      sourceUrlOrArtifact:
+        "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv",
+      data: {
+        symbol: `S${i}`,
+        index: "S&P 500",
+        gicsSector: i < 4 ? "Industrials" : i < 6 ? "Health Care" : "Information Technology",
+        gicsSubIndustry: `Sub${i}`,
+      },
+    }));
+    const packet = {
+      schemaVersion: "lcx_finance_research_batch_v1",
+      boundary: "finance_research_batch_research_only",
+      decisionMode: "research_only",
+      correlationId: "relationship-test",
+      asOf,
+      useCase: "test",
+      status: "completed",
+      committeeEvidence: [],
+      budget: {},
+      jobs: [
+        {
+          jobId: "finance-batch:market-reference",
+          request: {
+            instrument: "MARKET",
+            assetClass: "us_equity",
+            collection: "market_reference",
+            asOf,
+          },
+          status: "ready",
+          receipt: { records: rows },
+        },
+      ],
+    } as unknown as FinanceResearchBatchEvidencePacket;
+    const text = buildFinanceResearchModelEvidence(packet)
+      .map((item) => item.text)
+      .join("\n");
+    expect(text).toContain("records=8");
+    expect(text).toContain("GICS sectors=3");
+    expect(text).toContain("Industrials=4");
+    expect(text).toContain("Health Care=2");
+    expect(text).toContain("Information Technology=2");
+    for (let i = 0; i < 8; i += 1) {
+      expect(text).toContain(`S${i}`);
+    }
+    expect(text).toContain("UNWEIGHTED member counts");
+  });
+});

@@ -27,6 +27,7 @@ import {
   createYahooPublicEodHistoryCollectionAdapter,
   createYahooFinanceRssCollectionAdapter,
   createChinaReachableUsEodHistoryCollectionAdapter,
+  createSp500ConstituentsCollectionAdapter,
 } from "./finance-free-market-collection-adapters.js";
 import { createGdeltNewsTitlesAdapter } from "./finance-gdelt-news-titles.js";
 import { resolveFinanceFetch, type FetchImpl } from "./finance-live-market-source.js";
@@ -48,6 +49,7 @@ export {
   createYahooPublicEodHistoryCollectionAdapter,
   createYahooFinanceRssCollectionAdapter,
   createChinaReachableUsEodHistoryCollectionAdapter,
+  createSp500ConstituentsCollectionAdapter,
 } from "./finance-free-market-collection-adapters.js";
 
 import { createRegisteredCapabilityAdapters } from "./finance-registered-capability-adapters.js";
@@ -1850,6 +1852,9 @@ export function createFinanceMarketCollectionRegistry(
     // mainland-China source IP, so on such a host this is the only adapter that
     // can return US equity end-of-day bars at all.
     createChinaReachableUsEodHistoryCollectionAdapter({ fetchImpl: options.fetchImpl }),
+    // Relationship data for breadth/sector/concentration checks, not a price source.
+    // Only answered for market_reference requests, so it cannot displace K-line/news routing.
+    createSp500ConstituentsCollectionAdapter({ fetchImpl: options.fetchImpl }),
   ];
   if (options.includeYahooPublicSources) {
     adapters.push(
