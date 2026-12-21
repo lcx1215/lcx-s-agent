@@ -1214,3 +1214,81 @@ export function createFredPublicIndexHistoryCollectionAdapter(
     },
   };
 }
+
+/**
+ * S&P 500 constituent + GICS sector reference data from a public, versioned CSV.
+ *
+ * This is relationship data, not a price: one request returns the whole constituent
+ * set, and each item carries the GICS sector/sub-industry needed for breadth, sector
+ * rotation and concentration checks. The source is git-versioned (dated by commit),
+ * reachable without a subscription, and bounded to the declared host.
+ */
+export const SP500_CONSTITUENTS_CSV_URL =
+  "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv";
+
+export function createSp500ConstituentsCollectionAdapter(
+  options: { fetchImpl?: FetchImpl } = {},
+): FinanceMarketCollectionAdapter {
+  const id = "sp500_constituents_public";
+  const sourceUrl = SP500_CONSTITUENTS_CSV_URL;
+  const supports = (request: FinanceMarketCollectionRequest): boolean =>
+    isUsEquity(request.assetClass) && request.collection === "market_reference";
+
+  return {
+    id,
+    providerName: "sp500-constituents-public",
+    providerRole: "official_or_issuer_reference",
+    priority: 10,
+    supports,
+    collect: async (request, signal) => {
+      const fetchImpl = resolveFinanceFetch(options.fetchImpl);
+      const response = await fetchImpl(sourceUrl, { signal });
+      if (response.status !== 200) {
+        throw new FreeMarketCollectionAdapterError(`${id} HTTP ${response.status}`);
+      }
+      const text = await response.text();
+      const lines = text.split(/\r?\n/u).filter((line) => line.trim().length > 0);
+      const header = lines[0]?.split(",").map((cell) => cell.trim()) ?? [];
+      const indexOf = (name: string) => header.indexOf(name);
+      const symbolCol = indexOf("Symbol");
+      const sectorCol = indexOf("GICS Sector");
+      const subIndustryCol = indexOf("GICS Sub-Industry");
+      if (symbolCol < 0 || sectorCol < 0 || subIndustryCol < 0) {
+        throw new FreeMarketCollectionAdapterError(`${id} missing required CSV columns`);
+      }
+      const items: FinanceMarketCollectionItem[] = [];
+      for (const line of lines.slice(1)) {
+        const cells =
+          line
+            .match(/("([^"]|"")*"|[^,])+/gu)
+            ?.map((cell) => cell.replace(/^"|"$/gu, "").replace(/""/gu, '"').trim()) ??
+          line.split(",");
+        const symbol = cells[symbolCol]?.toUpperCase();
+        if (!symbol || !/^[A-Z][A-Z0-9.-]{0,9}$/u.test(symbol)) {
+          continue;
+        }
+        items.push(
+          buildItem(request, {
+            itemId: `${id}-${symbol}`,
+            providerName: "sp500-constituents-public",
+            providerRole: "official_or_issuer_reference",
+            sourceFamily: "market_data_api",
+            sourceTimestamp: request.asOf,
+            delayStatus: "official_lagged",
+            sourceUrlOrArtifact: sourceUrl,
+            data: {
+              symbol,
+              index: "S&P 500",
+              gicsSector: cells[sectorCol] ?? "",
+              gicsSubIndustry: cells[subIndustryCol] ?? "",
+            },
+          }),
+        );
+      }
+      if (items.length === 0) {
+        throw new FreeMarketCollectionAdapterError(`${id} returned no constituents`);
+      }
+      return items;
+    },
+  };
+}

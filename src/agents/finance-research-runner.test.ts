@@ -786,6 +786,28 @@ describe("finance research runner", () => {
     ).toEqual(["AAPL"]);
   });
 
+  it("adds a single shared market-reference target when the ask needs relationships", () => {
+    for (const ask of [
+      "Analyze SPY sector concentration and index breadth",
+      "Assess AAPL correlation with the S&P 500 constituents",
+      "板块轮动与行业配置：分析 SPY 与 XLK",
+    ]) {
+      const targets = buildDefaultFinanceResearchTargets(ask, 6, AS_OF);
+      const rel = targets.filter((target) => target.id === "market-reference-sp500-constituents");
+      expect(rel).toHaveLength(1);
+      expect(rel[0]?.collections).toEqual([
+        { collection: "market_reference", limit: 400, freshnessMaxMinutes: 7 * 24 * 60 },
+      ]);
+    }
+  });
+
+  it("does not fetch relationship data for a plain single-stock ask", () => {
+    const targets = buildDefaultFinanceResearchTargets("Analyze AAPL stock", 6, AS_OF);
+    expect(targets.some((target) => target.id === "market-reference-sp500-constituents")).toBe(
+      false,
+    );
+  });
+
   it("does not treat a currency-pair leg as a US equity ticker", () => {
     // `USD` was blocked but `CNY`/`JPY`/`EUR` were not, so a currency question used to become a
     // quote request for a delisted equity with that code and fail its own source gate.
@@ -3844,6 +3866,9 @@ it("plans every registered source independently and loads configured source cred
       // These adapters require explicit live_now, not this fixed historical cutoff.
       "deribit_public_option_summary",
       "deribit_public_future_summary",
+      // Relationship data is requested only for breadth/sector/concentration asks;
+      // "all financial sources" with no relationship keyword must not plan it.
+      "sp500_constituents_public",
     ]);
     // FMP's key is still stubbed above, but FMP is no longer a registered
     // provider, so it is reported as unavailable rather than planned.

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   createBinancePublicEodHistoryCollectionAdapter,
   createChinaReachableUsEodHistoryCollectionAdapter,
+  createSp500ConstituentsCollectionAdapter,
 } from "./finance-free-market-collection-adapters.js";
 
 const DAY = 86_400_000;
@@ -139,5 +140,51 @@ describe("China-reachable US equity EOD completeness", () => {
     // 1,200 bars need roughly five years of sessions; a fixed 365-day window
     // silently returned one year and made the eligibility screen reject the symbol.
     expect(spanDays).toBeGreaterThanOrEqual(1_700);
+  });
+});
+
+const CSV =
+  "Symbol,Security,GICS Sector,GICS Sub-Industry,Headquarters Location\n" +
+  'MMM,3M,Industrials,Industrial Conglomerates,"Saint Paul, Minnesota"\n' +
+  'AOS,A. O. Smith,Industrials,Building Products,"Milwaukee, Wisconsin"\n';
+
+describe("S&P 500 constituents reference adapter", () => {
+  it("parses quoted CSV fields into symbol and GICS sector relationship data", async () => {
+    const adapter = createSp500ConstituentsCollectionAdapter({
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => CSV }),
+    });
+    const items = await adapter.collect(
+      {
+        instrument: "SPY",
+        assetClass: "us_equity",
+        collection: "market_reference",
+        asOf: "2026-12-20T00:00:00.000Z",
+      },
+      new AbortController().signal,
+    );
+    expect(items).toHaveLength(2);
+    expect(items[0]?.data).toMatchObject({
+      symbol: "MMM",
+      index: "S&P 500",
+      gicsSector: "Industrials",
+      gicsSubIndustry: "Industrial Conglomerates",
+    });
+    expect(items[1]?.data).toMatchObject({ symbol: "AOS", gicsSector: "Industrials" });
+  });
+
+  it("does not claim a K-line request", () => {
+    const adapter = createSp500ConstituentsCollectionAdapter({
+      fetchImpl: async () => {
+        throw new Error("should not fetch");
+      },
+    });
+    expect(
+      adapter.supports({
+        instrument: "SPY",
+        assetClass: "us_equity",
+        collection: "eod_history",
+        asOf: "2026-12-20T00:00:00.000Z",
+      }),
+    ).toBe(false);
   });
 });

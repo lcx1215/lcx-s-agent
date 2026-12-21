@@ -1408,6 +1408,33 @@ export function buildDefaultFinanceResearchTargets(
       });
     }
   }
+  // Relationship data is fetched only when the decision can use it: breadth,
+  // sector rotation, concentration, index membership or cross-instrument
+  // correlation. One shared target serves the whole universe — never one per
+  // symbol, which would multiply the same 348-row reference across 74 jobs.
+  const relationshipRequested =
+    equitySymbols.length > 0 &&
+    /成分股|成分|权重|集中度|市场宽度|宽度|板块|行业轮动|行业配置|sector|breadth|concentration|constituent|index.?member|相关性|correlation|correlations?/iu.test(
+      normalizedAsk,
+    );
+  if (relationshipRequested) {
+    const symbol = equitySymbols[0];
+    if (symbol) {
+      targets.push({
+        id: "market-reference-sp500-constituents",
+        instrument: symbol,
+        assetClass: "us_equity",
+        realtime: false,
+        collections: [
+          {
+            collection: "market_reference",
+            limit: 400,
+            freshnessMaxMinutes: 7 * 24 * 60,
+          },
+        ],
+      });
+    }
+  }
   const sentimentInstrument = equitySymbols[0] ?? cryptoSymbols[0];
   if (sentimentInstrument) {
     targets.push({
