@@ -22,9 +22,10 @@ import {
   readFinanceIntradayAccountHistory,
 } from "./finance-intraday-control-ledger.js";
 import { resolveFinanceFetch } from "./finance-live-market-source.js";
-import type {
-  FinanceMarketCollectionAdapter,
-  FinanceMarketCollectionItem,
+import {
+  FINANCE_MARKET_COLLECTION_MAX_RECORDS,
+  type FinanceMarketCollectionAdapter,
+  type FinanceMarketCollectionItem,
 } from "./finance-market-collection-registry.js";
 import { FinanceModelStageUncertainError } from "./finance-model-checkpoints.js";
 import { deriveFinanceModuleReplanFeedback } from "./finance-module-execution.js";
@@ -799,7 +800,7 @@ describe("finance research runner", () => {
       const rel = targets.filter((target) => target.id === relId);
       expect(rel).toHaveLength(1);
       expect(rel[0]?.collections).toEqual([
-        { collection: "market_reference", limit: 400, freshnessMaxMinutes: 7 * 24 * 60 },
+        { collection: "market_reference", limit: 260, freshnessMaxMinutes: 7 * 24 * 60 },
       ]);
     }
   });
@@ -5351,4 +5352,20 @@ describe("augmentTargetsForFinanceModuleExecution", () => {
     expect(cvs).toContain("sec_filings");
     expect(cvs).toContain("valuation");
   });
+});
+
+it("the relationship target limit stays within the registry cap", () => {
+  const targets = buildDefaultFinanceResearchTargets(
+    "Analyze SPY sector concentration",
+    6,
+    AS_OF,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "live_now",
+  );
+  const rel = targets.find((target) => target.id === "market-reference-sp500-constituents");
+  expect(rel?.collections?.[0]?.limit).toBeLessThanOrEqual(FINANCE_MARKET_COLLECTION_MAX_RECORDS);
 });

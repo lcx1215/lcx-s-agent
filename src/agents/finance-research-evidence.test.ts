@@ -2044,6 +2044,6 @@ describe("market-reference relationship evidence", () => {
     for (let i = 0; i < 8; i += 1) {
       expect(text).toContain(`S${i}`);
     }
-    expect(text).toContain("not point-in-time as-of data");
+    expect(text).toContain("Static membership only");
   });
 });

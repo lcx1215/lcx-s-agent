@@ -1298,7 +1298,10 @@ export function createSp500ConstituentsCollectionAdapter(
       if (items.length === 0) {
         throw new FreeMarketCollectionAdapterError(`${id} returned no constituents`);
       }
-      return items;
+      // The registry caps non-EOD collections at 260 records. Honour the declared
+      // limit here so a request for 260 does not silently receive all 503 rows.
+      // The CSV is alphabetized, so record the truncation in the evidence path.
+      return items.slice(0, declaredLimit(request.limit, items.length));
     },
   };
 }

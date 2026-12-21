@@ -1300,7 +1300,9 @@ export function buildFinanceResearchModelEvidence(
             `${prefix}: ${collection} records=${records.length}; GICS sectors=${bySector.size}; ` +
               `distribution=${distribution}; symbols=${symbols.join(",")}; ` +
               `source=${records[0]?.sourceUrlOrArtifact ?? "unknown"}; ` +
-              "Constituent membership is a cross-check reference, not point-in-time as-of data.",
+              "Constituent membership is a cross-check reference, not point-in-time as-of data. " +
+              "Static membership only: it carries no member returns or advancing/declining counts; " +
+              "compute breadth from member price history via finance_price_history + quant_lab before claiming it.",
           );
         } else if (collection) {
           // The runner can deliberately fetch these collections for selected modules. They used

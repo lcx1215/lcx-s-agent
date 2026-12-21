@@ -1433,7 +1433,7 @@ export function buildDefaultFinanceResearchTargets(
       collections: [
         {
           collection: "market_reference",
-          limit: 400,
+          limit: FINANCE_MARKET_COLLECTION_MAX_RECORDS,
           freshnessMaxMinutes: 7 * 24 * 60,
         },
       ],
