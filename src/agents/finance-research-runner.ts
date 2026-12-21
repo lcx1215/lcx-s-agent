@@ -1224,6 +1224,8 @@ export function buildDefaultFinanceResearchTargets(
   controllerRealtimeInstruments?: readonly string[],
   /** Controller strategy history requirement; separate from the question's research horizon. */
   controllerHistoryMonths?: number,
+  /** Data-time boundary; relationship reference data has no point-in-time snapshot. */
+  asOfMode?: FinanceAsOfMode,
 ): readonly FinanceResearchBatchTarget[] {
   const normalizedAsk = ask.trim();
   // Explicit slow research needs timestamped history, not an executable quote.
@@ -1408,32 +1410,34 @@ export function buildDefaultFinanceResearchTargets(
       });
     }
   }
-  // Relationship data is fetched only when the decision can use it: breadth,
-  // sector rotation, concentration, index membership or cross-instrument
-  // correlation. One shared target serves the whole universe — never one per
-  // symbol, which would multiply the same 348-row reference across 74 jobs.
-  const relationshipRequested =
-    equitySymbols.length > 0 &&
+  // Relationship data is fetched only when all three hold:
+  //  1. The run is live_now — the public CSV has no point-in-time snapshot, so a
+  //     historical cutoff must never read today's membership as if it were then.
+  //  2. The ask needs breadth/sector/concentration/correlation (not every run).
+  //  3. The ask is about the S&P 500 specifically — this adapter serves only that
+  //     index; a Nasdaq-100/QQQ ask must not silently get S&P constituents.
+  // One shared target serves the universe; the index-level data ignores the
+  // instrument field, so a bare market-breadth ask needs no ticker.
+  const sp500RelationshipRequested =
+    asOfMode === "live_now" &&
     /成分股|成分|权重|集中度|市场宽度|宽度|板块|行业轮动|行业配置|sector|breadth|concentration|constituent|index.?member|相关性|correlation|correlations?/iu.test(
       normalizedAsk,
-    );
-  if (relationshipRequested) {
-    const symbol = equitySymbols[0];
-    if (symbol) {
-      targets.push({
-        id: "market-reference-sp500-constituents",
-        instrument: symbol,
-        assetClass: "us_equity",
-        realtime: false,
-        collections: [
-          {
-            collection: "market_reference",
-            limit: 400,
-            freshnessMaxMinutes: 7 * 24 * 60,
-          },
-        ],
-      });
-    }
+    ) &&
+    !/nasdaq|纳指|qqq|ndx|道琼斯|dowjones|\bdji\b|russell|罗素/iu.test(normalizedAsk);
+  if (sp500RelationshipRequested) {
+    targets.push({
+      id: "market-reference-sp500-constituents",
+      instrument: equitySymbols[0] ?? "MARKET",
+      assetClass: "us_equity",
+      realtime: false,
+      collections: [
+        {
+          collection: "market_reference",
+          limit: 400,
+          freshnessMaxMinutes: 7 * 24 * 60,
+        },
+      ],
+    });
   }
   const sentimentInstrument = equitySymbols[0] ?? cryptoSymbols[0];
   if (sentimentInstrument) {
@@ -3543,7 +3547,17 @@ export async function runFinanceResearchRun(
           collectionAdapters,
           options.input.asOfMode,
         )
-      : buildDefaultFinanceResearchTargets(ask, horizonMonths, asOf, equityUniverseSnapshot));
+      : buildDefaultFinanceResearchTargets(
+          ask,
+          horizonMonths,
+          asOf,
+          equityUniverseSnapshot,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          options.input.asOfMode,
+        ));
   const executionTargetPlan =
     options.input.executeModules === true
       ? planFinanceBrainOrchestration({

@@ -159,6 +159,7 @@ describe("S&P 500 constituents reference adapter", () => {
         assetClass: "us_equity",
         collection: "market_reference",
         asOf: "2026-12-20T00:00:00.000Z",
+        asOfMode: "live_now",
       },
       new AbortController().signal,
     );
@@ -187,4 +188,23 @@ describe("S&P 500 constituents reference adapter", () => {
       }),
     ).toBe(false);
   });
+});
+
+it("rejects historical cutoffs because the CSV has no point-in-time snapshot", async () => {
+  const adapter = createSp500ConstituentsCollectionAdapter({
+    fetchImpl: async () => {
+      throw new Error("must not fetch");
+    },
+  });
+  await expect(
+    adapter.collect(
+      {
+        instrument: "SPY",
+        assetClass: "us_equity",
+        collection: "market_reference",
+        asOf: "2020-01-01T00:00:00.000Z",
+      },
+      new AbortController().signal,
+    ),
+  ).rejects.toThrow("point-in-time");
 });

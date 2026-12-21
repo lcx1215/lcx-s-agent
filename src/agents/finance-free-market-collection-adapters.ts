@@ -1237,10 +1237,20 @@ export function createSp500ConstituentsCollectionAdapter(
   return {
     id,
     providerName: "sp500-constituents-public",
-    providerRole: "official_or_issuer_reference",
+    // Extracted from a public Wikipedia-derived dataset, not published by S&P:
+    // a cross-check reference, never an official/issuer attestation.
+    providerRole: "cross_check_market_data",
     priority: 10,
     supports,
     collect: async (request, signal) => {
+      // The CSV is the live `main` branch with no point-in-time snapshot. Stamping
+      // today's membership onto a historical asOf would leak future constituents
+      // into backtests. Only a live-now read is honest for this source.
+      if (request.asOfMode !== "live_now") {
+        throw new FreeMarketCollectionAdapterError(
+          `${id} has no point-in-time snapshot; requires asOfMode=live_now`,
+        );
+      }
       const fetchImpl = resolveFinanceFetch(options.fetchImpl);
       const response = await fetchImpl(sourceUrl, { signal });
       if (response.status !== 200) {

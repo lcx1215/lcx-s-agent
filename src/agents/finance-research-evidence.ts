@@ -1278,6 +1278,30 @@ export function buildFinanceResearchModelEvidence(
               )
               .join("; ")}`,
           );
+        } else if (collection === "market_reference") {
+          // Relationship data is aggregate by nature: six arbitrary samples hide almost
+          // every selected ticker's sector. Summarize the full set by GICS sector so the
+          // committee sees the whole breadth/concentration picture, not a slice.
+          const bySector = new Map<string, number>();
+          const symbols: string[] = [];
+          for (const r of records) {
+            const data = r.data as Record<string, unknown>;
+            const sector = typeof data.gicsSector === "string" ? data.gicsSector : "unknown";
+            bySector.set(sector, (bySector.get(sector) ?? 0) + 1);
+            if (typeof data.symbol === "string") {
+              symbols.push(data.symbol);
+            }
+          }
+          const distribution = [...bySector.entries()]
+            .toSorted((a, b) => b[1] - a[1])
+            .map(([sector, count]) => `${sector}=${count}`)
+            .join("; ");
+          facts.push(
+            `${prefix}: ${collection} records=${records.length}; GICS sectors=${bySector.size}; ` +
+              `distribution=${distribution}; symbols=${symbols.join(",")}; ` +
+              `source=${records[0]?.sourceUrlOrArtifact ?? "unknown"}; ` +
+              "Constituent membership is a cross-check reference, not point-in-time as-of data.",
+          );
         } else if (collection) {
           // The runner can deliberately fetch these collections for selected modules. They used
           // to disappear here, so the module was "collected" but the committee never saw it.

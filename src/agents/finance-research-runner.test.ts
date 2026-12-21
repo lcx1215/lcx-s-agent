@@ -786,14 +786,17 @@ describe("finance research runner", () => {
     ).toEqual(["AAPL"]);
   });
 
-  it("adds a single shared market-reference target when the ask needs relationships", () => {
+  const relId = "market-reference-sp500-constituents";
+  const liveArgs = [undefined, undefined, undefined, undefined, undefined, "live_now"] as const;
+
+  it("adds one shared market-reference target for live S&P relationship asks", () => {
     for (const ask of [
       "Analyze SPY sector concentration and index breadth",
       "Assess AAPL correlation with the S&P 500 constituents",
       "板块轮动与行业配置：分析 SPY 与 XLK",
     ]) {
-      const targets = buildDefaultFinanceResearchTargets(ask, 6, AS_OF);
-      const rel = targets.filter((target) => target.id === "market-reference-sp500-constituents");
+      const targets = buildDefaultFinanceResearchTargets(ask, 6, AS_OF, ...liveArgs);
+      const rel = targets.filter((target) => target.id === relId);
       expect(rel).toHaveLength(1);
       expect(rel[0]?.collections).toEqual([
         { collection: "market_reference", limit: 400, freshnessMaxMinutes: 7 * 24 * 60 },
@@ -801,11 +804,33 @@ describe("finance research runner", () => {
     }
   });
 
-  it("does not fetch relationship data for a plain single-stock ask", () => {
-    const targets = buildDefaultFinanceResearchTargets("Analyze AAPL stock", 6, AS_OF);
-    expect(targets.some((target) => target.id === "market-reference-sp500-constituents")).toBe(
-      false,
+  it("plans the index-level target for a broad breadth ask without a ticker", () => {
+    const targets = buildDefaultFinanceResearchTargets("market breadth", 6, AS_OF, ...liveArgs);
+    expect(targets.find((target) => target.id === relId)?.instrument).toBe("MARKET");
+  });
+
+  it("never plans relationship data for a historical cutoff", () => {
+    const targets = buildDefaultFinanceResearchTargets(
+      "Analyze SPY sector concentration",
+      6,
+      AS_OF,
     );
+    expect(targets.some((target) => target.id === relId)).toBe(false);
+  });
+
+  it("does not route a Nasdaq ask to the S&P 500 constituent list", () => {
+    const targets = buildDefaultFinanceResearchTargets(
+      "QQQ constituent sector concentration",
+      6,
+      AS_OF,
+      ...liveArgs,
+    );
+    expect(targets.some((target) => target.id === relId)).toBe(false);
+  });
+
+  it("does not fetch relationship data for a plain single-stock ask", () => {
+    const targets = buildDefaultFinanceResearchTargets("Analyze AAPL stock", 6, AS_OF, ...liveArgs);
+    expect(targets.some((target) => target.id === relId)).toBe(false);
   });
 
   it("does not treat a currency-pair leg as a US equity ticker", () => {
