@@ -1281,7 +1281,7 @@ export function createSp500ConstituentsCollectionAdapter(
           buildItem(request, {
             itemId: `${id}-${symbol}`,
             providerName: "sp500-constituents-public",
-            providerRole: "official_or_issuer_reference",
+            providerRole: "cross_check_market_data",
             sourceFamily: "market_data_api",
             sourceTimestamp: request.asOf,
             delayStatus: "official_lagged",

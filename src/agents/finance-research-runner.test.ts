@@ -16,6 +16,7 @@ import {
   FINANCE_EXECUTION_RECEIPT_SCHEMA,
   type FinanceExecutionReceipt,
 } from "./finance-execution-adapter.js";
+import { createSp500ConstituentsCollectionAdapter } from "./finance-free-market-collection-adapters.js";
 import {
   appendFinanceIntradayDecision,
   appendFinanceIntradayOutcome,
@@ -805,9 +806,21 @@ describe("finance research runner", () => {
     }
   });
 
-  it("plans the index-level target for a broad breadth ask without a ticker", () => {
-    const targets = buildDefaultFinanceResearchTargets("market breadth", 6, AS_OF, ...liveArgs);
+  it("plans the index-level target for a tickerless sector question", () => {
+    const targets = buildDefaultFinanceResearchTargets(
+      "S&P 500 sector composition",
+      6,
+      AS_OF,
+      ...liveArgs,
+    );
     expect(targets.find((target) => target.id === relId)?.instrument).toBe("MARKET");
+  });
+
+  it("does not claim to support a pure breadth metric from static membership", () => {
+    // A member-count reference has no returns or advancing/declining data; planning
+    // it for "market breadth" would present an unsupported metric as answer evidence.
+    const targets = buildDefaultFinanceResearchTargets("market breadth", 6, AS_OF, ...liveArgs);
+    expect(targets.some((target) => target.id === relId)).toBe(false);
   });
 
   it("never plans relationship data for a historical cutoff", () => {
@@ -5368,4 +5381,22 @@ it("the relationship target limit stays within the registry cap", () => {
   );
   const rel = targets.find((target) => target.id === "market-reference-sp500-constituents");
   expect(rel?.collections?.[0]?.limit).toBeLessThanOrEqual(FINANCE_MARKET_COLLECTION_MAX_RECORDS);
+});
+
+it("plans the S&P 500 reference in all_registered only for live-now runs", () => {
+  const adapters = [
+    createSp500ConstituentsCollectionAdapter({
+      fetchImpl: async () => {
+        throw new Error("no fetch in planner");
+      },
+    }),
+  ];
+  const historical = buildAllRegisteredFinanceResearchTargets(AS_OF, 6, [], adapters);
+  expect(historical.some((target) => target.id === "market-reference-sp500-constituents")).toBe(
+    false,
+  );
+  const live = buildAllRegisteredFinanceResearchTargets(AS_OF, 6, [], adapters, "live_now");
+  const rel = live.find((target) => target.id === "market-reference-sp500-constituents");
+  expect(rel?.sourceAdapterIds).toEqual(["sp500_constituents_public"]);
+  expect(rel?.collections?.[0]?.limit).toBe(FINANCE_MARKET_COLLECTION_MAX_RECORDS);
 });
