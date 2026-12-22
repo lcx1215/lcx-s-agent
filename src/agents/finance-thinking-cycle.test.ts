@@ -473,6 +473,48 @@ it("reports a failed premarket receipt as failure with its reason, not a missing
   expect(plan.gaps.some((g) => g.includes("artifact is missing or older"))).toBe(false);
 });
 
+it("reports a compact thrown-failure receipt as failure with its reason", () => {
+  const now = new Date();
+  const etDate = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+  writeScan(new Date(now.getTime() - 3_600_000), [opportunity()]);
+  fs.writeFileSync(
+    financeThinkingArtifactPath(directory, "premarket_research", etDate),
+    JSON.stringify({
+      schemaVersion: "lcx_premarket_research_attempt_v1",
+      etDate,
+      attempts: 1,
+      startedAt: now.toISOString(),
+      pid: 1,
+    }),
+  );
+  const failure = "provider_payment_required: no LLM answer before gates";
+  // This is the exact shape compactFinanceResearchFailure() emits on a thrown failure.
+  fs.writeFileSync(
+    path.join(directory, `premarket-research-${etDate}.attempt-1.stdout.json`),
+    JSON.stringify({
+      schemaVersion: "lcx_finance_research_operator_v1",
+      status: "failed",
+      answerDecision: "return_failed_reason",
+      failure: { reason: failure, failureClass: "provider_failure" },
+      gates: [],
+    }),
+  );
+  const plan = planFinanceThinkingCycle({ directory, at: now });
+  const research = plan.steps.find((step) => step.id === "premarket_research")!;
+  const artifact = research.produces.find((entry) => entry.key === "premarket_research")!;
+  expect(artifact.exists).toBe(false);
+  expect(artifact.failureReason).toBe(failure);
+  const gap = plan.gaps.find((g) => g.includes("research ran but produced no candidate"));
+  expect(gap).toBeDefined();
+  expect(gap).toContain(failure);
+  expect(plan.gaps.some((g) => g.includes("artifact is missing or older"))).toBe(false);
+});
+
 it("reads the newest completed attempt when a newer attempt is still in flight", () => {
   const now = new Date();
   const etDate = new Intl.DateTimeFormat("en-CA", {

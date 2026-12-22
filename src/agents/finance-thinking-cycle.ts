@@ -318,6 +318,17 @@ function extractPremarketFailureReason(record: Record<string, unknown>): string 
       }
     }
   }
+  // A thrown FinanceResearchRunFailure is emitted in compact form as
+  // { status: "failed", answerDecision: "return_failed_reason", failure: { reason, ... } }
+  // with no committee block. Read its reason so a completed-but-failed run is still
+  // distinguished from a genuinely missing artifact.
+  const failure = record.failure;
+  if (typeof failure === "object" && failure !== null) {
+    const reason = (failure as Record<string, unknown>).reason;
+    if (typeof reason === "string" && reason.trim().length > 0) {
+      return reason.trim();
+    }
+  }
   // Do not fall back to the bare decision token ("return_failed_reason"): it is a
   // machine state, not a human-readable cause. Only a concrete error earns a
   // failureReason; otherwise the generic gap text stays honest.
