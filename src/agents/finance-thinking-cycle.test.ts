@@ -427,3 +427,87 @@ describe("torture: the day plan carries only questions worth asking", () => {
     expect(renderFinanceThinkingCycle(plan)).toContain("openQuestions=1");
   });
 });
+
+it("reports a failed premarket receipt as failure with its reason, not a missing artifact", () => {
+  const now = new Date();
+  const etDate = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+  writeScan(new Date(now.getTime() - 3_600_000), [opportunity()]);
+  fs.writeFileSync(
+    financeThinkingArtifactPath(directory, "premarket_research", etDate),
+    JSON.stringify({
+      schemaVersion: "lcx_premarket_research_attempt_v1",
+      etDate,
+      attempts: 1,
+      startedAt: now.toISOString(),
+      pid: 1,
+    }),
+  );
+  const failure = "model routing failed: provider_payment_required";
+  fs.writeFileSync(
+    path.join(directory, `premarket-research-${etDate}.attempt-1.stdout.json`),
+    JSON.stringify({
+      answerDecision: "return_failed_reason",
+      committee: {
+        model: {
+          roleStatuses: [
+            { taskId: "data_cleaning", status: "completed" },
+            { taskId: "research_draft", status: "failed", error: failure },
+          ],
+        },
+      },
+    }),
+  );
+  const plan = planFinanceThinkingCycle({ directory, at: now });
+  const research = plan.steps.find((step) => step.id === "premarket_research")!;
+  const artifact = research.produces.find((entry) => entry.key === "premarket_research")!;
+  expect(artifact.exists).toBe(false);
+  expect(artifact.failureReason).toBe(failure);
+  const gap = plan.gaps.find((g) => g.includes("research ran but produced no candidate"));
+  expect(gap).toBeDefined();
+  expect(gap).toContain(failure);
+  expect(plan.gaps.some((g) => g.includes("artifact is missing or older"))).toBe(false);
+});
+
+it("reads the newest completed attempt when a newer attempt is still in flight", () => {
+  const now = new Date();
+  const etDate = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+  writeScan(new Date(now.getTime() - 3_600_000), [opportunity()]);
+  fs.writeFileSync(
+    financeThinkingArtifactPath(directory, "premarket_research", etDate),
+    JSON.stringify({
+      schemaVersion: "lcx_premarket_research_attempt_v1",
+      etDate,
+      attempts: 2,
+      startedAt: now.toISOString(),
+      pid: 1,
+    }),
+  );
+  const failure = "model routing failed: provider_payment_required";
+  fs.writeFileSync(
+    path.join(directory, `premarket-research-${etDate}.attempt-1.stdout.json`),
+    JSON.stringify({
+      answerDecision: "return_failed_reason",
+      committee: {
+        model: { roleStatuses: [{ taskId: "research_draft", status: "failed", error: failure }] },
+      },
+    }),
+  );
+  // attempt-2 was spawned (marker says 2) but its stdout is still empty.
+  fs.writeFileSync(path.join(directory, `premarket-research-${etDate}.attempt-2.stdout.json`), "");
+  const plan = planFinanceThinkingCycle({ directory, at: now });
+  const art = plan.steps
+    .find((s) => s.id === "premarket_research")!
+    .produces.find((p) => p.key === "premarket_research")!;
+  expect(art.failureReason).toBe(failure);
+  expect(plan.gaps.some((g) => g.includes(failure))).toBe(true);
+});

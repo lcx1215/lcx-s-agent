@@ -149,6 +149,12 @@ export type FinanceThinkingArtifactState = Readonly<{
   timeSource: "content" | "mtime";
   /** The artifact own claim about when it was produced, when it makes one. */
   asOf?: string;
+  /**
+   * A finished receipt that ran but produced no candidate (e.g. model payment
+   * required). `exists` stays false — a failed run is not an output — but the
+   * reason is kept so diagnostics do not mislabel it as "missing/never ran".
+   */
+  failureReason?: string;
 }>;
 
 export type FinanceThinkingStepState = Readonly<{
@@ -293,6 +299,31 @@ const PREMARKET_RESEARCH_ATTEMPT_SCHEMA = "lcx_premarket_research_attempt_v1";
  * runner's own success value. A missing, unparseable or failed receipt is reported as no
  * artifact, so the plan never shows a research output that a failed run did not make.
  */
+/** Pull the most specific failure reason from a finished-but-failed receipt. */
+function extractPremarketFailureReason(record: Record<string, unknown>): string | undefined {
+  const committee = record.committee;
+  if (typeof committee === "object" && committee !== null) {
+    const model = (committee as Record<string, unknown>).model;
+    if (typeof model === "object" && model !== null) {
+      const roles = (model as Record<string, unknown>).roleStatuses;
+      if (Array.isArray(roles)) {
+        for (const role of roles) {
+          if (typeof role === "object" && role !== null) {
+            const error = (role as Record<string, unknown>).error;
+            if (typeof error === "string" && error.trim().length > 0) {
+              return error.trim();
+            }
+          }
+        }
+      }
+    }
+  }
+  // Do not fall back to the bare decision token ("return_failed_reason"): it is a
+  // machine state, not a human-readable cause. Only a concrete error earns a
+  // failureReason; otherwise the generic gap text stays honest.
+  return undefined;
+}
+
 function premarketResearchReceiptState(
   directory: string,
   etDate: string,
@@ -313,22 +344,36 @@ function premarketResearchReceiptState(
     attempt.attempts > 0
       ? attempt.attempts
       : 1;
-  const stdoutPath = path.join(
-    directory,
-    `premarket-research-${etDate}.attempt-${attempts}.stdout.json`,
-  );
-  let receipt: unknown;
-  try {
-    receipt = JSON.parse(fs.readFileSync(stdoutPath, "utf8"));
-  } catch {
+  // Read the newest *completed* attempt, not blindly the highest number. The
+  // scheduler bumps `attempts` when it spawns a child, whose stdout is empty until
+  // it finishes; reading that in-flight file hides the previous attempt's real
+  // receipt (2026-12-22: attempt-2 was 0 bytes while attempt-1 held the failure).
+  let record: Record<string, unknown> | undefined;
+  for (let index = attempts; index >= 1; index -= 1) {
+    const stdoutPath = path.join(
+      directory,
+      `premarket-research-${etDate}.attempt-${index}.stdout.json`,
+    );
+    let receipt: unknown;
+    try {
+      receipt = JSON.parse(fs.readFileSync(stdoutPath, "utf8"));
+    } catch {
+      continue;
+    }
+    if (typeof receipt === "object" && receipt !== null && !Array.isArray(receipt)) {
+      record = receipt as Record<string, unknown>;
+      break;
+    }
+  }
+  if (record === undefined) {
     return absent;
   }
-  if (typeof receipt !== "object" || receipt === null || Array.isArray(receipt)) {
-    return absent;
-  }
-  const record = receipt as Record<string, unknown>;
   if (record.answerDecision !== "candidate_for_review") {
-    return absent;
+    // The run finished but produced no candidate. Keep exists=false (a failed run
+    // is not an output) while recording why, so the gap can say "failed" rather
+    // than the misleading "missing or older than the scan".
+    const reason = extractPremarketFailureReason(record);
+    return reason ? { ...absent, failureReason: reason } : absent;
   }
   const asOf =
     typeof attempt.startedAt === "string" && Number.isFinite(Date.parse(attempt.startedAt))
@@ -491,9 +536,19 @@ function chainGaps(params: {
     const scanMs = fs.statSync(scanFile).mtimeMs;
     const researchMs = research?.exists === true ? fs.statSync(researchFile).mtimeMs : null;
     if (researchMs === null || researchMs < scanMs) {
-      gaps.push(
-        "the overnight scan has not been taken up by research: the research artifact is missing or older than the scan",
-      );
+      // Distinguish "ran but failed" from "never ran / stale": a finished receipt
+      // with a failure reason is not a missing artifact (2026-12-22: a payment-
+      // required failure was reported as "artifact missing or older than scan").
+      if (research?.failureReason) {
+        gaps.push(
+          `research ran but produced no candidate: ${research.failureReason}. ` +
+            "The overnight scan therefore has no research output to take up.",
+        );
+      } else {
+        gaps.push(
+          "the overnight scan has not been taken up by research: the research artifact is missing or older than the scan",
+        );
+      }
     }
   }
   const reflection = params.steps
