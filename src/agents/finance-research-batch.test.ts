@@ -193,6 +193,39 @@ describe("recordedKeys", () => {
     expect(recordedKeys(target).has("SPY|2026-09-21")).toBe(true);
   });
 
+  it("does not let a default-mode sample block the relative-value batch for the same day", () => {
+    const target = file();
+    fs.writeFileSync(
+      target,
+      JSON.stringify({
+        instrument: "SPY",
+        asOf: "2026-09-21T00:00:00.000Z",
+        lastPrice: 761.69,
+        signalConfig: "default",
+      }) + "\n",
+    );
+    // Default-mode callers still see the sample as already recorded.
+    expect(recordedKeys(target).has("SPY|2026-09-21")).toBe(true);
+    expect(recordedKeys(target, { signalConfig: "default" }).has("SPY|2026-09-21")).toBe(true);
+    // The relative-value batch does not inherit it, so it can re-collect SPY with the richer set.
+    expect(recordedKeys(target, { signalConfig: "relative-value" }).has("SPY|2026-09-21")).toBe(
+      false,
+    );
+    // Once the relative-value batch writes its own sample, it is idempotent against itself.
+    fs.appendFileSync(
+      target,
+      JSON.stringify({
+        instrument: "SPY",
+        asOf: "2026-09-21T00:05:00.000Z",
+        lastPrice: 761.69,
+        signalConfig: "relative-value",
+      }) + "\n",
+    );
+    expect(recordedKeys(target, { signalConfig: "relative-value" }).has("SPY|2026-09-21")).toBe(
+      true,
+    );
+  });
+
   it("does not let a priceless sample block re-collection forever", () => {
     // Recorded while FMP was refusing the symbol: `lastPrice: 0`, not an observation. Counting
     // it as sampled froze the failure -- every later run skipped it, including the runs after

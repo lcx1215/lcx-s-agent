@@ -2408,7 +2408,12 @@ export async function runFinanceDailyCycleOperator(
         }
         if (pool.size > 0) {
           const batch = await Promise.race([
-            runResearchBatch({ directory, instruments: [...pool], horizonDays: 7 }),
+            runResearchBatch({
+              directory,
+              instruments: [...pool],
+              horizonDays: 7,
+              enableRelativeValueSignal: true,
+            }),
             new Promise<never>((_, reject) =>
               setTimeout(
                 () => reject(new Error("night research batch exceeded 8 minutes")),

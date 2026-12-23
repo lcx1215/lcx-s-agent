@@ -47,6 +47,11 @@ import {
 } from "./finance-market-collection-registry.js";
 import { newsSentimentSignal } from "./finance-news-sentiment-signal.js";
 import { createRegisteredCapabilityAdapters } from "./finance-registered-capability-adapters.js";
+import {
+  relativeValueSpreadSignal,
+  type RelativeValueBar,
+  type RelativeValuePeer,
+} from "./finance-relative-value-signal.js";
 import { fuseSignals, type FinanceSignal } from "./finance-signal-fusion.js";
 import { financeResearchSamplesPath, resolveFinanceStateDir } from "./finance-state-dir.js";
 import { readFinanceStrategyRuleLedger } from "./finance-strategy-rule-ledger.js";
@@ -69,6 +74,8 @@ export type BatchRecord = Readonly<{
   refusals?: readonly string[];
   /** Settlement horizon in calendar days; absent means the backfill default (30). */
   horizonDays?: number;
+  /** Signal configuration used for this sample; lets an enabled batch avoid inheriting a default-mode sample. */
+  signalConfig?: "default" | "relative-value";
 }>;
 
 export const DEFAULT_POOL = [
@@ -165,8 +172,20 @@ function keyFrom(env: Record<string, unknown>, name: string): string {
   return typeof value === "string" ? value : "";
 }
 
-/** Keys already recorded, as instrument|day. */
-export function recordedKeys(path: string): Set<string> {
+/**
+ * Keys already recorded, as instrument|day.
+ *
+ * When `signalConfig` is `"relative-value"`, only samples recorded with that same signal
+ * configuration count as already sampled: a symbol recorded earlier on the same day by the
+ * default-mode `finance_research_batch_run` tool (which has no relative-value opt-in) must not
+ * stop the nightly enabled batch from collecting that symbol with the relative-value reading.
+ * Omitting `signalConfig` keeps the original behavior -- every priced sample counts -- so
+ * default-mode callers remain idempotent against both default and enabled samples.
+ */
+export function recordedKeys(
+  path: string,
+  options: { signalConfig?: "default" | "relative-value" } = {},
+): Set<string> {
   if (!existsSync(path)) {
     return new Set();
   }
@@ -180,6 +199,7 @@ export function recordedKeys(path: string): Set<string> {
             instrument?: unknown;
             asOf?: unknown;
             lastPrice?: unknown;
+            signalConfig?: unknown;
           };
           // A sample with no price is not an observation that has been taken, it is an
           // observation that failed -- recorded while a provider was refusing this symbol,
@@ -190,7 +210,8 @@ export function recordedKeys(path: string): Set<string> {
           if (
             typeof row.instrument === "string" &&
             typeof row.asOf === "string" &&
-            Number(row.lastPrice) > 0
+            Number(row.lastPrice) > 0 &&
+            (options.signalConfig !== "relative-value" || row.signalConfig === "relative-value")
           ) {
             return [row.instrument.toUpperCase() + "|" + row.asOf.slice(0, 10)];
           }
@@ -388,6 +409,40 @@ function defaultBarFor(
   };
 }
 
+/**
+ * Dated close history for every instrument in the batch, keyed by instrument -- the "peer pool"
+ * the relative-value (pairs) signal aligns by session date and correlates against.
+ *
+ * Deliberately built by calling the SAME `barFor` the price leg already uses, once per
+ * instrument, rather than opening a second, independent `readFinanceBarLedger` read: `barFor`'s
+ * default implementation caches one lazy snapshot behind a closure, so routing through it here
+ * costs nothing extra once that snapshot is resolved, and a caller-injected test double for
+ * `barFor` (bypassing the ledger entirely) is honoured for this too, rather than silently falling
+ * back to a real disk read underneath an otherwise fully mocked batch.
+ *
+ * Dates are kept (not stripped) so the signal aligns shared sessions by date, never by position:
+ * a live `eod_history` that includes the just-closed session and a peer still read from the bar
+ * ledger have different row counts and would otherwise be mispaired.
+ */
+async function defaultPeerBars(
+  barFor: (instrument: string) => Promise<readonly FinanceBar[]>,
+  instruments: readonly string[],
+): Promise<ReadonlyMap<string, readonly RelativeValueBar[]>> {
+  const out = new Map<string, readonly RelativeValueBar[]>();
+  for (const instrument of instruments) {
+    const bars = (await barFor(instrument))
+      .filter((bar) => Number(bar.close) > 0 && typeof bar.date === "string")
+      .toSorted((a, b) => a.date.localeCompare(b.date));
+    if (bars.length > 0) {
+      out.set(
+        instrument,
+        bars.map((bar) => ({ date: bar.date, close: bar.close })),
+      );
+    }
+  }
+  return out;
+}
+
 /** Preserve the selected bar's own provenance; collection timestamps are not close-price times. */
 export function researchPricedRows(
   records: readonly { data?: Record<string, unknown>; sourceUrlOrArtifact?: unknown }[],
@@ -450,6 +505,11 @@ async function collectOne(params: {
    * Absent without a key; the instrument then simply has one fewer source.
    */
   insiderFor?: (instrument: string) => Promise<InsiderSentimentPeriod | undefined>;
+  /**
+   * Dated close history for every instrument in the batch (including this one; the signal excludes
+   * self-pairing on its own). Absent means no relative-value reading for this instrument.
+   */
+  peerBars?: ReadonlyMap<string, readonly RelativeValueBar[]>;
   warn: (message: string) => void;
 }): Promise<BatchRecord> {
   const { instrument, asOf } = params;
@@ -459,6 +519,11 @@ async function collectOne(params: {
   let lastPriceSource: string | undefined;
   let target: number | null = null;
   let priceSource: "live_eod" | "bar_ledger" | "none" = "none";
+  // The dated closes actually used to price this instrument (live EOD, or bar-ledger fallback),
+  // plus the price leg's provenance id so a relative-value reading shares chart structure's source
+  // identity rather than pretending to be an independent second source from the same EOD feed.
+  let instrumentBars: readonly RelativeValueBar[] = [];
+  let priceSourceId: string | undefined;
 
   type PricedRow = { date: string; close: number; volume: number; sourceUrlOrArtifact?: string };
   const applyBars = (rows: readonly PricedRow[], sourceId: string): void => {
@@ -466,6 +531,10 @@ async function collectOne(params: {
       return;
     }
     const closes = rows.map((row) => row.close);
+    // Kept regardless of what happens below: a relative-value read only needs dated price levels,
+    // not the chart-structure read that follows.
+    instrumentBars = rows.map((row) => ({ date: row.date, close: row.close }));
+    priceSourceId = sourceId;
     const volumes = rows.map((row) => row.volume);
     lastPrice = closes[closes.length - 1] ?? 0;
     lastPriceDate = rows.at(-1)?.date;
@@ -648,6 +717,31 @@ async function collectOne(params: {
     }
   }
 
+  // Relative value (statistical arbitrage): does this instrument stand abnormally far from its
+  // most tightly correlated peer in the batch? One more reading for the same fusion gate below --
+  // never a separate decision path, and bound to the price leg's own `sourceId` so `fuseSignals`
+  // cannot count this and chart structure (two transformations of the same EOD feed) as two
+  // independent sources. Never pushed when it has nothing to say (a correlated peer inside its
+  // normal spread, or a non-stationary spread, returns `hold`).
+  if (params.peerBars !== undefined && instrumentBars.length > 0 && priceSourceId !== undefined) {
+    try {
+      const peers: RelativeValuePeer[] = [...params.peerBars.entries()].map(
+        ([peerInstrument, bars]) => ({ instrument: peerInstrument, bars }),
+      );
+      const signal = relativeValueSpreadSignal(instrument, instrumentBars, peers, {
+        observedAt: asOf,
+        sourceId: priceSourceId,
+      });
+      if (signal.direction !== "hold") {
+        signals.push(signal);
+      }
+    } catch (error) {
+      params.warn(
+        "relative-value leg failed for " + instrument + ": " + scrub(String(error)).slice(0, 120),
+      );
+    }
+  }
+
   const fused = fuseSignals(signals, { minSources: 2, minAgreement: 0.6 });
   if (!fused.ok) {
     return {
@@ -695,6 +789,17 @@ export async function runResearchBatch(
     insiderFor?: (instrument: string) => Promise<InsiderSentimentPeriod | undefined>;
     /** Bars already in the book. Defaults to the finance bar ledger; the last resort when no provider serves an instrument. */
     barFor?: (instrument: string) => Promise<readonly FinanceBar[]>;
+    /**
+     * Explicit override for the relative-value (pairs) source's dated peer pool. Takes precedence
+     * over `enableRelativeValueSignal` when supplied.
+     */
+    peerBars?: ReadonlyMap<string, readonly RelativeValueBar[]>;
+    /**
+     * Turns the relative-value reading on, built from the same `barFor` the price leg already
+     * uses (default false: every existing caller keeps its exact current behavior and I/O
+     * pattern unless it opts in).
+     */
+    enableRelativeValueSignal?: boolean;
     warn?: (message: string) => void;
     /** Stamped on every record so settlement can score a shorter horizon than the default. */
     horizonDays?: number;
@@ -740,9 +845,15 @@ export async function runResearchBatch(
     (a) => a.id === "finnhub_stock_price_target",
   );
 
-  // Idempotent per instrument and day: a retry, a cron overlap, or a re-run
-  // after a partial failure must not double-count an observation.
-  const seen = recordedKeys(recordPath);
+  const signalConfig: "default" | "relative-value" =
+    params.enableRelativeValueSignal === true || params.peerBars !== undefined
+      ? "relative-value"
+      : "default";
+  // Idempotent per instrument and day WITHIN the same signal configuration: a retry, a cron
+  // overlap, or a re-run after a partial failure must not double-count an observation, but a
+  // default-mode sample written earlier today by the tool must not prevent the nightly
+  // relative-value batch from collecting that instrument with the richer signal set.
+  const seen = recordedKeys(recordPath, { signalConfig });
   const day = asOf.slice(0, 10);
   const todo = requested.filter((symbol) => !seen.has(symbol + "|" + day));
   const skipped = requested.length - todo.length;
@@ -758,6 +869,13 @@ export async function runResearchBatch(
     });
 
   const barFor = params.barFor ?? defaultBarFor(params.directory, todo);
+  // Opt-in only, same precedent as macroFor/newsFor/insiderFor: absent (the default) means the
+  // relative-value source is simply not present for this batch, not a forced extra read for
+  // every existing caller that has never heard of it. `enableRelativeValueSignal: true` builds
+  // the peer pool from the very `barFor` this batch is already paying for -- no second read.
+  const peerBars =
+    params.peerBars ??
+    (params.enableRelativeValueSignal ? await defaultPeerBars(barFor, todo) : undefined);
   const recorded: BatchRecord[] = [];
   for (const instrument of todo) {
     const record = await collectOne({
@@ -770,12 +888,15 @@ export async function runResearchBatch(
       insiderFor: params.insiderFor ?? defaultInsiderFor(env),
       barFor,
       warn,
+      peerBars,
     });
-    recorded.push(
-      params.horizonDays !== undefined && params.horizonDays > 0
-        ? { ...record, horizonDays: params.horizonDays }
-        : record,
-    );
+    recorded.push({
+      ...record,
+      ...(params.horizonDays !== undefined && params.horizonDays > 0
+        ? { horizonDays: params.horizonDays }
+        : {}),
+      signalConfig,
+    });
   }
 
   if (recorded.length > 0) {

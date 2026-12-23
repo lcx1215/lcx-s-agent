@@ -5048,6 +5048,7 @@ async function financeAutomaticLifecycleAudit() {
     moomooController,
     _venueSwitch,
     strategyImplementation,
+    researchBatch,
   ] = await Promise.all([
     readSource("scripts/operator/lcx-finance-scheduler.ts"),
     readSource("scripts/operator/lcx-finance-research-run.ts"),
@@ -5079,6 +5080,7 @@ async function financeAutomaticLifecycleAudit() {
     readSource("src/agents/finance-moomoo-cycle-controller.ts"),
     readSource("src/agents/finance-venue-switch.ts"),
     readSource("src/agents/finance-strategy-implementation.ts"),
+    readSource("src/agents/finance-research-batch.ts"),
   ]);
   const handoffs = {
     researchCanProducePortfolioCandidate:
@@ -5166,6 +5168,15 @@ async function financeAutomaticLifecycleAudit() {
       dailyCycle,
       "financeCorrelatedRiskClusters",
     ),
+    // 2026-12-24: relative-value (statistical-arbitrage) reading added as one more fuseSignals
+    // source in the research batch, never a parallel decision path -- if the wiring is ever
+    // deleted, this must fail rather than silently going back to a research layer with no
+    // pairs-style source at all. Check BOTH the implementation call AND the nightly operator's
+    // opt-in: the signal is default-off, so removing `enableRelativeValueSignal: true` would
+    // otherwise leave the audit green while the production path is silent.
+    relativeValueSignalFeedsResearch:
+      hasCall(researchBatch, "relativeValueSpreadSignal") &&
+      dailyCycleOperator.includes("enableRelativeValueSignal: true"),
     everyInstrumentHasARecordedRole:
       hasCall(dailyCycle, "assignFinancePositionRoles") &&
       hasCall(dailyCycle, "persistFinancePositionRoles"),
@@ -5254,6 +5265,9 @@ async function financeAutomaticLifecycleAudit() {
     ...(handoffs.correlatedRiskSurfacedNeverSilentlyResized
       ? []
       : ["daily_cycle_to_correlated_risk_report"]),
+    ...(handoffs.relativeValueSignalFeedsResearch
+      ? []
+      : ["research_batch_to_relative_value_signal"]),
     ...(handoffs.outcomeFeedbackUsesOneConfidencePolicy
       ? []
       : ["outcome_feedback_to_shared_confidence_policy"]),
