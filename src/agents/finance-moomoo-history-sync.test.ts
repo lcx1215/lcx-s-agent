@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { MoomooBridge } from "./finance-moomoo-bridge.js";
 import { syncMoomooHistory } from "./finance-moomoo-history-sync.js";
 import {
+  appendFinanceBrokerHistory,
   readFinanceAccountPositionLedger,
   readFinanceBrokerHistoryRecords,
 } from "./finance-position-ledger.js";
@@ -302,6 +303,59 @@ describe("moomoo broker history sync", () => {
     expect(second.activityHistory.tolerance.status).toBe("break");
     expect(second.activityHistory.cashBasis).not.toBe("initial_funding_anchor");
     expect(second.activityHistory.tolerance.cashGapLikelyNonTradeEvent).toBe(true);
+  });
+
+  it("does not flag a cash gap when the deal window may have missed an offline round trip", async () => {
+    // Anchor the opening deposit, then record a previous sync older than the bridge's 30-day
+    // deal window. A completed buy+sell round trip during that offline gap would leave no net
+    // position difference and no fill in `getDeals`, yet create a cash break — so the diagnostic
+    // must stay false (unknown) rather than claim a non-trade event.
+    const options = await setup({
+      getAccount: async () => ({
+        accountId: "moomoo-account",
+        cash: 1_000_000,
+        equity: 1_000_000,
+        currency: "USD",
+        status: "ACTIVE",
+        tradingBlocked: false,
+        buyingPower: 1_000_000,
+      }),
+      getPositions: async () => [],
+    });
+    const first = await syncMoomooHistory(options);
+    expect(first.activityHistory.cashBasis).toBe("initial_funding_anchor");
+
+    const staleObservedAt = new Date(Date.now() - 45 * 86_400_000).toISOString();
+    await appendFinanceBrokerHistory(options.directory, {
+      kind: "broker_history",
+      accountId: options.accountId,
+      venue: "moomoo:live",
+      query: `reconciliation:${staleObservedAt}`,
+      cursor: "",
+      payload: [{ status: "within_tolerance", observedAt: staleObservedAt }],
+    });
+
+    const later = {
+      ...options,
+      bridge: bridge({
+        getAccount: async () => ({
+          accountId: "moomoo-account",
+          cash: 1_000_500,
+          equity: 1_000_500,
+          currency: "USD",
+          status: "ACTIVE",
+          tradingBlocked: false,
+          buyingPower: 1_000_500,
+        }),
+        getPositions: async () => [],
+        getDeals: async () => [],
+      }),
+    };
+    const second = await syncMoomooHistory(later);
+    expect(second.activityHistory.tolerance.status).toBe("break");
+    expect(second.activityHistory.tolerance.quantityBreaks).toBe(0);
+    expect(second.fillsRecorded).toBe(0);
+    expect(second.activityHistory.tolerance.cashGapLikelyNonTradeEvent).toBe(false);
   });
 
   it("does not call a book with broker fills an initial funding anchor", async () => {

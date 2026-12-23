@@ -40,6 +40,7 @@ import {
   appendFinanceBrokerHistory,
   appendFinanceExecutionReceipt,
   readFinanceAccountPositionLedger,
+  reduceFinanceBrokerHistoryRecords,
 } from "./finance-position-ledger.js";
 
 const activeSyncs = resolveProcessScopedMap<true>(Symbol.for("lcx.moomooHistoryActiveSyncs"));
@@ -465,6 +466,50 @@ async function syncMoomooHistoryOnTurn(
   }
 }
 
+// The moomoo bridge's `getDeals` reads a bounded 30-day order window. A full round trip
+// (buy + sell, net zero position difference) completed while sync was offline longer than that
+// window leaves no position difference and no fill in `getDeals`, yet its realized cash impact
+// still creates a cash break. Only call such a break "likely non-trade" when the deal window is
+// proven to cover the whole interval since the previous sync.
+const DEAL_WINDOW_COVERAGE_DAYS = 29; // 30-day bridge window minus a 1-day safety margin
+
+async function dealWindowCoversPreviousSync(params: {
+  directory: string;
+  accountId: string;
+  venue: string;
+  asOf: string;
+  signal: AbortSignal;
+}): Promise<boolean> {
+  try {
+    const previous = await reduceFinanceBrokerHistoryRecords(
+      params.directory,
+      params.accountId,
+      params.venue,
+      undefined as string | undefined,
+      (latest, record) => {
+        if (!record.body.query.startsWith("reconciliation:")) {
+          return latest;
+        }
+        const observedAt = record.body.payload[0]?.observedAt;
+        return typeof observedAt === "string" ? observedAt : latest;
+      },
+      { streams: ["reconciliation"], signal: params.signal },
+    );
+    const lastSyncAt = previous.value;
+    if (lastSyncAt === undefined) {
+      return false;
+    }
+    const gapMs = Date.parse(params.asOf) - Date.parse(lastSyncAt);
+    if (!Number.isFinite(gapMs) || gapMs < 0) {
+      return false;
+    }
+    return gapMs <= DEAL_WINDOW_COVERAGE_DAYS * 86_400_000;
+  } catch {
+    // Reporting-only diagnostic: never let a history read failure block history sync.
+    return false;
+  }
+}
+
 async function syncMoomooHistoryWithBridge(
   options: MoomooHistoryOptions,
   venue: string,
@@ -615,11 +660,24 @@ async function syncMoomooHistoryWithBridge(
   // zero fills recorded this sync cannot come from a mis-recorded trade (there is no new trade),
   // and it is not the first-funding anchor. The bridge has no dividend/interest/fee read, so this
   // is the signature of a non-trade cash movement the system cannot see, not a code defect.
+  // However, `getDeals` reads only a bounded 30-day window. If this sync was offline longer than
+  // that window, a completed round trip (buy + sell, net zero position difference) can fall
+  // entirely outside `getDeals`, leaving fillsRecorded === 0 while its realized cash impact
+  // creates the break. Only label the diagnostic when the deal window is proven to cover the
+  // whole span since the previous sync; otherwise leave it false (unknown).
+  const dealWindowCoversSinceLastSync = await dealWindowCoversPreviousSync({
+    directory: options.directory,
+    accountId: options.accountId,
+    venue,
+    asOf: observedAt,
+    signal,
+  });
   const cashGapLikelyNonTradeEvent =
     reconciliationBreak &&
     quantityBreaks === 0 &&
     fillsRecorded === 0 &&
-    cashBasis !== "initial_funding_anchor";
+    cashBasis !== "initial_funding_anchor" &&
+    dealWindowCoversSinceLastSync;
   const breakAge = await ageReconciliationBreak({
     directory: options.directory,
     key: `${venue}:${options.accountId}`,
