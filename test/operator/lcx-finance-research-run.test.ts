@@ -452,8 +452,24 @@ describe("controller-owned night research scope", () => {
         "--write",
       ]),
     ).toThrow(/requires --decision-mode research_only/);
+    expect(() =>
+      parseArgs([
+        "--controller-research-scope",
+        "--controller-evidence",
+        "/tmp/night.json",
+        "--finance-state-dir",
+        "/tmp/finance",
+        "--live",
+        "--workflow-models",
+        "--write",
+      ]),
+    ).toThrow(/requires --controller-venue/);
     const options = parseArgs([
       "--controller-research-scope",
+      "--controller-venue",
+      "moomoo:paper",
+      "--controller-account-id",
+      "2942168",
       "--controller-evidence",
       "/tmp/night.json",
       "--finance-state-dir",
@@ -463,6 +479,8 @@ describe("controller-owned night research scope", () => {
       "--write",
     ]);
     expect(options.controllerResearchScope).toBe(true);
+    expect(options.controllerVenue).toBe("moomoo:paper");
+    expect(options.controllerAccountId).toBe("2942168");
     expect(options.decisionMode).toBe("research_only");
   });
 

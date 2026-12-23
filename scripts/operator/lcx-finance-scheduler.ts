@@ -1323,6 +1323,14 @@ async function runNightResearchReview(params: {
         "--ask",
         `Night review of net profit, missed opportunities, premature exits, winner retention, portfolio risk and fresh news. Follow the profitReview questions and evidence boundaries in controller evidence. Propose validated experiments, never silently change execution authority or risk limits. Reassess the active evidence and invalidations for: ${params.context.options.researchPlan!.ask}`,
         "--controller-research-scope",
+        // The controller built the evidence scope on preferredAccountId/preferredVenue;
+        // hand the same scope to the child so its ledger reconstruction matches instead
+        // of reading every venue unscoped.
+        "--controller-venue",
+        preferredVenue,
+        ...(preferredAccountId === undefined
+          ? []
+          : ["--controller-account-id", preferredAccountId]),
         "--controller-evidence",
         evidencePath,
         "--persist-theses",

@@ -138,6 +138,8 @@ type Options = {
   controllerHandoffPath?: string;
   controllerHandoffSha256?: string;
   controllerResearchScope: boolean;
+  controllerVenue?: string;
+  controllerAccountId?: string;
   json: boolean;
   schedulerSummary?: boolean;
 };
@@ -186,6 +188,8 @@ function usage(): string {
     "  --controller-handoff FILE          original scheduler input provenance receipt",
     "  --controller-handoff-sha256 SHA     exact scheduler-written provenance bytes",
     "  --controller-research-scope        target only the unique typed night scope in controller evidence (research_only)",
+    "  --controller-venue VENUE           exact venue the controller built the night scope for (required with --controller-research-scope)",
+    "  --controller-account-id ID         exact account the controller built the night scope for (optional)",
     "  --persist-theses                   store only fully gated, source-linked research thesis candidates",
     "  --finance-state-dir DIR            exact existing finance state root (required with --persist-theses)",
     "  --write                            write the full receipt to workspace state",
@@ -348,6 +352,12 @@ export function parseArgs(args: readonly string[]): Options {
       index += 1;
     } else if (arg === "--controller-research-scope") {
       options.controllerResearchScope = true;
+    } else if (arg === "--controller-venue") {
+      options.controllerVenue = readValue(args, index, arg);
+      index += 1;
+    } else if (arg === "--controller-account-id") {
+      options.controllerAccountId = readValue(args, index, arg);
+      index += 1;
     } else if (arg === "--controller-handoff") {
       options.controllerHandoffPath = path.resolve(readValue(args, index, arg));
       index += 1;
@@ -419,6 +429,17 @@ export function parseArgs(args: readonly string[]): Options {
   }
   if (options.controllerResearchScope && options.portfolioContextPath) {
     throw new Error("--controller-research-scope cannot be combined with --portfolio-context");
+  }
+  if (options.controllerResearchScope && !options.controllerVenue?.trim()) {
+    throw new Error("--controller-research-scope requires --controller-venue");
+  }
+  if (
+    !options.controllerResearchScope &&
+    (options.controllerVenue !== undefined || options.controllerAccountId !== undefined)
+  ) {
+    throw new Error(
+      "--controller-venue and --controller-account-id require --controller-research-scope",
+    );
   }
   if (
     options.persistTheses &&
@@ -1341,6 +1362,13 @@ export async function run(options: Options): Promise<{
     const ledgerScope = await readFinanceNightReviewResearchScope({
       directory: resolveFinanceStateDir({ directory: options.financeStateDir }).directory,
       asOf,
+      // Reconstruct the ledger scope on the same venue/account the controller built the
+      // evidence scope for. Unscoped, the ledger read totals every venue's holdings
+      // (measured 2026-12-21: 90 instruments) while the controller scope is one account
+      // (moomoo:paper/2942168, 78 total / 14 selected); the mismatch failed night review
+      // on 15 recorded nights since 2026-11-02, including every night since 2026-12-09.
+      venue: options.controllerVenue,
+      ...(options.controllerAccountId ? { accountId: options.controllerAccountId } : {}),
     });
     if (JSON.stringify(ledgerScope) !== JSON.stringify(controllerResearchScope)) {
       throw new Error(
