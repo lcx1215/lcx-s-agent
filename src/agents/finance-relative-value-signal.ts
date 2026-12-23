@@ -67,7 +67,7 @@ export type RelativeValueSignalOptions = Readonly<{
   minSpreadPoints?: number;
   /** |z| at or above this is an entry signal; below it is noise. Default 2. */
   entryZ?: number;
-  /** ADF t-statistic ceiling for rejecting a unit root on the spread's history. Default -2.58 (standard 5% ADF-with-constant critical value). */
+  /** ADF t-statistic ceiling for rejecting a unit root on the spread's history. Default -2.89 (~5% intercept-only DF critical value for n=60, not the ~10% -2.58). */
   stationarityT?: number;
   /** Confidence ceiling. Default 0.4: a tilt, never a thesis. */
   baseConfidence?: number;
@@ -186,7 +186,9 @@ export function relativeValueSpreadSignal(
   const spreadWindow = options.spreadWindow ?? 60;
   const minSpreadPoints = options.minSpreadPoints ?? 30;
   const entryZ = options.entryZ ?? 2;
-  const stationarityT = options.stationarityT ?? -2.58;
+  // Sample-size-appropriate 5% intercept-only Dickey-Fuller critical value. The asymptotic 5%
+  // value is ~-2.86, rising to ~-2.89 at n=60 and ~-2.93 at n=50; -2.58 is the ~10% cutoff and
+  // would let a non-stationary spread vote. Resolved once the aligned history length is known.
   const baseConfidence = options.baseConfidence ?? 0.4;
 
   const configCoherent =
@@ -195,8 +197,8 @@ export function relativeValueSpreadSignal(
     correlationThreshold <= 1 &&
     Number.isFinite(entryZ) &&
     entryZ > 0 &&
-    Number.isFinite(stationarityT) &&
-    stationarityT < 0 &&
+    (options.stationarityT === undefined ||
+      (Number.isFinite(options.stationarityT) && options.stationarityT < 0)) &&
     Number.isFinite(baseConfidence) &&
     baseConfidence >= 0 &&
     baseConfidence <= 1 &&
@@ -262,6 +264,26 @@ export function relativeValueSpreadSignal(
     );
   }
   const spread = logSeries(aligned.a).map((value, index) => value - logSeries(aligned.b)[index]);
+  // Unadjusted split guard: the bar ledger stores UNADJUSTED closes, so a corporate action on
+  // one leg (e.g. a 2:1 split halves its price, jumping the log ratio by ~0.69) creates a huge
+  // apparent spread deviation that is not a mispricing. The stationarity gate looks at history
+  // excluding the latest point, so it can pass on the pre-split series while the latest jump
+  // produces a large z-score and a false vote. Refuse any single-session log-ratio discontinuity
+  // larger than a split-sized move (0.35 = ~42% in one day, far beyond normal daily drift).
+  const maxDailySpreadJump = Math.max(
+    ...spread.slice(1).map((value, index) => Math.abs(value - spread[index])),
+  );
+  if (maxDailySpreadJump > 0.35) {
+    return silentSignal(
+      sourceId,
+      options.observedAt,
+      "split-sized spread jump against " +
+        best.peer.instrument +
+        " (max daily " +
+        maxDailySpreadJump.toFixed(2) +
+        ")",
+    );
+  }
   // A peer that is an exact scalar multiple of the instrument (the clearest real-world case:
   // the same feed reported twice, or a currency-converted duplicate) gives a log-ratio spread
   // that is constant in THEORY, but floating-point rounding in `Math.log` leaves a std on the
@@ -283,8 +305,14 @@ export function relativeValueSpreadSignal(
   // Mean-reversion gate: a high correlation alone does not make a spread stationary. Test the
   // spread's history EXCLUDING the latest point (so the entry deviation itself cannot make the
   // process look non-stationary) for a unit root. A trending ratio stays silent.
-  const adfT = adfTStatistic(spread.slice(0, -1));
-  if (adfT === undefined || adfT > stationarityT) {
+  const adfHistory = spread.slice(0, -1);
+  const dfObservations = adfHistory.length - 1;
+  // Sample-size-appropriate 5% intercept-only DF critical value (-2.86 asymptotic, ~-2.89 at
+  // n=60, ~-2.93 at n=50); -2.58 is the ~10% cutoff and would admit a unit root.
+  const effectiveStationarityT =
+    options.stationarityT ?? (dfObservations >= 100 ? -2.87 : dfObservations >= 60 ? -2.89 : -2.93);
+  const adfT = adfTStatistic(adfHistory);
+  if (adfT === undefined || adfT > effectiveStationarityT) {
     return silentSignal(
       sourceId,
       options.observedAt,

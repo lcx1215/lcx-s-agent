@@ -74,6 +74,8 @@ export type BatchRecord = Readonly<{
   refusals?: readonly string[];
   /** Settlement horizon in calendar days; absent means the backfill default (30). */
   horizonDays?: number;
+  /** Signal configuration used for this sample; lets an enabled batch avoid inheriting a default-mode sample. */
+  signalConfig?: "default" | "relative-value";
 }>;
 
 export const DEFAULT_POOL = [
@@ -170,8 +172,20 @@ function keyFrom(env: Record<string, unknown>, name: string): string {
   return typeof value === "string" ? value : "";
 }
 
-/** Keys already recorded, as instrument|day. */
-export function recordedKeys(path: string): Set<string> {
+/**
+ * Keys already recorded, as instrument|day.
+ *
+ * When `signalConfig` is `"relative-value"`, only samples recorded with that same signal
+ * configuration count as already sampled: a symbol recorded earlier on the same day by the
+ * default-mode `finance_research_batch_run` tool (which has no relative-value opt-in) must not
+ * stop the nightly enabled batch from collecting that symbol with the relative-value reading.
+ * Omitting `signalConfig` keeps the original behavior -- every priced sample counts -- so
+ * default-mode callers remain idempotent against both default and enabled samples.
+ */
+export function recordedKeys(
+  path: string,
+  options: { signalConfig?: "default" | "relative-value" } = {},
+): Set<string> {
   if (!existsSync(path)) {
     return new Set();
   }
@@ -185,6 +199,7 @@ export function recordedKeys(path: string): Set<string> {
             instrument?: unknown;
             asOf?: unknown;
             lastPrice?: unknown;
+            signalConfig?: unknown;
           };
           // A sample with no price is not an observation that has been taken, it is an
           // observation that failed -- recorded while a provider was refusing this symbol,
@@ -195,7 +210,8 @@ export function recordedKeys(path: string): Set<string> {
           if (
             typeof row.instrument === "string" &&
             typeof row.asOf === "string" &&
-            Number(row.lastPrice) > 0
+            Number(row.lastPrice) > 0 &&
+            (options.signalConfig !== "relative-value" || row.signalConfig === "relative-value")
           ) {
             return [row.instrument.toUpperCase() + "|" + row.asOf.slice(0, 10)];
           }
@@ -829,9 +845,15 @@ export async function runResearchBatch(
     (a) => a.id === "finnhub_stock_price_target",
   );
 
-  // Idempotent per instrument and day: a retry, a cron overlap, or a re-run
-  // after a partial failure must not double-count an observation.
-  const seen = recordedKeys(recordPath);
+  const signalConfig: "default" | "relative-value" =
+    params.enableRelativeValueSignal === true || params.peerBars !== undefined
+      ? "relative-value"
+      : "default";
+  // Idempotent per instrument and day WITHIN the same signal configuration: a retry, a cron
+  // overlap, or a re-run after a partial failure must not double-count an observation, but a
+  // default-mode sample written earlier today by the tool must not prevent the nightly
+  // relative-value batch from collecting that instrument with the richer signal set.
+  const seen = recordedKeys(recordPath, { signalConfig });
   const day = asOf.slice(0, 10);
   const todo = requested.filter((symbol) => !seen.has(symbol + "|" + day));
   const skipped = requested.length - todo.length;
@@ -868,11 +890,13 @@ export async function runResearchBatch(
       warn,
       peerBars,
     });
-    recorded.push(
-      params.horizonDays !== undefined && params.horizonDays > 0
-        ? { ...record, horizonDays: params.horizonDays }
-        : record,
-    );
+    recorded.push({
+      ...record,
+      ...(params.horizonDays !== undefined && params.horizonDays > 0
+        ? { horizonDays: params.horizonDays }
+        : {}),
+      signalConfig,
+    });
   }
 
   if (recorded.length > 0) {

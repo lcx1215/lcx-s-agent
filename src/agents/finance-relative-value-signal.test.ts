@@ -25,23 +25,26 @@ function toBars(closes: readonly number[], calendar = dates(closes.length)): Rel
 }
 
 /**
- * Two series built from the same underlying return pattern (b's return is a's return scaled by
- * 0.95), so their RETURNS correlate perfectly by construction -- Pearson correlation is invariant
- * to linear scaling. Numerically verified before writing this test (independently, in Python):
- * correlation 1.0, spread z-score 1.31 over the default 60-day window -- inside the default
- * entryZ=2 band, so this pair alone must stay silent. ADF t on the spread history is -2.88, below
- * the default -2.58 stationarity ceiling, so the pair is genuinely mean-reverting.
+ * Two series sharing the same return pattern, with a stationary AR(1) log-price spread between
+ * them (the mean-reverting pairs-trading setup this signal is meant to detect). Numerically
+ * verified before writing this test (independently, in Python): return correlation 0.945, spread
+ * z-score -1.20 over the default 60-day window -- inside the default entryZ=2 band, so this pair
+ * alone must stay silent. ADF t on the spread history is -5.69, well below the 5% DF cutoff of
+ * -2.89, so the pair is genuinely stationary. Its latest-point perturbation is 0.04, so a sell
+ * or buy scenario built on it stays under the 0.35 split-jump guard while clearing entryZ.
  */
-function buildTrackingPair(n = 140): { a: number[]; b: number[] } {
-  const a = [100];
-  const b = [100];
+function buildTrackingPair(n = 140): { a: number[]; b: number[]; spread: number[] } {
+  const la = [Math.log(100)];
+  const lb = [Math.log(100)];
+  const spread = [0];
   for (let i = 1; i < n; i += 1) {
-    const aReturn = 0.01 * Math.sin(i * 0.7) + 0.003 * Math.sin(i * 2.1);
-    const bReturn = 0.95 * aReturn;
-    a.push(a.at(-1)! * (1 + aReturn));
-    b.push(b.at(-1)! * (1 + bReturn));
+    const sharedReturn = 0.01 * Math.sin(i * 0.7) + 0.003 * Math.sin(i * 2.1);
+    const s = 0.7 * spread[i - 1] + 0.002 * Math.sin(i * 1.3);
+    spread.push(s);
+    la.push(la[i - 1] + sharedReturn);
+    lb.push(lb[i - 1] + sharedReturn - s + (i > 1 ? spread[i - 2] : 0));
   }
-  return { a, b };
+  return { a: la.map(Math.exp), b: lb.map(Math.exp), spread };
 }
 
 /**
@@ -108,12 +111,12 @@ describe("relativeValueSpreadSignal", () => {
   });
 
   it("votes sell when this instrument has run ahead of a correlated peer", () => {
-    const { a, b } = buildTrackingPair();
-    // b's last point drops 5% relative to a: a is now relatively expensive vs its peer.
-    // Verified numerically: correlation stays at 0.84 (above the 0.8 default threshold) and the
-    // spread z-score is +7.66, far past the default entryZ=2.
+    const { a, b, spread } = buildTrackingPair();
+    // b's last point drops ~4% relative to a: a is now relatively expensive vs its peer.
+    // Verified numerically: correlation 0.889 (above the 0.8 default), spread z-score +7.42,
+    // ADF t -5.69 (below the 5% cutoff), max daily jump 0.038 (below the 0.35 split guard).
     const divergedB = [...b];
-    divergedB[divergedB.length - 1] = a.at(-1)! * (1 - 0.05);
+    divergedB[divergedB.length - 1] = a.at(-1)! * Math.exp(-(spread.at(-1)! + 0.04));
     const peers: RelativeValuePeer[] = [{ instrument: "BBB", bars: toBars(divergedB) }];
     const signal = relativeValueSpreadSignal("AAA", toBars(a), peers, { observedAt: OBSERVED_AT });
     expect(signal.direction).toBe("sell");
@@ -127,11 +130,11 @@ describe("relativeValueSpreadSignal", () => {
   });
 
   it("votes buy when this instrument has fallen behind a correlated peer", () => {
-    const { a, b } = buildTrackingPair();
-    // The mirror of the sell case: a's last point drops 5% relative to b.
-    // Verified numerically: correlation 0.84, spread z-score -7.66.
+    const { a, b, spread } = buildTrackingPair();
+    // The mirror of the sell case: a's last point drops ~4% relative to b.
+    // Verified numerically: correlation 0.889, spread z-score -7.42.
     const divergedA = [...a];
-    divergedA[divergedA.length - 1] = b.at(-1)! * (1 - 0.05);
+    divergedA[divergedA.length - 1] = b.at(-1)! * Math.exp(spread.at(-1)! - 0.04);
     const peers: RelativeValuePeer[] = [{ instrument: "BBB", bars: toBars(b) }];
     const signal = relativeValueSpreadSignal("AAA", toBars(divergedA), peers, {
       observedAt: OBSERVED_AT,
@@ -140,9 +143,9 @@ describe("relativeValueSpreadSignal", () => {
   });
 
   it("picks the single best-correlated peer rather than averaging across several", () => {
-    const { a, b } = buildTrackingPair();
+    const { a, b, spread } = buildTrackingPair();
     const divergedB = [...b];
-    divergedB[divergedB.length - 1] = a.at(-1)! * (1 - 0.05);
+    divergedB[divergedB.length - 1] = a.at(-1)! * Math.exp(-(spread.at(-1)! + 0.04));
     const weak = buildIndependentSeries();
     const peers: RelativeValuePeer[] = [
       { instrument: "WEAK", bars: toBars(weak) },
@@ -224,9 +227,9 @@ describe("relativeValueSpreadSignal", () => {
   });
 
   it("does not let a relative-value vote and chart structure from the same feed satisfy the two-source gate", () => {
-    const { a, b } = buildTrackingPair();
+    const { a, b, spread } = buildTrackingPair();
     const divergedB = [...b];
-    divergedB[divergedB.length - 1] = a.at(-1)! * (1 - 0.05);
+    divergedB[divergedB.length - 1] = a.at(-1)! * Math.exp(-(spread.at(-1)! + 0.04));
     const peers: RelativeValuePeer[] = [{ instrument: "BBB", bars: toBars(divergedB) }];
     const rv = relativeValueSpreadSignal("AAA", toBars(a), peers, {
       observedAt: OBSERVED_AT,
@@ -246,15 +249,16 @@ describe("relativeValueSpreadSignal", () => {
   });
 
   it("aligns by session date instead of array position when one series has an extra live session", () => {
-    const { a, b } = buildTrackingPair();
+    const { a, b, spread } = buildTrackingPair();
     // Instrument's live EOD includes one extra just-closed session (day 141); the peer's ledger
     // ends at day 140. A positional tail would pair a[140] with b[139] and shift every date.
-    // By date alignment, the common calendar stops at day 140, so the built-in 5% divergence in
-    // the sell case lands on the last SHARED date and still produces a clean sell vote.
+    // By date alignment, the common calendar stops at day 140, so the built-in divergence in the
+    // sell case lands on the last SHARED date and still produces a clean sell vote.
     const calendar = dates(a.length + 1);
     const liveA = [...a, a.at(-1)! * 1.0001];
     const divergedB = [...b];
-    divergedB[divergedB.length - 1] = a[a.length - 2] * (1 - 0.05);
+    divergedB[divergedB.length - 1] =
+      a[a.length - 2] * Math.exp(-(spread[spread.length - 2] + 0.04));
     const peers: RelativeValuePeer[] = [
       { instrument: "BBB", bars: toBars(divergedB, calendar.slice(0, b.length)) },
     ];
@@ -277,6 +281,64 @@ describe("relativeValueSpreadSignal", () => {
     });
     expect(signal.direction).toBe("hold");
     expect(signal.ref).toContain("no peer with enough overlapping history");
+  });
+
+  it("uses a 5% DF cutoff, refusing a unit root that the old 10% cutoff admitted", () => {
+    // A deterministic pseudo-random near-unit-root spread whose 60-day ADF t is -2.67: passes the
+    // old ~10% -2.58 cutoff but fails the proper 5% cutoff (~-2.89). Build a correlated pair with
+    // this exact spread, then perturb the last point so z clears entryZ; the stationarity gate must
+    // still refuse it at the default cutoff, and only an explicit relaxed cutoff admits it.
+    let seed = 98765;
+    const rnd = () => {
+      seed = (1103515245 * seed + 12345) % 2147483648;
+      return (seed / 2147483648) * 2 - 1;
+    };
+    const n = 140;
+    const rawSpread = [0];
+    for (let i = 1; i < n; i += 1) {
+      rawSpread.push(0.85 * rawSpread[i - 1] + 0.002 * rnd());
+    }
+    const spread = [...rawSpread];
+    spread[spread.length - 1] += 0.04;
+    const la = [Math.log(100)];
+    const lb = [Math.log(100)];
+    for (let i = 1; i < n; i += 1) {
+      const sharedReturn = 0.01 * Math.sin(i * 0.7) + 0.003 * Math.sin(i * 2.1);
+      la.push(la[i - 1] + sharedReturn);
+      lb.push(la[i] - spread[i]);
+    }
+    const a = la.map(Math.exp);
+    const b = lb.map(Math.exp);
+    const peers: RelativeValuePeer[] = [{ instrument: "BBB", bars: toBars(b) }];
+    const strict = relativeValueSpreadSignal("AAA", toBars(a), peers, {
+      observedAt: OBSERVED_AT,
+      correlationThreshold: 0.1,
+      entryZ: 0.5,
+    });
+    expect(strict.direction).toBe("hold");
+    expect(strict.ref).toContain("non-stationary");
+    const relaxed = relativeValueSpreadSignal("AAA", toBars(a), peers, {
+      observedAt: OBSERVED_AT,
+      correlationThreshold: 0.1,
+      entryZ: 0.5,
+      stationarityT: -2.5,
+    });
+    expect(relaxed.direction).toBe("sell");
+  });
+
+  it("stays silent on an unadjusted split-sized jump in one leg", () => {
+    const { a, b } = buildTrackingPair();
+    // A 2:1 split on b's latest session halves its close, jumping the log ratio by ~-0.693.
+    // The pre-split history is stationary (ADF -5.69), so only the split-jump guard can refuse it.
+    const splitB = [...b];
+    splitB[splitB.length - 1] = b[splitB.length - 1] / 2;
+    const peers: RelativeValuePeer[] = [{ instrument: "BBB", bars: toBars(splitB) }];
+    const signal = relativeValueSpreadSignal("AAA", toBars(a), peers, {
+      observedAt: OBSERVED_AT,
+      correlationThreshold: 0.1,
+    });
+    expect(signal.direction).toBe("hold");
+    expect(signal.ref).toContain("split-sized spread jump");
   });
 
   it("stays silent on a trending (non-stationary) spread even when returns correlate and z is large", () => {
