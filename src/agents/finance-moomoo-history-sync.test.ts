@@ -64,6 +64,7 @@ describe("moomoo broker history sync", () => {
       fillsRecorded: 0,
       positionDifferences: [{ instrument: "AAPL", ledgerQuantity: 0, brokerQuantity: 5 }],
     });
+    expect(receipt.activityHistory.tolerance.cashGapLikelyNonTradeEvent).toBe(false);
     const history = await readFinanceBrokerHistoryRecords(
       options.directory,
       options.accountId,
@@ -256,6 +257,53 @@ describe("moomoo broker history sync", () => {
     });
   });
 
+  it("flags a pure cash gap with no new fills as a likely non-trade cash event", async () => {
+    // First sync: empty book, anchors the opening deposit (same pattern as the
+    // initial-funding-anchor test above).
+    const options = await setup({
+      getAccount: async () => ({
+        accountId: "moomoo-account",
+        cash: 1_000_000,
+        equity: 1_000_000,
+        currency: "USD",
+        status: "ACTIVE",
+        tradingBlocked: false,
+        buyingPower: 1_000_000,
+      }),
+      getPositions: async () => [],
+    });
+    const first = await syncMoomooHistory(options);
+    expect(first.activityHistory.cashBasis).toBe("initial_funding_anchor");
+
+    // Next sync: cash rose $500 with no new deal and no position change, exactly what a
+    // moomoo dividend or interest credit looks like, since the bridge has no activity feed
+    // for it. The gap exceeds tolerance, so it is a break, but it is not a quantity break
+    // and no fill explains it.
+    const later = {
+      ...options,
+      bridge: bridge({
+        getAccount: async () => ({
+          accountId: "moomoo-account",
+          cash: 1_000_500,
+          equity: 1_000_500,
+          currency: "USD",
+          status: "ACTIVE",
+          tradingBlocked: false,
+          buyingPower: 1_000_500,
+        }),
+        getPositions: async () => [],
+        getDeals: async () => [],
+      }),
+    };
+    const second = await syncMoomooHistory(later);
+    expect(second.positionsReconciled).toBe(true);
+    expect(second.fillsRecorded).toBe(0);
+    expect(second.activityHistory.tolerance.quantityBreaks).toBe(0);
+    expect(second.activityHistory.tolerance.status).toBe("break");
+    expect(second.activityHistory.cashBasis).not.toBe("initial_funding_anchor");
+    expect(second.activityHistory.tolerance.cashGapLikelyNonTradeEvent).toBe(true);
+  });
+
   it("does not call a book with broker fills an initial funding anchor", async () => {
     const options = await setup({
       getDeals: async () => [
@@ -278,6 +326,8 @@ describe("moomoo broker history sync", () => {
       unexplainedCashDifference: receipt.activityHistory.cashDifference,
     });
     expect(receipt.activityHistory.cashBasis).not.toBe("initial_funding_anchor");
+    // A fill happened this sync, so the gap is not evidence of an unseen non-trade cash event.
+    expect(receipt.activityHistory.tolerance.cashGapLikelyNonTradeEvent).toBe(false);
   });
 
   it("publishes protective stop coverage for a held position", async () => {
