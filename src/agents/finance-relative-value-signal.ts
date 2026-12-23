@@ -10,22 +10,36 @@
  * reliably correlated peer from the supplied candidates, measure how far the log-price spread
  * between them has drifted from its own recent history, and vote `buy` when this instrument has
  * fallen unusually far behind that peer (expect it to catch up) or `sell` when it has run unusually
- * far ahead (expect it to give some back). It is one more source for `fuseSignals`, gated by the
- * exact same minSources/agreement/review machinery every other source already goes through -- not
- * a new decision path, and never a standalone activation.
+ * far ahead (expect it to give some back). It is one more reading from the SAME price source as
+ * chart structure -- never a second independent source for `fuseSignals`' two-source gate (see
+ * the `sourceId` note below), and never a standalone activation.
  *
- * Two independent tests must both pass before this is anything other than silence:
- * 1. Correlation (on RETURNS, via `financeCorrelation`) between this instrument and the peer must
- *    clear `correlationThreshold` -- an uncorrelated pair's price gap is not an arbitrage signal,
- *    it is two unrelated prices that happen to have drifted apart.
- * 2. The log-price spread's current z-score (against its own `spreadWindow`-day mean/std) must
- *    clear `entryZ` -- a small, ordinary wobble is noise, not a mispricing worth voting on.
+ * Three independent tests must all pass before this is anything other than silence:
+ * 1. Correlation (on RETURNS, via `financeCorrelation`) over the shared trading dates between
+ *    this instrument and the peer must clear `correlationThreshold`. Series are aligned by SESSION
+ *    DATE, never by array position: a live `eod_history` that includes the just-closed session and
+ *    a peer read from the persisted bar ledger before its EOD refresh have different row counts,
+ *    and positionally pairing them would match one instrument's latest close to the peer's previous
+ *    session. Only dates present in BOTH series enter the calculation.
+ * 2. The spread must be MEAN-REVERTING, not merely correlated. Two trending prices can have near-1
+ *    return correlation while their ratio drifts monotonically; a z-score on such a spread emits a
+ *    reversion vote with no evidence the spread should ever close. An Augmented-Dickey-Fuller-style
+ *    t-statistic on the spread's HISTORY (excluding the latest deviation, so the entry itself cannot
+ *    make the process look non-stationary) must reject a unit root at `stationarityT`.
+ * 3. The log-price spread's current z-score (against its own `spreadWindow`-day mean/std over the
+ *    shared dates) must clear `entryZ` -- a small, ordinary wobble is noise, not a mispricing.
  *
  * Confidence is deliberately capped low (default 0.4, matching the insider signal's "a tilt, not
  * a thesis" precedent): a correlation breaking down is itself sometimes the real news (a merger,
  * an index rebalance, a divergent earnings surprise), and this signal cannot tell that apart from
- * an ordinary, mean-reverting wobble. It only ever adds one vote inside the existing fusion gate;
- * it never sizes or places anything by itself.
+ * an ordinary, mean-reverting wobble.
+ *
+ * PROVENANCE: `fuseSignals` counts distinct `sourceId`s toward its two-source gate. Both chart
+ * structure and this signal are transformations of the SAME price bars, so the caller MUST pass
+ * the price leg's own `sourceId` here (the batch passes `priceSourceId`) to keep them one source.
+ * A fixed, independent `sourceId` would let two transformations of one feed satisfy the gate
+ * without any independent confirmation. `RELATIVE_VALUE_SOURCE_ID` is only a fallback for direct
+ * callers that have no price-provenance id to bind.
  */
 
 import { financeCorrelation } from "./finance-position-roles.js";
@@ -33,9 +47,12 @@ import type { FinanceSignal } from "./finance-signal-fusion.js";
 
 export const RELATIVE_VALUE_SOURCE_ID = "relative-value-spread";
 
+/** A dated close, so two series can be aligned by session date rather than array position. */
+export type RelativeValueBar = Readonly<{ date: string; close: number }>;
+
 export type RelativeValuePeer = Readonly<{
   instrument: string;
-  closes: readonly number[];
+  bars: readonly RelativeValueBar[];
 }>;
 
 export type RelativeValueSignalOptions = Readonly<{
@@ -44,14 +61,17 @@ export type RelativeValueSignalOptions = Readonly<{
   correlationThreshold?: number;
   /** Overlapping-return window financeCorrelation uses. Default 120 (its own default). */
   correlationWindow?: number;
-  /** Trailing window (trading days) the spread's own mean/std is measured over. Default 60. */
+  /** Trailing window (shared trading days) the spread's own mean/std is measured over. Default 60. */
   spreadWindow?: number;
   /** Minimum overlapping spread points required before a z-score is trusted. Default 30. */
   minSpreadPoints?: number;
   /** |z| at or above this is an entry signal; below it is noise. Default 2. */
   entryZ?: number;
+  /** ADF t-statistic ceiling for rejecting a unit root on the spread's history. Default -2.58 (standard 5% ADF-with-constant critical value). */
+  stationarityT?: number;
   /** Confidence ceiling. Default 0.4: a tilt, never a thesis. */
   baseConfidence?: number;
+  /** Price leg's provenance id, so `fuseSignals` does not count this as an independent source. */
   sourceId?: string;
 }>;
 
@@ -73,30 +93,79 @@ function logSeries(closes: readonly number[]): number[] {
 }
 
 /**
- * Align two series on their shared trailing window: both arrays are assumed ordered oldest-first
- * (the bar-ledger convention this repo's close arrays already use), so the last N entries of each
- * line up date-for-date only when both cover the same trading calendar with no gaps on one side.
- * A caller supplying genuinely misaligned series (one series missing days the other has) will get
- * a spread computed against the wrong dates; this function cannot detect that from closes alone,
- * so it is the caller's job to supply same-calendar series, exactly as `financeCorrelation`
- * already requires of its own callers.
+ * Align two dated close series on their shared session dates, oldest-first, taking the trailing
+ * `window` common dates. Correlation and spread are computed on the SAME dates on both sides, so
+ * a fresher live-EOD series for one instrument can never be paired with a stale bar-ledger series
+ * for its peer. Duplicate dates within one series keep the last close.
  */
-function alignedTail(
-  a: readonly number[],
-  b: readonly number[],
+function alignByDate(
+  a: readonly RelativeValueBar[],
+  b: readonly RelativeValueBar[],
   window: number,
-): { a: readonly number[]; b: readonly number[] } | undefined {
-  const n = Math.min(a.length, b.length, window);
-  if (n <= 0) {
+): { a: number[]; b: number[]; dates: string[] } | undefined {
+  const mapA = new Map<string, number>();
+  for (const bar of a) {
+    mapA.set(bar.date, bar.close);
+  }
+  const mapB = new Map<string, number>();
+  for (const bar of b) {
+    mapB.set(bar.date, bar.close);
+  }
+  const common = [...mapA.keys()].filter((date) => mapB.has(date)).toSorted();
+  const tail = common.slice(-window);
+  if (tail.length === 0) {
     return undefined;
   }
-  return { a: a.slice(-n), b: b.slice(-n) };
+  return {
+    a: tail.map((date) => mapA.get(date)!),
+    b: tail.map((date) => mapB.get(date)!),
+    dates: tail,
+  };
 }
 
 function meanAndStd(values: readonly number[]): { mean: number; std: number } {
   const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
   const variance = values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length;
   return { mean, std: Math.sqrt(variance) };
+}
+
+/**
+ * Augmented-Dickey-Fuller(0) with constant: regress Δs_t = α + β·s_{t-1} + ε_t and return the
+ * t-statistic of β. A stationary, mean-reverting spread has β < 0 with a sufficiently negative t;
+ * a random-walk / trending spread does not. Returns undefined when too few points remain or the
+ * regressor has no variation.
+ */
+function adfTStatistic(series: readonly number[]): number | undefined {
+  const n = series.length - 1;
+  if (n < 12) {
+    return undefined;
+  }
+  const x: number[] = [];
+  const y: number[] = [];
+  for (let i = 1; i < series.length; i += 1) {
+    x.push(series[i - 1]);
+    y.push(series[i] - series[i - 1]);
+  }
+  const mx = x.reduce((sum, value) => sum + value, 0) / n;
+  const my = y.reduce((sum, value) => sum + value, 0) / n;
+  let sxx = 0;
+  let sxy = 0;
+  for (let i = 0; i < n; i += 1) {
+    sxx += (x[i] - mx) ** 2;
+    sxy += (x[i] - mx) * (y[i] - my);
+  }
+  if (!(sxx > 0)) {
+    return undefined;
+  }
+  const beta = sxy / sxx;
+  const alpha = my - beta * mx;
+  let rss = 0;
+  for (let i = 0; i < n; i += 1) {
+    rss += (y[i] - alpha - beta * x[i]) ** 2;
+  }
+  const sigma2 = rss / (n - 2);
+  const se = Math.sqrt(sigma2 / sxx);
+  return se > 0 ? beta / se : undefined;
 }
 
 /**
@@ -107,7 +176,7 @@ function meanAndStd(values: readonly number[]): { mean: number; std: number } {
  */
 export function relativeValueSpreadSignal(
   instrument: string,
-  instrumentCloses: readonly number[],
+  instrumentBars: readonly RelativeValueBar[],
   peers: readonly RelativeValuePeer[],
   options: RelativeValueSignalOptions,
 ): FinanceSignal {
@@ -117,6 +186,7 @@ export function relativeValueSpreadSignal(
   const spreadWindow = options.spreadWindow ?? 60;
   const minSpreadPoints = options.minSpreadPoints ?? 30;
   const entryZ = options.entryZ ?? 2;
+  const stationarityT = options.stationarityT ?? -2.58;
   const baseConfidence = options.baseConfidence ?? 0.4;
 
   const configCoherent =
@@ -125,6 +195,8 @@ export function relativeValueSpreadSignal(
     correlationThreshold <= 1 &&
     Number.isFinite(entryZ) &&
     entryZ > 0 &&
+    Number.isFinite(stationarityT) &&
+    stationarityT < 0 &&
     Number.isFinite(baseConfidence) &&
     baseConfidence >= 0 &&
     baseConfidence <= 1 &&
@@ -135,29 +207,34 @@ export function relativeValueSpreadSignal(
   if (!configCoherent) {
     return silentSignal(sourceId, options.observedAt, "incoherent configuration");
   }
-  if (instrumentCloses.length === 0 || instrumentCloses.some((close) => !(close > 0))) {
+  if (
+    instrumentBars.length === 0 ||
+    instrumentBars.some((bar) => !(bar.close > 0) || typeof bar.date !== "string")
+  ) {
     return silentSignal(sourceId, options.observedAt, "no usable close history for " + instrument);
   }
 
-  // Rank candidate peers by return correlation; keep only those clearing the trust bar, and
-  // remember the best for the tie-break note even when nothing qualifies.
-  // Only a POSITIVELY correlated peer is ranked at all: an inverse pair's log-ratio spread is
-  // not mean-reverting in the sense this signal relies on, so it is never a candidate "best",
-  // not even to report as a near-miss.
-  let best: { peer: RelativeValuePeer; correlation: number } | undefined;
+  // Rank candidate peers by return correlation on SHARED trading dates; keep only those clearing
+  // the trust bar. Only a POSITIVELY correlated peer is ranked at all: an inverse pair's log-ratio
+  // spread is not mean-reverting in the sense this signal relies on, so it is never a candidate
+  // "best", not even to report as a near-miss.
+  let best:
+    | { peer: RelativeValuePeer; correlation: number; aligned: { a: number[]; b: number[] } }
+    | undefined;
   for (const peer of peers) {
-    if (peer.instrument === instrument || peer.closes.length === 0) {
+    if (peer.instrument === instrument || peer.bars.length === 0) {
       continue;
     }
-    const correlation = financeCorrelation(instrumentCloses, peer.closes, correlationWindow);
-    if (correlation === null) {
+    const aligned = alignByDate(instrumentBars, peer.bars, correlationWindow);
+    if (!aligned) {
       continue;
     }
-    if (correlation <= 0) {
+    const correlation = financeCorrelation(aligned.a, aligned.b, correlationWindow);
+    if (correlation === null || correlation <= 0) {
       continue;
     }
     if (!best || correlation > best.correlation) {
-      best = { peer, correlation };
+      best = { peer, correlation, aligned };
     }
   }
   if (!best || best.correlation < correlationThreshold) {
@@ -175,7 +252,8 @@ export function relativeValueSpreadSignal(
     );
   }
 
-  const aligned = alignedTail(instrumentCloses, best.peer.closes, spreadWindow);
+  // Spread on the trailing shared dates, aligned by date (never by array position).
+  const aligned = alignByDate(instrumentBars, best.peer.bars, spreadWindow);
   if (!aligned || aligned.a.length < minSpreadPoints) {
     return silentSignal(
       sourceId,
@@ -184,7 +262,6 @@ export function relativeValueSpreadSignal(
     );
   }
   const spread = logSeries(aligned.a).map((value, index) => value - logSeries(aligned.b)[index]);
-  const { mean, std } = meanAndStd(spread);
   // A peer that is an exact scalar multiple of the instrument (the clearest real-world case:
   // the same feed reported twice, or a currency-converted duplicate) gives a log-ratio spread
   // that is constant in THEORY, but floating-point rounding in `Math.log` leaves a std on the
@@ -194,6 +271,7 @@ export function relativeValueSpreadSignal(
   // this flat is floating-point noise, not a tradeable mispricing, however many sessions real
   // variation would need to shrink a genuine std this far; 1e-9 sits many orders of magnitude
   // above machine epsilon here and many below any real daily log-price spread.
+  const { mean, std } = meanAndStd(spread);
   if (!(std > 1e-9)) {
     return silentSignal(
       sourceId,
@@ -201,6 +279,21 @@ export function relativeValueSpreadSignal(
       "degenerate spread against " + best.peer.instrument + " (no variation)",
     );
   }
+
+  // Mean-reversion gate: a high correlation alone does not make a spread stationary. Test the
+  // spread's history EXCLUDING the latest point (so the entry deviation itself cannot make the
+  // process look non-stationary) for a unit root. A trending ratio stays silent.
+  const adfT = adfTStatistic(spread.slice(0, -1));
+  if (adfT === undefined || adfT > stationarityT) {
+    return silentSignal(
+      sourceId,
+      options.observedAt,
+      "non-stationary spread against " +
+        best.peer.instrument +
+        (adfT === undefined ? " (insufficient history)" : " (adf t=" + adfT.toFixed(2) + ")"),
+    );
+  }
+
   const latest = spread.at(-1)!;
   const z = (latest - mean) / std;
   if (Math.abs(z) < entryZ) {
@@ -228,8 +321,14 @@ export function relativeValueSpreadSignal(
       best.correlation.toFixed(3) +
       " z=" +
       z.toFixed(2) +
-      " window=" +
+      " adf=" +
+      adfT.toFixed(2) +
+      " dates=" +
+      aligned.dates[0] +
+      ".." +
+      aligned.dates.at(-1) +
+      " (" +
       aligned.a.length +
-      "d",
+      "d)",
   };
 }

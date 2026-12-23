@@ -5168,11 +5168,15 @@ async function financeAutomaticLifecycleAudit() {
       dailyCycle,
       "financeCorrelatedRiskClusters",
     ),
-    // 2026-12-24: relative-value (statistical-arbitrage) signal added as one more fuseSignals
+    // 2026-12-24: relative-value (statistical-arbitrage) reading added as one more fuseSignals
     // source in the research batch, never a parallel decision path -- if the wiring is ever
     // deleted, this must fail rather than silently going back to a research layer with no
-    // pairs-style source at all.
-    relativeValueSignalFeedsResearch: hasCall(researchBatch, "relativeValueSpreadSignal"),
+    // pairs-style source at all. Check BOTH the implementation call AND the nightly operator's
+    // opt-in: the signal is default-off, so removing `enableRelativeValueSignal: true` would
+    // otherwise leave the audit green while the production path is silent.
+    relativeValueSignalFeedsResearch:
+      hasCall(researchBatch, "relativeValueSpreadSignal") &&
+      dailyCycleOperator.includes("enableRelativeValueSignal: true"),
     everyInstrumentHasARecordedRole:
       hasCall(dailyCycle, "assignFinancePositionRoles") &&
       hasCall(dailyCycle, "persistFinancePositionRoles"),
