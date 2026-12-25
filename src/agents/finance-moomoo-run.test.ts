@@ -5,7 +5,7 @@ import {
   type MoomooBridge,
   type MoomooOrderResult,
 } from "./finance-moomoo-bridge.js";
-import { runFinanceMoomooOrder } from "./finance-moomoo-run.js";
+import { compileFinanceMoomooOrderIntent, runFinanceMoomooOrder } from "./finance-moomoo-run.js";
 
 vi.mock("./finance-order-day-guard.js", () => ({
   assertNotPlacedToday: async () => ({ ok: true }),
@@ -191,6 +191,102 @@ describe("runFinanceMoomooOrder", () => {
     expect(placedIntent.quantity).toBe(37);
     if (result.ok) {
       expect(result.receipt.quantity).toBe(37);
+    }
+  });
+});
+
+describe("compileFinanceMoomooOrderIntent entry ceiling", () => {
+  // 1% of 1,000,000 over a 1.50 stop distance = 6,666 shares = 666,600 notional, far
+  // above the 200,000 order cap: the size the intraday path compiled on moomoo:paper.
+  const paperBase = {
+    ...base,
+    conclusion: {
+      ...base.conclusion,
+      instrument: "MCHP",
+      invalidationPrice: 98.5,
+      targetPrice: 103,
+      horizonDays: 1,
+    },
+    market: { referencePrice: 100, referencePriceAt: observedAt },
+    equity: 1_000_000,
+    strategyClass: "A" as const,
+    mode: "paper" as const,
+    budget: {
+      automation: "unattended" as const,
+      allowedInstruments: ["MCHP"],
+      maxOrderNotional: 200_000,
+      maxInstrumentNotional: 1_000_000,
+      maxOrdersPerRun: 2,
+    },
+  };
+
+  it("does not clamp a paper buy on its own (no paper-entry clamp in this compiler)", () => {
+    const result = compileFinanceMoomooOrderIntent(paperBase);
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (result.ok) {
+      expect(result.intent.quantity).toBe(6666);
+    }
+  });
+
+  it("sizes a paper buy inside the controller's entry ceiling", () => {
+    const result = compileFinanceMoomooOrderIntent({ ...paperBase, maxEntryNotional: 57_000 });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (result.ok) {
+      expect(result.intent.quantity).toBe(570);
+      expect(result.notes.join()).toContain("entry size reduced");
+    }
+  });
+
+  it("refuses rather than trading a token when the ceiling funds no share", () => {
+    const result = compileFinanceMoomooOrderIntent({ ...paperBase, maxEntryNotional: 50 });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.refusals.join("\n")).toContain("computed size rounds to zero");
+    }
+  });
+});
+
+describe("paper entry clamp parity between Alpaca and moomoo compilers", () => {
+  it("produces the same paper buy size when given the same entry ceiling", async () => {
+    const { compileFinanceAlpacaOrderIntent } = await import("./finance-alpaca-run.js");
+    const shared = {
+      ...base,
+      conclusion: {
+        ...base.conclusion,
+        instrument: "MCHP",
+        invalidationPrice: 98.5,
+        targetPrice: 103,
+        horizonDays: 1,
+      },
+      market: { referencePrice: 100, referencePriceAt: observedAt },
+      equity: 1_000_000,
+      strategyClass: "A" as const,
+      budget: {
+        automation: "unattended" as const,
+        allowedInstruments: ["MCHP"],
+        maxOrderNotional: 200_000,
+        maxInstrumentNotional: 1_000_000,
+        maxOrdersPerRun: 2,
+      },
+      committedInstrumentNotional: 0,
+    };
+    const alpaca = compileFinanceAlpacaOrderIntent({ ...shared, mode: "paper" });
+    // The intraday controller computes this ceiling for the moomoo compiler from the
+    // same caps (order cap, remaining instrument cap, observed cash); without observed
+    // cash headroom it equals the Alpaca clamp.
+    const moomoo = compileFinanceMoomooOrderIntent({
+      ...shared,
+      mode: "paper",
+      maxEntryNotional: Math.min(
+        shared.budget.maxOrderNotional,
+        shared.budget.maxInstrumentNotional - shared.committedInstrumentNotional,
+      ),
+    });
+    expect(alpaca.ok, JSON.stringify(alpaca)).toBe(true);
+    expect(moomoo.ok, JSON.stringify(moomoo)).toBe(true);
+    if (alpaca.ok && moomoo.ok) {
+      expect(moomoo.intent.quantity).toBe(alpaca.intent.quantity);
+      expect(moomoo.intent.quantity * 100).toBeLessThanOrEqual(200_000);
     }
   });
 });

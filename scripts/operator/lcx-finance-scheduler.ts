@@ -74,6 +74,7 @@ import { runFinanceIntradayEdgeRetirement } from "../../src/agents/finance-intra
 import { executeFinanceIntradayDecision } from "../../src/agents/finance-intraday-execution.js";
 import { readFinanceIntradayLedger } from "../../src/agents/finance-intraday-ledger.js";
 import {
+  isIntradayMonitorDiagnosticStatus,
   resolveFinanceIntradayCashSession,
   runFinanceIntradayMonitorTick,
 } from "../../src/agents/finance-intraday-monitor.js";
@@ -108,6 +109,7 @@ import {
   writeFinanceNightReviewEvidence,
   type FinanceNightSettlementSummary,
 } from "../../src/agents/finance-night-review-context.js";
+import { readOpportunityDiscovery } from "../../src/agents/finance-opportunity-discovery.js";
 import { captureFinancePaperEconomicWindow } from "../../src/agents/finance-paper-economic-window.js";
 import {
   FINANCE_RESEARCH_PORTFOLIO_PLAN_FILENAME,
@@ -219,6 +221,8 @@ import { runStrategyIteration } from "./lcx-strategy-iteration.ts";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CYCLE_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-finance-daily-cycle.ts");
 const RESEARCH_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-finance-research-run.ts");
+/** Last logged diagnostic monitor status per instrument (keeps status logs non-repeating). */
+const lastDiagnosticMonitorStatus = new Map<string, string>();
 /**
  * Budgets for every research child (day preflight, night review, manual run).
  *
@@ -1110,13 +1114,29 @@ export function inspectNightResearchAcceptance(
   return { ok: failedReasons.length === 0, expectedAsOf, failedReasons, delivery };
 }
 
+/** Declared cycle venue, used when the research context file is unavailable. */
+function declaredCycleVenue(context: CycleContext): string | undefined {
+  const venueArgIndex = context.options.extraArgs.indexOf("--venue");
+  const venueArg = venueArgIndex < 0 ? undefined : context.options.extraArgs[venueArgIndex + 1];
+  if (venueArg === "moomoo:paper" || venueArg === "moomoo:live") {
+    return venueArg;
+  }
+  if (venueArg === "paper" || venueArg === "alpaca" || venueArg === "alpaca:paper") {
+    return "alpaca:paper";
+  }
+  return undefined;
+}
+
 function readNightResearchScope(context: CycleContext): {
   accountId?: string;
   venue?: string;
 } {
+  // Never fall through to the legacy alpaca:paper scope on a moomoo cycle: an unreadable
+  // context file must still use the venue the cycle itself declared.
+  const fallbackVenue = declaredCycleVenue(context);
   const contextPath = context.options.researchPlan?.contextPath;
   if (!contextPath) {
-    return {};
+    return fallbackVenue === undefined ? {} : { venue: fallbackVenue };
   }
   try {
     const parsed = financeResearchPortfolioContextSchema.parse(
@@ -1135,7 +1155,7 @@ function readNightResearchScope(context: CycleContext): {
       venue: financeCycleVenueScope(parsed.venue, mode),
     };
   } catch {
-    return {};
+    return fallbackVenue === undefined ? {} : { venue: fallbackVenue };
   }
 }
 
@@ -4541,21 +4561,20 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
       const retiredTargets = await readFinanceRetiredIntradayExitTargets(
         context.root.directory,
         accountId,
+        venueLabel,
       );
       const dynamicTargets =
         context.options.intraday?.instrumentSource === "system_universe" &&
         context.options.intraday.strategyContract
           ? await readFinanceDynamicIntradayExitTargets(
               context.root.directory,
-              // Intraday inventory is Alpaca-only, but the live controller's
-              // accountId is moomoo's. Pinning to `parsedPolicy.accountId`
-              // matched nothing, so 18 open lots produced no exit target
-              // (measured 2026-12-06). `null` = whichever account holds the
-              // intraday book at alpaca:paper.
+              // The live controller's accountId is the venue's; `null` = whichever
+              // account holds intraday inventory at this venue.
               null,
               context.options.intraday.scope?.kind === "system_universe"
                 ? context.options.intraday.instruments
                 : [],
+              venueLabel,
             )
           : [];
       const targets = [...retiredTargets, ...dynamicTargets];
@@ -5360,6 +5379,7 @@ async function runTradingTickOnAccountLane(
         const book = await readFinanceIntradayOwnedPositions({
           directory: context.root.directory,
           accountId: context.intradayController.accountId,
+          venue: tickVenueLabel,
           receipts: records.receipts,
         });
         return book.positions.filter((position) => position.quantity > 0).map((p) => p.instrument);
@@ -5384,6 +5404,7 @@ async function runTradingTickOnAccountLane(
           ...(context.intradayController
             ? { accountId: context.intradayController.accountId }
             : {}),
+          venue: tickVenueLabel,
           instrument,
           intervalSeconds: context.options.intraday.intervalSeconds,
           feed: context.options.intraday.feed,
@@ -5431,6 +5452,18 @@ async function runTradingTickOnAccountLane(
           nowMs: Date.now(),
           intervalSeconds: context.options.intraday.intervalSeconds,
         });
+        // Non-decision statuses used to be silent, which hid a monitor that could not
+        // see its own position (DELL 2026-12-23). Log once per instrument per status.
+        if (isIntradayMonitorDiagnosticStatus(result.status)) {
+          if (lastDiagnosticMonitorStatus.get(instrument) !== result.status) {
+            lastDiagnosticMonitorStatus.set(instrument, result.status);
+            process.stdout.write(
+              `[${new Date().toISOString()}] intraday ${instrument} monitorStatus=${result.status}\n`,
+            );
+          }
+        } else {
+          lastDiagnosticMonitorStatus.delete(instrument);
+        }
         if (
           result.status === "decision_recorded" ||
           result.status === "decision_pending_execution"
@@ -5510,8 +5543,17 @@ async function runTradingTickOnAccountLane(
             const reviewStatus = tradeDecisionReview
               ? `${tradeDecisionReview.status}/${tradeDecisionReview.decision?.decision ?? tradeDecisionReview.failureCode ?? "unknown"}`
               : "not_reached";
+            // The refusal reason lives in the outcome ledger; printing only the model
+            // review status made payment look like the cause for every refusal
+            // (2026-12-24: 924 of 1005 refusals were risk_budget_order_notional_exceeded).
+            const refusalReasons =
+              isObjectRecord(execution.outcome) && Array.isArray(execution.outcome.reasons)
+                ? execution.outcome.reasons
+                    .filter((reason): reason is string => typeof reason === "string")
+                    .join(",")
+                : "";
             process.stdout.write(
-              `[${new Date().toISOString()}] intraday ${instrument} execution=${execution.status} modelReview=${reviewStatus}${tradeDecisionReview ? ` latencyMs=${tradeDecisionReview.latencyMs}` : ""}\n`,
+              `[${new Date().toISOString()}] intraday ${instrument} execution=${execution.status} modelReview=${reviewStatus}${tradeDecisionReview ? ` latencyMs=${tradeDecisionReview.latencyMs}` : ""}${refusalReasons ? ` reasons=${refusalReasons.slice(0, 240)}` : ""}\n`,
             );
           }
         }
@@ -6648,6 +6690,24 @@ export async function startPremarketResearch(
         steps: thinkingPlan.steps.map((step) => ({ id: step.id, status: step.status })),
       }),
     },
+    ...(() => {
+      // Single discovery pipeline: one artifact, one evidence entry, one freshness rule.
+      // Open questions with falsifiers, never directions or execution authority.
+      const discovery = readOpportunityDiscovery({
+        directory: root.directory,
+        at: premarketAsOf,
+      });
+      return discovery === undefined
+        ? []
+        : [
+            {
+              id: `finance-discovery:${etDate}`,
+              source: "finance-opportunity-discovery",
+              timestamp: premarketAsOf,
+              text: JSON.stringify(discovery),
+            },
+          ];
+    })(),
   ];
   fs.writeFileSync(premarketEvidencePath, `${JSON.stringify(thinkingEvidence, null, 2)}\n`, {
     mode: 0o600,

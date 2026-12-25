@@ -564,6 +564,11 @@ export function createFinanceMoomooCycleController(options: {
       observedAt,
       expiresAt: new Date(now() + options.maxAgeMs).toISOString(),
       equity: snapshot.account.equity,
+      // Observed broker cash from this same read: the intraday entry path bounds a buy
+      // to it so an order is not sized above the cash the safety gate will require.
+      ...(Number.isFinite(snapshot.account.cash) && snapshot.account.cash >= 0
+        ? { availableCash: snapshot.account.cash }
+        : {}),
       positions,
     }) satisfies FinanceDailyAccountBook;
   };

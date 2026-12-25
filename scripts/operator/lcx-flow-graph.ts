@@ -5049,6 +5049,7 @@ async function financeAutomaticLifecycleAudit() {
     _venueSwitch,
     strategyImplementation,
     researchBatch,
+    tradeDecisionReview,
   ] = await Promise.all([
     readSource("scripts/operator/lcx-finance-scheduler.ts"),
     readSource("scripts/operator/lcx-finance-research-run.ts"),
@@ -5081,6 +5082,7 @@ async function financeAutomaticLifecycleAudit() {
     readSource("src/agents/finance-venue-switch.ts"),
     readSource("src/agents/finance-strategy-implementation.ts"),
     readSource("src/agents/finance-research-batch.ts"),
+    readSource("src/agents/finance-trade-decision-review.ts"),
   ]);
   const handoffs = {
     researchCanProducePortfolioCandidate:
@@ -5177,6 +5179,13 @@ async function financeAutomaticLifecycleAudit() {
     relativeValueSignalFeedsResearch:
       hasCall(researchBatch, "relativeValueSpreadSignal") &&
       dailyCycleOperator.includes("enableRelativeValueSignal: true"),
+    opportunityDiscoveryFeedsReview:
+      hasCall(researchBatch, "runOpportunityDiscovery") &&
+      dailyCycleOperator.includes("enableOpportunityDiscovery: true") &&
+      hasCall(scheduler, "readOpportunityDiscovery") &&
+      hasCall(intradayExecution, "readOpportunityDiscovery") &&
+      hasCall(intradayExecution, "discoveryContextForInstrument") &&
+      tradeDecisionReview.includes("Discovery context:"),
     everyInstrumentHasARecordedRole:
       hasCall(dailyCycle, "assignFinancePositionRoles") &&
       hasCall(dailyCycle, "persistFinancePositionRoles"),
@@ -5268,6 +5277,7 @@ async function financeAutomaticLifecycleAudit() {
     ...(handoffs.relativeValueSignalFeedsResearch
       ? []
       : ["research_batch_to_relative_value_signal"]),
+    ...(handoffs.opportunityDiscoveryFeedsReview ? [] : ["opportunity_discovery_to_review"]),
     ...(handoffs.outcomeFeedbackUsesOneConfidencePolicy
       ? []
       : ["outcome_feedback_to_shared_confidence_policy"]),

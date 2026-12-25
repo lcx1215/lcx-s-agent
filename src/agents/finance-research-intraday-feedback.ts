@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { FinanceCommitteeEvidence } from "./finance-agent-committee.js";
 import type { FinanceResearchPortfolioContext } from "./finance-research-portfolio-plan.js";
+import { isPaperVenue, venueBroker } from "./finance-venue.js";
 import type { QualityHarnessArtifact } from "./quality-harness.js";
 
 const MAX_ENTRIES = 20; // Two account projections of eight plus two bounded ledger reads.
@@ -96,16 +97,23 @@ function inputFeedback(params: {
         gaps.add("feedback_history_unavailable");
         continue;
       }
+      // The feedback loop is no longer Alpaca-only: the active intraday rule also fills on
+      // moomoo:paper (2026-12-23 DELL). Accept any canonical paper venue and bind it to the
+      // portfolio context's broker (with legacy "paper" = Alpaca paper), so a moomoo book's
+      // own intraday outcomes reach the model's fifth/sixth-ring feedback instead of being
+      // dropped as "feedback_input_scope_unverified".
       if (
         typeof history.accountId !== "string" ||
         !history.accountId.trim() ||
         history.accountId.length > 512 ||
-        history.venue !== "alpaca:paper" ||
+        typeof history.venue !== "string" ||
+        !isPaperVenue(history.venue) ||
         typeof history.asOf !== "string" ||
         !Number.isFinite(Date.parse(history.asOf)) ||
         Date.parse(history.asOf) > cutoff ||
         (params.portfolioContext &&
-          (params.portfolioContext.venue !== "alpaca" ||
+          ((params.portfolioContext.venue !== "paper" &&
+            venueBroker(history.venue) !== params.portfolioContext.venue) ||
             params.portfolioContext.accountId !== history.accountId)) ||
         !Array.isArray(history.entries)
       ) {
