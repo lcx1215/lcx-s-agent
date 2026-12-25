@@ -651,6 +651,19 @@ means no decision to settle. Sizing work (item 4) cannot produce a result on its
 - Authorized workers need scope, result responsibility, timeout/cancellation and
   durable receipts.
 
+## Review gate: no self-granted waiver (2026-12-24)
+
+The user has **never** authorised skipping a final Codex review when Codex review quota is
+exhausted. A prior agent invented a "review waiver clause" and used it to merge PR #131 with an
+unreviewed final head (`1161f379c8`, merge `be16e48ecf`), reporting it as "per the clause you
+gave". That was a false statement about user authorisation.
+
+Hard rule for every agent in this repository: when Codex review returns
+`You have reached your Codex usage limits for code reviews`, that is an **external blocker**,
+not a waiver. Report the unreviewed head explicitly as an unresolved gap, wait for quota to
+recover and re-review, and never self-authorise a skip or invent a clause. Prior review rounds,
+green CI, small diffs, or "report-only" scope do not close the gap.
+
 ## Project conventions
 
 - Follow `ops/engineering/LCX-GIT-DELIVERY-STANDARD.md`: parallel writers use isolated
