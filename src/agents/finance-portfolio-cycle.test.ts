@@ -603,3 +603,117 @@ it("keeps an unmet target explicit at the cap without repeatedly requesting anot
   expect(report.tradeDecisionReview.status).toBe("not_needed");
   expect(mocks.placeAlpaca).not.toHaveBeenCalled();
 });
+
+it("executes a provenance-free controller rule plan with top1 weight and truthful rule attribution", async () => {
+  const { buildFinanceStrategyRulePerformance } =
+    await import("./finance-strategy-rule-performance.js");
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "controller-rule-plan-"));
+  dirs.push(directory);
+  const start = Date.parse("2025-01-11T00:00:00Z");
+  const seriesFor = (dailyStep: number) =>
+    Array.from({ length: 620 }, (_, i) => {
+      const close = 100 + i * dailyStep;
+      const date = new Date(start + i * 86400_000).toISOString().slice(0, 10);
+      return {
+        data: { date, close, open: close, high: close + 1, low: close - 1, volume: 100 },
+        sourceTimestamp: `${date}T20:00:00Z`,
+        providerName: "fixture",
+        sourceUrlOrArtifact: "fixture://bars",
+      };
+    });
+  const seriesByInstrument: Record<string, ReturnType<typeof seriesFor>> = {
+    ACME: seriesFor(0.1),
+    MFE: seriesFor(0.02),
+  };
+  mocks.collect.mockImplementation(
+    async (request: { instrument: string }) =>
+      seriesByInstrument[request.instrument] ?? seriesByInstrument.ACME,
+  );
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const asOf = "2026-09-22T20:00:30.000Z";
+  vi.setSystemTime(new Date(asOf));
+  mocks.placeAlpaca.mockImplementation(async (request: FinanceAlpacaRunRequest) => ({
+    ok: true,
+    receipt: fixtureVenueReceipt(request),
+    notes: [],
+  }));
+  const lastClose = (instrument: string) => seriesByInstrument[instrument].at(-1)!.data.close;
+
+  const result = await runFinanceDailyCycle({
+    directory,
+    instruments: ["ACME", "MFE"],
+    asOf,
+    equity: 100_000,
+    venue: "alpaca",
+    accountId: "fixture",
+    caps: { maxOrderNotional: 40_000, maxInstrumentNotional: 60_000, maxOrdersPerRun: 2 },
+    runAuthorizationId: "controller-rule-plan",
+    portfolioPlan: {
+      asOf,
+      validUntil: "2026-09-23T00:00:00.000Z",
+      accountId: "fixture",
+      venue: "alpaca",
+      conflictPolicy: "block",
+      allocations: [{ strategyId: "top1_vol26", budgetFraction: 1 }],
+      candidates: [],
+    },
+    trendStrategies: [
+      {
+        ruleId: "top1_vol26",
+        lookbackMonths: 12,
+        instruments: ["ACME", "MFE"],
+        selection: { mode: "top_n_by_trailing_return", topN: 1, absoluteFilter: true },
+        riskBudget: { mode: "volatility_target", annualisedVolTarget: 0.26, maxExposure: 1 },
+      },
+    ],
+    place: true,
+    accountBookProvider: async () => ({
+      accountId: "fixture",
+      venue: "alpaca:paper" as const,
+      observedAt: asOf,
+      expiresAt: "2026-09-22T20:01:30.000Z",
+      equity: 100_000,
+      positions: [],
+    }),
+    executionQuotes: new Map(
+      ["ACME", "MFE"].map((instrument) => [
+        instrument,
+        {
+          referencePrice: lastClose(instrument),
+          referencePriceAt: "2026-09-22T20:00:00.000Z",
+          sourceUrlOrArtifact: "fixture://alpaca-quote",
+          maxAgeMs: 60_000,
+        },
+      ]),
+    ),
+    executionNow: () => Date.parse(asOf),
+    createSafetyContext: syntheticSafetyContext,
+  });
+
+  const targetWeights = new Map(result.targets.map((target) => [target.instrument, target.weight]));
+  expect(targetWeights.get("ACME")).toBeGreaterThan(0);
+  expect(targetWeights.get("MFE") ?? 0).toBe(0);
+  expect(result.placed.map((item) => item.instrument)).toEqual(["ACME"]);
+
+  const stored = await readFinancePositionLedger(directory);
+  expect(stored.receipts).toHaveLength(1);
+  const lineage = stored.receipts[0]?.researchLineage;
+  expect(lineage?.portfolioPlan.provenance).toBeUndefined();
+  expect(lineage?.contributions).toEqual([expect.objectContaining({ strategyId: "top1_vol26" })]);
+
+  const performance = buildFinanceStrategyRulePerformance({
+    asOf,
+    rules: [
+      {
+        ruleId: "top1_vol26",
+        state: "active",
+        form: "cross_asset_trend",
+        instruments: ["ACME", "MFE"],
+      } as never,
+    ],
+    receipts: stored.receipts,
+    positions: [],
+  });
+  expect(performance.rules[0]).toMatchObject({ ruleId: "top1_vol26", attributedReceiptCount: 1 });
+  expect(performance.rules[0].attributedNotional).toBeGreaterThan(0);
+});
