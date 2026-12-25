@@ -45,7 +45,7 @@ import {
   createFredMacroSeriesCollectionAdapter,
   runFinanceMarketCollectionRefresh,
 } from "./finance-market-collection-registry.js";
-import { newsSentimentSignal } from "./finance-news-sentiment-signal.js";
+import { newsSentimentSignal, scoreHeadline } from "./finance-news-sentiment-signal.js";
 import { createRegisteredCapabilityAdapters } from "./finance-registered-capability-adapters.js";
 import {
   relativeValueSpreadSignal,
@@ -267,27 +267,87 @@ function defaultMacroFor(
 export type NewsReading = Readonly<{ sourceId: string; items: readonly NewsItem[] }>;
 
 /**
- * News sentiment from Alpha Vantage, when a key is configured.
+ * Turn Finnhub company-news rows into NewsItems. Pure so the mapping is testable without network.
+ * Finnhub supplies headlines and summaries but no sentiment score, so the existing auditable
+ * `scoreHeadline` lexicon supplies one; `newsSentimentSignal` still caps its confidence at the
+ * news ceiling and `summarizeNewsCohort` still refuses thin/neutral cohorts. Rows without a usable
+ * timestamp or without any lexicon hit are dropped, never given a neutral 0 (silence is not a vote).
+ */
+export function finnhubNewsItems(rows: readonly unknown[], asOfMs: number): readonly NewsItem[] {
+  const items: NewsItem[] = [];
+  for (const row of rows) {
+    if (typeof row !== "object" || row === null) {
+      continue;
+    }
+    const r = row as { datetime?: unknown; headline?: unknown; summary?: unknown };
+    const publishedSec = Number(r.datetime);
+    if (!Number.isFinite(publishedSec) || publishedSec <= 0) {
+      continue;
+    }
+    const ageDays = (asOfMs - publishedSec * 1000) / 86_400_000;
+    if (!Number.isFinite(ageDays) || ageDays < 0) {
+      continue;
+    }
+    const headline = typeof r.headline === "string" ? r.headline : "";
+    const summary = typeof r.summary === "string" ? r.summary : "";
+    const score = scoreHeadline(headline + " " + summary);
+    if (score !== undefined) {
+      items.push({ ageDays, score });
+    }
+  }
+  return items;
+}
+
+/**
+ * News sentiment for the batch. Finnhub company-news is the primary source: it is covered by the
+ * configured FINNHUB_API_KEY and returns real headlines (verified 2026-12-25), whereas Alpha
+ * Vantage NEWS_SENTIMENT is a premium endpoint that returns no `feed` on the free key -- leaving
+ * the news source silent in every real sample (0/389 through 2026-12-24) despite the signal and
+ * its cohort logic being complete. Alpha Vantage is kept as a fallback when no Finnhub key exists.
+ *
+ * Finnhub news and Finnhub insider sentiment are two distinct observations (headline tone vs.
+ * monthly insider buying), each with its own sourceId, not one dataset counted twice.
  *
  * The cohort logic is not here and must not be duplicated here: `summarizeNewsCohort` already
  * windows by days, weights by recency and refuses thin cohorts. This only supplies the items;
- * `newsSentimentSignal` turns them into a source fusion can count. Absent without a key, which
+ * `newsSentimentSignal` turns them into a source fusion can count. Absent without any key, which
  * leaves the instrument with one fewer source -- never with a fabricated one.
  */
 function defaultNewsFor(
   env: Record<string, unknown>,
 ): ((instrument: string) => Promise<NewsReading>) | undefined {
-  const apiKey = keyFrom(env, "ALPHA_VANTAGE_API_KEY");
-  if (apiKey.length === 0) {
+  const finnhubKey = keyFrom(env, "FINNHUB_API_KEY");
+  const avKey = keyFrom(env, "ALPHA_VANTAGE_API_KEY");
+  if (finnhubKey.length === 0 && avKey.length === 0) {
     return undefined;
   }
   return async (instrument) => {
     const fetchImpl = createFinanceUncachedFetch();
+    const asOfMs = Date.now();
+    if (finnhubKey.length > 0) {
+      const to = new Date(asOfMs).toISOString().slice(0, 10);
+      const from = new Date(asOfMs - 120 * 86_400_000).toISOString().slice(0, 10);
+      const url =
+        "https://finnhub.io/api/v1/company-news?symbol=" +
+        encodeURIComponent(instrument) +
+        "&from=" +
+        from +
+        "&to=" +
+        to +
+        "&token=" +
+        encodeURIComponent(finnhubKey);
+      const response = await fetchImpl(url, { headers: {} });
+      const payload = JSON.parse(response.body) as unknown;
+      return {
+        sourceId: "finnhub-us-equity-news",
+        items: finnhubNewsItems(Array.isArray(payload) ? payload : [], asOfMs),
+      };
+    }
     const url =
       "https://www.alphavantage.co/query?function=NEWS_SENTIMENT&tickers=" +
       encodeURIComponent(instrument) +
       "&limit=50&apikey=" +
-      encodeURIComponent(apiKey);
+      encodeURIComponent(avKey);
     const response = await fetchImpl(url, { headers: {} });
     const payload = JSON.parse(response.body) as {
       feed?: Array<{
@@ -296,7 +356,6 @@ function defaultNewsFor(
         time_published?: unknown;
       }>;
     };
-    const asOfMs = Date.now();
     const items: NewsItem[] = [];
     for (const item of Array.isArray(payload.feed) ? payload.feed : []) {
       const match = (item.ticker_sentiment ?? []).find((entry) => entry.ticker === instrument);
