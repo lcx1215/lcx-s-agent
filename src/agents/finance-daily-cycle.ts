@@ -459,6 +459,13 @@ export type FinanceDailyAccountBook = Readonly<{
   observedAt: string;
   expiresAt: string;
   equity: number;
+  /**
+   * Observed broker cash from the same book read. Optional: a venue whose book cannot
+   * report cash keeps the previous behaviour. The intraday entry path bounds a buy to
+   * this when present, because a size that exceeds available cash is refused by the
+   * execution safety gate after the model review (moomoo paper, 2026-12-21..24).
+   */
+  availableCash?: number;
   positions: readonly { instrument: string; quantity: number; marketValue: number }[];
   /** Read-only early screening evidence, never execution authority or a reserved claim. */
   executionCapacity?: Readonly<{

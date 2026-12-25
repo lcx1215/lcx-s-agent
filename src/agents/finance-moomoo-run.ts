@@ -75,6 +75,12 @@ export type FinanceMoomooRunRequest = Readonly<{
   quantityOverride?: number;
   committedInstrumentNotional?: number;
   ordersPlacedThisRun?: number;
+  /**
+   * Controller-only entry notional ceiling. Shrinks a paper-mode buy inside the declared
+   * headroom instead of compiling above it and being refused by the execution budget
+   * after the model review. Absent keeps the previous sizing.
+   */
+  maxEntryNotional?: number;
   recordedAt?: string;
   /** `"live"` (default) or `"paper"`. Live must be armed via LCX_FINANCE_LIVE_EXECUTION=1. */
   mode?: "paper" | "live";
@@ -115,6 +121,9 @@ export function compileFinanceMoomooOrderIntent(
     conclusion: request.conclusion,
     market: request.market,
     equity: request.equity,
+    ...(request.maxEntryNotional === undefined
+      ? {}
+      : { maxEntryNotional: request.maxEntryNotional }),
     ...(request.targetWeightAuthorization === undefined
       ? {}
       : { maxAuthorizedNotional: request.targetWeightAuthorization.maxOrderNotional }),

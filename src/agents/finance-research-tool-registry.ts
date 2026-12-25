@@ -8,10 +8,14 @@ import { defaultEvidenceWindow } from "./finance-evidence-window.js";
 import { analystTargetSignal } from "./finance-fundamental-signal.js";
 import { insiderFlowSignal, type InsiderTransaction } from "./finance-insider-signal.js";
 import { macroRouteFor, macroTrendSignal } from "./finance-macro-signal.js";
+import { scanMarketAnomalies } from "./finance-market-anomaly-scan.js";
 import { runFinanceMarketCollectionRefresh } from "./finance-market-collection-registry.js";
 import { newsSentimentSignal, scoreHeadline } from "./finance-news-sentiment-signal.js";
+import { scanPairOpportunities } from "./finance-pair-opportunity-scan.js";
 import { runFinanceRealtimeRefresh } from "./finance-realtime-source-registry.js";
+import type { RelativeValueBar } from "./finance-relative-value-signal.js";
 import { fuseSignals } from "./finance-signal-fusion.js";
+import { scanStatisticalRelations } from "./finance-statistical-relation-scan.js";
 import type { AnyAgentTool } from "./tools/common.js";
 import { createFinanceCalibrationReadTool } from "./tools/finance-calibration-read-tool.js";
 import { createFinanceStrategyRuleLedgerReadTool } from "./tools/finance-strategy-rule-ledger-read-tool.js";
@@ -315,6 +319,130 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
           divergentDateCount: ledger.divergentDates.length,
           seriesSelection: "latest_recorded_observation_per_date",
           boundary: "recorded_daily_bars_research_only_not_execution_quote",
+        };
+      },
+    },
+    {
+      name: "finance_discover_opportunities",
+      description:
+        "Actively search the recorded bar ledger for opportunities the model did not pre-name. Modes: `pairs` (two-leg relative-value dislocations with date alignment, correlation, 5% ADF stationarity and split-jump guards), `anomalies` (bottom-up return shocks, correlation breakdowns, volatility shifts and relative divergences outside any preset topic or sector), `relations` (data profile plus FDR-corrected return regressions, lead-lag correlation and Granger predictive precedence). Pass an explicit `instruments` pool to follow a hypothesis, or omit it to scan the whole recorded ledger (capped). All outputs are OPEN QUESTIONS with evidence and falsifiers -- never buy/sell votes, never current quotes or execution authority.",
+      parameters: {
+        type: "object",
+        properties: {
+          mode: {
+            type: "string",
+            enum: ["pairs", "anomalies", "relations"],
+            description: "Which active discovery scan to run.",
+          },
+          instruments: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Optional ticker pool, e.g. ['SPY','QQQ','EFA']. Omit to scan the whole recorded ledger (bounded to 80 instruments).",
+          },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 10,
+            description: "Maximum findings to return (default 5).",
+          },
+          maxStalenessDays: {
+            type: "integer",
+            minimum: 0,
+            maximum: 30,
+            description:
+              "Maximum age in days of the last shared session (default 5). Stale tape is refused, never presented as current.",
+          },
+        },
+        required: ["mode"],
+        additionalProperties: false,
+      },
+      boundary: "recorded_daily_bars_open_questions_research_only_not_execution_quote_or_direction",
+      execute: async (args, ctx) => {
+        const mode = args.mode;
+        if (mode !== "pairs" && mode !== "anomalies" && mode !== "relations") {
+          return { status: "invalid", reason: "mode must be pairs, anomalies or relations" };
+        }
+        const requested = Array.isArray(args.instruments)
+          ? args.instruments
+              .filter((value): value is string => typeof value === "string")
+              .map((value) => value.trim().toUpperCase())
+              .filter((value) => /^[A-Z0-9.-]{1,12}$/.test(value))
+              .slice(0, 80)
+          : [];
+        const limit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.min(10, Math.max(1, Math.trunc(args.limit)))
+            : 5;
+        const maxStalenessDays =
+          typeof args.maxStalenessDays === "number" && Number.isFinite(args.maxStalenessDays)
+            ? Math.min(30, Math.max(0, Math.trunc(args.maxStalenessDays)))
+            : 5;
+        const ledger = await readFinanceBarLedger(ctx.directory, {
+          asOf: ctx.asOf,
+          ...(requested.length > 0 ? { instruments: requested } : {}),
+        });
+        const byInstrument = new Map<string, Map<string, number>>();
+        for (const bar of ledger.bars) {
+          if (!(bar.close > 0) || typeof bar.date !== "string") {
+            continue;
+          }
+          let byDate = byInstrument.get(bar.instrument);
+          if (!byDate) {
+            byDate = new Map();
+            byInstrument.set(bar.instrument, byDate);
+          }
+          // Latest recorded observation per date: divergent dates never double-count a session.
+          byDate.set(bar.date, bar.close);
+        }
+        const allowed = requested.length > 0 ? new Set(requested) : undefined;
+        const pool = new Map<string, RelativeValueBar[]>();
+        for (const [instrument, byDate] of byInstrument) {
+          if (allowed && !allowed.has(instrument)) {
+            continue;
+          }
+          if (pool.size >= 80) {
+            break;
+          }
+          const bars = [...byDate.entries()]
+            .toSorted((a, b) => a[0].localeCompare(b[0]))
+            .map(([date, close]) => ({ date, close }));
+          pool.set(instrument, bars.slice(-180));
+        }
+        const options = { observedAt: ctx.asOf, maxStalenessDays };
+        if (mode === "pairs") {
+          const opportunities = scanPairOpportunities(pool, { ...options, maxPairs: limit });
+          return {
+            status: "ok",
+            mode,
+            poolSize: pool.size,
+            count: opportunities.length,
+            opportunities,
+            boundary:
+              "recorded_daily_bars_open_questions_research_only_not_execution_quote_or_direction",
+          };
+        }
+        if (mode === "anomalies") {
+          const anomalies = scanMarketAnomalies(pool, { ...options, maxItems: limit });
+          return {
+            status: "ok",
+            mode,
+            poolSize: pool.size,
+            count: anomalies.length,
+            anomalies,
+            boundary:
+              "recorded_daily_bars_open_questions_research_only_not_execution_quote_or_direction",
+          };
+        }
+        const findings = scanStatisticalRelations(pool, { ...options, maxItems: limit });
+        return {
+          status: "ok",
+          mode,
+          poolSize: pool.size,
+          count: findings.length,
+          findings,
+          boundary:
+            "recorded_daily_bars_open_questions_research_only_not_execution_quote_or_direction",
         };
       },
     },

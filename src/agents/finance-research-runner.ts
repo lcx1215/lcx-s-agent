@@ -97,7 +97,7 @@ import {
   assertFinanceResearchRuleUse,
   type FinanceResearchControllerRuleUse,
 } from "./finance-research-portfolio-plan.js";
-import { venueBroker } from "./finance-venue.js";
+import { isPaperVenue, venueBroker } from "./finance-venue.js";
 import { createFinancePositionLedgerReadTool } from "./tools/finance-position-ledger-read-tool.js";
 import { createFinanceThesisLedgerReadTool } from "./tools/finance-thesis-ledger-read-tool.js";
 export { financeResearchPortfolioContextSchema } from "./finance-research-portfolio-plan.js";
@@ -2345,14 +2345,14 @@ async function executeFinanceLedgerReadRequests(params: {
         payload = { ok: false, status: "unavailable", reason: "host_finance_state_unavailable" };
       } else if (request.tool === "finance_intraday_account_history") {
         const binding = await resolveLedgerReadAccount(params);
-        // Intraday history is still an Alpaca paper owner; naming the scope is honest,
-        // and a moomoo account is never mixed into it.
+        // Intraday history is no longer Alpaca-only: the active intraday rule also fills on
+        // moomoo:paper (2026-12-23 DELL). Read the scope the binding names and pass its
+        // venue through; a live venue is still refused by the reader's own paper check.
         payload =
-          binding.ok &&
-          binding.venue === "alpaca:paper" &&
-          params.portfolioContext?.venue !== "paper"
+          binding.ok && isPaperVenue(binding.venue) && params.portfolioContext?.venue !== "paper"
             ? await readFinanceIntradayAccountHistory(params.financeStateDir, {
                 accountId: binding.accountId,
+                venue: binding.venue,
                 asOf: params.asOf,
                 cursor: request.cursor,
                 signalIds: request.signalIds,
@@ -2361,9 +2361,7 @@ async function executeFinanceLedgerReadRequests(params: {
             : {
                 ok: false,
                 status: "unavailable",
-                reason: binding.ok
-                  ? "intraday_history_requires_alpaca_paper_scope"
-                  : binding.reason,
+                reason: binding.ok ? "intraday_history_requires_paper_scope" : binding.reason,
               };
       } else if (request.tool === "finance_position_ledger_read") {
         const binding = await resolveLedgerReadAccount(params);

@@ -1529,6 +1529,7 @@ export async function readFinanceScheduledIntradayHistory(params: {
   const read = (cursor?: string) =>
     readFinanceIntradayAccountHistory(params.directory, {
       accountId: params.accountId,
+      ...(params.venue === undefined ? {} : { venue: params.venue }),
       asOf: params.asOf,
       ...(cursor ? { cursor } : {}),
     });
@@ -1902,23 +1903,21 @@ async function buildFinanceBrokerAccountResearchEvidenceSnapshot(params: {
         ...projected,
         accountScope: { accountId: params.accountId, venue: params.venue },
         // Decision history is keyed by account, not by broker, so every scoped venue
-        // (paper, Alpaca, moomoo) can see its own past decisions. Only the scheduled
-        // intraday history is Alpaca-specific.
+        // (paper, Alpaca, moomoo) can see its own past decisions. Scheduled intraday
+        // history is venue-scoped too: the reader takes the venue, so a moomoo book reads
+        // its own intraday outcomes instead of being excluded as "Alpaca-specific".
         executionHistory: readFinanceDailyDecisionHistory({
           directory: params.directory,
           accountId: params.accountId,
           asOf: params.asOf,
         }),
-        ...(params.venue === "alpaca:paper"
-          ? {
-              intradayExecutionHistory: await readFinanceScheduledIntradayHistory({
-                directory: params.directory,
-                accountId: params.accountId ?? "",
-                asOf: params.asOf,
-                researchWorkspaceDir: params.researchWorkspaceDir,
-              }),
-            }
-          : {}),
+        intradayExecutionHistory: await readFinanceScheduledIntradayHistory({
+          directory: params.directory,
+          accountId: params.accountId ?? "",
+          asOf: params.asOf,
+          ...(params.venue === undefined ? {} : { venue: params.venue }),
+          researchWorkspaceDir: params.researchWorkspaceDir,
+        }),
         currentAccountFactsStatus: usableCurrentAccountFacts ? "observed" : "unknown",
         positionSnapshots: projected.positionSnapshots.map((snapshot) =>
           usableCurrentAccountFacts
@@ -1984,12 +1983,13 @@ export async function buildFinanceNightReviewEvidence(params: {
     await Promise.all([
       positionRead,
       readFinanceStrategyRuleLedger(params.directory, { asOf: params.asOf }),
-      preferredVenue === undefined || preferredVenue === "alpaca:paper"
-        ? readFinanceIntradayDecisions(params.directory, {
-            sessionDate: params.etDate,
-            asOf: params.asOf,
-          })
-        : Promise.resolve([] as Awaited<ReturnType<typeof readFinanceIntradayDecisions>>),
+      // Intraday decisions are keyed by rule/activation and signal, not by broker; the
+      // moomoo book's fills need them just as Alpaca's did for broker profit attribution
+      // (previously an empty array on every non-Alpaca venue).
+      readFinanceIntradayDecisions(params.directory, {
+        sessionDate: params.etDate,
+        asOf: params.asOf,
+      }),
       readFinanceBrokerProfitFeedback(params.directory, params.asOf, {
         positionObservation: {
           directory: params.directory,

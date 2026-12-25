@@ -23,6 +23,7 @@ import {
   FinanceBrokerExitResponseSchema,
 } from "./finance-expectation-gap.js";
 import type { FinanceIntradayRuleSummary } from "./finance-intraday-paper.js";
+import type { FinanceDiscoveryContext } from "./finance-opportunity-discovery.js";
 import type { FinanceStrategyCapitalBudget } from "./finance-portfolio-composition.js";
 import { FINANCE_TRADER_DECISION_WORKFLOW } from "./finance-strategy-method-kit.js";
 import type { FinanceThesisDecisionContext } from "./finance-thesis-decision-context.js";
@@ -200,6 +201,12 @@ export type FinanceIntradayTradeDecisionReviewRequest = Readonly<{
   accountEconomics?: FinanceAccountEconomicFeedback;
   /** Context only; see the daily packet field of the same name. */
   worldContext?: FinanceWorldOpportunityContext;
+  /**
+   * Instrument-scoped findings from the active discovery scans (pairs, anomalies, statistical
+   * relations). Context only: hypotheses with falsifiers, never a current quote, a second
+   * independent source, a conviction raise, or an order authorization.
+   */
+  discoveryContext?: FinanceDiscoveryContext;
   /**
    * The reviewer's own past forecast record, rendered from the latest night-review
    * reflection. Historical statistics across scored calls — never current market or
@@ -662,6 +669,12 @@ export function reviewPrompt(payload: unknown): string {
       ? [
           "When worldContext is supplied, it lists opportunity candidates the overnight world scan found for topics whose declared proxy fund is this instrument (GLD holds gold, USO holds WTI futures, TLT holds long Treasuries). It is background, not evidence for this candidate: it is not a current quote, it does not satisfy the two-source requirement, it cannot raise conviction, and it never authorizes an order. Each entry is a hypothesis with a falsifier and a next check; if supplied packet facts already satisfy the falsifier, say so in the rationale. Its absence, or a note that the scan is stale, means no fresh world context — not that nothing is happening in the world.",
           `World opportunity context: ${JSON.stringify(payload.worldContext)}`,
+        ]
+      : []),
+    ...(isRecord(payload) && isRecord(payload.discoveryContext)
+      ? [
+          "When discoveryContext is supplied, it lists instrument-scoped hypotheses the system's active discovery scans found (relative-value pair dislocations, bottom-up tape anomalies, FDR-corrected return regressions and lead-lag precedence). It is background, not evidence for this candidate: it is not a current quote, it does not satisfy the two-source requirement, it cannot raise conviction, and it never authorizes an order. Treat each entry as a hypothesis with its own falsifier, state in the rationale if supplied packet facts already satisfy that falsifier, and do not read an empty list or a stale-scan note as proof that nothing is happening in the market.",
+          `Discovery context: ${JSON.stringify(payload.discoveryContext)}`,
         ]
       : []),
     "Deterministic opportunity context (not proof of positive expected return):",

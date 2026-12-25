@@ -319,3 +319,35 @@ it("shares one verified ledger snapshot across default fallback instruments", as
     vi.restoreAllMocks();
   }
 });
+
+describe("single opportunity discovery wiring", () => {
+  it("writes one discovery artifact only when opted in", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-one-wiring-"));
+    scopeDirectories.push(directory);
+    const latest = path.join(directory, "finance-discovery-latest.json");
+    const common = {
+      directory,
+      recordPath: path.join(directory, "samples.jsonl"),
+      instruments: [] as readonly string[],
+      env: {},
+      warn: () => {},
+      macroFor: async () => [],
+      newsFor: async () => ({ sourceId: "fixture", items: [] }),
+    };
+    const disabled = await runResearchBatch(common);
+    expect(disabled.discovery).toBeUndefined();
+    expect(fs.existsSync(latest)).toBe(false);
+
+    const enabled = await runResearchBatch({
+      ...common,
+      enableRelativeValueSignal: true,
+      enableOpportunityDiscovery: true,
+      peerBars: new Map(),
+    });
+    expect(enabled.discovery?.schemaVersion).toBe("lcx_finance_discovery_v1");
+    expect(fs.existsSync(latest)).toBe(true);
+    expect(fs.existsSync(path.join(directory, "pair-opportunities-latest.json"))).toBe(false);
+    expect(fs.existsSync(path.join(directory, "market-anomalies-latest.json"))).toBe(false);
+    expect(fs.existsSync(path.join(directory, "statistical-relations-latest.json"))).toBe(false);
+  });
+});

@@ -183,8 +183,78 @@ describe("declared strategy to daily execution", () => {
     );
     expect(result).toMatchObject({
       ok: true,
-      strategyExecution: { ruleId: "trend", lookbackMonths: 6 },
+      strategyExecution: { ruleId: "daily-trend", lookbackMonths: 6 },
     });
+  });
+  it("runs the declared selection and risk budget via a provenance-free controller plan when research has no plan", async () => {
+    const directory = await createUniverseDirectory("daily-strategy-rule-plan-");
+    const policyPath = path.join(directory, "execution-policy.json");
+    await fs.writeFile(policyPath, JSON.stringify({ accountId: "moomoo-fixture" }));
+    mocks.read.mockResolvedValue({
+      ledger: {
+        rules: [
+          {
+            ...rule,
+            ruleId: "trend_top1",
+            body: {
+              frozenRule: {
+                lookbackMonths: 12,
+                selection: { mode: "top_n_by_trailing_return", topN: 1, absoluteFilter: true },
+                riskBudget: {
+                  mode: "volatility_target",
+                  annualisedVolTarget: 0.26,
+                  maxExposure: 1,
+                },
+              },
+            },
+          },
+        ],
+      },
+    });
+    mocks.cycle.mockResolvedValue({
+      ok: true,
+      modelCalls: 0,
+      targets: [],
+      drift: [],
+      placed: [],
+      refusals: [],
+      researchCandidateWarnings: [],
+      researchCandidateCount: 0,
+      dataIssues: [],
+    });
+    const result = await runFinanceDailyCycleOperator([
+      "--mode",
+      "day",
+      "--venue",
+      "moomoo",
+      "--moomoo-mode",
+      "paper",
+      "--dir",
+      directory,
+      "--execution-policy",
+      policyPath,
+      "--as-of",
+      "2026-09-21T20:00:00Z",
+      "--json",
+    ]);
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    const call = mocks.cycle.mock.calls.at(-1)?.[0];
+    expect(call.trendStrategies).toEqual([
+      expect.objectContaining({
+        ruleId: "trend_top1",
+        selection: { mode: "top_n_by_trailing_return", topN: 1, absoluteFilter: true },
+        riskBudget: { mode: "volatility_target", annualisedVolTarget: 0.26, maxExposure: 1 },
+      }),
+    ]);
+    expect(call.portfolioPlan).toMatchObject({
+      venue: "moomoo",
+      accountId: "moomoo-fixture",
+      allocations: [{ strategyId: "trend_top1", budgetFraction: 1 }],
+      candidates: [],
+    });
+    expect(call.portfolioPlan.validUntil).toBeTruthy();
+    expect(call.portfolioPlan.provenance).toBeUndefined();
+    expect(call.portfolioPlan.allocationPolicy).toBeUndefined();
   });
   it("keeps a declared instrument list binding when no universe policy is written", async () => {
     const directory = await createUniverseDirectory("daily-strategy-declared-");

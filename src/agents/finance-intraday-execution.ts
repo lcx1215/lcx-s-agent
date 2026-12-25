@@ -65,6 +65,10 @@ import {
   type FinanceMoomooRunResult,
 } from "./finance-moomoo-run.js";
 import {
+  discoveryContextForInstrument,
+  readOpportunityDiscovery,
+} from "./finance-opportunity-discovery.js";
+import {
   readFinanceResearchPortfolioPlan,
   financeStrategyCapitalBudget,
   validateFinancePortfolioPlan,
@@ -1217,6 +1221,15 @@ export async function executeFinanceIntradayDecision(params: {
     let riskFractionOverride: number | undefined;
     /** The reviewed proposal, so a smaller sell tranche is not mistaken for a resize. */
     let reviewedRiskFraction: number | undefined;
+    // Observed broker cash from the account book read above (moomoo reports it; venues
+    // that do not keep the previous sizing). A buy larger than this is refused by the
+    // execution safety gate after the model review, so bound the entry here.
+    const observedCash =
+      typeof account.availableCash === "number" &&
+      Number.isFinite(account.availableCash) &&
+      account.availableCash > 0
+        ? account.availableCash
+        : undefined;
     const orderRequest = (price: number): FinanceAlpacaRunRequest => ({
       credentialStateDirectory: params.directory,
       createSafetyContext: params.controller.createSafetyContext,
@@ -1244,15 +1257,29 @@ export async function executeFinanceIntradayDecision(params: {
       market: { referencePrice: price, referencePriceAt: quote.referencePriceAt },
       equity: account.equity,
       ...(input.action === "buy" && !shortCover
-        ? {
-            committedInstrumentNotional: Math.max(
+        ? (() => {
+            const committed = Math.max(
               Math.abs(
                 account.positions.find((position) => position.instrument === input.instrument)
                   ?.marketValue ?? 0,
               ),
               Math.abs(brokerHeld * price),
-            ),
-          }
+            );
+            // The moomoo compiler has no paper-entry clamp of its own (the Alpaca compiler
+            // sizes a paper buy inside min(orderCap, instrumentCap - committed)). Bound the
+            // entry to the same headroom plus observed cash: an intraday entry sized only
+            // from the 1% risk fraction landed at ~2.5x the order cap and was refused by
+            // the execution budget after review (924 of 1005 outcomes, 2026-12-21..24).
+            const maxEntryNotional = Math.max(
+              0,
+              Math.min(
+                orderCaps.maxOrderNotional,
+                orderCaps.maxInstrumentNotional - committed,
+                observedCash ?? Number.POSITIVE_INFINITY,
+              ),
+            );
+            return { committedInstrumentNotional: committed, maxEntryNotional };
+          })()
         : {}),
       runAuthorizationId: `intraday-paper:${input.sessionDate}:${input.signalId}`,
       ...(capitalBudget === undefined
@@ -1442,6 +1469,16 @@ export async function executeFinanceIntradayDecision(params: {
         instruments: [input.instrument],
         asOf: new Date(reviewAtMs).toISOString(),
       });
+      // Active discovery context on every intraday review, scoped to this instrument. One
+      // artifact, one freshness rule. Context only: hypotheses with falsifiers, never a second
+      // source, conviction raise, or authority.
+      const discovery = readOpportunityDiscovery({
+        directory: params.directory,
+        at: new Date(reviewAtMs).toISOString(),
+      });
+      const discoveryContext = discovery
+        ? discoveryContextForInstrument(discovery, input.instrument)
+        : undefined;
       const reviewQuoteIssue = executionQuoteIssue(quote, reviewAtMs);
       if (reviewQuoteIssue !== null) {
         const outcome = await appendOutcome({
@@ -1472,6 +1509,7 @@ export async function executeFinanceIntradayDecision(params: {
         ...(decisionHistory ? { decisionHistory } : {}),
         trackRecord,
         ...(worldContext ? { worldContext } : {}),
+        ...(discoveryContext ? { discoveryContext } : {}),
         asOf: new Date(reviewAtMs).toISOString(),
         signalAnchor: input.signalId,
         ruleIds: [input.strategyRule],

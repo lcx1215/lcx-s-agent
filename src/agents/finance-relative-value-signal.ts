@@ -87,8 +87,16 @@ function silentSignal(sourceId: string, observedAt: string, ref: string): Financ
   };
 }
 
+/**
+ * Sample-size-appropriate 5% intercept-only Dickey-Fuller critical value: -2.86 asymptotic,
+ * ~-2.89 at n=60, ~-2.93 at n=50. -2.58 is the ~10% cutoff and would admit a unit root.
+ */
+export function dfCriticalValue(dfObservations: number): number {
+  return dfObservations >= 100 ? -2.87 : dfObservations >= 60 ? -2.89 : -2.93;
+}
+
 /** Log of each close, so a %-size spread is measured in levels rather than raw price units. */
-function logSeries(closes: readonly number[]): number[] {
+export function logSeries(closes: readonly number[]): number[] {
   return closes.map((close) => Math.log(close));
 }
 
@@ -98,7 +106,7 @@ function logSeries(closes: readonly number[]): number[] {
  * a fresher live-EOD series for one instrument can never be paired with a stale bar-ledger series
  * for its peer. Duplicate dates within one series keep the last close.
  */
-function alignByDate(
+export function alignByDate(
   a: readonly RelativeValueBar[],
   b: readonly RelativeValueBar[],
   window: number,
@@ -123,7 +131,7 @@ function alignByDate(
   };
 }
 
-function meanAndStd(values: readonly number[]): { mean: number; std: number } {
+export function meanAndStd(values: readonly number[]): { mean: number; std: number } {
   const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
   const variance = values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length;
   return { mean, std: Math.sqrt(variance) };
@@ -135,7 +143,7 @@ function meanAndStd(values: readonly number[]): { mean: number; std: number } {
  * a random-walk / trending spread does not. Returns undefined when too few points remain or the
  * regressor has no variation.
  */
-function adfTStatistic(series: readonly number[]): number | undefined {
+export function adfTStatistic(series: readonly number[]): number | undefined {
   const n = series.length - 1;
   if (n < 12) {
     return undefined;
@@ -307,10 +315,7 @@ export function relativeValueSpreadSignal(
   // process look non-stationary) for a unit root. A trending ratio stays silent.
   const adfHistory = spread.slice(0, -1);
   const dfObservations = adfHistory.length - 1;
-  // Sample-size-appropriate 5% intercept-only DF critical value (-2.86 asymptotic, ~-2.89 at
-  // n=60, ~-2.93 at n=50); -2.58 is the ~10% cutoff and would admit a unit root.
-  const effectiveStationarityT =
-    options.stationarityT ?? (dfObservations >= 100 ? -2.87 : dfObservations >= 60 ? -2.89 : -2.93);
+  const effectiveStationarityT = options.stationarityT ?? dfCriticalValue(dfObservations);
   const adfT = adfTStatistic(adfHistory);
   if (adfT === undefined || adfT > effectiveStationarityT) {
     return silentSignal(

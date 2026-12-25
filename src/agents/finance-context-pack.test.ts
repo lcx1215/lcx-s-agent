@@ -330,6 +330,94 @@ describe("finance context pack", () => {
     });
     expect(pack.text).toContain("prior thesis from the journal");
   });
+
+  it("does not block on a cash-only non-material reconciliation gap when positions reconcile", async () => {
+    await appendFinanceBrokerHistory(directory, {
+      kind: "broker_history",
+      accountId: "A1",
+      venue: "moomoo:paper",
+      query: "reconciliation:2026-11-02T12:00:00.000Z",
+      cursor: "",
+      payload: [
+        {
+          status: "unresolved",
+          issues: ["cash_difference"],
+          differences: [],
+          positionDifferences: [],
+          positionsReconciled: true,
+          cashBasis: "unresolved",
+          cashDifference: 3_120.432,
+          tolerance: {
+            cashToleranceUsd: 99.64,
+            cashWithinTolerance: false,
+            quantityBreaks: 0,
+            material: false,
+            cashGapLikelyNonTradeEvent: true,
+          },
+          observedAt: "2026-11-02T11:59:00.000Z",
+        },
+      ],
+    });
+    const pack = await buildFinanceContextPack({
+      directory,
+      accountId: "A1",
+      venue: "moomoo",
+      moomooMode: "paper",
+      asOf: "2026-11-02T12:00:00.000Z",
+      maxChars: 2_000,
+    });
+    expect(pack.moneyReconciliation).toMatchObject({
+      status: "explained",
+      blocking: false,
+      cashDifference: 3_120.432,
+    });
+  });
+
+  it("still blocks when a cash difference accompanies position or material quantity breaks", async () => {
+    for (const override of [
+      {
+        positionDifferences: [{ instrument: "AAPL", ledgerQuantity: 0, brokerQuantity: 5 }],
+        positionsReconciled: false,
+        tolerance: { quantityBreaks: 1, material: true },
+      },
+      {
+        positionDifferences: [],
+        positionsReconciled: true,
+        tolerance: { quantityBreaks: 0, material: true },
+      },
+    ]) {
+      await appendFinanceBrokerHistory(directory, {
+        kind: "broker_history",
+        accountId: "A1",
+        venue: "moomoo:paper",
+        query: `reconciliation:${JSON.stringify(override.tolerance)}`,
+        cursor: "",
+        payload: [
+          {
+            status: "unresolved",
+            issues: ["cash_difference"],
+            differences: [],
+            cashBasis: "unresolved",
+            cashDifference: 5_000,
+            observedAt: new Date().toISOString(),
+            ...override,
+          },
+        ],
+      });
+      const pack = await buildFinanceContextPack({
+        directory,
+        accountId: "A1",
+        venue: "moomoo",
+        moomooMode: "paper",
+        asOf: new Date(Date.now() + 1_000).toISOString(),
+        maxChars: 2_000,
+      });
+      expect(pack.moneyReconciliation).toMatchObject({
+        status: "unresolved",
+        blocking: true,
+      });
+    }
+  });
 });
 
 function strategyRule(params: {
