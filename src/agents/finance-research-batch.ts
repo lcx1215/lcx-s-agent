@@ -16,8 +16,8 @@
  * model's mood rather than the signal's accuracy.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { readFinanceBarLedger, type FinanceBar } from "./finance-bar-ledger.js";
 import { chartStructureSignal, computeChartStructure } from "./finance-chart-structure.js";
 import { resolveFinanceCredentialEnv } from "./finance-credential-env.js";
@@ -46,6 +46,11 @@ import {
   runFinanceMarketCollectionRefresh,
 } from "./finance-market-collection-registry.js";
 import { newsSentimentSignal } from "./finance-news-sentiment-signal.js";
+import {
+  FINANCE_DISCOVERY_ARTIFACT,
+  runOpportunityDiscovery,
+  type FinanceDiscovery,
+} from "./finance-opportunity-discovery.js";
 import { createRegisteredCapabilityAdapters } from "./finance-registered-capability-adapters.js";
 import {
   relativeValueSpreadSignal,
@@ -800,6 +805,12 @@ export async function runResearchBatch(
      * pattern unless it opts in).
      */
     enableRelativeValueSignal?: boolean;
+    /**
+     * Run the single active-discovery pipeline over the same `peerBars` (default false):
+     * pairs, bottom-up anomalies and FDR-corrected statistical relations, written as ONE
+     * `finance-discovery-latest.json` artifact. Open questions only, no execution authority.
+     */
+    enableOpportunityDiscovery?: boolean;
     warn?: (message: string) => void;
     /** Stamped on every record so settlement can score a shorter horizon than the default. */
     horizonDays?: number;
@@ -811,6 +822,7 @@ export async function runResearchBatch(
   requested: number;
   recorded: readonly BatchRecord[];
   skipped: number;
+  discovery?: FinanceDiscovery;
 }> {
   const env = (resolveFinanceCredentialEnv(params.env ?? process.env) ?? {}) as Record<
     string,
@@ -904,6 +916,16 @@ export async function runResearchBatch(
     appendFileSync(recordPath, recorded.map((r) => JSON.stringify(r)).join("\n") + "\n");
   }
 
+  let discovery: FinanceDiscovery | undefined;
+  if (params.enableOpportunityDiscovery === true && peerBars !== undefined) {
+    discovery = runOpportunityDiscovery(peerBars, asOf);
+    const payload = `${JSON.stringify(discovery, null, 2)}\n`;
+    const stateDir = resolveFinanceStateDir({ directory: params.directory }).directory;
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, `finance-discovery-${day}.json`), payload, { mode: 0o600 });
+    writeFileSync(join(stateDir, FINANCE_DISCOVERY_ARTIFACT), payload, { mode: 0o600 });
+  }
+
   return {
     asOf,
     recordPath,
@@ -911,5 +933,6 @@ export async function runResearchBatch(
     requested: requested.length,
     recorded,
     skipped,
+    ...(discovery === undefined ? {} : { discovery }),
   };
 }
