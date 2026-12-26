@@ -2324,6 +2324,7 @@ export async function buildFinanceNightReviewEvidence(params: {
                     directory: params.directory,
                     accountId,
                     asOf: params.asOf,
+                    ...(preferredVenue === undefined ? {} : { venue: preferredVenue }),
                     researchWorkspaceDir: params.researchWorkspaceDir,
                   }),
                   history: readFinanceDailyDecisionHistory({

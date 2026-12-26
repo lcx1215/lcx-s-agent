@@ -880,7 +880,7 @@ export async function runResearchBatch(
       }
     });
 
-  const barFor = params.barFor ?? defaultBarFor(params.directory, todo);
+  const barFor = params.barFor ?? defaultBarFor(params.directory, requested);
   // Opt-in only, same precedent as macroFor/newsFor/insiderFor: absent (the default) means the
   // relative-value source is simply not present for this batch, not a forced extra read for
   // every existing caller that has never heard of it. `enableRelativeValueSignal: true` builds

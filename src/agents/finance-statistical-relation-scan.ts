@@ -56,8 +56,6 @@ export type StatisticalRelationScanOptions = Readonly<{
   historyWindow?: number;
   /** Correlation screen threshold on returns before running the full battery. Default 0.45. */
   screenCorrelation?: number;
-  /** Max pairs sent through the full battery (bounds cost on a large pool). Default 12. */
-  maxCandidates?: number;
   /** Max findings emitted. Default 8. */
   maxItems?: number;
   /** FDR alpha. Default 0.05. */
@@ -124,7 +122,6 @@ export function scanStatisticalRelations(
     observedAt: options.observedAt,
     historyWindow: options.historyWindow ?? 120,
     screenCorrelation: options.screenCorrelation ?? 0.45,
-    maxCandidates: options.maxCandidates ?? 12,
     maxItems: options.maxItems ?? 8,
     alpha: options.alpha ?? 0.05,
     maxLag: options.maxLag ?? 3,
@@ -136,8 +133,6 @@ export function scanStatisticalRelations(
     Number.isFinite(cfg.screenCorrelation) &&
     cfg.screenCorrelation > 0 &&
     cfg.screenCorrelation < 1 &&
-    Number.isInteger(cfg.maxCandidates) &&
-    cfg.maxCandidates >= 0 &&
     Number.isInteger(cfg.maxItems) &&
     cfg.maxItems >= 0 &&
     Number.isFinite(cfg.alpha) &&
@@ -269,9 +264,9 @@ export function scanStatisticalRelations(
   candidates.sort(
     (x, y) => y.absCorr - x.absCorr || x.a.localeCompare(y.a) || x.b.localeCompare(y.b),
   );
-  const shortlist = candidates.slice(0, cfg.maxCandidates);
-  // Do NOT return early here: univariate data-profile findings were already collected above,
-  // and a single-instrument pool has no pairs to screen but still has a profile to report.
+  // Do NOT cut down to a top-K shortlist by |r|: selection on the correlation statistic
+  // followed by FDR correction on only the selected pairs understates the false-discovery
+  // rate for concurrent, lead-lag and Granger tests alike. Evaluate every screened pair.
 
   type Evaluated = {
     candidate: Candidate;
@@ -284,7 +279,7 @@ export function scanStatisticalRelations(
     pValues: number[];
   };
   const evaluated: Evaluated[] = [];
-  for (const candidate of shortlist) {
+  for (const candidate of candidates) {
     const corr = safe(() => correlationTest(candidate.retsA, candidate.retsB));
     const regress = safe(() => regressionDiagnostics(candidate.retsA, candidate.retsB));
     const spurious = safe(() => spuriousRegressionCheck(candidate.aligned.a, candidate.aligned.b));
@@ -318,13 +313,10 @@ export function scanStatisticalRelations(
       pValues,
     });
   }
-  // The correlation screen itself is data-dependent: shortlisting the top `maxCandidates` by
-  // |r| before BH would understate q-values for pairs that cleared the correlation screen but
-  // fell outside the shortlist. Correct correlation p-values across ALL screened candidates
-  // (the full correlation family). The confirmatory tests (OLS slope, every searched lag, both
-  // Granger directions) are corrected together across every pair in the evaluated shortlist so
-  // nothing is corrected per pair or per lag alone. No relation findings are emitted if either
-  // correction fails.
+  // Correct every p-value from the search across the complete screened-pair family: the
+  // correlation screen, OLS slope, every searched lead/lag, and both Granger directions. No
+  // top-K shortlist is cut by |r| before correction, and nothing is corrected per pair or per
+  // lag alone. No relation findings are emitted if either BH family fails.
   const corrFdr =
     candidates.length > 0
       ? safe(() =>

@@ -209,41 +209,41 @@ describe("scanStatisticalRelations", () => {
       }
       return { a: toBars(a), b: toBars(b) };
     };
-    // Two non-overlapping pairs (disjoint instruments avoid cross-finding dedup).
-    // Both clear screenCorrelation so both belong to the screened BH family, while
-    // maxCandidates=1 keeps only pair 1 in the confirmatory shortlist.
+    // Two non-overlapping pairs (disjoint instruments avoid cross-finding dedup); both clear
+    // screenCorrelation and belong to the same full screened BH family.
     const p1 = makePair(0.42, 101, 202);
     const p2 = makePair(0.34, 303, 404);
+    const p3 = makePair(0.12, 505, 606);
     const pool = new Map<string, readonly RelativeValueBar[]>([
       ["AAA", p1.a],
       ["BBB", p1.b],
       ["CCC", p2.a],
       ["DDD", p2.b],
     ]);
-    const readTopFinding = (maxCandidates: number) =>
-      scanStatisticalRelations(pool, {
+    const poolWithWeakPair = new Map([...pool, ["EEE", p3.a], ["FFF", p3.b]]);
+    const readTopFinding = (input: typeof pool) =>
+      scanStatisticalRelations(input, {
         observedAt: OBSERVED_AT,
         screenCorrelation: 0.05,
-        maxCandidates,
         // maxItems=2 keeps profileBudget=0 so profile findings cannot consume instruments.
         maxItems: 2,
         maxStalenessDays: 150,
         alpha: 0.5,
       }).find((f) => f.kind === "concurrent_relation");
-    const topOne = readTopFinding(1);
-    const topWide = readTopFinding(20);
-    expect(topOne).toBeDefined();
-    expect(topWide?.id).toBe(topOne!.id);
     const readQ = (evidence: readonly string[]) => {
       const match = evidence[1].match(/raw p=([0-9.]+), FDR q=([0-9.]+)/u);
       expect(match).not.toBeNull();
-      return { rawP: match![1], qCorr: match![2] };
+      return { rawP: Number(match![1]), qCorr: Number(match![2]) };
     };
-    const one = readQ(topOne!.evidence);
-    const all = readQ(topWide!.evidence);
-    expect(one.qCorr).toBe(all.qCorr);
-    // With multiple screened candidates, the top pair's BH q is penalised above raw p
-    // (old code used the 1-pair shortlist so q == raw p at maxCandidates=1).
-    expect(one.qCorr).not.toBe(one.rawP);
+    const base = readTopFinding(pool);
+    const expanded = readTopFinding(poolWithWeakPair);
+    expect(base).toBeDefined();
+    expect(expanded?.id).toBe(base!.id);
+    const one = readQ(base!.evidence);
+    const all = readQ(expanded!.evidence);
+    // Every screened pair contributes to the BH family, including weak pairs that would
+    // have been cut by a top-K shortlist.
+    expect(one.qCorr).toBeGreaterThan(one.rawP);
+    expect(all.qCorr).toBeGreaterThanOrEqual(one.qCorr);
   });
 });
