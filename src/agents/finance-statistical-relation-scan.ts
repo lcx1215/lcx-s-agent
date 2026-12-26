@@ -139,7 +139,7 @@ export function scanStatisticalRelations(
     cfg.alpha > 0 &&
     cfg.alpha < 1 &&
     Number.isInteger(cfg.maxLag) &&
-    cfg.maxLag >= 0 &&
+    cfg.maxLag >= 1 &&
     Number.isFinite(cfg.maxStalenessDays) &&
     cfg.maxStalenessDays >= 0;
   if (!coherent) {
@@ -437,32 +437,28 @@ export function scanStatisticalRelations(
     }
   }
 
-  // Reserve a majority of the budget for discovered relationships -- the profile is context,
-  // not the point of the scan. Otherwise a market with many fat-tailed names would crowd out
-  // every regression and lead-lag finding.
+  // Emit relationships before data profiles: a tail profile scores log(4) ~= 1.386, above any
+  // concurrent relation's r^2 <= 1, so a single sort would let profiles claim both instruments
+  // of a significant pair and crowd out the relationship. Profiles are context, not the point.
   const profileBudget = Math.min(2, Math.floor(cfg.maxItems / 3));
   findings.sort((x, y) => y.score - x.score || x.finding.id.localeCompare(y.finding.id));
   const used = new Set<string>();
   const emitted: StatisticalFinding[] = [];
-  let profileCount = 0;
-  for (const entry of findings) {
-    if (emitted.length >= cfg.maxItems) {
-      break;
+  const emit = (entries: readonly (typeof findings)[number][]) => {
+    for (const entry of entries) {
+      if (emitted.length >= cfg.maxItems) {
+        return;
+      }
+      if (entry.finding.instruments.some((name) => used.has(name))) {
+        continue;
+      }
+      for (const name of entry.finding.instruments) {
+        used.add(name);
+      }
+      emitted.push(entry.finding);
     }
-    const isProfile = entry.finding.kind === "data_profile";
-    if (isProfile && profileCount >= profileBudget) {
-      continue;
-    }
-    if (entry.finding.instruments.some((name) => used.has(name))) {
-      continue;
-    }
-    for (const name of entry.finding.instruments) {
-      used.add(name);
-    }
-    if (isProfile) {
-      profileCount += 1;
-    }
-    emitted.push(entry.finding);
-  }
+  };
+  emit(findings.filter((entry) => entry.finding.kind !== "data_profile"));
+  emit(findings.filter((entry) => entry.finding.kind === "data_profile").slice(0, profileBudget));
   return emitted;
 }

@@ -132,6 +132,7 @@ describe("scanStatisticalRelations", () => {
       ["BBB", toBars(b)],
     ]);
     expect(scanStatisticalRelations(pool, { observedAt: OBSERVED_AT, alpha: 0 })).toEqual([]);
+    expect(scanStatisticalRelations(pool, { observedAt: OBSERVED_AT, maxLag: 0 })).toEqual([]);
   });
 
   it("names the Granger driver and lag-consistent direction as the leader", () => {

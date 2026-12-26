@@ -84,6 +84,11 @@ describe("single opportunity discovery pipeline", () => {
       expect(stale!.relations).toEqual([]);
       expect(stale!.note).toContain("not used");
       expect(discoveryContextForInstrument(stale!, "AAA").notes).toEqual([stale!.note]);
+      const future = readOpportunityDiscovery({ directory, at: "2026-12-24T00:00:00.000Z" });
+      expect(future!.pairs).toEqual([]);
+      expect(future!.anomalies).toEqual([]);
+      expect(future!.relations).toEqual([]);
+      expect(future!.note).toContain("newer than the requested as-of");
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }

@@ -102,13 +102,17 @@ export function readOpportunityDiscovery(params: {
   const base = parsed as FinanceDiscovery;
   const ageHours = (Date.parse(params.at) - Date.parse(base.asOf)) / 3_600_000;
   const maxAgeHours = params.maxAgeHours ?? 24;
-  if (!Number.isFinite(ageHours) || ageHours > maxAgeHours) {
+  if (!Number.isFinite(ageHours) || ageHours < 0 || ageHours > maxAgeHours) {
     return {
       ...base,
       pairs: [],
       anomalies: [],
       relations: [],
-      note: `discovery artifact is ${Number.isFinite(ageHours) ? Math.round(ageHours) : "an unknown number of"} hours old; not used`,
+      note: !Number.isFinite(ageHours)
+        ? "discovery artifact has an unreadable timestamp; not used"
+        : ageHours < 0
+          ? "discovery artifact is newer than the requested as-of; not used"
+          : `discovery artifact is ${Math.round(ageHours)} hours old; not used`,
     };
   }
   return base;
