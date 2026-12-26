@@ -9,6 +9,11 @@ const mocks = vi.hoisted(() => ({
   execute: vi.fn(),
   record: vi.fn(),
   controller: vi.fn(),
+  moomooController: vi.fn(),
+}));
+vi.mock("./finance-moomoo-cycle-controller.js", async (original) => ({
+  ...(await original<typeof import("./finance-moomoo-cycle-controller.js")>()),
+  createFinanceMoomooCycleController: mocks.moomooController,
 }));
 vi.mock("./finance-intraday-position.js", () => ({
   readFinanceRetiredIntradayExitTargets: mocks.targets,
@@ -214,5 +219,108 @@ it.each([
     expect(mocks.controller).not.toHaveBeenCalled();
     expect(mocks.monitor).not.toHaveBeenCalled();
     expect(mocks.execute).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["paper", "live", "bare"] as const)(
+  "canonicalizes split moomoo venue arguments (%s) and threads venue through retired exit stages",
+  async (moomooMode) => {
+    mocks.session.mockResolvedValue({ status: "cash_session_open" });
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "retired-moomoo-"));
+    directories.push(directory);
+    const policyFile = path.join(directory, "policy.json");
+    fs.writeFileSync(
+      policyFile,
+      JSON.stringify({
+        schemaVersion: "lcx_moomoo_cycle_policy_v1",
+        accountId: "moomoo-acc",
+        planId: "plan",
+        revision: "v1",
+        peakEquity: 1_000_000,
+        peakScope: "account",
+        unhedged: true,
+        authorizationMode: "until_expiry",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+        maxPortfolioDrawdownFraction: 0.2,
+        maxGrossExposure: 1_000_000,
+      }),
+    );
+    const options = parseFinanceSchedulerArgs([
+      "--loop",
+      "--intraday-monitor",
+      "--place",
+      "--venue",
+      "moomoo:paper",
+      "--execution-policy",
+      policyFile,
+      "--execution-max-age-ms",
+      "30000",
+      "--max-order-notional",
+      "1000",
+      "--max-instrument-notional",
+      "5000",
+      "--max-orders",
+      "8",
+    ]);
+    // `--moomoo-mode` is not a CLI parser flag; runtime venue switching rewrites
+    // `extraArgs` after parsing. Seed split extraArgs there to mirror runtime state.
+    options.extraArgs[options.extraArgs.indexOf("--venue") + 1] = "moomoo";
+    if (moomooMode !== "bare") {
+      options.extraArgs.push("--moomoo-mode", moomooMode);
+    }
+    if (!options.intraday) {
+      throw new Error("missing intraday config");
+    }
+    options.intraday = {
+      ...options.intraday,
+      instrumentSource: "active_rule",
+      instruments: [],
+      executionInstruments: [],
+      place: false,
+      placementEligibility: "active_rule_unavailable",
+    };
+    const canonicalVenue = moomooMode === "live" ? "moomoo:live" : "moomoo:paper";
+    const contract = {
+      ruleId: "retired-moomoo-rule",
+      intervalSeconds: 300,
+      feed: "iex",
+      openingRangeBars: 6,
+      rewardRisk: 2,
+    };
+    mocks.targets.mockResolvedValue([{ instrument: "SPY", quantity: 1, contract }]);
+    mocks.moomooController.mockReturnValue({
+      accountId: "moomoo-acc",
+      venue: canonicalVenue,
+    });
+    const outcome = {
+      signalId: "retired-moomoo-signal",
+      status: "placed",
+      receiptId: "r",
+      reasons: [],
+    };
+    mocks.monitor.mockResolvedValue({
+      status: "sell_already_terminal",
+      decision: { input: { action: "sell" } },
+      outcome,
+    });
+    mocks.record.mockResolvedValue({ status: "registered" });
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    await runFinanceRetiredIntradayExitTick({
+      root: { directory, source: "explicit" as const },
+      options,
+      signal: AbortSignal.timeout(5000),
+      resolveMarketSession: async () => null,
+    });
+    expect(mocks.targets).toHaveBeenCalledWith(directory, "moomoo-acc", canonicalVenue);
+    expect(mocks.moomooController).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: moomooMode === "live" ? "live" : "paper" }),
+    );
+    expect(mocks.monitor).toHaveBeenCalledWith(
+      expect.objectContaining({ venue: canonicalVenue, exitOnly: true }),
+    );
+    expect(mocks.record).toHaveBeenCalledWith(
+      expect.objectContaining({ accountId: "moomoo-acc", venue: canonicalVenue, outcome }),
+    );
   },
 );

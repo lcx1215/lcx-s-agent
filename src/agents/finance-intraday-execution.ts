@@ -539,7 +539,7 @@ async function strategyBindingIssue(
     const decisions = await readFinanceIntradayDecisions(directory, {
       instrument: decision.input.instrument,
     });
-    const receipts = receiptsForIntradayStrategy(records.receipts, accountId).filter(
+    const receipts = receiptsForIntradayStrategy(records.receipts, accountId, venue).filter(
       (receipt) => receipt.instrument === decision.input.instrument,
     );
     const boundReceipts = receipts.filter((receipt) =>
@@ -611,6 +611,8 @@ type MeasuredEdgeReader = (
   Readonly<{
     status: string;
     accounts?: readonly Readonly<{
+      accountId?: string;
+      venue?: string;
       methodPerformance?: Readonly<{ methods: readonly MeasuredEdgeMethod[] }>;
     }>[];
   }>
@@ -625,7 +627,13 @@ const readMeasuredEdge: MeasuredEdgeReader = async (directory, asOf) => {
     status: feedback.status,
     accounts: feedback.accounts.flatMap((account) =>
       "methodPerformance" in account
-        ? [{ methodPerformance: { methods: account.methodPerformance.methods } }]
+        ? [
+            {
+              accountId: account.accountId,
+              venue: account.venue,
+              methodPerformance: { methods: account.methodPerformance.methods },
+            },
+          ]
         : [],
     ),
   };
@@ -651,6 +659,7 @@ export async function measureEdge(
   directory: string,
   input: FinanceIntradayDecisionRecord["input"],
   read: MeasuredEdgeReader = readMeasuredEdge,
+  scope?: Readonly<{ venue?: string; accountId?: string }>,
 ): Promise<MeasuredEdge | undefined> {
   const binding = input.strategyBinding;
   if (!binding) {
@@ -661,9 +670,18 @@ export async function measureEdge(
     if (feedback.status !== "present") {
       return undefined;
     }
-    const methods = (feedback.accounts ?? []).flatMap(
-      (account) => account.methodPerformance?.methods ?? [],
-    );
+    // Method cohorts are venue/account-specific: never resize or block an entry on one venue
+    // with closed lots measured on another venue's account.
+    const accounts = (feedback.accounts ?? []).filter((account) => {
+      if (scope?.venue !== undefined && account.venue !== scope.venue) {
+        return false;
+      }
+      if (scope?.accountId !== undefined && account.accountId !== scope.accountId) {
+        return false;
+      }
+      return true;
+    });
+    const methods = accounts.flatMap((account) => account.methodPerformance?.methods ?? []);
     const method = methods.find(
       (candidate) =>
         candidate.ruleId === input.strategyRule &&
@@ -1335,7 +1353,10 @@ export async function executeFinanceIntradayDecision(params: {
     // Conditional sizing applies to new entries only; exits and covers are bound to the
     // owned quantity. A missing cohort leaves the declared fraction untouched.
     if ((input.action === "buy" && !shortCover) || shortOpen) {
-      measuredEdge = await measureEdge(params.directory, input);
+      measuredEdge = await measureEdge(params.directory, input, readMeasuredEdge, {
+        venue,
+        accountId: params.controller.accountId,
+      });
       riskFractionMultiplier =
         measuredEdge !== undefined && measuredEdge.multiplier < 1
           ? measuredEdge.multiplier

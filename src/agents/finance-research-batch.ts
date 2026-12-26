@@ -917,7 +917,14 @@ export async function runResearchBatch(
   }
 
   let discovery: FinanceDiscovery | undefined;
-  if (params.enableOpportunityDiscovery === true && peerBars !== undefined) {
+  // A same-day retry with an empty `todo` auto-derives an empty peerBars map from `todo`;
+  // never let that overwrite a valid earlier discovery artifact for the day. An explicit
+  // caller-supplied `params.peerBars` pool is honoured as given.
+  if (
+    params.enableOpportunityDiscovery === true &&
+    peerBars !== undefined &&
+    (params.peerBars !== undefined || peerBars.size > 0)
+  ) {
     discovery = runOpportunityDiscovery(peerBars, asOf);
     const payload = `${JSON.stringify(discovery, null, 2)}\n`;
     const stateDir = resolveFinanceStateDir({ directory: params.directory }).directory;

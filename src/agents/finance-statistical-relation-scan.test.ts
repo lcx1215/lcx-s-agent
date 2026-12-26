@@ -133,4 +133,117 @@ describe("scanStatisticalRelations", () => {
     ]);
     expect(scanStatisticalRelations(pool, { observedAt: OBSERVED_AT, alpha: 0 })).toEqual([]);
   });
+
+  it("names the Granger driver and lag-consistent direction as the leader", () => {
+    const lcg = (seed: number) => {
+      let s = seed >>> 0;
+      return () => {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 2 ** 32 - 0.5;
+      };
+    };
+    const n = 200;
+    const lag = 3;
+    const u = lcg(42);
+    const v = lcg(777);
+    const retsA = Array.from({ length: n }, () => u() * 0.02);
+    const retsB = Array.from({ length: n }, (_, i) =>
+      i >= lag ? 1.1 * retsA[i - lag] + v() * 0.008 : v() * 0.008,
+    );
+    const toCloses = (rets: readonly number[]) => {
+      const out = [100];
+      for (const r of rets) {
+        out.push(out.at(-1)! * (1 + r));
+      }
+      return out;
+    };
+    const calendar = dates(n, "2026-06-01");
+    const observedAt = new Date(Date.parse("2026-06-01T00:00:00Z") + n * 86_400_000).toISOString();
+    const a = toCloses(retsA);
+    const b = toCloses(retsB);
+    const forward = scanStatisticalRelations(
+      new Map([
+        ["AAA", toBars(a, calendar)],
+        ["BBB", toBars(b, calendar)],
+      ]),
+      { observedAt, screenCorrelation: 0.0001 },
+    ).filter((f) => f.kind === "lead_lag_relation");
+    expect(forward.map((f) => f.label)).toEqual([
+      expect.stringContaining(
+        "AAA shows statistical predictive precedence over BBB (leader leads by 3 session(s)",
+      ),
+    ]);
+
+    const swapped = scanStatisticalRelations(
+      new Map([
+        ["AAA", toBars(b, calendar)],
+        ["BBB", toBars(a, calendar)],
+      ]),
+      { observedAt, screenCorrelation: 0.0001 },
+    ).filter((f) => f.kind === "lead_lag_relation");
+    expect(swapped.map((f) => f.label)).toEqual([
+      expect.stringContaining(
+        "BBB shows statistical predictive precedence over AAA (leader leads by 3 session(s)",
+      ),
+    ]);
+  });
+
+  it("keeps correlation FDR q-values independent of the top-K shortlist cut", () => {
+    const rng = (seed: number) => {
+      let s = seed >>> 0;
+      return () => {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 2 ** 32 - 0.5;
+      };
+    };
+    const makePair = (rho: number, seedA: number, seedB: number, n = 60) => {
+      const rA = rng(seedA);
+      const rB = rng(seedB);
+      const a = [100];
+      const b = [100];
+      for (let i = 0; i < n; i += 1) {
+        const ra = rA();
+        const rb = rho * ra + Math.sqrt(1 - rho * rho) * rB();
+        a.push(a.at(-1)! * (1 + ra * 0.03));
+        b.push(b.at(-1)! * (1 + rb * 0.03));
+      }
+      return { a: toBars(a), b: toBars(b) };
+    };
+    // Two non-overlapping pairs (disjoint instruments avoid cross-finding dedup).
+    // Both clear screenCorrelation so both belong to the screened BH family, while
+    // maxCandidates=1 keeps only pair 1 in the confirmatory shortlist.
+    const p1 = makePair(0.42, 101, 202);
+    const p2 = makePair(0.34, 303, 404);
+    const pool = new Map<string, readonly RelativeValueBar[]>([
+      ["AAA", p1.a],
+      ["BBB", p1.b],
+      ["CCC", p2.a],
+      ["DDD", p2.b],
+    ]);
+    const readTopFinding = (maxCandidates: number) =>
+      scanStatisticalRelations(pool, {
+        observedAt: OBSERVED_AT,
+        screenCorrelation: 0.05,
+        maxCandidates,
+        // maxItems=2 keeps profileBudget=0 so profile findings cannot consume instruments.
+        maxItems: 2,
+        maxStalenessDays: 150,
+        alpha: 0.5,
+      }).find((f) => f.kind === "concurrent_relation");
+    const topOne = readTopFinding(1);
+    const topWide = readTopFinding(20);
+    expect(topOne).toBeDefined();
+    expect(topWide?.id).toBe(topOne!.id);
+    const readQ = (evidence: readonly string[]) => {
+      const match = evidence[1].match(/raw p=([0-9.]+), FDR q=([0-9.]+)/u);
+      expect(match).not.toBeNull();
+      return { rawP: match![1], qCorr: match![2] };
+    };
+    const one = readQ(topOne!.evidence);
+    const all = readQ(topWide!.evidence);
+    expect(one.qCorr).toBe(all.qCorr);
+    // With multiple screened candidates, the top pair's BH q is penalised above raw p
+    // (old code used the 1-pair shortlist so q == raw p at maxCandidates=1).
+    expect(one.qCorr).not.toBe(one.rawP);
+  });
 });

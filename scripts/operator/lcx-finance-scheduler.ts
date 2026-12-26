@@ -4553,11 +4553,21 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
       // declared venue; both schemas carry `accountId`.
       const venueArg = args[args.indexOf("--venue") + 1] ?? "paper";
       const broker = venueArg === "paper" ? "alpaca" : venueBroker(venueArg);
+      const modeArgIndex = args.indexOf("--moomoo-mode");
+      const moomooModeArg = modeArgIndex >= 0 ? args[modeArgIndex + 1] : undefined;
       const accountId =
         broker === "moomoo"
           ? financeMoomooCyclePolicySchema.parse(policy).accountId
           : financeAlpacaCyclePolicySchema.parse(policy).accountId;
-      const venueLabel = broker === "moomoo" ? venueArg : "alpaca:paper";
+      // Canonical venue label (`moomoo:paper` / `moomoo:live`), never bare `moomoo`: receipts
+      // and readers scope on the broker:mode label. Split form `--venue moomoo --moomoo-mode live`
+      // must not fall back to paper.
+      const venueLabel =
+        broker === "moomoo"
+          ? venueArg === "moomoo:live" || (venueArg === "moomoo" && moomooModeArg === "live")
+            ? "moomoo:live"
+            : "moomoo:paper"
+          : "alpaca:paper";
       const retiredTargets = await readFinanceRetiredIntradayExitTargets(
         context.root.directory,
         accountId,
@@ -4593,7 +4603,7 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
                   directory: context.root.directory,
                   policy,
                   instruments: [target.instrument],
-                  mode: venueArg === "moomoo:live" ? "live" : "paper",
+                  mode: venueLabel === "moomoo:live" ? "live" : "paper",
                   maxAgeMs: numericExtra(args, "--execution-max-age-ms"),
                 })
               : createFinanceAlpacaCycleController({
@@ -4613,6 +4623,7 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
           result = await runFinanceIntradayMonitorTick({
             directory: context.root.directory,
             accountId: exitController.accountId,
+            venue: venueLabel,
             instrument: target.instrument,
             exitOnly: true,
             intervalSeconds: target.contract.intervalSeconds,

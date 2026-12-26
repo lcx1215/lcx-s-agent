@@ -109,6 +109,7 @@ type Candidate = {
   retsA: number[];
   retsB: number[];
   absCorr: number;
+  corrPValue: number;
 };
 
 /**
@@ -254,7 +255,15 @@ export function scanStatisticalRelations(
       if (!test || Math.abs(test.pearson) < cfg.screenCorrelation) {
         continue;
       }
-      candidates.push({ a, b, aligned, retsA, retsB, absCorr: Math.abs(test.pearson) });
+      candidates.push({
+        a,
+        b,
+        aligned,
+        retsA,
+        retsB,
+        absCorr: Math.abs(test.pearson),
+        corrPValue: test.pValue,
+      });
     }
   }
   candidates.sort(
@@ -289,13 +298,7 @@ export function scanStatisticalRelations(
     if (!corr || !regress || !spurious || !leadLag || !grangerAB || !grangerBA) {
       continue;
     }
-    const pValues = [
-      corr.pValue,
-      regress.slopePValue,
-      leadLag.bestPValue,
-      grangerAB.pValue,
-      grangerBA.pValue,
-    ];
+    const pValues = [regress.slopePValue, leadLag.bestPValue, grangerAB.pValue, grangerBA.pValue];
     evaluated.push({
       candidate,
       corr,
@@ -307,18 +310,44 @@ export function scanStatisticalRelations(
       pValues,
     });
   }
-  // Family-wise FDR across EVERY p-value in the search, not per pair: scanning 12 pairs across
-  // 5 tests produces 60 chances for a false positive at alpha=0.05. No relation findings are
-  // emitted unless the whole family can be corrected, but the profile findings above still stand.
-  const allP = evaluated.flatMap((e) => e.pValues);
+  // The correlation screen itself is data-dependent: shortlisting the top `maxCandidates` by
+  // |r| before BH would understate q-values for pairs that cleared the correlation screen but
+  // fell outside the shortlist. Correct correlation p-values across ALL screened candidates
+  // (the full correlation family). The 4 confirmatory tests were not the selection statistic;
+  // they are corrected together across every pair in the evaluated shortlist so nothing is
+  // corrected per pair alone. No relation findings are emitted if either correction fails.
+  const corrFdr =
+    candidates.length > 0
+      ? safe(() =>
+          adjustPValues({
+            pValues: candidates.map((c) => c.corrPValue),
+            method: "benjamini_hochberg",
+            alpha: cfg.alpha,
+          }),
+        )
+      : undefined;
+  const corrQByCandidate = new Map<Candidate, number>();
+  if (corrFdr) {
+    candidates.forEach((candidate, index) => {
+      corrQByCandidate.set(candidate, corrFdr.adjusted[index]);
+    });
+  }
+  const confirmatoryAllP = evaluated.flatMap((e) => e.pValues);
   const fdr =
     evaluated.length > 0
-      ? safe(() => adjustPValues({ pValues: allP, method: "benjamini_hochberg", alpha: cfg.alpha }))
+      ? safe(() =>
+          adjustPValues({
+            pValues: confirmatoryAllP,
+            method: "benjamini_hochberg",
+            alpha: cfg.alpha,
+          }),
+        )
       : undefined;
   let offset = 0;
-  for (const e of fdr ? evaluated : []) {
+  for (const e of fdr && corrFdr ? evaluated : []) {
     const q = fdr!.adjusted.slice(offset, offset + e.pValues.length);
-    const [qCorr, qSlope, qLeadLag, qGrangerAB, qGrangerBA] = q;
+    const [qSlope, qLeadLag, qGrangerAB, qGrangerBA] = q;
+    const qCorr = corrQByCandidate.get(e.candidate)!;
     offset += e.pValues.length;
     const { a, b, aligned } = e.candidate;
     const lastDate = aligned.dates.at(-1)!;
@@ -361,23 +390,31 @@ export function scanStatisticalRelations(
 
     // Predictive precedence (NOT causation): one series' lagged returns add F-test explanatory
     // power for the other beyond its own history, and the lead-lag peak survives FDR.
-    const leaderAB = qGrangerAB <= cfg.alpha && e.grangerAB.predictivePrecedence;
-    const leaderBA = qGrangerBA <= cfg.alpha && e.grangerBA.predictivePrecedence;
-    if ((leaderAB || leaderBA) && qLeadLag <= cfg.alpha && e.leadLag.bestLag !== 0) {
+    // grangerCausality({ y, x }) tests whether lagged x helps predict y, so grangerBA (y=B, x=A)
+    // is A -> B precedence and grangerAB (y=A, x=B) is B -> A. leadLagCorrelation(a, b) pairs
+    // a[i] with b[i+lag], so bestLag > 0 means A leads B and bestLag < 0 means B leads A.
+    // Require both to name the SAME driver before reporting a direction.
+    const leaderAB =
+      e.leadLag.bestLag > 0 && qGrangerBA <= cfg.alpha && e.grangerBA.predictivePrecedence;
+    const leaderBA =
+      e.leadLag.bestLag < 0 && qGrangerAB <= cfg.alpha && e.grangerAB.predictivePrecedence;
+    if (leaderAB || leaderBA) {
       const leader = leaderAB ? a : b;
-      const follower = leader === a ? b : a;
-      const granger = leaderAB ? e.grangerAB : e.grangerBA;
+      const follower = leaderAB ? b : a;
+      const granger = leaderAB ? e.grangerBA : e.grangerAB;
+      const qGranger = leaderAB ? qGrangerBA : qGrangerAB;
+      const leaderLag = leaderAB ? e.leadLag.bestLag : -e.leadLag.bestLag;
       findings.push({
         score: Math.abs(e.leadLag.bestCorrelation),
         finding: {
           id: `leadlag:${leader}:${follower}:${lastDate}`,
           kind: "lead_lag_relation",
           instruments: [a, b],
-          label: `${leader} shows statistical predictive precedence over ${follower} (best lag ${e.leadLag.bestLag}, r=${fmt(e.leadLag.bestCorrelation)}, Granger F=${fmt(granger.fStatistic, 2)})`,
+          label: `${leader} shows statistical predictive precedence over ${follower} (leader leads by ${leaderLag} session(s), r=${fmt(e.leadLag.bestCorrelation)}, Granger F=${fmt(granger.fStatistic, 2)})`,
           evidence: [
             shared,
-            `lead-lag best lag=${e.leadLag.bestLag} r=${fmt(e.leadLag.bestCorrelation)} raw p=${fmt(e.leadLag.bestPValue, 5)} FDR q=${fmt(qLeadLag, 5)}`,
-            `Granger predictive precedence ${leader} -> ${follower}: F=${fmt(granger.fStatistic, 2)} raw p=${fmt(granger.pValue, 5)} FDR q=${fmt(leaderAB ? qGrangerAB : qGrangerBA, 5)}; predictive precedence is not causation`,
+            `${leader} leads ${follower} by ${leaderLag} session(s) (pair bestLag=${e.leadLag.bestLag}) r=${fmt(e.leadLag.bestCorrelation)} raw p=${fmt(e.leadLag.bestPValue, 5)} FDR q=${fmt(qLeadLag, 5)}`,
+            `Granger predictive precedence ${leader} -> ${follower}: F=${fmt(granger.fStatistic, 2)} raw p=${fmt(granger.pValue, 5)} FDR q=${fmt(qGranger, 5)}; predictive precedence is not causation`,
           ],
           falsifier:
             "a common hidden factor, stale quotes, or asynchronous closes can make one series appear to lead without any genuine information flow",

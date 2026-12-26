@@ -350,4 +350,26 @@ describe("single opportunity discovery wiring", () => {
     expect(fs.existsSync(path.join(directory, "market-anomalies-latest.json"))).toBe(false);
     expect(fs.existsSync(path.join(directory, "statistical-relations-latest.json"))).toBe(false);
   });
+
+  it("does not overwrite a prior discovery artifact when a same-day retry auto-derives an empty pool", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-retry-wiring-"));
+    scopeDirectories.push(directory);
+    const latest = path.join(directory, "finance-discovery-latest.json");
+    const sentinel = `${JSON.stringify({ schemaVersion: "lcx_finance_discovery_v1", marker: "prior-valid-run" })}\n`;
+    fs.writeFileSync(latest, sentinel, { mode: 0o600 });
+    const retry = await runResearchBatch({
+      directory,
+      recordPath: path.join(directory, "samples.jsonl"),
+      instruments: ["SPY", "QQQ"],
+      barFor: async () => [],
+      enableRelativeValueSignal: true,
+      enableOpportunityDiscovery: true,
+      env: {},
+      warn: () => {},
+      macroFor: async () => [],
+      newsFor: async () => ({ sourceId: "fixture", items: [] }),
+    });
+    expect(retry.discovery).toBeUndefined();
+    expect(fs.readFileSync(latest, "utf8")).toBe(sentinel);
+  });
 });
