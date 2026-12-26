@@ -32,6 +32,7 @@ import {
   researchChildFailedOnInfrastructure,
   readDeliveredDirectAnswer,
   inspectNightResearchAcceptance,
+  declaredCycleVenue,
 } from "../../scripts/operator/lcx-finance-scheduler.js";
 import * as configuredAdapter from "../../src/agents/configured-finance-model-adapter.js";
 import { createFinanceAlpacaCycleController } from "../../src/agents/finance-alpaca-cycle-controller.js";
@@ -7007,5 +7008,21 @@ describe("intraday placement venue boundary", () => {
       "--intraday-monitor",
     ]);
     expect(options.intraday?.place).toBe(false);
+  });
+});
+
+describe("declaredCycleVenue night research fallback", () => {
+  const check = (extraArgs: readonly string[]) =>
+    declaredCycleVenue({
+      options: { extraArgs },
+    } as unknown as Parameters<typeof declaredCycleVenue>[0]);
+
+  it("honours split --moomoo-mode and bare --venue moomoo", () => {
+    expect(check(["--venue", "moomoo", "--moomoo-mode", "paper"])).toBe("moomoo:paper");
+    expect(check(["--venue", "moomoo", "--moomoo-mode", "live"])).toBe("moomoo:live");
+    expect(check(["--venue", "moomoo"])).toBe("moomoo:live");
+    expect(check(["--venue", "moomoo:paper"])).toBe("moomoo:paper");
+    expect(check(["--venue", "paper"])).toBe("alpaca:paper");
+    expect(check([])).toBeUndefined();
   });
 });

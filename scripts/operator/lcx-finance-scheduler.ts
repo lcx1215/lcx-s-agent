@@ -1115,11 +1115,15 @@ export function inspectNightResearchAcceptance(
 }
 
 /** Declared cycle venue, used when the research context file is unavailable. */
-function declaredCycleVenue(context: CycleContext): string | undefined {
-  const venueArgIndex = context.options.extraArgs.indexOf("--venue");
-  const venueArg = venueArgIndex < 0 ? undefined : context.options.extraArgs[venueArgIndex + 1];
+export function declaredCycleVenue(context: CycleContext): string | undefined {
+  const args = context.options.extraArgs;
+  const venueArgIndex = args.indexOf("--venue");
+  const venueArg = venueArgIndex < 0 ? undefined : args[venueArgIndex + 1];
+  const modeIndex = args.indexOf("--moomoo-mode");
+  const modeValue = modeIndex >= 0 ? args[modeIndex + 1] : undefined;
+  const moomooMode = modeValue === "paper" || modeValue === "live" ? modeValue : undefined;
   if (venueArg === "moomoo" || venueArg === "moomoo:paper" || venueArg === "moomoo:live") {
-    return financeCycleVenueScope(venueArg);
+    return financeCycleVenueScope(venueArg, moomooMode);
   }
   if (venueArg === "paper" || venueArg === "alpaca" || venueArg === "alpaca:paper") {
     return "alpaca:paper";
