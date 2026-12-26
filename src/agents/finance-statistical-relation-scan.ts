@@ -395,9 +395,15 @@ export function scanStatisticalRelations(
     // a[i] with b[i+lag], so bestLag > 0 means A leads B and bestLag < 0 means B leads A.
     // Require both to name the SAME driver before reporting a direction.
     const leaderAB =
-      e.leadLag.bestLag > 0 && qGrangerBA <= cfg.alpha && e.grangerBA.predictivePrecedence;
+      qLeadLag <= cfg.alpha &&
+      e.leadLag.bestLag > 0 &&
+      qGrangerBA <= cfg.alpha &&
+      e.grangerBA.predictivePrecedence;
     const leaderBA =
-      e.leadLag.bestLag < 0 && qGrangerAB <= cfg.alpha && e.grangerAB.predictivePrecedence;
+      qLeadLag <= cfg.alpha &&
+      e.leadLag.bestLag < 0 &&
+      qGrangerAB <= cfg.alpha &&
+      e.grangerAB.predictivePrecedence;
     if (leaderAB || leaderBA) {
       const leader = leaderAB ? a : b;
       const follower = leaderAB ? b : a;

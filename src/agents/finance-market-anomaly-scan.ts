@@ -294,12 +294,17 @@ export function scanMarketAnomalies(
         const recentGaps = gapSeries.slice(-cfg.recentWindow);
         const { mean: priorMean, std: priorStd } = meanAndStd(priorGaps);
         const recentMean = meanAndStd(recentGaps).mean;
-        if (priorStd > 1e-9) {
+        // `gapSeries = retsA - retsB`: the sign of the recent cumulative gap (not the
+        // change versus the prior mean) identifies which leg actually outpaced over the
+        // recent window. A nonzero historical mean can make a narrowing negative gap
+        // look like an improvement while A still lags B.
+        const recentGap = recentGaps.reduce((x, y) => x + y, 0);
+        if (priorStd > 1e-9 && Math.abs(recentGap) > 1e-9) {
           const z = (recentMean - priorMean) / priorStd;
           if (Math.abs(z) >= cfg.shockZ) {
-            const leader = recentMean > priorMean ? a : b;
+            const leader = recentGap > 0 ? a : b;
             const lagger = leader === a ? b : a;
-            const cumulativeGap = Math.abs(recentGaps.reduce((x, y) => x + y, 0));
+            const cumulativeGap = Math.abs(recentGap);
             found.push({
               score: Math.abs(z),
               anomaly: {

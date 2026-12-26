@@ -115,6 +115,32 @@ describe("scanMarketAnomalies", () => {
     expect(found.some((f) => f.kind === "relative_divergence")).toBe(true);
   });
 
+  it("names the outpaced leg from the recent cumulative gap, not the improvement over the prior gap", () => {
+    const a = [100];
+    const b = [100];
+    for (let i = 1; i < 140; i += 1) {
+      const shared = 0.01 * Math.sin(i * 0.7) + 0.003 * Math.sin(i * 2.1);
+      const na = 0.001 * Math.sin(i * 1.37 + 2);
+      const nb = 0.001 * Math.sin(i * 2.53 + 0.5);
+      // A lags B strongly in the prior window, then the gap narrows but stays negative:
+      // recentMean > priorMean (improvement) must not relabel A as the outpaced leg.
+      const drift =
+        i >= 130 ? -0.002 - 0.001 * Math.cos(i * 3.1) : -0.008 - 0.001 * Math.cos(i * 3.1);
+      a.push(a.at(-1)! * (1 + shared + drift + na));
+      b.push(b.at(-1)! * (1 + shared + nb));
+    }
+    const found = scanMarketAnomalies(
+      new Map([
+        ["AAA", toBars(a)],
+        ["BBB", toBars(b)],
+      ]),
+      { observedAt: OBSERVED_AT, maxItems: 10 },
+    );
+    const divergence = found.find((f) => f.kind === "relative_divergence");
+    expect(divergence).toBeDefined();
+    expect(divergence!.label).toContain("BBB outpaced AAA");
+  });
+
   it("never reuses an instrument across emitted questions", () => {
     const a = quietSeries();
     a[a.length - 1] = a[a.length - 2] * 1.09;

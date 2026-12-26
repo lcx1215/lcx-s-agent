@@ -1245,7 +1245,7 @@ export async function executeFinanceIntradayDecision(params: {
     const observedCash =
       typeof account.availableCash === "number" &&
       Number.isFinite(account.availableCash) &&
-      account.availableCash > 0
+      account.availableCash >= 0
         ? account.availableCash
         : undefined;
     const orderRequest = (price: number): FinanceAlpacaRunRequest => ({

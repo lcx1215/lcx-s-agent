@@ -114,6 +114,46 @@ describe("finance_discover_opportunities research tool", () => {
     }
   });
 
+  it("refuses divergent recorded closes instead of claiming a latest observation", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-disc-tool-"));
+    try {
+      await seed(directory);
+      await appendFinanceBars(directory, {
+        instrument: "AAA",
+        derivation: "ohlcv",
+        observedAt: "2026-12-24T23:59:59Z",
+        provenance: { origin: "fixture-alt" },
+        bars: [
+          {
+            date: "2026-12-24",
+            open: 999,
+            high: 999,
+            low: 999,
+            close: 999,
+          },
+        ],
+      });
+      const tool = buildFinanceResearchToolRegistry().find(
+        (entry) => entry.name === "finance_discover_opportunities",
+      )!;
+      const result = (await tool.execute(
+        { mode: "relations", instruments: ["AAA", "BBB"] },
+        ctx(directory),
+      )) as {
+        status: string;
+        reason?: string;
+        divergentDateCount?: number;
+        divergentDates?: readonly string[];
+      };
+      expect(result.status).toBe("unavailable");
+      expect(result.reason).toBe("divergent_recorded_bars");
+      expect(result.divergentDateCount).toBe(1);
+      expect(result.divergentDates).toContain("AAA@2026-12-24");
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("refuses stale tape via maxStalenessDays", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-disc-tool-"));
     try {

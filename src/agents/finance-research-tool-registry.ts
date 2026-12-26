@@ -275,9 +275,9 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
           asOf: ctx.asOf,
           instrument,
         });
-        // Divergent observations of one date stay separate in the ledger. The series uses
-        // the latest recorded observation per date and reports the conflict count, so a
-        // regression cannot silently double-count a session.
+        // Divergent observations of one date stay separate in the ledger, which collapses
+        // them to its first retained bar. Report the conflict count, never relabel that
+        // retained bar as "the latest observation".
         const byDate = new Map<
           string,
           { date: string; open: number; high: number; low: number; close: number; volume?: number }
@@ -382,6 +382,25 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
           asOf: ctx.asOf,
           ...(requested.length > 0 ? { instruments: requested } : {}),
         });
+        const allowed = requested.length > 0 ? new Set(requested) : undefined;
+        // `readFinanceBarLedger` collapses divergent sessions to its first retained bar, so no
+        // Map.set here can recover an authoritative "latest" close. Refuse divergent tape
+        // instead of running anomaly/relation tests on an arbitrarily chosen observation.
+        const divergentDates = ledger.divergentDates.filter((key) => {
+          const instrument = key.split("@")[0];
+          return !allowed || allowed.has(instrument);
+        });
+        if (divergentDates.length > 0) {
+          return {
+            status: "unavailable",
+            reason: "divergent_recorded_bars",
+            mode,
+            divergentDateCount: divergentDates.length,
+            divergentDates: divergentDates.slice(0, 10),
+            boundary:
+              "recorded_daily_bars_open_questions_research_only_not_execution_quote_or_direction",
+          };
+        }
         const byInstrument = new Map<string, Map<string, number>>();
         for (const bar of ledger.bars) {
           if (!(bar.close > 0) || typeof bar.date !== "string") {
@@ -392,10 +411,9 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
             byDate = new Map();
             byInstrument.set(bar.instrument, byDate);
           }
-          // Latest recorded observation per date: divergent dates never double-count a session.
+          // Retained ledger observation per date; divergent keys were refused above.
           byDate.set(bar.date, bar.close);
         }
-        const allowed = requested.length > 0 ? new Set(requested) : undefined;
         const pool = new Map<string, RelativeValueBar[]>();
         for (const [instrument, byDate] of byInstrument) {
           if (allowed && !allowed.has(instrument)) {

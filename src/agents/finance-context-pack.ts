@@ -808,8 +808,10 @@ export async function buildFinanceContextPack(params: {
     cashBasis === "unresolved" &&
     differences.length === 0 &&
     positionDifferences.length === 0 &&
-    reconciliation?.positionsReconciled !== false &&
-    (tolerance === undefined || (tolerance.quantityBreaks === 0 && tolerance.material !== true));
+    reconciliation?.positionsReconciled === true &&
+    tolerance !== undefined &&
+    tolerance.quantityBreaks === 0 &&
+    tolerance.material === false;
   const moneyReconciliation =
     reconciliation === undefined
       ? {

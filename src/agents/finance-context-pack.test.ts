@@ -385,6 +385,16 @@ describe("finance context pack", () => {
         positionsReconciled: true,
         tolerance: { quantityBreaks: 0, material: true },
       },
+      {
+        positionDifferences: [],
+        positionsReconciled: true,
+        tolerance: undefined,
+      },
+      {
+        positionDifferences: [],
+        positionsReconciled: undefined,
+        tolerance: { quantityBreaks: 0, material: false },
+      },
     ]) {
       await appendFinanceBrokerHistory(directory, {
         kind: "broker_history",
