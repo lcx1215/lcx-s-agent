@@ -114,6 +114,24 @@ describe("finance_discover_opportunities research tool", () => {
     }
   });
 
+  it("refuses an explicit pool whose symbols are all invalid instead of scanning the whole ledger", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-disc-tool-"));
+    try {
+      await seed(directory);
+      const tool = buildFinanceResearchToolRegistry().find(
+        (entry) => entry.name === "finance_discover_opportunities",
+      )!;
+      const result = (await tool.execute(
+        { mode: "pairs", instruments: ["!!!", "bad symbol"] },
+        ctx(directory),
+      )) as { status: string; reason?: string };
+      expect(result.status).toBe("invalid");
+      expect(result.reason).toContain("valid symbol");
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("refuses divergent recorded closes instead of claiming a latest observation", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-disc-tool-"));
     try {

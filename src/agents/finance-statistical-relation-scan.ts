@@ -298,7 +298,15 @@ export function scanStatisticalRelations(
     if (!corr || !regress || !spurious || !leadLag || !grangerAB || !grangerBA) {
       continue;
     }
-    const pValues = [regress.slopePValue, leadLag.bestPValue, grangerAB.pValue, grangerBA.pValue];
+    // Correct every per-lag test that `leadLagCorrelation` searched, not just the selected
+    // peak: with maxLag=3 it checks 7 lags, so adjusting only bestPValue understates the
+    // within-pair search family and lets a lucky lag look FDR-significant.
+    const pValues = [
+      regress.slopePValue,
+      ...leadLag.byLag.map((entry) => entry.pValue),
+      grangerAB.pValue,
+      grangerBA.pValue,
+    ];
     evaluated.push({
       candidate,
       corr,
@@ -313,9 +321,10 @@ export function scanStatisticalRelations(
   // The correlation screen itself is data-dependent: shortlisting the top `maxCandidates` by
   // |r| before BH would understate q-values for pairs that cleared the correlation screen but
   // fell outside the shortlist. Correct correlation p-values across ALL screened candidates
-  // (the full correlation family). The 4 confirmatory tests were not the selection statistic;
-  // they are corrected together across every pair in the evaluated shortlist so nothing is
-  // corrected per pair alone. No relation findings are emitted if either correction fails.
+  // (the full correlation family). The confirmatory tests (OLS slope, every searched lag, both
+  // Granger directions) are corrected together across every pair in the evaluated shortlist so
+  // nothing is corrected per pair or per lag alone. No relation findings are emitted if either
+  // correction fails.
   const corrFdr =
     candidates.length > 0
       ? safe(() =>
@@ -346,7 +355,10 @@ export function scanStatisticalRelations(
   let offset = 0;
   for (const e of fdr && corrFdr ? evaluated : []) {
     const q = fdr!.adjusted.slice(offset, offset + e.pValues.length);
-    const [qSlope, qLeadLag, qGrangerAB, qGrangerBA] = q;
+    const qSlope = q[0];
+    const qLeadLag = q[1 + e.leadLag.byLag.findIndex((entry) => entry.lag === e.leadLag.bestLag)];
+    const qGrangerAB = q[q.length - 2];
+    const qGrangerBA = q[q.length - 1];
     const qCorr = corrQByCandidate.get(e.candidate)!;
     offset += e.pValues.length;
     const { a, b, aligned } = e.candidate;

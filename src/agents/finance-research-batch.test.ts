@@ -351,6 +351,53 @@ describe("single opportunity discovery wiring", () => {
     expect(fs.existsSync(path.join(directory, "statistical-relations-latest.json"))).toBe(false);
   });
 
+  it("builds discovery from the full requested universe on a same-day partial retry", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-partial-disc-"));
+    scopeDirectories.push(directory);
+    const recordPath = path.join(directory, "samples.jsonl");
+    const now = new Date().toISOString();
+    fs.writeFileSync(
+      recordPath,
+      `${JSON.stringify({ instrument: "AAA", asOf: now, lastPrice: 100, signalConfig: "relative-value" })}\n`,
+    );
+    const barFor = async (instrument: string) => {
+      const bars = [];
+      for (let i = 0; i < 60; i += 1) {
+        const close = 100 * (1 + 0.01 * Math.sin(i * 0.7 + instrument.length));
+        bars.push({
+          instrument,
+          date: new Date(Date.parse(now) - (60 - i) * 86_400_000).toISOString().slice(0, 10),
+          open: close,
+          high: close,
+          low: close,
+          close,
+          sampleCount: null,
+        });
+      }
+      return bars;
+    };
+    const result = await runResearchBatch({
+      directory,
+      recordPath,
+      instruments: ["AAA", "BBB", "CCC"],
+      barFor,
+      enableRelativeValueSignal: true,
+      enableOpportunityDiscovery: true,
+      env: {},
+      warn: () => {},
+      macroFor: async () => [],
+      newsFor: async () => ({ sourceId: "fixture", items: [] }),
+    });
+    expect(result.recorded.map((r) => r.instrument)).toEqual(["BBB", "CCC"]);
+    expect(result.discovery?.poolSize).toBe(3);
+    const latest = JSON.parse(
+      fs.readFileSync(path.join(directory, "finance-discovery-latest.json"), "utf8"),
+    ) as {
+      poolSize: number;
+    };
+    expect(latest.poolSize).toBe(3);
+  });
+
   it("does not overwrite a prior discovery artifact when a same-day retry auto-derives an empty pool", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-retry-wiring-"));
     scopeDirectories.push(directory);

@@ -363,13 +363,19 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
         if (mode !== "pairs" && mode !== "anomalies" && mode !== "relations") {
           return { status: "invalid", reason: "mode must be pairs, anomalies or relations" };
         }
-        const requested = Array.isArray(args.instruments)
-          ? args.instruments
-              .filter((value): value is string => typeof value === "string")
-              .map((value) => value.trim().toUpperCase())
-              .filter((value) => /^[A-Z0-9.-]{1,12}$/.test(value))
-              .slice(0, 80)
-          : [];
+        const rawInstruments = Array.isArray(args.instruments) ? args.instruments : undefined;
+        const requested = (rawInstruments ?? [])
+          .filter((value): value is string => typeof value === "string")
+          .map((value) => value.trim().toUpperCase())
+          .filter((value) => /^[A-Z0-9.-]{1,12}$/.test(value))
+          .slice(0, 80);
+        if (rawInstruments !== undefined && requested.length === 0) {
+          return {
+            status: "invalid",
+            reason: "instruments must contain at least one valid symbol",
+            mode,
+          };
+        }
         const limit =
           typeof args.limit === "number" && Number.isFinite(args.limit)
             ? Math.min(10, Math.max(1, Math.trunc(args.limit)))

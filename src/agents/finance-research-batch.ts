@@ -885,9 +885,14 @@ export async function runResearchBatch(
   // relative-value source is simply not present for this batch, not a forced extra read for
   // every existing caller that has never heard of it. `enableRelativeValueSignal: true` builds
   // the peer pool from the very `barFor` this batch is already paying for -- no second read.
+  // Build the peer/discovery pool from the full requested universe, not just the day's
+  // unsampled `todo`: a same-day retry with a partial `todo` must not replace the full
+  // discovery artifact with a scan of the remaining symbols only.
   const peerBars =
     params.peerBars ??
-    (params.enableRelativeValueSignal ? await defaultPeerBars(barFor, todo) : undefined);
+    (params.enableRelativeValueSignal || params.enableOpportunityDiscovery
+      ? await defaultPeerBars(barFor, requested)
+      : undefined);
   const recorded: BatchRecord[] = [];
   for (const instrument of todo) {
     const record = await collectOne({
@@ -917,9 +922,8 @@ export async function runResearchBatch(
   }
 
   let discovery: FinanceDiscovery | undefined;
-  // A same-day retry with an empty `todo` auto-derives an empty peerBars map from `todo`;
-  // never let that overwrite a valid earlier discovery artifact for the day. An explicit
-  // caller-supplied `params.peerBars` pool is honoured as given.
+  // An empty auto-derived pool (no requested symbols or no bars) must not overwrite a valid
+  // earlier discovery artifact for the day. An explicit `params.peerBars` is honoured as given.
   if (
     params.enableOpportunityDiscovery === true &&
     peerBars !== undefined &&

@@ -182,10 +182,15 @@ vi.mock("../../src/agents/finance-alpaca-cycle-controller.js", async (importOrig
     await importOriginal<typeof import("../../src/agents/finance-alpaca-cycle-controller.js")>();
   return { ...actual, createFinanceAlpacaCycleController: mocks.createIntradayController };
 });
-vi.mock("../../src/agents/finance-intraday-monitor.js", () => ({
-  runFinanceIntradayMonitorTick: mocks.runIntradayMonitorTick,
-  resolveFinanceIntradayCashSession: vi.fn(async () => ({ status: "cash_session_open" })),
-}));
+vi.mock("../../src/agents/finance-intraday-monitor.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../src/agents/finance-intraday-monitor.js")>();
+  return {
+    ...actual,
+    runFinanceIntradayMonitorTick: mocks.runIntradayMonitorTick,
+    resolveFinanceIntradayCashSession: vi.fn(async () => ({ status: "cash_session_open" })),
+  };
+});
 vi.mock("../../src/agents/finance-result-recording.js", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("../../src/agents/finance-result-recording.js")>();
