@@ -351,6 +351,34 @@ describe("single opportunity discovery wiring", () => {
     expect(fs.existsSync(path.join(directory, "statistical-relations-latest.json"))).toBe(false);
   });
 
+  it("labels discovery-only rows relative-value to match the signal that actually ran", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-disc-signal-"));
+    scopeDirectories.push(directory);
+    const now = new Date().toISOString();
+    const bars = Array.from({ length: 50 }, (_, i) => ({
+      instrument: "AAA",
+      date: new Date(Date.parse(now) - (50 - i) * 86_400_000).toISOString().slice(0, 10),
+      open: 100,
+      high: 100,
+      low: 100,
+      close: 100,
+      sampleCount: null,
+    }));
+    const result = await runResearchBatch({
+      directory,
+      recordPath: path.join(directory, "samples.jsonl"),
+      instruments: ["AAA"],
+      barFor: async () => bars,
+      enableOpportunityDiscovery: true,
+      env: {},
+      warn: () => {},
+      macroFor: async () => [],
+      newsFor: async () => ({ sourceId: "fixture", items: [] }),
+    });
+    expect(result.discovery?.schemaVersion).toBe("lcx_finance_discovery_v1");
+    expect(result.recorded[0]?.signalConfig).toBe("relative-value");
+  });
+
   it("builds discovery from the full requested universe on a same-day partial retry", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-partial-disc-"));
     scopeDirectories.push(directory);

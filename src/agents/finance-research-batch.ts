@@ -857,8 +857,13 @@ export async function runResearchBatch(
     (a) => a.id === "finnhub_stock_price_target",
   );
 
+  // Any batch that builds/uses a peer pool executes the relative-value leg in `collectOne`,
+  // so its rows must be labelled `relative-value` even for discovery-only callers; otherwise
+  // same-day default idempotency would treat those rows as a completed default pass.
   const signalConfig: "default" | "relative-value" =
-    params.enableRelativeValueSignal === true || params.peerBars !== undefined
+    params.enableRelativeValueSignal === true ||
+    params.enableOpportunityDiscovery === true ||
+    params.peerBars !== undefined
       ? "relative-value"
       : "default";
   // Idempotent per instrument and day WITHIN the same signal configuration: a retry, a cron
@@ -890,9 +895,7 @@ export async function runResearchBatch(
   // discovery artifact with a scan of the remaining symbols only.
   const peerBars =
     params.peerBars ??
-    (params.enableRelativeValueSignal || params.enableOpportunityDiscovery
-      ? await defaultPeerBars(barFor, requested)
-      : undefined);
+    (signalConfig === "relative-value" ? await defaultPeerBars(barFor, requested) : undefined);
   const recorded: BatchRecord[] = [];
   for (const instrument of todo) {
     const record = await collectOne({

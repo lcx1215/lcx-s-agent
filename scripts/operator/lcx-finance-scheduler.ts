@@ -1118,8 +1118,8 @@ export function inspectNightResearchAcceptance(
 function declaredCycleVenue(context: CycleContext): string | undefined {
   const venueArgIndex = context.options.extraArgs.indexOf("--venue");
   const venueArg = venueArgIndex < 0 ? undefined : context.options.extraArgs[venueArgIndex + 1];
-  if (venueArg === "moomoo:paper" || venueArg === "moomoo:live") {
-    return venueArg;
+  if (venueArg === "moomoo" || venueArg === "moomoo:paper" || venueArg === "moomoo:live") {
+    return financeCycleVenueScope(venueArg);
   }
   if (venueArg === "paper" || venueArg === "alpaca" || venueArg === "alpaca:paper") {
     return "alpaca:paper";
