@@ -167,6 +167,7 @@ async function buildStatus(directory: string) {
       progress.status === "responsive" || progress.status === "stale"
         ? asText(progress.phase)
         : "unknown",
+    marketSessionPhase: status.marketSessionPhase,
     slots,
     lastRun,
     account: pack.account,
@@ -206,7 +207,7 @@ function renderText(status: Awaited<ReturnType<typeof buildStatus>>): string {
   return [
     "LCX FINANCE RESIDENT",
     `as of: ${status.asOf}`,
-    `venue: ${status.venue} | phase: ${status.phase} | pid: ${status.pid ?? "none"} (${status.processPresent ? "present" : "absent"})`,
+    `venue: ${status.venue} | phase: ${status.phase} | market: ${status.marketSessionPhase} | pid: ${status.pid ?? "none"} (${status.processPresent ? "present" : "absent"})`,
     `last tick: ${status.lastTickAt ?? "unknown"}${status.lastTickAgeSeconds === null ? "" : ` (${status.lastTickAgeSeconds}s ago)`}`,
     `account: ${account}`,
     `positions: ${positions}`,
