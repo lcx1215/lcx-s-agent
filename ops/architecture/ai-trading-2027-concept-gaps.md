@@ -67,7 +67,10 @@
 
 ## 六、本系统整改队列（按服务判据排序）
 
-1. **23/5 时段显式化（诊断层，不改任何交易门）— 已落地 2026-12-27**：`financeUsEquityMarketPhase`（`src/agents/finance-cycle-schedule.ts`）+ 12 条测试，接入 `inspectFinanceSchedulerStatus` 与 `lcx-finance-resident-status.ts` 的 `marketSessionPhase` 字段；覆盖 20:00–21:00 维护窗、周日 21:00 开周、周五 20:00 闭周、周一~周四假日 21:00 开市、早收盘；moomoo 隔夜适配核实前不新增槽位。
+1. **23/5 时段显式化 + 交易日归属 + 新风险相位门 — 已落地 2026-12-27**：
+   - 诊断层：`financeUsEquityMarketPhase`（`src/agents/finance-cycle-schedule.ts`）+ 12 条测试，接入 `inspectFinanceSchedulerStatus` 与 `lcx-finance-resident-status.ts`；覆盖 20:00–21:00 维护窗、周日 21:00 开周、周五 20:00 闭周、周一~周四假日 21:00 开市、早收盘。
+   - 调度判定与归属：`financeUsEquityPhaseOfClock` / `financeUsEquityTradeDateOfClock` 统一相位与 Nasdaq 21:00–00:00 ET 次日归属；`isFinanceCycleSlotDue` 与 `fire()` 的去重键改用交易日归属，`inspectFinanceSchedulerStatus` 与常驻状态输出 `marketTradeDate` / `orderPhaseIssue`。
+   - 执行门：`financeUsEquityNewRiskPhaseIssue` 只允许 `regular_session` 与 `global_afterhours` 派发新风险周期；待处理唤醒在 `maintenance_pause` / `global_overnight` / `global_premarket` / `closed` 相位**延迟认领而非失败**，避免耗尽 3 次尝试预算。手工维护与出场路径不受此门阻断；moomoo 隔夜适配核实前不新增槽位。
 2. **评估层归因**：在已有 SPY 超额结算之上，按市场/风格/残差拆解已结算回执，并做盲测/多种子对照；先量化，不加 agent。
 3. **暂停范围核实**：实测 `execution-halt.json` 是否同时止住研究/思考链付费调用；若只止下单，再决定是否扩大暂停范围。
 4. **不可信输入边界**：核实新闻/基本面文本进入 LLM 上下文时的标注与隔离。
