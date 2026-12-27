@@ -24,6 +24,18 @@ describe("finance failure policy", () => {
     });
   });
 
+  it("names mark/bar inconsistency explicitly as non-blocking degradation", () => {
+    expect(
+      classifyFinanceFailure(
+        "SPY: latest position mark price 740.08 does not match latest EOD bar close 740.23",
+      ),
+    ).toMatchObject({
+      kind: "mark_bar_inconsistent",
+      runBlocking: false,
+      degraded: true,
+    });
+  });
+
   it("marks research/source/model/tool failures as non-blocking degradation", () => {
     for (const message of [
       "research_plan_not_accepted",

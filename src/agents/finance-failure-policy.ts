@@ -18,6 +18,7 @@
 export type FinanceFailureKind =
   | "money_mismatch"
   | "quote_unavailable"
+  | "mark_bar_inconsistent"
   | "research_unavailable"
   | "source_unavailable"
   | "model_unavailable"
@@ -59,6 +60,16 @@ const QUOTE_PATTERNS: readonly RegExp[] = [
   /stale quote/i,
   /reference price/i,
   /quote_binding_missing/i,
+];
+
+/**
+ * A position mark and the newest EOD bar describe different observations. Execution must
+ * wait for a same-source refresh, so this degrades the run -- but it is not a money
+ * mismatch or a failed read, and classifying it as `unknown` hid the real reason every
+ * cycle carried a stale-mark book (2026-12-27: 7 symbols in the deployed dry run).
+ */
+const MARK_BAR_PATTERNS: readonly RegExp[] = [
+  /latest position mark .* does not match latest EOD bar close/i,
 ];
 
 const RESEARCH_PATTERNS: readonly RegExp[] = [
@@ -141,6 +152,9 @@ export function classifyFinanceFailure(value: unknown): FinanceFailureClassifica
     // A stale quote is a fact about one order; the cycle skips that instrument and
     // continues. It does not make the day an unsuccessful trading day.
     return Object.freeze({ kind: "quote_unavailable", runBlocking: false, degraded: true });
+  }
+  if (MARK_BAR_PATTERNS.some((pattern) => pattern.test(message))) {
+    return Object.freeze({ kind: "mark_bar_inconsistent", runBlocking: false, degraded: true });
   }
   if (RESEARCH_PATTERNS.some((pattern) => pattern.test(message))) {
     return Object.freeze({ kind: "research_unavailable", runBlocking: false, degraded: true });
