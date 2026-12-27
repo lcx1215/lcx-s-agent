@@ -261,7 +261,10 @@ function render(
       : `unavailable (${pack.account.reason})`;
   const protection =
     pack.protection.status === "observed"
-      ? `covered=${pack.protection.coveredQuantity} uncovered=${pack.protection.uncoveredQuantity}`
+      ? `covered=${pack.protection.coveredQuantity} uncovered=${pack.protection.uncoveredQuantity}` +
+        (pack.venue === "moomoo:paper"
+          ? " (moomoo:paper refuses native stop orders; risk boundary is recorded in intent, not placed as a stop)"
+          : "")
       : `unavailable (${pack.protection.reason})`;
   const positions = pack.positions.length
     ? pack.positions

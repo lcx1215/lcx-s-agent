@@ -407,6 +407,7 @@ describe("finance context pack", () => {
         action.includes("restore protective stop"),
       );
       expect(asksRestore).toBe(targetVenue === "moomoo:live");
+      expect(pack.text.includes("refuses native stop orders")).toBe(targetVenue === "moomoo:paper");
     }
   });
 
