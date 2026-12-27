@@ -109,6 +109,22 @@ describe("readFinanceLinkHealth settlement supply", () => {
     expect(check.summary).toContain("past their horizon");
   });
 
+  it("does not count a call due on a market holiday as missing before the next session", async () => {
+    await writeSamples([
+      bet({ instrument: "SPY", asOf: "2026-12-18T14:00:00.000Z", horizonDays: 7 }),
+    ]);
+    await writeScored([]);
+    const health = await readFinanceLinkHealth({
+      directory: dir,
+      asOf: "2026-12-27",
+      schedulerAt: new Date("2026-12-27T05:00:00.000Z"),
+      env: {},
+    });
+    const check = health.checks.find((entry) => entry.id === "settlement_supply");
+    expect(check).toMatchObject({ ok: true, severity: "info" });
+    expect(check?.summary).toContain("awaiting the next trading session");
+  });
+
   it("stops reporting once the matured call has been settled", async () => {
     await writeSamples([bet()]);
     await writeScored([{ instrument: "SPY", conviction: 0.6, outcome: 1 }]);
