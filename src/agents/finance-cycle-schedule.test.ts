@@ -3,6 +3,7 @@ import {
   DEFAULT_FINANCE_CYCLE_SLOTS,
   financeClosedDatesFor,
   financeEtClock,
+  financeUsEquityMarketPhase,
   financeUsEquityRegularCloseInstant,
   isFinanceUsEquityDailyBarComplete,
   isFinanceCycleSlotDue,
@@ -196,5 +197,37 @@ describe("universeSnapshotSessionIsCurrent", () => {
     const saturday = "2026-11-21T15:00:00.000Z";
     expect(universeSnapshotSessionIsCurrent("2026-11-20", saturday)).toBe(true);
     expect(universeSnapshotSessionIsCurrent("2026-11-20", fridayClose)).toBe(true);
+  });
+});
+
+describe("financeUsEquityMarketPhase (23/5 diagnostic)", () => {
+  const phase = (iso: string) => financeUsEquityMarketPhase(new Date(iso));
+
+  it("keeps the regular session and the two resident slots unchanged", () => {
+    expect(phase("2026-12-28T15:00:00.000Z")).toBe("regular_session"); // Mon 10:00 ET
+    expect(phase("2026-12-28T22:30:00.000Z")).toBe("global_afterhours"); // Mon 17:30 ET
+    expect(phase("2026-12-28T13:00:00.000Z")).toBe("global_premarket"); // Mon 08:00 ET
+  });
+
+  it("names the daily 20:00-21:00 ET pause and the 21:00 ET overnight open", () => {
+    expect(phase("2026-12-29T01:30:00.000Z")).toBe("maintenance_pause"); // Mon 20:30 ET
+    expect(phase("2026-12-29T02:00:00.000Z")).toBe("global_overnight"); // Mon 21:00 ET
+    expect(phase("2026-12-29T03:00:00.000Z")).toBe("global_overnight"); // Mon 22:00 ET
+    expect(phase("2026-12-29T07:00:00.000Z")).toBe("global_overnight"); // Tue 02:00 ET
+  });
+
+  it("opens the trading week Sunday 21:00 ET and closes Friday 20:00 ET", () => {
+    expect(phase("2026-12-28T01:30:00.000Z")).toBe("closed"); // Sun 20:30 ET
+    expect(phase("2026-12-28T02:30:00.000Z")).toBe("global_overnight"); // Sun 21:30 ET
+    expect(phase("2026-12-26T15:00:00.000Z")).toBe("closed"); // Sat 10:00 ET
+    expect(phase("2026-12-26T03:00:00.000Z")).toBe("closed"); // Fri 22:00 ET
+  });
+
+  it("honours exchange holidays by day while opening Mon-Thu holiday evenings", () => {
+    expect(phase("2026-12-25T15:00:00.000Z")).toBe("closed"); // Fri Christmas 10:00 ET
+    expect(phase("2026-11-26T15:00:00.000Z")).toBe("closed"); // Thu Thanksgiving 10:00 ET
+    expect(phase("2026-11-27T03:00:00.000Z")).toBe("global_overnight"); // Thu Thanksgiving 22:00 ET
+    expect(phase("2026-11-27T15:00:00.000Z")).toBe("regular_session"); // Fri 10:00 ET
+    expect(phase("2026-11-27T18:00:00.000Z")).toBe("global_afterhours"); // Fri 13:00 ET early close
   });
 });

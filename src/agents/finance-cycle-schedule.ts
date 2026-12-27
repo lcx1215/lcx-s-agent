@@ -9,7 +9,10 @@
  * transitions are the runtime's problem rather than a hard-coded UTC offset.
  */
 
-import { isFinanceUsEquitySessionDate } from "./finance-history-coverage.js";
+import {
+  financeUsEquitySessionBounds,
+  isFinanceUsEquitySessionDate,
+} from "./finance-history-coverage.js";
 
 export const FINANCE_MARKET_TZ = "America/New_York";
 
@@ -49,6 +52,58 @@ export type FinanceEtClock = Readonly<{
 export function financeClosedDatesFor(at: Date): readonly string[] {
   const clock = financeEtClock(at);
   return isFinanceUsEquitySessionDate(clock.date) === false ? [clock.date] : [];
+}
+
+export type FinanceUsEquityMarketPhase =
+  | "regular_session"
+  | "global_afterhours"
+  | "maintenance_pause"
+  | "global_overnight"
+  | "global_premarket"
+  | "closed";
+
+/**
+ * The 23/5 US equity session phase (Nasdaq/NYSE Arca, effective 2026-12-06;
+ * https://www.nasdaq.com/23-5-trading). The two resident slots stay on the regular
+ * session: this classifier is diagnostic only, so an operator can tell a 23/5 global
+ * session or the daily 20:00-21:00 ET industry-wide pause from a closed market.
+ *
+ * Trading week: Sunday 21:00 ET -> Friday 20:00 ET; 21:00-00:00 ET trades carry the
+ * next calendar day's trade date; a Mon-Thu exchange holiday still opens at 21:00 ET.
+ */
+export function financeUsEquityMarketPhase(at: Date): FinanceUsEquityMarketPhase {
+  const clock = financeEtClock(at);
+  const weekday = clock.weekday;
+  const minutes = clock.minutes;
+  const holiday = isFinanceUsEquitySessionDate(clock.date) === false;
+  const tradingWeekday = FINANCE_TRADING_WEEKDAYS.includes(weekday);
+
+  // 20:00-21:00 ET is the daily industry-wide pause, including the Friday week close.
+  if (minutes >= 20 * 60 && minutes < 21 * 60) {
+    return tradingWeekday && !holiday ? "maintenance_pause" : "closed";
+  }
+  // Sunday 21:00 ET opens the week; Mon-Thu 21:00 ET opens the next session even on a
+  // verified holiday (Nasdaq FAQ). Friday/Saturday 21:00+ is outside the trading week.
+  if (minutes >= 21 * 60) {
+    return weekday === "Sun" || (weekday !== "Fri" && weekday !== "Sat")
+      ? "global_overnight"
+      : "closed";
+  }
+  // 00:00-04:00 ET belongs to the global session opened the previous evening (Sun-Thu).
+  if (minutes < 4 * 60) {
+    return tradingWeekday && !holiday ? "global_overnight" : "closed";
+  }
+  if (!tradingWeekday || holiday) {
+    return "closed";
+  }
+  if (minutes < 9 * 60 + 30) {
+    return "global_premarket";
+  }
+  const bounds = financeUsEquitySessionBounds(clock.date);
+  if (bounds && minutes >= bounds.openMinute && minutes < bounds.closeMinute) {
+    return "regular_session";
+  }
+  return "global_afterhours";
 }
 
 export function financeEtClock(at: Date, timeZone: string = FINANCE_MARKET_TZ): FinanceEtClock {
