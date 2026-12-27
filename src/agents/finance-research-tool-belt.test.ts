@@ -8,7 +8,7 @@ import { buildFinanceResearchToolBelt } from "./finance-research-tool-belt.js";
 describe("finance research tool belt", () => {
   const belt = buildFinanceResearchToolBelt({ now: () => 0 });
 
-  it("exposes seventeen read-only / deterministic-compute research tools", () => {
+  it("exposes eighteen read-only / deterministic-compute research tools", () => {
     const names = belt.tools.map((tool) => tool.function.name).toSorted();
     expect(names).toEqual([
       "finance_analyst_target",
@@ -16,6 +16,7 @@ describe("finance research tool belt", () => {
       "finance_calibration_brier",
       "finance_calibration_read",
       "finance_chart_analysis",
+      "finance_discover_opportunities",
       "finance_headline_sentiment",
       "finance_insider_flow",
       "finance_ledger_read",
