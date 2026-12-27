@@ -101,6 +101,21 @@ describe("isFinanceCycleSlotDue", () => {
     expect(isFinanceCycleSlotDue(DAY_SLOT, mondayAfternoon, {})).toBe(true);
   });
 
+  it("does not fire on a verified exchange holiday but still fires for an unverified year", () => {
+    const christmas = {
+      date: "2026-12-25",
+      weekday: "Fri",
+      minutes: 10 * 60 + 30,
+    };
+    expect(isFinanceCycleSlotDue(DAY_SLOT, christmas, {})).toBe(false);
+    const unverifiedYear = {
+      date: "2029-01-02",
+      weekday: "Tue",
+      minutes: 10 * 60 + 30,
+    };
+    expect(isFinanceCycleSlotDue(DAY_SLOT, unverifiedYear, {})).toBe(true);
+  });
+
   it("is not due on a weekend even when the time has passed", () => {
     const saturday = { ...mondayAfternoon, date: "2026-09-26", weekday: "Sat" };
     expect(isFinanceCycleSlotDue(DAY_SLOT, saturday, {})).toBe(false);

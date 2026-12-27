@@ -172,6 +172,13 @@ export function isFinanceCycleSlotDue(
   if (!FINANCE_TRADING_WEEKDAYS.includes(clock.weekday)) {
     return false;
   }
+  // A verified exchange holiday (e.g. Christmas 2026-12-25) is not a trading day: firing the
+  // cycle anyway spent a research/API budget and recorded a "succeeded" day whose intents were
+  // all refused against a closed market. An unverified calendar year (undefined) stays due so
+  // the loop keeps running rather than silently stopping when the table runs out.
+  if (isFinanceUsEquitySessionDate(clock.date) === false) {
+    return false;
+  }
   if (clock.minutes < slot.hour * 60 + slot.minute) {
     return false;
   }
