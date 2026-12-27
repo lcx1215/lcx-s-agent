@@ -234,6 +234,19 @@ describe("financeUsEquityMarketPhase (23/5 diagnostic)", () => {
     expect(phase("2026-11-27T15:00:00.000Z")).toBe("regular_session"); // Fri 10:00 ET
     expect(phase("2026-11-27T18:00:00.000Z")).toBe("global_afterhours"); // Fri 13:00 ET early close
   });
+
+  it("does not open the evening before a verified exchange holiday", () => {
+    // Nasdaq FAQ: a Mon-Thu holiday opens at 21:00 ET on the holiday evening, so the
+    // preceding evening has no session because its trade date is the holiday itself.
+    expect(phase("2028-07-04T01:00:00.000Z")).toBe("closed"); // Mon 2028-07-03 21:00 ET (Tue 07-04 holiday)
+    expect(phase("2028-07-04T14:00:00.000Z")).toBe("closed"); // Tue 2028-07-04 10:00 ET
+    expect(phase("2028-07-05T01:00:00.000Z")).toBe("global_overnight"); // Tue 07-04 21:00 ET opens
+    expect(phase("2028-07-05T06:00:00.000Z")).toBe("global_overnight"); // Wed 07-05 02:00 ET
+    expect(phase("2026-12-25T02:00:00.000Z")).toBe("closed"); // Thu 12-24 21:00 ET (Fri Christmas)
+    expect(phase("2026-12-25T07:00:00.000Z")).toBe("closed"); // Fri Christmas 02:00 ET
+    expect(phase("2027-01-19T02:00:00.000Z")).toBe("global_overnight"); // Mon MLK 21:00 ET opens
+    expect(phase("2027-01-19T07:00:00.000Z")).toBe("global_overnight"); // Tue after MLK 02:00 ET
+  });
 });
 
 describe("23/5 trade-date attribution, phase gate and slot dedup", () => {

@@ -71,6 +71,8 @@
    - 诊断层：`financeUsEquityMarketPhase`（`src/agents/finance-cycle-schedule.ts`）+ 12 条测试，接入 `inspectFinanceSchedulerStatus` 与 `lcx-finance-resident-status.ts`；覆盖 20:00–21:00 维护窗、周日 21:00 开周、周五 20:00 闭周、周一~周四假日 21:00 开市、早收盘。
    - 调度判定与归属：`financeUsEquityPhaseOfClock` / `financeUsEquityTradeDateOfClock` 统一相位与 Nasdaq 21:00–00:00 ET 次日归属；`isFinanceCycleSlotDue` 与 `fire()` 的去重键改用交易日归属，`inspectFinanceSchedulerStatus` 与常驻状态输出 `marketTradeDate` / `orderPhaseIssue`。
    - 执行门：`financeUsEquityNewRiskPhaseIssue` 只允许 `regular_session` 与 `global_afterhours` 派发新风险周期；待处理唤醒在 `maintenance_pause` / `global_overnight` / `global_premarket` / `closed` 相位**延迟认领而非失败**，避免耗尽 3 次尝试预算。手工维护与出场路径不受此门阻断；moomoo 隔夜适配核实前不新增槽位。
+   - 假日边界修正（2026-12-27，Nasdaq 官方 FAQ 原文复核）：周一~周四假日当晚 21:00 ET 开市意味着「**假日前一晚 21:00 ET 不开市**」（其交易日归属为假日），`financeUsEquityPhaseOfClock` 的 21:00 分支改为要求次一自然日为已核实交易日；补 2028-07-04（周二独立日）、2026-12-25（周五圣诞）、2027-01-18（周一 MLK）8 条边界测试。
+   - **moomoo 23/5 适配复核（2026-12-27）**：[券商适配汇总](https://stock.10jqka.com.cn/usstock/20261201/c682397869.shtml) 明确「老虎、富途（FUTU）证券（香港）、长桥尚未公告 12-06 是否接入交易所夜盘」；本地 `finance-moomoo-bridge.ts` 仅 `timeInForce: "gtc" | "day"`（保护单），无 session/overnight 字段。故维持不开放隔夜下单；同步适配的券商为 IBKR / TradeStation，不在本系统车道内。
 2. **评估层归因**：在已有 SPY 超额结算之上，按市场/风格/残差拆解已结算回执，并做盲测/多种子对照；先量化，不加 agent。
 3. **暂停范围核实**：实测 `execution-halt.json` 是否同时止住研究/思考链付费调用；若只止下单，再决定是否扩大暂停范围。
 4. **不可信输入边界**：核实新闻/基本面文本进入 LLM 上下文时的标注与隔离。

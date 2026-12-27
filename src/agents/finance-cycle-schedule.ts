@@ -86,12 +86,20 @@ export function financeUsEquityPhaseOfClock(clock: FinanceEtClock): FinanceUsEqu
   if (minutes >= 20 * 60 && minutes < 21 * 60) {
     return tradingWeekday && !holiday ? "maintenance_pause" : "closed";
   }
-  // Sunday 21:00 ET opens the week; Mon-Thu 21:00 ET opens the next session even on a
-  // verified holiday (Nasdaq FAQ). Friday/Saturday 21:00+ is outside the trading week.
+  // Sunday 21:00 ET opens the week; Mon-Thu 21:00 ET opens the next calendar day's
+  // session, including on a verified holiday evening (Nasdaq FAQ: "if a holiday falls
+  // between Monday and Thursday, trading will commence at 9 p.m. ET on the holiday
+  // evening"). Therefore the evening before a verified exchange holiday does NOT open:
+  // e.g. Monday 2028-07-03 21:00 ET closes for Tuesday Independence Day, and trading
+  // commences Tuesday 2028-07-04 21:00 ET. Friday/Saturday 21:00+ is outside the week.
   if (minutes >= 21 * 60) {
-    return weekday === "Sun" || (weekday !== "Fri" && weekday !== "Sat")
-      ? "global_overnight"
-      : "closed";
+    if (weekday === "Fri" || weekday === "Sat") {
+      return "closed";
+    }
+    const nextDate = new Date(Date.parse(`${clock.date}T00:00:00.000Z`) + 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    return isFinanceUsEquitySessionDate(nextDate) === false ? "closed" : "global_overnight";
   }
   // 00:00-04:00 ET belongs to the global session opened the previous evening (Sun-Thu).
   if (minutes < 4 * 60) {
