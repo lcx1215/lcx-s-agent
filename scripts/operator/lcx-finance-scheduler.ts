@@ -54,6 +54,9 @@ import {
   financeClosedDatesFor,
   financeEtClock,
   financeUsEquityMarketPhase,
+  financeUsEquityNewRiskPhaseIssue,
+  financeUsEquityPhaseOfClock,
+  financeUsEquityTradeDateOfClock,
   isFinanceCycleSlotDue,
   latestCompletedWeekdaySessionDate,
   universeSnapshotSessionIsCurrent,
@@ -3765,7 +3768,10 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   }
   const startedAt = Date.now();
   const state = readFinanceSchedulerState(directory);
-  const firedEtDate = financeEtClock(new Date(startedAt)).date;
+  // Nasdaq 23/5 trade-date attribution: 21:00-00:00 ET activity belongs to the next
+  // calendar day's trade date, matching isFinanceCycleSlotDue's dedup key. The existing
+  // 10:00/17:30 ET slots resolve to the ET calendar date, so their semantics are unchanged.
+  const firedEtDate = financeUsEquityTradeDateOfClock(financeEtClock(new Date(startedAt)));
   const recovered = reconcileStaleSchedulerRunningState(state, firedEtDate);
   if (recovered.length > 0) {
     process.stderr.write(
@@ -5757,6 +5763,16 @@ async function runDueFinanceWakes(context: CycleContext): Promise<void> {
   if (context.signal.aborted) {
     return;
   }
+  // Do not claim wakes during a 23/5 phase moomoo is unverified for (overnight, premarket,
+  // 20:00-21:00 ET maintenance pause, closed). A failed wake would burn its three-attempt
+  // budget and become terminal before a supported phase returns; leaving due_at untouched
+  // lets the next tick claim the same wake unchanged.
+  const wakePhaseIssue = financeUsEquityNewRiskPhaseIssue(
+    financeUsEquityPhaseOfClock(financeEtClock(new Date())),
+  );
+  if (wakePhaseIssue !== null) {
+    return;
+  }
   let claimed: readonly FinanceSchedulerWakeState[];
   try {
     claimed = claimDueFinanceSchedulerWakes(context.root.directory, { limit: 2 });
@@ -6966,6 +6982,8 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
     timezone: FINANCE_MARKET_TZ,
     clock,
     marketSessionPhase: financeUsEquityMarketPhase(at),
+    marketTradeDate: financeUsEquityTradeDateOfClock(clock),
+    orderPhaseIssue: financeUsEquityNewRiskPhaseIssue(financeUsEquityPhaseOfClock(clock)),
     root,
     pid,
     processPresent,

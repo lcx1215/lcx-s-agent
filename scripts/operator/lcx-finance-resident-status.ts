@@ -168,6 +168,8 @@ async function buildStatus(directory: string) {
         ? asText(progress.phase)
         : "unknown",
     marketSessionPhase: status.marketSessionPhase,
+    marketTradeDate: status.marketTradeDate,
+    orderPhaseIssue: status.orderPhaseIssue,
     slots,
     lastRun,
     account: pack.account,
@@ -207,7 +209,7 @@ function renderText(status: Awaited<ReturnType<typeof buildStatus>>): string {
   return [
     "LCX FINANCE RESIDENT",
     `as of: ${status.asOf}`,
-    `venue: ${status.venue} | phase: ${status.phase} | market: ${status.marketSessionPhase} | pid: ${status.pid ?? "none"} (${status.processPresent ? "present" : "absent"})`,
+    `venue: ${status.venue} | phase: ${status.phase} | market: ${status.marketSessionPhase} (${status.marketTradeDate}${status.orderPhaseIssue ? `, ${status.orderPhaseIssue}` : ", orders allowed"}) | pid: ${status.pid ?? "none"} (${status.processPresent ? "present" : "absent"})`,
     `last tick: ${status.lastTickAt ?? "unknown"}${status.lastTickAgeSeconds === null ? "" : ` (${status.lastTickAgeSeconds}s ago)`}`,
     `account: ${account}`,
     `positions: ${positions}`,

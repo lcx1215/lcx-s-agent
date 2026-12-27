@@ -4,7 +4,11 @@ import {
   financeClosedDatesFor,
   financeEtClock,
   financeUsEquityMarketPhase,
+  financeUsEquityNewRiskPhaseIssue,
+  financeUsEquityPhaseOfClock,
   financeUsEquityRegularCloseInstant,
+  financeUsEquityTradeDate,
+  financeUsEquityTradeDateOfClock,
   isFinanceUsEquityDailyBarComplete,
   isFinanceCycleSlotDue,
   latestCompletedWeekdaySessionDate,
@@ -229,5 +233,64 @@ describe("financeUsEquityMarketPhase (23/5 diagnostic)", () => {
     expect(phase("2026-11-27T03:00:00.000Z")).toBe("global_overnight"); // Thu Thanksgiving 22:00 ET
     expect(phase("2026-11-27T15:00:00.000Z")).toBe("regular_session"); // Fri 10:00 ET
     expect(phase("2026-11-27T18:00:00.000Z")).toBe("global_afterhours"); // Fri 13:00 ET early close
+  });
+});
+
+describe("23/5 trade-date attribution, phase gate and slot dedup", () => {
+  it("attributes 21:00-00:00 ET global-session activity to the next calendar day", () => {
+    expect(financeUsEquityTradeDate(new Date("2026-12-28T02:00:00.000Z"))).toBe("2026-12-28"); // Sun 21:00 ET
+    expect(financeUsEquityTradeDate(new Date("2026-12-29T04:59:00.000Z"))).toBe("2026-12-29"); // Mon 23:59 ET
+    expect(financeUsEquityTradeDate(new Date("2026-12-29T05:00:00.000Z"))).toBe("2026-12-29"); // Tue 00:00 ET
+    expect(financeUsEquityTradeDate(new Date("2026-12-29T07:00:00.000Z"))).toBe("2026-12-29"); // Tue 02:00 ET
+    expect(financeUsEquityTradeDate(new Date("2026-11-27T03:00:00.000Z"))).toBe("2026-11-27"); // Thu Thanksgiving 22:00 ET
+  });
+
+  it("keeps the ET calendar date for maintenance pause, regular session and closed phases", () => {
+    expect(financeUsEquityTradeDate(new Date("2026-12-29T01:30:00.000Z"))).toBe("2026-12-28"); // Mon 20:30 ET
+    expect(financeUsEquityTradeDate(new Date("2026-12-28T15:00:00.000Z"))).toBe("2026-12-28"); // Mon 10:00 ET
+    expect(financeUsEquityTradeDate(new Date("2026-12-28T22:30:00.000Z"))).toBe("2026-12-28"); // Mon 17:30 ET
+    expect(financeUsEquityTradeDate(new Date("2026-12-26T03:00:00.000Z"))).toBe("2026-12-25"); // Fri 22:00 ET closed
+  });
+
+  it("permits new-risk dispatch only in the two venue-supported phases", () => {
+    expect(financeUsEquityNewRiskPhaseIssue("regular_session")).toBeNull();
+    expect(financeUsEquityNewRiskPhaseIssue("global_afterhours")).toBeNull();
+    expect(financeUsEquityNewRiskPhaseIssue("maintenance_pause")).toBe("maintenance_pause");
+    expect(financeUsEquityNewRiskPhaseIssue("global_overnight")).toBe("unverified_session");
+    expect(financeUsEquityNewRiskPhaseIssue("global_premarket")).toBe("unverified_session");
+    expect(financeUsEquityNewRiskPhaseIssue("closed")).toBe("closed");
+  });
+
+  it("keys slot dedup on the 23/5 trade date rather than the ET calendar date", () => {
+    const futureGlobalSlot: FinanceCycleSlot = { mode: "day", hour: 21, minute: 0 };
+    const mondayOvernight: Parameters<typeof isFinanceCycleSlotDue>[1] = {
+      date: "2026-12-28",
+      weekday: "Mon",
+      minutes: 21 * 60,
+    };
+    expect(financeUsEquityPhaseOfClock(mondayOvernight)).toBe("global_overnight");
+    expect(financeUsEquityTradeDateOfClock(mondayOvernight) !== mondayOvernight.date).toBe(true);
+    // The phase gate still blocks a 21:00 ET new-risk slot while the venue is unverified.
+    expect(isFinanceCycleSlotDue(futureGlobalSlot, mondayOvernight, {})).toBe(false);
+    // Dedup key itself follows the trade date: a recorded Monday overnight claim consumes
+    // Tuesday's trade date, so a future regular-session slot would not fire twice.
+    expect(financeUsEquityTradeDateOfClock(mondayOvernight)).toBe("2026-12-29");
+    expect(
+      isFinanceCycleSlotDue(
+        DAY_SLOT,
+        { ...mondayOvernight, date: "2026-12-29", weekday: "Tue", minutes: 10 * 60 },
+        { day: "2026-12-29" },
+      ),
+    ).toBe(false);
+  });
+
+  it("never dispatches the resident slots during the 20:00-21:00 ET industry pause", () => {
+    const pause: Parameters<typeof isFinanceCycleSlotDue>[1] = {
+      date: "2026-12-28",
+      weekday: "Mon",
+      minutes: 20 * 60 + 30,
+    };
+    const lateSlot: FinanceCycleSlot = { mode: "night", hour: 20, minute: 0 };
+    expect(isFinanceCycleSlotDue(lateSlot, pause, {})).toBe(false);
   });
 });

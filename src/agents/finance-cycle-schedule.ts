@@ -72,7 +72,11 @@ export type FinanceUsEquityMarketPhase =
  * next calendar day's trade date; a Mon-Thu exchange holiday still opens at 21:00 ET.
  */
 export function financeUsEquityMarketPhase(at: Date): FinanceUsEquityMarketPhase {
-  const clock = financeEtClock(at);
+  return financeUsEquityPhaseOfClock(financeEtClock(at));
+}
+
+/** Clock-based core so scheduling and execution share one phase definition. */
+export function financeUsEquityPhaseOfClock(clock: FinanceEtClock): FinanceUsEquityMarketPhase {
   const weekday = clock.weekday;
   const minutes = clock.minutes;
   const holiday = isFinanceUsEquitySessionDate(clock.date) === false;
@@ -104,6 +108,53 @@ export function financeUsEquityMarketPhase(at: Date): FinanceUsEquityMarketPhase
     return "regular_session";
   }
   return "global_afterhours";
+}
+
+/**
+ * Nasdaq 23/5 trade-date attribution: 21:00-00:00 ET trades are reported with the next
+ * calendar day's trade date; 00:00-20:00 ET keeps the current day. Used as the slot
+ * deduplication key so a future global-session slot cannot collide with the next day's
+ * regular-session slot.
+ */
+export function financeUsEquityTradeDateOfClock(clock: FinanceEtClock): string {
+  if (financeUsEquityPhaseOfClock(clock) === "global_overnight" && clock.minutes >= 21 * 60) {
+    return new Date(Date.parse(`${clock.date}T00:00:00.000Z`) + 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+  }
+  return clock.date;
+}
+
+export function financeUsEquityTradeDate(at: Date): string {
+  return financeUsEquityTradeDateOfClock(financeEtClock(at));
+}
+
+/**
+ * Why a 23/5 phase is not eligible for resident new-risk order dispatch. moomoo's 23/5
+ * overnight/premarket routing is unverified, so the resident loop only dispatches in the two
+ * phases its existing slots already exercised (regular session and post-close afterhours).
+ * Exits and operator maintenance runs are not gated by this scheduler predicate.
+ */
+export type FinanceUsEquityNewRiskPhaseIssue =
+  | "maintenance_pause"
+  | "unverified_session"
+  | "closed";
+
+export function financeUsEquityNewRiskPhaseIssue(
+  phase: FinanceUsEquityMarketPhase,
+): FinanceUsEquityNewRiskPhaseIssue | null {
+  switch (phase) {
+    case "regular_session":
+    case "global_afterhours":
+      return null;
+    case "maintenance_pause":
+      return "maintenance_pause";
+    case "global_overnight":
+    case "global_premarket":
+      return "unverified_session";
+    case "closed":
+      return "closed";
+  }
 }
 
 export function financeEtClock(at: Date, timeZone: string = FINANCE_MARKET_TZ): FinanceEtClock {
@@ -247,7 +298,17 @@ export function isFinanceCycleSlotDue(
   if (clock.minutes < slot.hour * 60 + slot.minute) {
     return false;
   }
-  return lastFired[slot.mode] !== clock.date;
+  // A 23/5 phase the venue is unverified for (including the 20:00-21:00 ET industry-wide
+  // pause) must not dispatch a new-risk cycle. For the existing 10:00/17:30 ET slots this
+  // agrees with the weekday/holiday guards above; it also bounds any future global-session
+  // slot by the same phase definition used for execution and status reporting.
+  if (financeUsEquityNewRiskPhaseIssue(financeUsEquityPhaseOfClock(clock)) !== null) {
+    return false;
+  }
+  // Nasdaq 23/5 attributes 21:00-00:00 ET activity to the next calendar day's trade date.
+  // Keying dedup on the trade date prevents a 21:00 ET slot from consuming the next day's
+  // regular-session slot. For the existing regular/afterhours slots this equals clock.date.
+  return lastFired[slot.mode] !== financeUsEquityTradeDateOfClock(clock);
 }
 
 /**
