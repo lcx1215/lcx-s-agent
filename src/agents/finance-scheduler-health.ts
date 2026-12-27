@@ -24,6 +24,8 @@ export type FinanceSchedulerHealthStatus = Readonly<{
         missedTradingDays: number;
         /** True when the recorded success fell on a verified exchange holiday or weekend. */
         nonTradingSessionSuccess: boolean;
+        /** True when the recorded success is not a verified trading-session date. */
+        invalidLastSucceeded: boolean;
         ok: boolean;
       }>
     >
@@ -73,12 +75,16 @@ export function evaluateFinanceSchedulerHealth(params: {
     // A success stamped on a verified exchange closure (e.g. 2026-12-25 Christmas, before
     // the holiday-slot guard was deployed) is not evidence that any trading session succeeded.
     // Crediting it hid a timed-out 2026-12-24 day cycle behind `missedTradingDays: 0`.
-    const nonTradingSessionSuccess =
-      recorded !== null && isFinanceUsEquitySessionDate(recorded) === false;
+    const sessionStatus = recorded === null ? null : isFinanceUsEquitySessionDate(recorded);
+    const nonTradingSessionSuccess = sessionStatus === false;
+    // Only an ISO date verified as a trading session may be compared lexicographically in
+    // tradingDaysBetween. A corrupted string such as "junk" sorts after every ISO date and
+    // used to break the walk immediately with missedTradingDays=0, reporting false green.
+    const invalidLastSucceeded = recorded !== null && sessionStatus !== true;
     // Keep the recorded date visible for diagnosis, but do not fabricate a 366-day
     // "missed sessions" count from an invalid timestamp: the state proves no verified
     // trading-session success, not a full year of silence.
-    const missedTradingDays = nonTradingSessionSuccess
+    const missedTradingDays = invalidLastSucceeded
       ? 0
       : tradingDaysBetween(recorded, expectedSessionDate);
     return [
@@ -87,7 +93,8 @@ export function evaluateFinanceSchedulerHealth(params: {
         lastSucceeded: recorded,
         missedTradingDays,
         nonTradingSessionSuccess,
-        ok: !nonTradingSessionSuccess && missedTradingDays <= maxMissed,
+        invalidLastSucceeded,
+        ok: !invalidLastSucceeded && missedTradingDays <= maxMissed,
       },
     ] as const;
   });
@@ -99,8 +106,11 @@ export function evaluateFinanceSchedulerHealth(params: {
       : worst[1].nonTradingSessionSuccess
         ? `${worst[0]} last succeeded on non-trading session ${params.lastSucceeded[worst[0]]}; ` +
           `no verified trading-session success through ${expectedSessionDate}`
-        : `${worst[0]} has not succeeded since ${worst[1].lastSucceeded ?? "never"}; ` +
-          `${worst[1].missedTradingDays} trading session(s) missed through ${expectedSessionDate}`;
+        : worst[1].invalidLastSucceeded
+          ? `${worst[0]} has invalid lastSucceeded ${JSON.stringify(worst[1].lastSucceeded)}; ` +
+            `no verified trading-session success through ${expectedSessionDate}`
+          : `${worst[0]} has not succeeded since ${worst[1].lastSucceeded ?? "never"}; ` +
+            `${worst[1].missedTradingDays} trading session(s) missed through ${expectedSessionDate}`;
   return Object.freeze({
     ok: worst === undefined,
     asOf: now.toISOString(),

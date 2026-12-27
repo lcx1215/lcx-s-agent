@@ -232,6 +232,15 @@ describe("scheduler success evidence", () => {
     const check = await checkFor("scheduler_slots", new Date("2026-09-21T13:00:00.000Z"));
     expect(check.ok).toBe(true);
     expect(check.summary).toContain("no finance cycle slot is due yet");
+    expect(check.summary).toContain("09:00 ET");
+    expect(check.detail).toMatchObject({ dueSlots: [], unresolvedDueSlots: [] });
+  });
+
+  it("does not demand day or night slots on a verified exchange holiday", async () => {
+    // 2026-12-25 is Christmas (Friday, NYSE closed); at 10:00 ET no slot is due.
+    const check = await checkFor("scheduler_slots", new Date("2026-12-25T15:00:00.000Z"));
+    expect(check.ok).toBe(true);
+    expect(check.summary).toContain("no finance cycle slot is due yet");
     expect(check.detail).toMatchObject({ dueSlots: [], unresolvedDueSlots: [] });
   });
 

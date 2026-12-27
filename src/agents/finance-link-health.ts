@@ -567,8 +567,12 @@ export async function readFinanceLinkHealth(
   const latestStatus = typeof recordedStatus === "string" ? recordedStatus : undefined;
   const lastStatus = schedulerState?.lastStatus ?? {};
   const schedulerClock = financeEtClock(observedAt);
+  // A verified exchange holiday has no due slots (the resident scheduler skips them too);
+  // an unverified calendar year stays due rather than declaring the loop healthy by silence.
+  const sessionDateVerified = isFinanceUsEquitySessionDate(schedulerClock.date) !== false;
   const dueSlots = DEFAULT_FINANCE_CYCLE_SLOTS.filter(
     (slot) =>
+      sessionDateVerified &&
       FINANCE_TRADING_WEEKDAYS.includes(schedulerClock.weekday) &&
       schedulerClock.minutes >= slot.hour * 60 + slot.minute,
   );
@@ -589,6 +593,7 @@ export async function readFinanceLinkHealth(
     latestStatus !== "succeeded" &&
     (lastRunDate === undefined || lastRunDate === schedulerClock.date);
   const slotsSucceeded = unresolvedDueSlots.length === 0 && !latestRunUnsuccessful;
+  const schedulerClockTime = `${String(Math.floor(schedulerClock.minutes / 60)).padStart(2, "0")}:${String(schedulerClock.minutes % 60).padStart(2, "0")}`;
   checks.push({
     id: "scheduler_slots",
     severity: slotsSucceeded ? "info" : "warn",
@@ -597,7 +602,7 @@ export async function readFinanceLinkHealth(
       ? `scheduler state unreadable: ${schedulerError}`
       : slotsSucceeded
         ? dueSlots.length === 0
-          ? `no finance cycle slot is due yet (${schedulerClock.date} ${schedulerClock.minutes} ET); this is not a freshness check`
+          ? `no finance cycle slot is due yet (${schedulerClock.date} ${schedulerClockTime} ET); this is not a freshness check`
           : `all due finance cycle slots succeeded (${dueSlots.map((slot) => slot.mode).join(", ")}); this is not a freshness check`
         : `scheduler success unverified for due slot(s) ${unresolvedDueSlots.map((slot) => slot.mode).join(", ")}: day attempted ${lastFired.day ?? "never"}, succeeded ${lastSucceeded.day ?? "unknown"}, status ${lastStatus.day ?? "unknown"}; night attempted ${lastFired.night ?? "never"}, succeeded ${lastSucceeded.night ?? "unknown"}, status ${lastStatus.night ?? "unknown"}; latest status ${latestStatus ?? "unknown"}`,
     detail: {

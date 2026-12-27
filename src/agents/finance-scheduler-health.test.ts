@@ -67,6 +67,21 @@ describe("evaluateFinanceSchedulerHealth", () => {
     expect(status.reason).toContain("non-trading session 2026-12-25");
   });
 
+  it("does not report false green when lastSucceeded is corrupted", () => {
+    // A non-ISO string sorts after every ISO date, so tradingDaysBetween used to break
+    // immediately with missedTradingDays=0 and report ok:true.
+    const status = evaluateFinanceSchedulerHealth({
+      lastSucceeded: { day: "junk", night: "2026-12-24" },
+      now: new Date("2026-12-28T15:00:00.000Z"),
+    });
+    expect(status.ok).toBe(false);
+    expect(status.modes.day.invalidLastSucceeded).toBe(true);
+    expect(status.modes.day.nonTradingSessionSuccess).toBe(false);
+    expect(status.modes.day.missedTradingDays).toBe(0);
+    expect(status.modes.night.invalidLastSucceeded).toBe(false);
+    expect(status.reason).toContain('invalid lastSucceeded "junk"');
+  });
+
   it("does not flag a weekend gap when Friday's session is the most recent success", () => {
     // 2026-12-05 is a Saturday; the most recent trading session is Friday 12-04.
     const status = evaluateFinanceSchedulerHealth({
