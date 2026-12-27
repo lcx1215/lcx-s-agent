@@ -139,9 +139,11 @@ export function financeUsEquityTradeDate(at: Date): string {
 
 /**
  * Why a 23/5 phase is not eligible for resident new-risk order dispatch. moomoo's 23/5
- * overnight/premarket routing is unverified, so the resident loop only dispatches in the two
- * phases its existing slots already exercised (regular session and post-close afterhours).
- * Exits and operator maintenance runs are not gated by this scheduler predicate.
+ * overnight/premarket routing is unverified, so the resident loop only dispatches new-risk
+ * cycles in the two phases its existing slots already exercised (regular session and
+ * post-close afterhours). The predicate applies to day/night slots, pre-venue retries,
+ * pending intents and day/night wakes; no-new-exposure maintenance wakes and manual operator
+ * runs are not gated by it.
  */
 export type FinanceUsEquityNewRiskPhaseIssue =
   | "maintenance_pause"

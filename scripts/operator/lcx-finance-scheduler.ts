@@ -146,6 +146,7 @@ import { runFinanceRuleOutcomeRetirement } from "../../src/agents/finance-rule-o
 import {
   claimDueFinanceSchedulerWakes,
   completeFinanceSchedulerWake,
+  FINANCE_SCHEDULER_WAKE_MODES,
   readFinanceSchedulerDatabaseRuns,
   type FinanceSchedulerWakeState,
 } from "../../src/agents/finance-scheduler-ledger.js";
@@ -5770,19 +5771,21 @@ async function runDueFinanceWakes(context: CycleContext): Promise<void> {
   if (context.signal.aborted) {
     return;
   }
-  // Do not claim wakes during a 23/5 phase moomoo is unverified for (overnight, premarket,
-  // 20:00-21:00 ET maintenance pause, closed). A failed wake would burn its three-attempt
-  // budget and become terminal before a supported phase returns; leaving due_at untouched
-  // lets the next tick claim the same wake unchanged.
-  const wakePhaseIssue = financeUsEquityNewRiskPhaseIssue(
-    financeUsEquityPhaseOfClock(financeEtClock(new Date())),
-  );
-  if (wakePhaseIssue !== null) {
-    return;
-  }
+  // Only day/night wakes reuse the new-risk cycle path. A maintenance wake is a no-new-exposure
+  // book observation pass (and the default mode of finance_wake), so the 23/5 order-phase gate
+  // must not defer it: over a weekend that would delay a book observation by up to 49 hours.
+  // Deferring day/night wakes at the claim boundary (rather than failing them) keeps their
+  // three-attempt budget intact until a supported phase returns.
+  const orderPhaseAllowed =
+    financeUsEquityNewRiskPhaseIssue(financeUsEquityPhaseOfClock(financeEtClock(new Date()))) ===
+    null;
+  const claimModes = orderPhaseAllowed ? FINANCE_SCHEDULER_WAKE_MODES : (["maintenance"] as const);
   let claimed: readonly FinanceSchedulerWakeState[];
   try {
-    claimed = claimDueFinanceSchedulerWakes(context.root.directory, { limit: 2 });
+    claimed = claimDueFinanceSchedulerWakes(context.root.directory, {
+      limit: 2,
+      modes: claimModes,
+    });
   } catch (error) {
     // The wake queue is auxiliary scheduling state. A read failure must not stop
     // the fixed slots or the protection ticks.
