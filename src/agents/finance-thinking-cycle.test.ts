@@ -553,3 +553,16 @@ it("reads the newest completed attempt when a newer attempt is still in flight",
   expect(art.failureReason).toBe(failure);
   expect(plan.gaps.some((g) => g.includes(failure))).toBe(true);
 });
+
+describe("planFinanceThinkingCycle holiday handling", () => {
+  it("skips weekdays-only review steps on a verified exchange holiday instead of reporting them missed", () => {
+    const plan = planFinanceThinkingCycle({
+      directory,
+      at: new Date("2026-12-25T22:00:00.000Z"),
+      closedDates: ["2026-12-25"],
+    });
+    const statuses = new Map(plan.steps.map((step) => [step.id, step.status]));
+    expect(statuses.get("intraday_review")).toBe("skipped");
+    expect(statuses.get("night_review")).toBe("skipped");
+  });
+});

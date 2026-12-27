@@ -41,6 +41,16 @@ export type FinanceEtClock = Readonly<{
   minutes: number;
 }>;
 
+/**
+ * Verified exchange-closed ET dates for the moment `at`, in the shape the thinking-cycle
+ * planner consumes. An unverified calendar year contributes nothing (the planner treats the
+ * date as trading rather than reporting a false holiday).
+ */
+export function financeClosedDatesFor(at: Date): readonly string[] {
+  const clock = financeEtClock(at);
+  return isFinanceUsEquitySessionDate(clock.date) === false ? [clock.date] : [];
+}
+
 export function financeEtClock(at: Date, timeZone: string = FINANCE_MARKET_TZ): FinanceEtClock {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone,

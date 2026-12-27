@@ -51,6 +51,7 @@ import {
   DEFAULT_FINANCE_CYCLE_SLOTS,
   FINANCE_MARKET_TZ,
   FINANCE_TRADING_WEEKDAYS,
+  financeClosedDatesFor,
   financeEtClock,
   isFinanceCycleSlotDue,
   latestCompletedWeekdaySessionDate,
@@ -1920,9 +1921,11 @@ async function runDayResearchPreflight(params: {
       ...(params.context.options.worldResearchEnabled ? [] : ["overnight_world_scan"]),
       ...(params.context.options.nightResearchReviewEnabled ? [] : ["night_review"]),
     ];
+    const thinkingAt = new Date(params.attempt.firedAt);
     const thinking = planFinanceThinkingCycle({
       directory: params.context.root.directory,
-      at: new Date(params.attempt.firedAt),
+      at: thinkingAt,
+      closedDates: financeClosedDatesFor(thinkingAt),
       ...(disabledThinkingSteps.length > 0 ? { disabledSteps: disabledThinkingSteps } : {}),
     });
     const feedbackEvidence = {
@@ -6667,7 +6670,11 @@ export async function startPremarketResearch(
   // when a research run starts would leave it missing exactly when it is needed — on a
   // day whose research already ran.
   // Compute the plan once: the on-disk hand-off and the child's evidence must agree.
-  const thinkingPlan = planFinanceThinkingCycle({ directory: root.directory, at: new Date() });
+  const thinkingPlan = planFinanceThinkingCycle({
+    directory: root.directory,
+    at: new Date(),
+    closedDates: financeClosedDatesFor(new Date()),
+  });
   try {
     fs.writeFileSync(
       path.join(root.directory, `thinking-cycle-${etDate}.json`),
@@ -7008,7 +7015,11 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
       : null,
     // The 24-hour thinking cycle: which phase we are in, which step is due, and which
     // hand-off between phases did not happen.
-    thinking: planFinanceThinkingCycle({ directory: root.directory, at }),
+    thinking: planFinanceThinkingCycle({
+      directory: root.directory,
+      at,
+      closedDates: financeClosedDatesFor(at),
+    }),
     // Premarket research runs detached once per ET date, so its state is only visible
     // here if it is read back: attempts, how the last one ended, and whether a quota
     // resume is pending.

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_FINANCE_CYCLE_SLOTS,
+  financeClosedDatesFor,
   financeEtClock,
   financeUsEquityRegularCloseInstant,
   isFinanceUsEquityDailyBarComplete,
@@ -99,6 +100,12 @@ describe("isFinanceCycleSlotDue", () => {
 
   it("is due on a trading weekday once the slot time is reached", () => {
     expect(isFinanceCycleSlotDue(DAY_SLOT, mondayAfternoon, {})).toBe(true);
+  });
+
+  it("reports verified exchange-closed dates for the thinking cycle", () => {
+    expect(financeClosedDatesFor(new Date("2026-12-25T16:00:00Z"))).toEqual(["2026-12-25"]);
+    expect(financeClosedDatesFor(new Date("2026-12-28T16:00:00Z"))).toEqual([]);
+    expect(financeClosedDatesFor(new Date("2029-01-02T16:00:00Z"))).toEqual([]);
   });
 
   it("does not fire on a verified exchange holiday but still fires for an unverified year", () => {
