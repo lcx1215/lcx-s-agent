@@ -22,6 +22,8 @@ export type FinanceSchedulerHealthStatus = Readonly<{
         lastSucceeded: string | null;
         /** Trading sessions between the last success and expectedSessionDate, inclusive of the gap. */
         missedTradingDays: number;
+        /** True when the recorded success fell on a verified exchange holiday or weekend. */
+        nonTradingSessionSuccess: boolean;
         ok: boolean;
       }>
     >
@@ -67,24 +69,43 @@ export function evaluateFinanceSchedulerHealth(params: {
   const maxMissed = params.maxMissedTradingDays ?? 1;
   const expectedSessionDate = latestCompletedWeekdaySessionDate(now.toISOString());
   const modes = (["day", "night"] as const).map((mode) => {
-    const lastSucceeded = params.lastSucceeded[mode] ?? null;
-    const missedTradingDays = tradingDaysBetween(lastSucceeded, expectedSessionDate);
+    const recorded = params.lastSucceeded[mode] ?? null;
+    // A success stamped on a verified exchange closure (e.g. 2026-12-25 Christmas, before
+    // the holiday-slot guard was deployed) is not evidence that any trading session succeeded.
+    // Crediting it hid a timed-out 2026-12-24 day cycle behind `missedTradingDays: 0`.
+    const nonTradingSessionSuccess =
+      recorded !== null && isFinanceUsEquitySessionDate(recorded) === false;
+    // Keep the recorded date visible for diagnosis, but do not fabricate a 366-day
+    // "missed sessions" count from an invalid timestamp: the state proves no verified
+    // trading-session success, not a full year of silence.
+    const missedTradingDays = nonTradingSessionSuccess
+      ? 0
+      : tradingDaysBetween(recorded, expectedSessionDate);
     return [
       mode,
-      { lastSucceeded, missedTradingDays, ok: missedTradingDays <= maxMissed },
+      {
+        lastSucceeded: recorded,
+        missedTradingDays,
+        nonTradingSessionSuccess,
+        ok: !nonTradingSessionSuccess && missedTradingDays <= maxMissed,
+      },
     ] as const;
   });
   const modeMap = Object.fromEntries(modes) as FinanceSchedulerHealthStatus["modes"];
   const worst = modes.find(([, detail]) => !detail.ok);
+  const worstReason =
+    worst === undefined
+      ? null
+      : worst[1].nonTradingSessionSuccess
+        ? `${worst[0]} last succeeded on non-trading session ${params.lastSucceeded[worst[0]]}; ` +
+          `no verified trading-session success through ${expectedSessionDate}`
+        : `${worst[0]} has not succeeded since ${worst[1].lastSucceeded ?? "never"}; ` +
+          `${worst[1].missedTradingDays} trading session(s) missed through ${expectedSessionDate}`;
   return Object.freeze({
     ok: worst === undefined,
     asOf: now.toISOString(),
     expectedSessionDate,
     modes: modeMap,
-    reason:
-      worst === undefined
-        ? null
-        : `${worst[0]} has not succeeded since ${worst[1].lastSucceeded ?? "never"}; ` +
-          `${worst[1].missedTradingDays} trading session(s) missed through ${expectedSessionDate}`,
+    reason: worstReason,
   });
 }

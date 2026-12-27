@@ -53,6 +53,20 @@ describe("evaluateFinanceSchedulerHealth", () => {
     expect(status.reason).toContain("never");
   });
 
+  it("does not credit a holiday false-success as a successful trading session", () => {
+    // 2026-12-25 is Christmas (NYSE closed); before the holiday-slot guard, both modes
+    // recorded a "succeeded" attempt on that date while 12-24's day cycle timed out.
+    const status = evaluateFinanceSchedulerHealth({
+      lastSucceeded: { day: "2026-12-25", night: "2026-12-25" },
+      now: new Date("2026-12-27T14:00:00.000Z"),
+    });
+    expect(status.ok).toBe(false);
+    expect(status.modes.day.nonTradingSessionSuccess).toBe(true);
+    expect(status.modes.day.lastSucceeded).toBe("2026-12-25");
+    expect(status.modes.day.missedTradingDays).toBe(0);
+    expect(status.reason).toContain("non-trading session 2026-12-25");
+  });
+
   it("does not flag a weekend gap when Friday's session is the most recent success", () => {
     // 2026-12-05 is a Saturday; the most recent trading session is Friday 12-04.
     const status = evaluateFinanceSchedulerHealth({
