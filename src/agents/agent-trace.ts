@@ -50,7 +50,7 @@ export function classifyTraceReason(reason: unknown): AgentFailureClass | undefi
   if (/\b(?:401|403)\b|unauthori[sz]ed|forbidden/i.test(text)) {
     return "provider_access";
   }
-  if (/timeout|timed out|etimedout|deadline exceeded/i.test(text)) {
+  if (/timeout|timed[ _-]?out|etimedout|deadline exceeded/i.test(text)) {
     return "timeout";
   }
   if (
@@ -123,6 +123,16 @@ export function buildAgentRunTraceFromReceipt(receipt: unknown): AgentRunTrace {
   const batch = isRecord(receipt.batch) ? receipt.batch : undefined;
   if (batch && typeof batch.asOf === "string") {
     asOf = batch.asOf;
+  } else if (typeof receipt.asOf === "string") {
+    asOf = receipt.asOf;
+  } else if (isRecord(receipt.request) && typeof receipt.request.asOf === "string") {
+    asOf = receipt.request.asOf;
+  }
+  // The operator receipt's correlationId is the only run identifier when the child did
+  // not emit a top-level runId; without it every night's self-assessment records
+  // runId="unknown" and cannot be joined back to the research run it graded.
+  if (runId === "unknown" && batch && typeof batch.correlationId === "string") {
+    runId = batch.correlationId;
   }
   for (const gate of Array.isArray(receipt.gates) ? receipt.gates : []) {
     if (isRecord(gate)) {
