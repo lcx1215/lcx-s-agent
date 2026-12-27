@@ -5629,15 +5629,22 @@ async function runTradingTickOnAccountLane(
 function scheduledCycleDue(context: CycleContext): boolean {
   const clock = financeEtClock(new Date());
   const state = readFinanceSchedulerState(context.root.directory);
-  return DEFAULT_FINANCE_CYCLE_SLOTS.some(
-    (slot) =>
-      isFinanceCycleSlotDue(slot, clock, state.lastFired) ||
-      // The pending autonomous retry is a due cycle for this guard: the intraday tick must
-      // not start an order while the retrying day cycle is about to read the same book.
-      (slot.mode === "day" &&
-        clock.minutes >= slot.hour * 60 + slot.minute &&
-        financeDayRetryEligibility(state, clock.date, Date.now()).allowed) ||
-      (slot.mode === "day" && readPendingFinanceIntent(context.root.directory) !== undefined),
+  // Retry and intent branches bypass isFinanceCycleSlotDue's phase guard, so they must
+  // share the same 23/5 order-phase boundary before any new-risk cycle is considered due.
+  const orderPhaseAllowed =
+    financeUsEquityNewRiskPhaseIssue(financeUsEquityPhaseOfClock(clock)) === null;
+  return (
+    orderPhaseAllowed &&
+    DEFAULT_FINANCE_CYCLE_SLOTS.some(
+      (slot) =>
+        isFinanceCycleSlotDue(slot, clock, state.lastFired) ||
+        // The pending autonomous retry is a due cycle for this guard: the intraday tick must
+        // not start an order while the retrying day cycle is about to read the same book.
+        (slot.mode === "day" &&
+          clock.minutes >= slot.hour * 60 + slot.minute &&
+          financeDayRetryEligibility(state, clock.date, Date.now()).allowed) ||
+        (slot.mode === "day" && readPendingFinanceIntent(context.root.directory) !== undefined),
+    )
   );
 }
 
@@ -5858,12 +5865,19 @@ async function tick(context: CycleContext): Promise<void> {
     // be admitted here as well — otherwise the rule that makes a lost slot recoverable would
     // never be consulted (2026-12-08: the 10:00 ET attempt degraded to maintenance and the
     // session stayed at zero until a human ran the cycle).
+    // The retry and intent branches bypass isFinanceCycleSlotDue, including its 23/5
+    // phase guard; gate them on the same order-phase boundary so a failed pre-venue day
+    // cycle or a queued intent cannot dispatch during the 20:00-21:00 pause or overnight.
+    const orderPhaseAllowed =
+      financeUsEquityNewRiskPhaseIssue(financeUsEquityPhaseOfClock(clock)) === null;
     const intentDue =
       slot.mode === "day" &&
+      orderPhaseAllowed &&
       !isFinanceCycleSlotDue(slot, clock, state.lastFired) &&
       readPendingFinanceIntent(context.root.directory) !== undefined;
     const retryDue =
       slot.mode === "day" &&
+      orderPhaseAllowed &&
       !isFinanceCycleSlotDue(slot, clock, state.lastFired) &&
       clock.minutes >= slot.hour * 60 + slot.minute &&
       financeDayRetryEligibility(state, clock.date, Date.now()).allowed;
@@ -6973,6 +6987,7 @@ function inspectFinanceRuntimeIdentity(directory: string) {
 export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Date()) {
   const state = readFinanceSchedulerState(root.directory);
   const clock = financeEtClock(at);
+  const marketTradeDate = financeUsEquityTradeDateOfClock(clock);
   const pid = readFinanceSchedulerPid(root.directory);
   const processPresent = pid !== null && financeSchedulerPidPresent(pid);
   const lockPresent = fs.existsSync(path.join(root.directory, FINANCE_SCHEDULER_LOCK));
@@ -6982,7 +6997,7 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
     timezone: FINANCE_MARKET_TZ,
     clock,
     marketSessionPhase: financeUsEquityMarketPhase(at),
-    marketTradeDate: financeUsEquityTradeDateOfClock(clock),
+    marketTradeDate,
     orderPhaseIssue: financeUsEquityNewRiskPhaseIssue(financeUsEquityPhaseOfClock(clock)),
     root,
     pid,
@@ -7003,11 +7018,11 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
       mode: slot.mode,
       scheduledTime: `${String(slot.hour).padStart(2, "0")}:${String(slot.minute).padStart(2, "0")}`,
       status:
-        state.lastStatus[slot.mode] === "running" && state.lastFired[slot.mode] !== clock.date
+        state.lastStatus[slot.mode] === "running" && state.lastFired[slot.mode] !== marketTradeDate
           ? "reconciliation_required"
-          : state.lastFired[slot.mode] === clock.date
+          : state.lastFired[slot.mode] === marketTradeDate
             ? (state.lastStatus[slot.mode] ??
-              (state.lastSucceeded[slot.mode] === clock.date
+              (state.lastSucceeded[slot.mode] === marketTradeDate
                 ? "succeeded"
                 : "attempted_outcome_unknown"))
             : !FINANCE_TRADING_WEEKDAYS.includes(clock.weekday)

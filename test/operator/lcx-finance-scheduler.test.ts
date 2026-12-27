@@ -935,6 +935,46 @@ it("continues to the night slot after a failed day without retrying either slot 
   expect(state.lastSucceeded).toEqual({ night: "2026-09-21" });
 });
 
+const writeRetryEligibleSchedulerState = (directory: string) =>
+  writeFinanceSchedulerState(directory, {
+    lastFired: { day: "2026-12-28" },
+    lastStatus: { day: "failed" },
+    lastSucceeded: {},
+    lastRun: {
+      mode: "day",
+      etDate: "2026-12-28",
+      status: "failed",
+      firedAt: "2026-12-28T15:00:00.000Z",
+      completedAt: "2026-12-28T15:20:00.000Z",
+      execution: { reportedPlacements: null },
+    },
+  });
+
+it("holds a pre-venue day retry during the 23/5 20:00-21:00 pause", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  // Mon 2026-12-28 20:30 ET: the retry branch bypasses isFinanceCycleSlotDue, so its
+  // own phase gate is what stops dispatch during the industry-wide pause.
+  writeRetryEligibleSchedulerState(directory);
+  vi.setSystemTime(new Date("2026-12-29T01:30:00.000Z"));
+  mocks.delay.mockReset().mockImplementationOnce(async () => {
+    emitSchedulerSignal("SIGTERM");
+  });
+  await expect(runFinanceScheduler(["--loop", "--dir", directory])).resolves.toBe(143);
+  expect(mocks.runCycle).not.toHaveBeenCalled();
+  expect(readFinanceSchedulerState(directory).lastStatus.day).toBe("failed");
+});
+
+it("still runs a pre-venue day retry during the regular session", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  writeRetryEligibleSchedulerState(directory);
+  vi.setSystemTime(new Date("2026-12-28T17:30:00.000Z"));
+  mocks.delay.mockReset().mockImplementationOnce(async () => {
+    emitSchedulerSignal("SIGTERM");
+  });
+  await expect(runFinanceScheduler(["--loop", "--dir", directory])).resolves.toBe(143);
+  expect(mocks.runCycle).toHaveBeenCalledTimes(1);
+});
+
 it("recomputes market time after a long cycle instead of firing yesterday's night slot after midnight", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-09-21T22:00:00Z"));

@@ -221,7 +221,7 @@ describe("financeUsEquityMarketPhase (23/5 diagnostic)", () => {
   });
 
   it("opens the trading week Sunday 21:00 ET and closes Friday 20:00 ET", () => {
-    expect(phase("2026-12-28T01:30:00.000Z")).toBe("closed"); // Sun 20:30 ET
+    expect(phase("2026-12-28T01:30:00.000Z")).toBe("maintenance_pause"); // Sun 20:30 ET daily pause before weekly open
     expect(phase("2026-12-28T02:30:00.000Z")).toBe("global_overnight"); // Sun 21:30 ET
     expect(phase("2026-12-26T15:00:00.000Z")).toBe("closed"); // Sat 10:00 ET
     expect(phase("2026-12-26T03:00:00.000Z")).toBe("closed"); // Fri 22:00 ET
@@ -238,12 +238,14 @@ describe("financeUsEquityMarketPhase (23/5 diagnostic)", () => {
   it("does not open the evening before a verified exchange holiday", () => {
     // Nasdaq FAQ: a Mon-Thu holiday opens at 21:00 ET on the holiday evening, so the
     // preceding evening has no session because its trade date is the holiday itself.
+    expect(phase("2028-07-04T00:30:00.000Z")).toBe("closed"); // Mon 2028-07-03 20:30 ET (no open tonight)
     expect(phase("2028-07-04T01:00:00.000Z")).toBe("closed"); // Mon 2028-07-03 21:00 ET (Tue 07-04 holiday)
     expect(phase("2028-07-04T14:00:00.000Z")).toBe("closed"); // Tue 2028-07-04 10:00 ET
     expect(phase("2028-07-05T01:00:00.000Z")).toBe("global_overnight"); // Tue 07-04 21:00 ET opens
     expect(phase("2028-07-05T06:00:00.000Z")).toBe("global_overnight"); // Wed 07-05 02:00 ET
     expect(phase("2026-12-25T02:00:00.000Z")).toBe("closed"); // Thu 12-24 21:00 ET (Fri Christmas)
     expect(phase("2026-12-25T07:00:00.000Z")).toBe("closed"); // Fri Christmas 02:00 ET
+    expect(phase("2027-01-19T01:30:00.000Z")).toBe("maintenance_pause"); // Mon MLK 20:30 ET daily pause before open
     expect(phase("2027-01-19T02:00:00.000Z")).toBe("global_overnight"); // Mon MLK 21:00 ET opens
     expect(phase("2027-01-19T07:00:00.000Z")).toBe("global_overnight"); // Tue after MLK 02:00 ET
   });
