@@ -373,6 +373,43 @@ describe("finance context pack", () => {
     });
   });
 
+  it("does not ask to restore protective stops on moomoo paper, where native stops are refused", async () => {
+    for (const targetVenue of ["moomoo:paper", "moomoo:live"] as const) {
+      await appendFinanceBrokerHistory(directory, {
+        kind: "broker_history",
+        accountId: "A1",
+        venue: targetVenue,
+        query: `reconciliation:protection-${targetVenue}`,
+        cursor: "",
+        payload: [
+          {
+            status: "reconciled",
+            differences: [],
+            positionsReconciled: true,
+            observedAt: "2026-11-02T11:59:00.000Z",
+            protection: {
+              status: "observed",
+              coverage: [{ instrument: "AAPL", recognizedStopQuantity: 0, uncoveredQuantity: 10 }],
+              protective: [],
+            },
+          },
+        ],
+      });
+      const pack = await buildFinanceContextPack({
+        directory,
+        accountId: "A1",
+        venue: targetVenue,
+        asOf: "2026-11-02T12:00:00.000Z",
+        maxChars: 2_000,
+      });
+      expect(pack.protection).toMatchObject({ status: "observed", uncoveredQuantity: 10 });
+      const asksRestore = pack.nextActions.some((action) =>
+        action.includes("restore protective stop"),
+      );
+      expect(asksRestore).toBe(targetVenue === "moomoo:live");
+    }
+  });
+
   it("still blocks when a cash difference accompanies position or material quantity breaks", async () => {
     for (const override of [
       {

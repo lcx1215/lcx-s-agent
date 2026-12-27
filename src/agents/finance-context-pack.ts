@@ -21,6 +21,7 @@ import {
   readFinanceMarketRegimeBriefLatest,
   type FinanceMarketRegimeBrief,
 } from "./finance-market-regime-brief.js";
+import { MOOMOO_SUPPORTS_PROTECTIVE_STOPS } from "./finance-moomoo-bridge.js";
 import {
   readFinanceOutcomeFeedback,
   type FinanceOutcomeFeedback,
@@ -1006,7 +1007,21 @@ export async function buildFinanceContextPack(params: {
   if (moneyReconciliation.status === "unresolved") {
     nextActions.push(`reconcile money before increasing exposure: ${moneyReconciliation.reason}`);
   }
-  if (protection.status === "observed" && protection.uncoveredQuantity > 0) {
+  // Moomoo paper rejects every native stop order; `requireProtectiveStop: false` is the
+  // declared policy there. Reporting "restore protective stop" on that venue would emit a
+  // permanently unactionable nextAction on every status read while hiding the real risk
+  // boundaries recorded in the intents.
+  const protectiveStopsSupported =
+    venue === "moomoo:paper"
+      ? MOOMOO_SUPPORTS_PROTECTIVE_STOPS.paper
+      : venue === "moomoo:live"
+        ? MOOMOO_SUPPORTS_PROTECTIVE_STOPS.live
+        : true;
+  if (
+    protectiveStopsSupported &&
+    protection.status === "observed" &&
+    protection.uncoveredQuantity > 0
+  ) {
     nextActions.push(
       `restore protective stop for ${protection.uncoveredQuantity} uncovered shares`,
     );
