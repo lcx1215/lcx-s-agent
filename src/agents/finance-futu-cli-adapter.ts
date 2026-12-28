@@ -54,6 +54,20 @@ const TIME_KEYS = [
   "as_of",
 ] as const;
 const CURRENCY_KEYS = ["currency", "quoteCurrency", "quote_currency"] as const;
+// `futu quote` omits `currency` on standard equity responses; derive it from the MARKET.CODE
+// prefix instead of defaulting every symbol to USD (which would mislabel HK.00700 as USD).
+const MARKET_CURRENCY: Readonly<Record<string, string>> = {
+  US: "USD",
+  HK: "HKD",
+  CN: "CNY",
+  SH: "CNY",
+  SZ: "CNY",
+  SG: "SGD",
+  MY: "MYR",
+  JP: "JPY",
+  AU: "AUD",
+  CA: "CAD",
+};
 
 function defaultRunner(binary: string): FutuCliRunner {
   return async (args, timeoutMs) => {
@@ -225,10 +239,16 @@ export function parseFutuQuoteObservation(
     throw new Error(`futu quote ${symbol} returned no timezone-qualified timestamp`);
   }
   const currencyRaw = pick(record, CURRENCY_KEYS);
+  const market = symbol.includes(".") ? symbol.slice(0, symbol.indexOf(".")).toUpperCase() : "";
   const currency =
     typeof currencyRaw === "string" && currencyRaw.trim()
       ? currencyRaw.trim().toUpperCase()
-      : "USD";
+      : MARKET_CURRENCY[market];
+  if (!currency) {
+    throw new Error(
+      `futu quote ${symbol} returned no currency and market ${market || "unknown"} has no declared currency`,
+    );
+  }
   return { price, quoteTimestamp, currency };
 }
 

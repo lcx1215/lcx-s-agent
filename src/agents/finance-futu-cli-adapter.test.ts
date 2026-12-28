@@ -117,6 +117,25 @@ describe("futu CLI real-time quote adapter", () => {
     });
   });
 
+  it("derives HKD for HK.00700 from market prefix instead of defaulting to USD", () => {
+    const stdout = JSON.stringify([
+      {
+        code: "HK.00700",
+        data_date: "2026-12-28",
+        data_time: 1798444131000,
+        last_price: 350.8,
+      },
+    ]);
+    expect(parseFutuQuoteObservation(stdout, "HK.00700")).toEqual({
+      price: 350.8,
+      quoteTimestamp: new Date(1798444131000).toISOString(),
+      currency: "HKD",
+    });
+    expect(() =>
+      parseFutuQuoteObservation(JSON.stringify({ last: 10, data_time: 1798444131000 }), "XX.123"),
+    ).toThrow("no declared currency");
+  });
+
   it("refuses a timestamp without a timezone instead of guessing one", () => {
     expect(() =>
       parseFutuQuoteObservation(
