@@ -56,7 +56,7 @@ const CURRENCY_KEYS = ["currency", "quoteCurrency", "quote_currency"] as const;
 
 function defaultRunner(binary: string): FutuCliRunner {
   return async (args, timeoutMs) => {
-    const { stdout, stderr } = await execFileAsync(binary, [...args, "--source skill"], {
+    const { stdout, stderr } = await execFileAsync(binary, [...args, "--source", "skill"], {
       timeout: timeoutMs,
       maxBuffer: 2 * 1024 * 1024,
       env: process.env,
