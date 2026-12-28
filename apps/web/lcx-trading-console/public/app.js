@@ -118,7 +118,6 @@
     lastRenderedId = data.snapshotId || null;
     lastPublishedAt = data.publishedAt || data.meta?.generatedAt || lastPublishedAt;
     current = data;
-    setText('mode-badge', data.meta?.mode ? String(data.meta.mode).toUpperCase() : 'PAPER');
     renderAll(data);
     if (source === 'live') { setConnection('live'); }
   }
