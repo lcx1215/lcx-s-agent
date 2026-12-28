@@ -641,32 +641,28 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
     alpha: {
       status: anyMeasured ? "measured" : "observation",
       asOf: iso(regime.asOf),
-      note: "公开市场观察，不构成交易建议",
+      note: "市场观察，不构成投资建议",
       signals: alphaSignals,
       channels: [
         {
           name: "机会发现与统计扫描",
-          role: "扫描相对价值配对、尾部异常、相关性与领先滞后；每条假设附证伪条件与下一步检查",
+          role: "扫描相对价值配对、尾部异常、相关性与领先滞后，形成市场观察",
           cadence: "日循环",
-          authority: "研究假设，非交易指令",
         },
         {
           name: "多源实时行情与宏观信号",
-          role: "实时报价源注册表与宏观衍生信号，为研究提供价格与非价格证据",
+          role: "整合实时报价与宏观指标，提供价格与非价格数据",
           cadence: "每轮研究",
-          authority: "研究输入",
         },
         {
           name: "策略研究与回测对照",
           role: "规则与基准的年化收益、最大回撤、夏普与过拟合概率对照，决定激活或退役",
           cadence: "研究触发",
-          authority: "研究结论，需审批",
         },
         {
           name: "绩效归因与规则迭代",
-          role: "把实际成交归因到规则，按样本量、标准误和证据强度调整权重；诊断过保守或过激进后迭代声明",
+          role: "把实际成交归因到策略，按样本量、波动与历史表现调整配置",
           cadence: "按结算周期",
-          authority: "声明迭代，不绕过执行门",
         },
       ],
       discovery: {
@@ -679,8 +675,6 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
           kind: c.kind,
           label: clampText(c.label, 180),
           evidence: (c.evidence || []).slice(0, 2).map((x) => clampText(x, 180)),
-          falsifier: clampText(c.falsifier, 180),
-          nextCheck: clampText(c.nextCheck, 180),
         })),
       },
     },

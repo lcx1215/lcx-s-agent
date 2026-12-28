@@ -42,10 +42,10 @@
   const modeLabel = (m) => ({ day: '日间', night: '夜间' }[m] || '自动');
   const runStatusLabel = (s) => ({ succeeded: '成功', failed: '失败', timed_out: '超时', not_run: '未运行' }[s] || '未知');
   const outcomeLabel = (o) => ({ maintenance: '维护', settlement: '结算', failed_or_unknown: '执行失败', blocked_or_partial: '部分执行', venue_unavailable: '交易通道不可用', not_run: '未运行' }[o] || '');
-  const blockLabel = (b) => ({ venue_unavailable_execution_skipped: '交易通道不可用，已跳过执行', research_plan_not_accepted: '研究计划未通过' }[b] || '');
+  const blockLabel = (b) => ({ venue_unavailable_execution_skipped: '交易通道不可用', research_plan_not_accepted: '本轮未交易' }[b] || '');
   // Internal machine identifiers never surface in the public ledger.
   const LABELS = {
-    benchmark_ahead: '基准领先', blocked_by_readiness: '准备度未就绪', blocked_or_partial: '部分执行',
+    benchmark_ahead: '基准领先', blocked_by_readiness: '未就绪', blocked_or_partial: '部分执行',
     cash_difference: '现金差异', cross_asset_trend: '跨资产趋势', failed_or_unknown: '执行失败',
     intraday_opening_range_breakdown: '盘中开盘区间跌破', intraday_opening_range_breakout: '盘中开盘区间突破',
     lcx_public_console_v1: '公开账本 v1', live_rule_replica_all_positive_invvol: '实盘规则复制 · 逆波动加权',
@@ -53,8 +53,8 @@
     opening_range_breakout_long_dynamic_universe_v3: '开盘区间突破 · 动态池 v3',
     opening_range_breakout_long_next_bar_v1: '开盘区间突破 · 次根 v1',
     opening_range_breakout_long_pre_close_v2: '开盘区间突破 · 尾盘 v2',
-    placement_reported: '已报下单', public_read_only_projection: '公开只读投影',
-    research_plan_not_accepted: '研究计划未通过', small_sample: '小样本', spy_buy_and_hold: 'SPY 买入持有',
+    placement_reported: '已下单', public_read_only_projection: '公开账本',
+    research_plan_not_accepted: '本轮未交易', small_sample: '小样本', spy_buy_and_hold: 'SPY 买入持有',
     timed_out: '超时', trend_long: '趋势多头', trend_risk_normalised_v1: '趋势风险归一化 v1',
     trend_risk_normalised_v2_top1_vol18: '趋势风险归一化 v2 · 18%波动',
     trend_risk_normalised_v2_top1_vol26: '趋势风险归一化 v2 · 26%波动',
@@ -64,7 +64,7 @@
     blocked: '已阻断', clear: '正常', succeeded: '成功', failed: '失败', up: '上行', down: '下行',
     flat: '震荡', low: '低位', mid: '中位', high: '高位', day: '日间', night: '夜间',
     maintenance: '维护', settlement: '结算', long: '多头', short: '空头',
-    declared_and_activated: '声明并启用', too_conservative: '过于保守', not_ready: '尚未就绪',
+    declared_and_activated: '已启用', too_conservative: '过于保守', not_ready: '尚未就绪',
     data_profile: '数据画像', relative_value: '相对价值', tail_anomaly: '尾部异常',
     lead_lag: '领先滞后', statistical_relation: '统计关系', observed: '继续观察',
     rule_ahead: '规则领先', selection_likely_noise: '选择可能噪声',
@@ -82,10 +82,10 @@
 
   const CONNECTION = {
     live: { label: '实时', cls: 'text-success', banner: null },
-    reconnecting: { label: '重连中', cls: 'text-warning', banner: '实时连接中断，正在自动重连；当前显示最后一次有效数据。' },
-    waiting: { label: '等待数据', cls: 'text-warning', banner: '服务已启动，等待本地系统推送第一份数据。' },
-    snapshot: { label: '静态快照', cls: 'text-warning', banner: '当前显示的是静态快照，不是实时数据。' },
-    offline: { label: '离线', cls: 'text-danger', banner: '实时数据暂不可用，请稍后重试。' }
+    reconnecting: { label: '重连中', cls: 'text-warning', banner: '重连中，显示最近一次数据' },
+    waiting: { label: '等待数据', cls: 'text-warning', banner: '等待数据更新' },
+    snapshot: { label: '静态快照', cls: 'text-warning', banner: '显示最近一次数据' },
+    offline: { label: '离线', cls: 'text-danger', banner: '数据暂不可用，请稍后重试' }
   };
   function setConnection(state) {
     const meta = CONNECTION[state] || CONNECTION.snapshot;
@@ -175,7 +175,7 @@
     setText('equity-sub', `峰值 ${fmtMoney(perf.peakEquity, 0)}`);
     setText('stat-fills', `${fmtNum(activity.fills7d)} 笔`);
     setText('stat-winrate', `累计 ${fmtNum(activity.runsTotal)} 周期 · 近 7 日 ${fmtNum(activity.success7d)}/${fmtNum(activity.runs7d)} 成功`);
-    setText('equity-asof', `权益更新于 ${fmtDateTime(data.status?.equityAsOf || perf.asOf)} · 快照 ${data.snapshotId ? data.snapshotId.slice(0, 8) : '—'}`);
+    setText('equity-asof', `权益更新于 ${fmtDateTime(data.status?.equityAsOf || perf.asOf)} `);
 
     renderEquityChart(data.equityHistory || [], baseline, data.status?.baselineAsOf);
     renderAllocation(positions, account.grossExposure);
@@ -256,7 +256,7 @@
     if (legend) {
       legend.innerHTML = rows.map((r, i) => `<div class="d-flex justify-content-between small font-monospace"><span><i class="swatch" style="background:${PALETTE[i % PALETTE.length]}"></i>${esc(r.instrument)}</span><span>${fmtPct(totalExposure ? r.value / totalExposure : null, 1)}</span></div>`).join('');
     }
-    setText('positions-foot', positions.length ? `共 ${positions.length} 个持仓 · 账本实时投影` : '暂无持仓');
+    setText('positions-foot', positions.length ? `共 ${positions.length} 个持仓` : '暂无持仓');
   }
 
   /* ---------- tables ---------- */
@@ -330,20 +330,15 @@
     const body = $('#rules-table tbody');
     if (!body) { return; }
     const sorted = rules.slice().toSorted((a, b) => (b.sampleSize || 0) - (a.sampleSize || 0));
-    body.innerHTML = sorted.length ? sorted.map((r) => {
-      const s = String(r.evidenceStrength || 'insufficient');
-      const badge = s === 'strong' ? 'bg-success-subtle text-success-emphasis' : s === 'moderate' ? 'bg-info-subtle text-info-emphasis' : 'bg-secondary-subtle text-secondary-emphasis';
-      return `<tr>
-        <td class="font-monospace small">${esc(r.ruleId)}</td>
-        <td class="${r.state === 'active' ? 'text-danger fw-bold' : 'text-body-secondary'}">${esc(r.state)}</td>
-        <td class="text-end">${fmtNum(r.sampleSize)}</td>
-        <td class="text-end">${fmtPct(r.winRate, 0)}</td>
-        <td class="text-end ${clsOf(r.meanReturn)}">${fmtPct(r.meanReturn, 2, true)}</td>
-        <td class="text-end">${fmtNum(r.returnStandardError, 4)}</td>
-        <td><span class="badge ${badge}">${esc(s)}</span></td>
-        <td class="text-end">${fmtNum(r.weightMultiplier, 2)}</td>
-      </tr>`;
-    }).join('') : '<tr><td colspan="8" class="text-center text-body-secondary py-4">暂无规则样本</td></tr>';
+    body.innerHTML = sorted.length ? sorted.map((r) => `<tr>
+      <td class="font-monospace small">${esc(r.ruleId)}</td>
+      <td class="${r.state === 'active' ? 'text-danger fw-bold' : 'text-body-secondary'}">${esc(r.state)}</td>
+      <td class="text-end">${fmtNum(r.sampleSize)}</td>
+      <td class="text-end">${fmtPct(r.winRate, 0)}</td>
+      <td class="text-end ${clsOf(r.meanReturn)}">${fmtPct(r.meanReturn, 2, true)}</td>
+      <td class="text-end">${fmtNum(r.returnStandardError, 4)}</td>
+      <td class="text-end">${fmtNum(r.weightMultiplier, 2)}</td>
+    </tr>`).join('') : '<tr><td colspan="7" class="text-center text-body-secondary py-4">暂无规则样本</td></tr>';
   }
   function renderRisk(roles) {
     const el = $('#risk-body');
@@ -397,7 +392,7 @@
   }
   function renderStatus(data, lastRun, execution, reconciliation, sources, activity, pnl) {
     setText('status-headline', `${modeLabel(lastRun.mode)}周期 · ${outcomeLabel(execution.outcome) || runStatusLabel(lastRun.status)}`);
-    const reconNote = reconciliation.status === 'blocked' ? `对账需处理（${cleanLabel(reconciliation.reason || '未解释差异')}）` : reconciliation.status === 'clear' ? '对账正常' : '暂无对账结论';
+    const reconNote = reconciliation.status === 'blocked' ? `对账：${cleanLabel(reconciliation.reason || '待核查')}` : reconciliation.status === 'clear' ? '对账正常' : '暂无对账结论';
     setText('status-note', `${lastRun.completedAt ? '最近完成 ' + fmtDateTime(lastRun.completedAt) : '暂无完成记录'} · ${reconNote}${blockLabel(execution.blockReason) ? ' · ' + blockLabel(execution.blockReason) : ''}`);
     const loop = data.moneyLoop || {};
     const orders = loop.orders || {};
@@ -425,59 +420,44 @@
     setHtml('sources-grid', srcTiles.map(([k, v, cls]) => `<div class="col-6"><div class="p-2 bg-body-tertiary rounded small d-flex justify-content-between gap-2"><span class="text-body-secondary">${esc(k)}</span><strong class="font-monospace ${cls || ''}">${esc(v)}</strong></div></div>`).join(''));
   }
 
-  /* ---------- 全自动策略与 Alpha 引擎 ---------- */
+  /* ---------- 策略与信号 ---------- */
   function renderEngine(strategy, alpha) {
-    const engine = {
-      asOf: strategy.asOf,
-      activeRules: strategy.activeRules || [],
-      iterations: strategy.iterations || [],
-      channels: alpha.channels || [],
-      discovery: alpha.discovery || {}
-    };
-    const active = engine.activeRules || [];
+    const active = strategy.activeRules || [];
     setHtml('engine-active', active.length ? active.map((r) => `<div class="border-bottom py-2">
-      <div class="d-flex justify-content-between align-items-center gap-2">
-        <strong>${esc(r.ruleId)}</strong>
-        <span class="badge bg-success-subtle text-success-emphasis">${esc(cleanLabel('active'))}</span>
-      </div>
+      <strong>${esc(r.ruleId)}</strong>
       <div class="small text-body-secondary font-monospace mt-1">
         ${esc(r.form)} · 样本 ${fmtNum(r.sampleSize)} · 胜率 ${fmtPct(r.winRate, 0)} · 均值 ${fmtPct(r.meanReturn, 2, true)} ± ${fmtNum(r.returnStandardError, 4)}
       </div>
       <div class="small font-monospace mt-1">
-        证据 <span class="badge bg-info-subtle text-info-emphasis">${esc(r.evidenceStrength)}</span>
-        · 权重 ${fmtNum(r.suggestedWeightMultiplier, 2)} · 建议 ${esc(r.suggestedAction)}
-        · 已实现 <span class="${clsOf(r.realizedPnl)}">${fmtSignedMoney(r.realizedPnl, 0)}</span>
+        权重 ${fmtNum(r.suggestedWeightMultiplier, 2)} · 已实现 <span class="${clsOf(r.realizedPnl)}">${fmtSignedMoney(r.realizedPnl, 0)}</span>
       </div>
-    </div>`).join('') + `<p class="text-body-secondary small mb-0 mt-2">策略绩效统计截至 ${fmtDateTime(engine.asOf)}；当前启用 ${active.length} 条规则。</p>`
+    </div>`).join('') + `<p class="text-body-secondary small mb-0 mt-2">统计截至 ${fmtDateTime(strategy.asOf)}；当前启用 ${active.length} 条规则。</p>`
       : '<p class="text-body-secondary small mb-0">暂无启用规则</p>');
 
-    const iterations = engine.iterations || [];
+    const iterations = strategy.iterations || [];
     setHtml('engine-iterations', iterations.length ? iterations.map((it) => `<div class="border-bottom py-2">
       <div class="d-flex justify-content-between gap-2 small font-monospace">
-        <span>${fmtDateTime(it.at)} · ${esc(it.action)}</span>
-        <span class="badge ${it.applied ? 'bg-success-subtle text-success-emphasis' : 'bg-secondary-subtle text-secondary-emphasis'}">${it.applied ? '已应用' : '未应用'}</span>
+        <span>${fmtDateTime(it.at)}</span>
+        <span class="badge ${it.applied ? 'bg-success-subtle text-success-emphasis' : 'bg-secondary-subtle text-secondary-emphasis'}">${it.applied ? '已生效' : '未生效'}</span>
       </div>
       <div class="small mt-1"><strong>${esc(it.fromRuleId || '—')}</strong> → <strong>${esc(it.toRuleId || '—')}</strong></div>
-      <div class="small text-body-secondary">诊断 ${esc(it.diagnosis || '—')} · ${esc(it.rationale || '—')}</div>
-      ${it.evidence ? `<div class="small text-body-secondary font-monospace mt-1">样本 ${fmtNum(it.evidence.sessions)} 日 / ${fmtNum(it.evidence.fills)} 笔 · 收益 ${fmtPct(it.evidence.totalReturnPct, 2, true)} · 回撤 ${fmtPct(it.evidence.maxDrawdownPct, 2)} · ${esc(it.evidence.verdict)}</div>` : ''}
-    </div>`).join('') : '<p class="text-body-secondary small mb-0">暂无迭代记录</p>');
+      <div class="small text-body-secondary">${esc(it.rationale || '—')}</div>
+      ${it.evidence ? `<div class="small text-body-secondary font-monospace mt-1">样本 ${fmtNum(it.evidence.sessions)} 日 / ${fmtNum(it.evidence.fills)} 笔 · 收益 ${fmtPct(it.evidence.totalReturnPct, 2, true)} · 回撤 ${fmtPct(it.evidence.maxDrawdownPct, 2)}</div>` : ''}
+    </div>`).join('') : '<p class="text-body-secondary small mb-0">暂无调整记录</p>');
 
-    const channels = engine.channels || [];
+    const channels = alpha.channels || [];
     setHtml('engine-channels', channels.map((ch, i) => `<div class="py-2 ${i ? 'border-top' : ''}">
-      <div class="d-flex justify-content-between align-items-center gap-2"><strong>${esc(ch.name)}</strong><span class="badge bg-secondary-subtle text-secondary-emphasis">${esc(ch.cadence)}</span></div>
+      <strong>${esc(ch.name)}</strong>
       <div class="small text-body-secondary mt-1">${esc(ch.role)}</div>
-      <div class="small text-body-secondary font-monospace">${esc(ch.authority)}</div>
-    </div>`).join('') || '<p class="text-body-secondary small mb-0">暂无链路说明</p>');
+    </div>`).join('') || '<p class="text-body-secondary small mb-0">暂无说明</p>');
 
-    const d = engine.discovery || {};
-    setText('engine-discovery-meta', d.asOf ? `观测 ${fmtDateTime(d.asOf)} · 池 ${fmtNum(d.poolSize)} · 配对 ${fmtNum(d.pairCount)} / 异常 ${fmtNum(d.anomalyCount)} / 关系 ${fmtNum(d.relationCount)}` : '—');
+    const d = alpha.discovery || {};
+    setText('engine-discovery-meta', d.asOf ? `更新于 ${fmtDateTime(d.asOf)}` : '—');
     const candidates = d.candidates || [];
     setHtml('engine-discovery', candidates.length ? candidates.map((c) => `<div class="border-bottom py-2">
-      <div class="d-flex justify-content-between gap-2"><strong>${esc(c.label)}</strong><span class="badge bg-info-subtle text-info-emphasis">${esc(c.kind)}</span></div>
-      ${c.evidence?.length ? `<div class="small text-body-secondary mt-1">证据：${c.evidence.map((x) => esc(x)).join('；')}</div>` : ''}
-      ${c.falsifier ? `<div class="small text-body-secondary mt-1">证伪：${esc(c.falsifier)}</div>` : ''}
-      ${c.nextCheck ? `<div class="small text-body-secondary mt-1">下一步：${esc(c.nextCheck)}</div>` : ''}
-    </div>`).join('') : '<p class="text-body-secondary small mb-0">暂无发现假设</p>');
+      <strong>${esc(c.label)}</strong>
+      ${c.evidence?.length ? `<div class="small text-body-secondary mt-1">${c.evidence.map((x) => esc(x)).join('；')}</div>` : ''}
+    </div>`).join('') : '<p class="text-body-secondary small mb-0">暂无观察</p>');
   }
 
   /* ---------- interactions ---------- */

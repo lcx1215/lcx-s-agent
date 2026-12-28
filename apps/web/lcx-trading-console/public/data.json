@@ -1,9 +1,9 @@
 {
   "schemaVersion": "lcx_public_console_v1",
-  "snapshotId": "dc59afe2-d5cb-4174-9ba5-c45778b4100d",
-  "publishedAt": "2026-12-28T17:23:10.080Z",
+  "snapshotId": "d41d5c7a-ca0c-4f3b-b70d-5b4ca90cb7d1",
+  "publishedAt": "2026-12-28T17:36:31.886Z",
   "meta": {
-    "generatedAt": "2026-12-28T17:23:10.080Z",
+    "generatedAt": "2026-12-28T17:36:31.886Z",
     "system": "LCX Agent",
     "boundary": "public_read_only_projection",
     "mode": "paper",
@@ -21,12 +21,12 @@
       {
         "key": "equity",
         "label": "账户权益",
-        "asOf": "2026-12-28T17:19:34.572Z"
+        "asOf": "2026-12-28T17:36:03.408Z"
       },
       {
         "key": "ledger",
         "label": "持仓账本",
-        "asOf": "2026-12-28T17:19:34.572Z"
+        "asOf": "2026-12-28T17:36:03.408Z"
       },
       {
         "key": "activity",
@@ -88,75 +88,25 @@
         "night": "succeeded"
       }
     },
-    "equity": 984471.766,
-    "equityAsOf": "2026-12-28T17:19:34.572Z",
+    "equity": 984804.001,
+    "equityAsOf": "2026-12-28T17:36:03.408Z",
     "baseline": 1000000,
     "baselineAsOf": "2026-11-02T10:31:01.342Z"
   },
   "account": {
     "currency": "USD",
-    "equity": 984471.766,
+    "equity": 984804.001,
     "cash": 29.511,
-    "grossExposure": 984442.255
+    "grossExposure": 984774.4899999999
   },
   "positions": [
-    {
-      "instrument": "DBC",
-      "side": "long",
-      "quantity": 11157,
-      "averageCost": 28.886000000000003,
-      "marketValue": 312284.43,
-      "markPrice": 27.99,
-      "role": "trend_long",
-      "familyLabel": "趋势"
-    },
-    {
-      "instrument": "PDD",
-      "side": "long",
-      "quantity": 1,
-      "averageCost": 89.01,
-      "marketValue": 89.51,
-      "markPrice": 89.51,
-      "role": "unmanaged",
-      "familyLabel": "无"
-    },
-    {
-      "instrument": "IWM",
-      "side": "long",
-      "quantity": 491,
-      "averageCost": 268.82899999999995,
-      "marketValue": 131190.29,
-      "markPrice": 267.19,
-      "role": "exit",
-      "familyLabel": "趋势"
-    },
     {
       "instrument": "FXI",
       "side": "long",
       "quantity": 1,
       "averageCost": 31.31,
-      "marketValue": 31.315,
-      "markPrice": 31.315,
-      "role": null,
-      "familyLabel": null
-    },
-    {
-      "instrument": "IEFA",
-      "side": "long",
-      "quantity": 4,
-      "averageCost": 92.99,
-      "marketValue": 372.38,
-      "markPrice": 93.095,
-      "role": null,
-      "familyLabel": null
-    },
-    {
-      "instrument": "ASML",
-      "side": "long",
-      "quantity": 106,
-      "averageCost": 1380.155,
-      "marketValue": 146376.46,
-      "markPrice": 1380.9099999999999,
+      "marketValue": 31.305,
+      "markPrice": 31.305,
       "role": null,
       "familyLabel": null
     },
@@ -165,20 +115,70 @@
       "side": "long",
       "quantity": 3493,
       "averageCost": 57.087,
-      "marketValue": 197232.245,
-      "markPrice": 56.464999999999996,
+      "marketValue": 197197.315,
+      "markPrice": 56.455,
       "role": "exit",
       "familyLabel": "趋势"
+    },
+    {
+      "instrument": "DBC",
+      "side": "long",
+      "quantity": 11157,
+      "averageCost": 28.886000000000003,
+      "marketValue": 312451.785,
+      "markPrice": 28.005,
+      "role": "trend_long",
+      "familyLabel": "趋势"
+    },
+    {
+      "instrument": "IWM",
+      "side": "long",
+      "quantity": 491,
+      "averageCost": 268.82899999999995,
+      "marketValue": 131185.38,
+      "markPrice": 267.18,
+      "role": "exit",
+      "familyLabel": "趋势"
+    },
+    {
+      "instrument": "IEFA",
+      "side": "long",
+      "quantity": 4,
+      "averageCost": 92.99,
+      "marketValue": 372.22,
+      "markPrice": 93.055,
+      "role": null,
+      "familyLabel": null
+    },
+    {
+      "instrument": "ASML",
+      "side": "long",
+      "quantity": 106,
+      "averageCost": 1380.155,
+      "marketValue": 146540.23,
+      "markPrice": 1382.4550000000002,
+      "role": null,
+      "familyLabel": null
     },
     {
       "instrument": "VTEB",
       "side": "long",
       "quantity": 4125,
       "averageCost": 47.74,
-      "marketValue": 196865.625,
-      "markPrice": 47.725,
+      "marketValue": 196906.875,
+      "markPrice": 47.735,
       "role": null,
       "familyLabel": null
+    },
+    {
+      "instrument": "PDD",
+      "side": "long",
+      "quantity": 1,
+      "averageCost": 89.01,
+      "marketValue": 89.38,
+      "markPrice": 89.38,
+      "role": "unmanaged",
+      "familyLabel": "无"
     }
   ],
   "fills": [
@@ -250,17 +250,17 @@
   "reconciliation": {
     "status": "blocked",
     "reason": "cash_difference",
-    "asOf": "2026-12-28T17:19:34.572Z"
+    "asOf": "2026-12-28T17:36:03.408Z"
   },
   "performance": {
     "startEquity": 1000000,
-    "equity": 984471.766,
-    "totalPnl": -15528.234000000055,
-    "totalReturnPct": -0.015528234000000056,
+    "equity": 984804.001,
+    "totalPnl": -15195.998999999953,
+    "totalReturnPct": -0.015195998999999953,
     "peakEquity": 1001052.928,
     "peakAt": "2026-12-04T15:03:58.632Z",
     "maxDrawdownPct": -0.041473175732022756,
-    "asOf": "2026-12-28T17:19:34.572Z"
+    "asOf": "2026-12-28T17:36:03.408Z"
   },
   "activity": {
     "runsTotal": 166,
@@ -431,8 +431,8 @@
     },
     {
       "date": "2026-12-28",
-      "at": "2026-12-28T17:19:34.572Z",
-      "equity": 984471.766
+      "at": "2026-12-28T17:36:03.408Z",
+      "equity": 984804.001
     }
   ],
   "pnl": {
@@ -904,7 +904,7 @@
   "alpha": {
     "status": "measured",
     "asOf": "2026-12-28T16:10:02.806Z",
-    "note": "公开市场观察，不构成交易建议",
+    "note": "市场观察，不构成投资建议",
     "signals": [
       {
         "instrument": "SPY",
@@ -974,27 +974,23 @@
     "channels": [
       {
         "name": "机会发现与统计扫描",
-        "role": "扫描相对价值配对、尾部异常、相关性与领先滞后；每条假设附证伪条件与下一步检查",
-        "cadence": "日循环",
-        "authority": "研究假设，非交易指令"
+        "role": "扫描相对价值配对、尾部异常、相关性与领先滞后，形成市场观察",
+        "cadence": "日循环"
       },
       {
         "name": "多源实时行情与宏观信号",
-        "role": "实时报价源注册表与宏观衍生信号，为研究提供价格与非价格证据",
-        "cadence": "每轮研究",
-        "authority": "研究输入"
+        "role": "整合实时报价与宏观指标，提供价格与非价格数据",
+        "cadence": "每轮研究"
       },
       {
         "name": "策略研究与回测对照",
         "role": "规则与基准的年化收益、最大回撤、夏普与过拟合概率对照，决定激活或退役",
-        "cadence": "研究触发",
-        "authority": "研究结论，需审批"
+        "cadence": "研究触发"
       },
       {
         "name": "绩效归因与规则迭代",
-        "role": "把实际成交归因到规则，按样本量、标准误和证据强度调整权重；诊断过保守或过激进后迭代声明",
-        "cadence": "按结算周期",
-        "authority": "声明迭代，不绕过执行门"
+        "role": "把实际成交归因到策略，按样本量、波动与历史表现调整配置",
+        "cadence": "按结算周期"
       }
     ],
     "discovery": {
@@ -1010,9 +1006,7 @@
           "evidence": [
             "EWZ 119 daily returns through 2026-12-24: vol=2.30% skew=-4.66 excess kurtosis=47.29",
             "lag-1 ACF=-0.004; price level ADF=unit_root"
-          ],
-          "falsifier": "one outlier session or a bad print can manufacture excess kurtosis; a longer or cleaned sample may show a normal tail",
-          "nextCheck": "identify the extreme sessions and check for dated events or data errors before treating tail risk as an opportunity"
+          ]
         },
         {
           "kind": "data_profile",
@@ -1020,9 +1014,7 @@
           "evidence": [
             "SPY 119 daily returns through 2026-12-24: vol=0.97% skew=0.01 excess kurtosis=10.29",
             "lag-1 ACF=-0.056; price level ADF=unit_root"
-          ],
-          "falsifier": "one outlier session or a bad print can manufacture excess kurtosis; a longer or cleaned sample may show a normal tail",
-          "nextCheck": "identify the extreme sessions and check for dated events or data errors before treating tail risk as an opportunity"
+          ]
         },
         {
           "kind": "concurrent_relation",
@@ -1030,9 +1022,7 @@
           "evidence": [
             "EEM/QQQ aligned on 41 sessions (2026-10-28..2026-12-24)",
             "Pearson r=0.944 (Spearman 0.914, Kendall 0.777), raw p=0.00000, FDR q=0.00000"
-          ],
-          "falsifier": "a shared market beta, an unmodelled third factor, or a regime change can produce a significant in-sample regression with no predictive edge",
-          "nextCheck": "test the relationship out of sample and check whether the slope is stable across sub-periods before treating it as an opportunity"
+          ]
         },
         {
           "kind": "concurrent_relation",
@@ -1040,9 +1030,7 @@
           "evidence": [
             "EFA/IWM aligned on 40 sessions (2026-10-29..2026-12-24)",
             "Pearson r=0.892 (Spearman 0.785, Kendall 0.617), raw p=0.00000, FDR q=0.00000"
-          ],
-          "falsifier": "a shared market beta, an unmodelled third factor, or a regime change can produce a significant in-sample regression with no predictive edge",
-          "nextCheck": "test the relationship out of sample and check whether the slope is stable across sub-periods before treating it as an opportunity"
+          ]
         }
       ]
     }
