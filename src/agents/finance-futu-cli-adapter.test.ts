@@ -116,6 +116,7 @@ describe("futu CLI real-time quote adapter", () => {
       price: 345.67,
       quoteTimestamp: new Date(1798135200080).toISOString(),
       currency: "USD",
+      session: null,
     });
   });
 
@@ -132,10 +133,101 @@ describe("futu CLI real-time quote adapter", () => {
       price: 350.8,
       quoteTimestamp: new Date(1798444131000).toISOString(),
       currency: "HKD",
+      session: null,
     });
     expect(() =>
       parseFutuQuoteObservation(JSON.stringify({ last: 10, data_time: 1798444131000 }), "XX.123"),
     ).toThrow("no declared currency");
+  });
+
+  it("handles arbitrary markets, wire field names, envelopes and currencies without a prefix whitelist", () => {
+    const cases: Array<[string, unknown, string]> = [
+      // A-share, camelCase, epoch seconds as string, explicit CNY
+      [
+        "SH.600519",
+        {
+          data: {
+            symbol: "SH.600519",
+            lastPrice: 1482.5,
+            tradeTime: "1798444131",
+            currencyCode: "CNY",
+          },
+        },
+        "CNY",
+      ],
+      // Japan, nested envelope, ISO with offset, explicit JPY
+      [
+        "JP.7203",
+        [
+          {
+            instrument: "JP.7203",
+            quote: { markPrice: 2850, lastDoneTime: "2026-12-28T15:30:00+09:00", ccy: "JPY" },
+          },
+        ],
+        "JPY",
+      ],
+      // Korea, space-separated timestamp with offset, explicit KRW
+      [
+        "KR.005930",
+        {
+          code: "KR.005930",
+          last_done: 54200,
+          update_time: "2026-12-28 15:30:00+09:00",
+          currency: "KRW",
+        },
+        "KRW",
+      ],
+      // Europe, unknown market prefix with explicit EUR (no whitelist)
+      [
+        "LSE.VOD",
+        { code: "LSE.VOD", value: 72.4, timestamp: "2026-12-28T08:00:00Z", currency: "EUR" },
+        "EUR",
+      ],
+    ];
+    for (const [symbol, payload, currency] of cases) {
+      expect(parseFutuQuoteObservation(JSON.stringify(payload), symbol)).toMatchObject({
+        currency,
+        price: expect.any(Number),
+        quoteTimestamp: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+      });
+    }
+    expect(toFutuCliSymbol("XX.12345", "unknown_asset")).toBe("XX.12345");
+    expect(toFutuCliSymbol("US.AAPL", "us_equity")).toBe("US.AAPL");
+  });
+
+  it("reports the originating session when a nested session record is selected", () => {
+    const payload = {
+      data: {
+        code: "US.AAPL",
+        update_time: "2026-12-24T18:00:00Z",
+        after_market: {
+          code: "US.AAPL",
+          price: 345.53,
+          update_time: "2026-12-24T21:00:00Z",
+        },
+      },
+    };
+    const parsed = parseFutuQuoteObservation(JSON.stringify(payload), "US.AAPL");
+    expect(parsed.currency).toBe("USD");
+    expect(parsed.session).toBe("after_market");
+  });
+
+  it("lets operators extend market currencies at runtime without code changes", () => {
+    const previous = process.env.LCX_FUTU_MARKET_CURRENCY;
+    process.env.LCX_FUTU_MARKET_CURRENCY = JSON.stringify({ XX: "CHF" });
+    try {
+      const parsed = parseFutuQuoteObservation(
+        JSON.stringify({ code: "XX.12345", last: 12.5, data_time: 1798444131000 }),
+        "XX.12345",
+      );
+      expect(parsed.currency).toBe("CHF");
+    } finally {
+      if (previous === undefined) {
+        delete process.env.LCX_FUTU_MARKET_CURRENCY;
+      } else {
+        process.env.LCX_FUTU_MARKET_CURRENCY = previous;
+      }
+    }
   });
 
   it("refreshes a near-expiry token non-interactively and caches the check briefly", async () => {

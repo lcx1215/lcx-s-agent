@@ -40,32 +40,54 @@ export type FutuCliAuthCache = {
 const AUTH_CHECK_CACHE_MS = 30_000;
 const AUTH_REFRESH_MARGIN_MS = 10 * 60_000;
 
-const FUTU_MARKET_PREFIXES = ["US", "HK", "CN", "SG", "MY", "JP"] as const;
+// Open-ended key sets: the CLI may rename fields between versions, so recognition is by
+// canonical concept rather than one exact wire name. Unknown names still fail explicitly.
 const PRICE_KEYS = [
-  "last",
-  "lastPrice",
   "last_price",
+  "lastPrice",
+  "last",
   "price",
-  "current",
-  "currentPrice",
   "current_price",
+  "currentPrice",
+  "current",
   "close",
+  "trade_price",
+  "tradePrice",
+  "mark_price",
+  "markPrice",
+  "last_done",
+  "lastDone",
+  "value",
 ] as const;
 const TIME_KEYS = [
   "data_time",
-  "updateTime",
   "update_time",
-  "quoteTime",
+  "updateTime",
   "quote_time",
+  "quoteTime",
   "timestamp",
   "time",
-  "asOf",
   "as_of",
+  "asOf",
+  "last_done_time",
+  "lastDoneTime",
+  "trade_time",
+  "tradeTime",
 ] as const;
-const CURRENCY_KEYS = ["currency", "quoteCurrency", "quote_currency"] as const;
-// `futu quote` omits `currency` on standard equity responses; derive it from the MARKET.CODE
-// prefix instead of defaulting every symbol to USD (which would mislabel HK.00700 as USD).
-const MARKET_CURRENCY: Readonly<Record<string, string>> = {
+const CURRENCY_KEYS = [
+  "currency",
+  "quoteCurrency",
+  "quote_currency",
+  "currency_code",
+  "currencyCode",
+  "ccy",
+] as const;
+const SYMBOL_KEYS = ["code", "symbol", "instrument", "stock_code"] as const;
+
+// Fallback table when the CLI omits `currency`. Extendable at runtime via
+// `LCX_FUTU_MARKET_CURRENCY` (JSON object of MARKET -> ISO-4217), so a new market never
+// requires a code change and is never silently guessed as USD.
+const DEFAULT_MARKET_CURRENCY: Readonly<Record<string, string>> = {
   US: "USD",
   HK: "HKD",
   CN: "CNY",
@@ -76,7 +98,33 @@ const MARKET_CURRENCY: Readonly<Record<string, string>> = {
   JP: "JPY",
   AU: "AUD",
   CA: "CAD",
+  KR: "KRW",
+  TW: "TWD",
+  UK: "GBP",
+  LSE: "GBP",
+  DE: "EUR",
+  FR: "EUR",
 };
+
+function resolveMarketCurrency(market: string): string | undefined {
+  let overrides: Record<string, unknown> = {};
+  const raw = process.env.LCX_FUTU_MARKET_CURRENCY?.trim();
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        overrides = parsed as Record<string, unknown>;
+      }
+    } catch {
+      throw new Error("LCX_FUTU_MARKET_CURRENCY must be a JSON object of MARKET -> ISO currency");
+    }
+  }
+  const override = overrides[market];
+  if (typeof override === "string" && override.trim()) {
+    return override.trim().toUpperCase();
+  }
+  return DEFAULT_MARKET_CURRENCY[market];
+}
 
 function defaultRunner(binary: string): FutuCliRunner {
   return async (args, timeoutMs) => {
@@ -100,19 +148,17 @@ export function resolveFutuCliBinary(binary?: string): string | undefined {
   return existsSync(installed) ? installed : undefined;
 }
 
-/** `MARKET.CODE` for the futu CLI; bare US tickers are qualified as `US.<TICKER>`. */
+/**
+ * Accept any `MARKET.CODE` without a market whitelist; bare US tickers are qualified as
+ * `US.<TICKER>` under the system's declared `us_equity` scope. New markets need no code change.
+ */
 export function toFutuCliSymbol(instrument: string, assetClass: string): string | undefined {
   const raw = instrument.trim().toUpperCase();
   if (!raw) {
     return undefined;
   }
-  const dot = raw.indexOf(".");
-  if (dot > 0) {
-    const prefix = raw.slice(0, dot);
-    if ((FUTU_MARKET_PREFIXES as readonly string[]).includes(prefix) && raw.length > dot + 1) {
-      return raw;
-    }
-    return undefined;
+  if (/^[A-Z]{2,8}\.[A-Z0-9][A-Z0-9._-]*$/.test(raw)) {
+    return raw;
   }
   if (assetClass.trim().toLowerCase() === "us_equity" && /^[A-Z][A-Z0-9.-]*$/.test(raw)) {
     return `US.${raw}`;
@@ -228,30 +274,67 @@ export async function ensureFutuCliAuth(
   return status;
 }
 
-function firstRecordWithPrice(value: unknown, depth = 0): Record<string, unknown> | undefined {
-  if (depth > 4 || value === null || typeof value !== "object") {
-    return undefined;
+type QuoteRecord = Readonly<{ record: Record<string, unknown>; session: string | null }>;
+
+function hasPositivePrice(record: Record<string, unknown>): boolean {
+  return PRICE_KEYS.some((key) => {
+    const value = Number(record[key]);
+    return Number.isFinite(value) && value > 0;
+  });
+}
+
+function collectQuoteRecords(
+  value: unknown,
+  depth = 0,
+  session: string | null = null,
+): QuoteRecord[] {
+  if (depth > 6 || value === null || typeof value !== "object") {
+    return [];
   }
   if (Array.isArray(value)) {
-    for (const item of value) {
-      const found = firstRecordWithPrice(item, depth + 1);
-      if (found) {
-        return found;
-      }
-    }
-    return undefined;
+    return value.flatMap((item) => collectQuoteRecords(item, depth + 1, session));
   }
   const record = value as Record<string, unknown>;
-  if (PRICE_KEYS.some((key) => Number.isFinite(Number(record[key])) && Number(record[key]) > 0)) {
-    return record;
+  const out: QuoteRecord[] = [];
+  if (
+    hasPositivePrice(record) ||
+    TIME_KEYS.some((key) => normalizeFutuTimestamp(record[key]) !== undefined) ||
+    SYMBOL_KEYS.some((key) => typeof record[key] === "string")
+  ) {
+    out.push({ record, session });
   }
-  for (const nested of Object.values(record)) {
-    const found = firstRecordWithPrice(nested, depth + 1);
-    if (found) {
-      return found;
+  for (const [key, nested] of Object.entries(record)) {
+    if (nested && typeof nested === "object") {
+      const nextSession = /market|session|pre|after|overnight|extended/i.test(key) ? key : session;
+      out.push(...collectQuoteRecords(nested, depth + 1, nextSession));
     }
   }
-  return undefined;
+  return out;
+}
+
+function recordMatchesSymbol(record: Record<string, unknown>, symbol: string): boolean {
+  return SYMBOL_KEYS.some((key) => {
+    const value = record[key];
+    return typeof value === "string" && value.trim().toUpperCase() === symbol.toUpperCase();
+  });
+}
+
+function pickQuoteRecord(parsed: unknown, symbol: string): QuoteRecord | undefined {
+  const candidates = collectQuoteRecords(parsed)
+    .map((entry) => {
+      const hasPrice = hasPositivePrice(entry.record);
+      const hasTime = TIME_KEYS.some(
+        (key) => normalizeFutuTimestamp(entry.record[key]) !== undefined,
+      );
+      const score =
+        (recordMatchesSymbol(entry.record, symbol) ? 8 : 0) +
+        (hasPrice && hasTime ? 4 : hasPrice ? 2 : 0) +
+        (entry.session === null ? 1 : 0);
+      return { ...entry, hasPrice, hasTime, score };
+    })
+    .filter((entry) => entry.hasPrice)
+    .toSorted((left, right) => right.score - left.score);
+  return candidates[0];
 }
 
 function pick(record: Record<string, unknown>, keys: readonly string[]): unknown {
@@ -267,17 +350,21 @@ function normalizeFutuTimestamp(raw: unknown): string | undefined {
   if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
     const ms = raw < 1e11 ? raw * 1000 : raw;
     const date = new Date(ms);
-    return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
+    return Number.isFinite(date.getTime()) && ms < 8.64e15 ? date.toISOString() : undefined;
   }
   if (typeof raw === "string") {
     const trimmed = raw.trim();
     if (/^\d{10,13}$/.test(trimmed)) {
       return normalizeFutuTimestamp(Number(trimmed));
     }
-    // Only accept unambiguous ISO timestamps with an explicit timezone or Z; a local
-    // wall-clock string without a zone must never be guessed into an observation timestamp.
-    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(trimmed)) {
-      const date = new Date(trimmed);
+    // Only accept unambiguous timestamps with an explicit timezone or Z; a local wall-clock
+    // string without a zone must never be guessed into an observation timestamp.
+    const normalized = trimmed.replace(
+      /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))$/,
+      "$1T$2",
+    );
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(normalized)) {
+      const date = new Date(normalized);
       return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
     }
   }
@@ -287,37 +374,43 @@ function normalizeFutuTimestamp(raw: unknown): string | undefined {
 export function parseFutuQuoteObservation(
   stdout: string,
   symbol: string,
-): { price: number; quoteTimestamp: string; currency: string } {
+): { price: number; quoteTimestamp: string; currency: string; session: string | null } {
   let parsed: unknown;
   try {
     parsed = parseJsonValue(stdout);
   } catch {
     throw new Error(`futu quote ${symbol} returned unreadable JSON`);
   }
-  const record = firstRecordWithPrice(parsed);
-  if (!record) {
+  const selected = pickQuoteRecord(parsed, symbol);
+  if (!selected) {
     throw new Error(`futu quote ${symbol} returned no usable price field`);
   }
-  const price = Number(pick(record, PRICE_KEYS));
-  const quoteTimestamp = normalizeFutuTimestamp(pick(record, TIME_KEYS));
+  const price = Number(pick(selected.record, PRICE_KEYS));
+  const quoteTimestamp = normalizeFutuTimestamp(pick(selected.record, TIME_KEYS));
   if (!Number.isFinite(price) || price <= 0) {
     throw new Error(`futu quote ${symbol} returned an invalid price`);
   }
   if (!quoteTimestamp) {
     throw new Error(`futu quote ${symbol} returned no timezone-qualified timestamp`);
   }
-  const currencyRaw = pick(record, CURRENCY_KEYS);
-  const market = symbol.includes(".") ? symbol.slice(0, symbol.indexOf(".")).toUpperCase() : "";
-  const currency =
-    typeof currencyRaw === "string" && currencyRaw.trim()
-      ? currencyRaw.trim().toUpperCase()
-      : MARKET_CURRENCY[market];
-  if (!currency) {
-    throw new Error(
-      `futu quote ${symbol} returned no currency and market ${market || "unknown"} has no declared currency`,
-    );
+  const currencyRaw = pick(selected.record, CURRENCY_KEYS);
+  let currency: string | undefined;
+  if (typeof currencyRaw === "string" && currencyRaw.trim()) {
+    const explicit = currencyRaw.trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(explicit)) {
+      throw new Error(`futu quote ${symbol} returned an unrecognized currency: ${explicit}`);
+    }
+    currency = explicit;
+  } else {
+    const market = symbol.includes(".") ? symbol.slice(0, symbol.indexOf(".")).toUpperCase() : "";
+    currency = market ? resolveMarketCurrency(market) : undefined;
+    if (!currency) {
+      throw new Error(
+        `futu quote ${symbol} returned no currency and market ${market || "unknown"} has no declared currency; set LCX_FUTU_MARKET_CURRENCY`,
+      );
+    }
   }
-  return { price, quoteTimestamp, currency };
+  return { price, quoteTimestamp, currency, session: selected.session };
 }
 
 export function createFutuCliQuoteAdapter(
@@ -379,9 +472,9 @@ export function createFutuCliQuoteAdapter(
             value: observation.price,
             currency: observation.currency,
             adjusted: false,
-            fieldDefinition: "realtime last price from futu-cli-quote",
+            fieldDefinition: `realtime last price from futu-cli-quote${observation.session ? ` (${observation.session})` : ""}`,
             sourceTimestamp: observation.quoteTimestamp,
-            sourceUrlOrArtifact: `futu-cli:quote:${symbol}`,
+            sourceUrlOrArtifact: `futu-cli:quote:${symbol}${observation.session ? `:${observation.session}` : ""}`,
           },
         ],
       };
