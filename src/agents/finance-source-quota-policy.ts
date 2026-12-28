@@ -196,6 +196,9 @@ export const FINANCE_SOURCE_QUOTA_POLICIES: readonly FinanceQuotaPolicy[] = [
       ["invesco", ["dng-api.invesco.com"]],
       ["treasury", ["api.fiscaldata.treasury.gov"]],
       ["google_news", ["news.google.com"]],
+      // Local `futu` CLI subprocess: no HTTP host, paced by the adapter's own conservative
+      // local interval/day budget and per-symbol permission/rate-limit cooldown.
+      ["futu", []],
     ] as const
   ).map(([id, hosts]) => policy(id, [...hosts], [], 1_001, "conservative_unknown")),
   {

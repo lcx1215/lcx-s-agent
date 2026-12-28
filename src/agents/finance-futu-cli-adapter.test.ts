@@ -230,6 +230,29 @@ describe("futu CLI real-time quote adapter", () => {
     }
   });
 
+  it("cools down a symbol after a permission or rate-limit refusal", async () => {
+    let calls = 0;
+    const runner: FutuCliRunner = async (args) => {
+      if (args[0] === "auth") {
+        return AUTH_OK;
+      }
+      calls += 1;
+      return {
+        stdout: "",
+        stderr:
+          "Error: fetching quotes: [PERMISSION_DENIED] user has only delayed quote permission",
+      };
+    };
+    const adapter = createFutuCliQuoteAdapter({ runner });
+    await expect(adapter.collect(request, new AbortController().signal)).rejects.toThrow(
+      "PERMISSION_DENIED",
+    );
+    await expect(adapter.collect(request, new AbortController().signal)).rejects.toThrow(
+      "local cooldown until",
+    );
+    expect(calls).toBe(1);
+  });
+
   it("refreshes a near-expiry token non-interactively and caches the check briefly", async () => {
     const nowMs = Date.parse("2026-12-28T08:00:00.000Z");
     const calls: string[][] = [];

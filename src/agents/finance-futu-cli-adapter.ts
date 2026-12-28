@@ -10,6 +10,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { FinanceDataGatewayObservationInput } from "./finance-data-gateway.js";
 import type {
@@ -126,8 +127,60 @@ function resolveMarketCurrency(market: string): string | undefined {
   return DEFAULT_MARKET_CURRENCY[market];
 }
 
+// Local pacing for the CLI subprocess: the HTTP quota guard only governs `ApiFetch`, so a
+// continuously running heartbeat plus research plus 8788 calls needs its own conservative
+// ceiling before an unpublished vendor limit turns into a burst of failures.
+const FUTU_CLI_COOLDOWN_MS = 15 * 60_000;
+const FUTU_LIMIT_PATTERN = /PERMISSION_DENIED|RATE_LIMIT|too many requests|\b429\b|daily limit/i;
+const futuCooldowns = new Map<string, number>();
+let futuLastDispatchAtMs = 0;
+let futuDayCalls = 0;
+let futuDayKey = "";
+
+function resolveFutuCliMinIntervalMs(): number {
+  const raw = process.env.LCX_FUTU_CLI_MIN_INTERVAL_MS?.trim();
+  if (!raw) {
+    return 1_001;
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error("LCX_FUTU_CLI_MIN_INTERVAL_MS must be a non-negative number");
+  }
+  return value;
+}
+
+function resolveFutuCliMaxDayCalls(): number {
+  const raw = process.env.LCX_FUTU_CLI_MAX_DAY_CALLS?.trim();
+  if (!raw) {
+    return 500;
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error("LCX_FUTU_CLI_MAX_DAY_CALLS must be a positive integer");
+  }
+  return value;
+}
+
 function defaultRunner(binary: string): FutuCliRunner {
   return async (args, timeoutMs) => {
+    const now = Date.now();
+    const utcDay = new Date(now).toISOString().slice(0, 10);
+    if (utcDay !== futuDayKey) {
+      futuDayKey = utcDay;
+      futuDayCalls = 0;
+    }
+    const maxDayCalls = resolveFutuCliMaxDayCalls();
+    if (futuDayCalls >= maxDayCalls) {
+      throw new Error(
+        `futu CLI local day budget exhausted (${maxDayCalls} calls on ${utcDay}); raise LCX_FUTU_CLI_MAX_DAY_CALLS only with evidence of a higher vendor limit`,
+      );
+    }
+    const waitMs = Math.max(0, futuLastDispatchAtMs + resolveFutuCliMinIntervalMs() - now);
+    if (waitMs > 0) {
+      await delay(waitMs);
+    }
+    futuLastDispatchAtMs = Date.now();
+    futuDayCalls += 1;
     const { stdout, stderr } = await execFileAsync(binary, [...args, "--source", "skill"], {
       timeout: timeoutMs,
       maxBuffer: 2 * 1024 * 1024,
@@ -446,7 +499,22 @@ export function createFutuCliQuoteAdapter(
       if (!symbol) {
         throw new Error(`instrument ${request.instrument} is not a supported futu CLI symbol`);
       }
-      const { stdout, stderr } = await runner(["quote", symbol, "--format", "json"], timeoutMs);
+      const cooldownUntil = futuCooldowns.get(symbol) ?? 0;
+      if (Date.now() < cooldownUntil) {
+        throw new Error(
+          `futu CLI ${symbol} is in local cooldown until ${new Date(cooldownUntil).toISOString()} after a quote permission or rate limit`,
+        );
+      }
+      let stdout: string;
+      let stderr: string;
+      try {
+        ({ stdout, stderr } = await runner(["quote", symbol, "--format", "json"], timeoutMs));
+      } catch (error) {
+        if (FUTU_LIMIT_PATTERN.test((error as Error).message)) {
+          futuCooldowns.set(symbol, Date.now() + FUTU_CLI_COOLDOWN_MS);
+        }
+        throw error;
+      }
       if (signal.aborted) {
         throw new Error("futu CLI adapter cancelled after dispatch");
       }
@@ -455,11 +523,15 @@ export function createFutuCliQuoteAdapter(
         observation = parseFutuQuoteObservation(stdout, symbol);
       } catch (error) {
         const hint = stderr.trim().slice(0, 200);
+        if (FUTU_LIMIT_PATTERN.test(hint)) {
+          futuCooldowns.set(symbol, Date.now() + FUTU_CLI_COOLDOWN_MS);
+        }
         throw new Error(
           hint ? `${(error as Error).message}; stderr: ${hint}` : (error as Error).message,
           { cause: error },
         );
       }
+      futuCooldowns.delete(symbol);
       return {
         providerName: "futu-cli-quote",
         providerRole: "primary_market_data",
