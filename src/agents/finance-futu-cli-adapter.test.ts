@@ -99,6 +99,24 @@ describe("futu CLI real-time quote adapter", () => {
     });
   });
 
+  it("parses the real futu quote JSON shape with data_time epoch milliseconds", () => {
+    const stdout = JSON.stringify([
+      {
+        code: "US.AAPL",
+        data_date: "2026-12-24",
+        data_time: 1798135200080,
+        last_price: 345.67,
+        prev_close_price: 342.43,
+        sec_status: "NORMAL",
+      },
+    ]);
+    expect(parseFutuQuoteObservation(stdout, "US.AAPL")).toEqual({
+      price: 345.67,
+      quoteTimestamp: new Date(1798135200080).toISOString(),
+      currency: "USD",
+    });
+  });
+
   it("refuses a timestamp without a timezone instead of guessing one", () => {
     expect(() =>
       parseFutuQuoteObservation(

@@ -43,6 +43,7 @@ const PRICE_KEYS = [
   "close",
 ] as const;
 const TIME_KEYS = [
+  "data_time",
   "updateTime",
   "update_time",
   "quoteTime",
@@ -96,20 +97,28 @@ export function toFutuCliSymbol(instrument: string, assetClass: string): string 
   return undefined;
 }
 
-function parseJsonObject(stdout: string): unknown {
+function parseJsonValue(stdout: string): unknown {
   const text = stdout.trim();
-  const start = text.indexOf("{");
-  if (start < 0) {
-    throw new Error("futu CLI returned no JSON object");
+  if (!text) {
+    throw new Error("futu CLI returned no JSON output");
   }
-  return JSON.parse(text.slice(start)) as unknown;
+  // `futu quote` returns a top-level array; `futu auth status` returns an object.
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    const start = text.indexOf("{");
+    if (start < 0) {
+      throw new Error("futu CLI returned no JSON object or array");
+    }
+    return JSON.parse(text.slice(start)) as unknown;
+  }
 }
 
 export async function readFutuCliAuthStatus(runner: FutuCliRunner): Promise<FutuCliAuthStatus> {
   const { stdout, stderr } = await runner(["auth", "status", "--format", "json"], 10_000);
   let parsed: unknown;
   try {
-    parsed = parseJsonObject(stdout);
+    parsed = parseJsonValue(stdout);
   } catch {
     throw new Error(
       `futu auth status returned unreadable JSON: ${(stdout || stderr).trim().slice(0, 200)}`,
@@ -199,7 +208,7 @@ export function parseFutuQuoteObservation(
 ): { price: number; quoteTimestamp: string; currency: string } {
   let parsed: unknown;
   try {
-    parsed = parseJsonObject(stdout);
+    parsed = parseJsonValue(stdout);
   } catch {
     throw new Error(`futu quote ${symbol} returned unreadable JSON`);
   }
