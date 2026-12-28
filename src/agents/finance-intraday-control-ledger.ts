@@ -421,6 +421,12 @@ const IntradayReviewRequestSchema = z
     // 2026-10-01. A nested schema would have to track a type that changes with the world scan;
     // the decision-bearing fields above stay strict, this context does not.
     worldContext: z.unknown().optional(),
+    // Same advisory-background contract as worldContext: discoveryContextForInstrument is
+    // attached by finance-intraday-execution and rendered to the reviewer as JSON only. It
+    // is not a current quote, not a second source, and never authorizes an order. Leaving
+    // it undeclared under `.strict()` made every intraday signal with active discovery fail
+    // before model review (`intraday_execution_unexpected_error`, observed 2026-12-28).
+    discoveryContext: z.unknown().optional(),
     candidates: z.array(IntradayReviewCandidateSchema).length(1),
   })
   .strict();

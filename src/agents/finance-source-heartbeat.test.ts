@@ -9,6 +9,7 @@ import type { FetchImpl } from "./finance-live-market-source.js";
 import { createBlsMacroSeriesCollectionAdapter } from "./finance-market-collection-registry.js";
 import type { FinanceRealtimeSourceAdapter } from "./finance-realtime-source-registry.js";
 import {
+  financeSourceHeartbeatMaxLockHoldMs,
   planFinanceSourceHeartbeat,
   readFinanceSourceHeartbeat,
   runFinanceSourceHeartbeat,
@@ -585,4 +586,10 @@ it("uses a native BLS series for its natural heartbeat rather than FRED GDP", as
     reason: "ok",
     httpStatus: 200,
   });
+});
+
+it("bounds the heartbeat state lock by the two-phase serial worst case", () => {
+  expect(financeSourceHeartbeatMaxLockHoldMs(24, 20_000)).toBeGreaterThan(1_074_037);
+  expect(financeSourceHeartbeatMaxLockHoldMs(0, 20_000)).toBe(180_000);
+  expect(financeSourceHeartbeatMaxLockHoldMs(1_000_000, 20_000)).toBe(2_147_483_647);
 });
