@@ -3,106 +3,158 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#f4f3ef">
-  <meta name="description" content="LCX Agent 公开账本：账户权益、当前持仓、最近成交与运行状态的只读记录。">
+  <meta name="theme-color" content="#0b0e13">
+  <meta name="description" content="LCX Agent 公开账本：账户权益、持仓、成交、市场观察、策略研究与运行状态的只读记录。">
   <title>LCX Agent · 公开账本</title>
+  <link rel="stylesheet" href="vendor/augmented-ui.min.css">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
-        <span class="brand-name">LCX Agent</span>
-        <span class="brand-sub">公开账本</span>
+        <span class="brand-mark">LCX</span>
+        <span class="brand-name">公开账本</span>
+        <span class="brand-sub">只读投影</span>
       </div>
-      <div class="topbar-status">
-        <span class="live-badge" id="live-state">连接中</span>
-        <span class="updated-at" id="last-updated">—</span>
+      <div class="topbar-right">
+        <span class="tag" id="mode-badge">PAPER</span>
+        <span class="status" id="live-state"><i class="dot"></i>连接中</span>
+        <span class="updated" id="last-updated">—</span>
+        <button class="btn" id="refresh-btn" type="button" title="刷新 (R)">刷新</button>
       </div>
     </div>
   </header>
 
   <main>
-    <div class="connection-banner" id="connection-banner" hidden></div>
+    <div class="notice" id="connection-banner" hidden></div>
 
-    <section class="card hero">
-      <div class="hero-top">
-        <div>
-          <p class="label">账户权益</p>
-          <div class="equity-number" id="equity-value">—</div>
-          <p class="equity-delta" id="equity-delta">—</p>
-        </div>
-        <p class="asof" id="equity-asof">—</p>
+    <section class="card" id="sec-overview">
+      <div class="card-head">
+        <h2>账户权益</h2>
+        <span class="asof" id="equity-asof">—</span>
       </div>
-
-      <div class="stat-grid">
-        <div class="stat">
-          <span class="stat-label">最大回撤</span>
-          <span class="stat-value" id="stat-drawdown">—</span>
+      <div class="equity-row">
+        <div class="equity-main">
+          <div class="equity-number" id="equity-value" title="点击查看精确数值">—</div>
+          <div class="equity-delta" id="equity-delta">—</div>
+          <div class="equity-sub" id="equity-sub">—</div>
         </div>
-        <div class="stat">
-          <span class="stat-label">可用现金</span>
-          <span class="stat-value" id="stat-cash">—</span>
-        </div>
-        <div class="stat">
-          <span class="stat-label">总敞口</span>
-          <span class="stat-value" id="stat-exposure">—</span>
-        </div>
-        <div class="stat">
-          <span class="stat-label">近 7 日成交</span>
-          <span class="stat-value" id="stat-fills">—</span>
+        <div class="drawdown">
+          <span class="muted">最大回撤</span>
+          <strong id="stat-drawdown">—</strong>
+          <div class="bar"><div id="peak-bar"></div></div>
         </div>
       </div>
-
-      <div class="chart-wrap">
-        <div class="chart" id="equity-chart" role="img" aria-label="账户权益曲线"></div>
-        <div class="chart-foot">
-          <span class="legend"><i class="legend-line"></i>账户权益</span>
-          <span class="legend"><i class="legend-dash"></i>初始资金</span>
-          <span class="chart-note">单位：美元</span>
-        </div>
+      <div class="kpi-strip">
+        <div class="kpi"><span>可用现金</span><b id="stat-cash">—</b></div>
+        <div class="kpi"><span>总敞口</span><b id="stat-exposure">—</b></div>
+        <div class="kpi"><span>近 7 日成交</span><b id="stat-fills">—</b></div>
+        <div class="kpi"><span>近 7 日成交额</span><b id="stat-notional">—</b></div>
+        <div class="kpi"><span>累计周期</span><b id="stat-runs">—</b></div>
+        <div class="kpi"><span>近 7 日成功率</span><b id="stat-winrate">—</b></div>
+        <div class="kpi"><span>已平仓 / 已实现</span><b id="stat-realized">—</b></div>
       </div>
     </section>
 
-    <section class="card">
+    <div class="row">
+      <section class="card">
+        <div class="card-head">
+          <div class="head-left"><h2>权益曲线</h2><span class="hint">悬停查看每日读数</span></div>
+          <div class="tools">
+            <div class="seg" id="chart-mode">
+              <button type="button" data-mode="equity" class="active">权益</button>
+              <button type="button" data-mode="return">收益率</button>
+            </div>
+            <div class="seg" id="chart-range">
+              <button type="button" data-range="all" class="active">全部</button>
+              <button type="button" data-range="30">30 日</button>
+              <button type="button" data-range="14">14 日</button>
+            </div>
+          </div>
+        </div>
+        <div class="chart" id="equity-chart" role="img" aria-label="账户权益曲线">
+          <div class="chart-tooltip" id="chart-tooltip" hidden></div>
+        </div>
+        <div class="legend"><span><i class="line"></i>账户权益</span><span><i class="dash"></i>初始资金</span></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>持仓分布</h2>
+          <span class="asof" id="positions-asof">—</span>
+        </div>
+        <div class="alloc-bar" id="alloc-bar"></div>
+        <div class="alloc-legend" id="alloc-legend"></div>
+        <p class="foot" id="positions-foot"></p>
+      </section>
+    </div>
+
+    <div class="row" id="sec-market">
+      <section class="card">
+        <div class="card-head">
+          <h2>市场状态</h2>
+          <div class="seg" id="market-filter">
+            <button type="button" data-filter="all" class="active">全部</button>
+            <button type="button" data-filter="up">上涨</button>
+            <button type="button" data-filter="down">下跌</button>
+          </div>
+        </div>
+        <div class="market-grid" id="market-grid"></div>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <h2>信号雷达</h2>
+          <span class="asof" id="alpha-asof">—</span>
+        </div>
+        <div class="alpha-grid" id="alpha-grid"></div>
+      </section>
+    </div>
+
+    <section class="card" id="sec-research">
+      <div class="card-head">
+        <h2>策略研究对照</h2>
+        <span class="tag" id="research-verdict">—</span>
+      </div>
+      <div class="research-body" id="research-body"></div>
+    </section>
+
+    <div class="row">
+      <section class="card">
+        <div class="card-head">
+          <h2>规则绩效与证据强度</h2>
+          <span class="hint">样本量 · 标准误 · 权重</span>
+        </div>
+        <div class="table-wrap">
+          <table class="quant-table" id="rules-table">
+            <thead><tr><th>规则</th><th>状态</th><th class="num">样本</th><th class="num">胜率</th><th class="num">均值收益</th><th class="num">标准误</th><th>证据</th><th class="num">权重</th><th class="num">已实现</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <h2>风险暴露分解</h2>
+          <span class="hint">Beta · 波动 · 风险占比</span>
+        </div>
+        <div id="risk-body"></div>
+      </section>
+    </div>
+
+    <section class="card" id="sec-book">
       <div class="card-head">
         <h2>当前持仓</h2>
-        <span class="asof" id="positions-asof">—</span>
+        <span class="hint">点击列头排序 · 点击行展开 · 红涨绿跌</span>
       </div>
       <div class="table-wrap">
         <table id="positions-table">
           <thead>
             <tr>
-              <th>标的</th>
-              <th>方向</th>
-              <th class="num">数量</th>
-              <th class="num">成本价</th>
-              <th class="num">最新价</th>
-              <th class="num">市值</th>
-              <th class="num">浮动盈亏</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
-      </div>
-      <p class="card-foot" id="positions-foot"></p>
-    </section>
-
-    <section class="card">
-      <div class="card-head">
-        <h2>最近成交</h2>
-        <span class="asof" id="fills-asof">—</span>
-      </div>
-      <div class="table-wrap">
-        <table id="fills-table">
-          <thead>
-            <tr>
-              <th>时间</th>
-              <th>标的</th>
-              <th>方向</th>
-              <th class="num">数量</th>
-              <th class="num">成交价</th>
-              <th class="num">金额</th>
+              <th>标的</th><th>方向</th><th class="num sortable" data-sort="quantity">数量</th>
+              <th class="num">成本</th><th class="num">最新价</th>
+              <th class="num sortable" data-sort="marketValue">市值</th>
+              <th class="num sortable" data-sort="share">占比</th>
+              <th class="num sortable" data-sort="unrealized">浮动盈亏</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -110,25 +162,60 @@
       </div>
     </section>
 
-    <section class="card">
-      <div class="card-head">
-        <h2>运行状态</h2>
-        <span class="pill" id="run-pill">—</span>
-      </div>
-      <div class="status-body">
-        <div class="status-lead">
-          <p class="status-headline" id="status-headline">—</p>
-          <p class="status-note" id="status-note">—</p>
+    <div class="row">
+      <section class="card">
+        <div class="card-head">
+          <h2>账本明细</h2>
+          <div class="seg" id="detail-tabs">
+            <button type="button" data-tab="fills" class="active">成交</button>
+            <button type="button" data-tab="rules">策略</button>
+            <button type="button" data-tab="pnl">盈亏</button>
+          </div>
         </div>
+        <div id="detail-panel"></div>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <h2>周期流水</h2>
+          <span class="status" id="run-pill">—</span>
+        </div>
+        <div class="run-list" id="runs-body"></div>
+      </section>
+    </div>
+
+    <div class="row" id="sec-runtime">
+      <section class="card">
+        <div class="card-head">
+          <h2>资金与决策环</h2>
+          <span class="status" id="recon-pill">—</span>
+        </div>
+        <p class="headline" id="status-headline">—</p>
+        <p class="note" id="status-note">—</p>
         <dl class="status-list" id="status-list"></dl>
-      </div>
-    </section>
+        <div class="loop-grid" id="money-body"></div>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <h2>数据源与对账</h2>
+          <span class="asof">快照时间 <span id="snapshot-id">—</span></span>
+        </div>
+        <div class="sources-grid" id="sources-grid"></div>
+      </section>
+    </div>
 
     <footer class="site-foot">
-      <p>本页是本地交易系统的公开只读投影，不包含下单、转账、凭据或账户标识。数据由本地系统签名推送，约每分钟更新。只读，不构成交易建议。</p>
+      <p>本页为本地交易系统的公开只读投影，不含下单、转账、凭据或账户标识。数据由本地系统签名推送，约每分钟更新。红涨绿跌；所有数值均来自真实快照，不构成交易建议。快捷键：1-5 跳转 · R 刷新。</p>
     </footer>
   </main>
 
+  <nav class="nav-rail" id="nav-rail" aria-label="区块导航">
+    <button type="button" data-target="sec-overview" class="active" title="总览 (1)">01</button>
+    <button type="button" data-target="sec-market" title="市场 (2)">02</button>
+    <button type="button" data-target="sec-book" title="持仓 (3)">03</button>
+    <button type="button" data-target="sec-research" title="研究 (4)">04</button>
+    <button type="button" data-target="sec-runtime" title="运行 (5)">05</button>
+  </nav>
+  <div class="toast" id="focus-toast" hidden></div>
   <script src="app.js"></script>
 </body>
 </html>
