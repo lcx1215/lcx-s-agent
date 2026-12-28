@@ -43,7 +43,10 @@ if [ "${#lint_files[@]}" -gt 0 ]; then
 fi
 
 if [ "${#format_files[@]}" -gt 0 ]; then
-  "$RUN_NODE_TOOL" oxfmt --write -- "${format_files[@]}"
+  # oxfmt exits 2 ("Expected at least one target file") when staged files are all
+  # excluded by its own matcher (e.g. plain .js under a public/ directory); that must
+  # not block an otherwise clean commit. Matching files are still formatted in place.
+  "$RUN_NODE_TOOL" oxfmt --no-error-on-unmatched-pattern --write -- "${format_files[@]}"
 fi
 
 # Re-stage only the files the tools above could have rewritten. The original

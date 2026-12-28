@@ -3,237 +3,129 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#f3efe4">
-  <meta name="description" content="LCX Agent 公开账本：账户权益、周期运行、当前持仓、最近成交、策略与市场状态的只读记录。">
+  <meta name="theme-color" content="#f4f3ef">
+  <meta name="description" content="LCX Agent 公开账本：账户权益、当前持仓、最近成交与运行状态的只读记录。">
   <title>LCX Agent · 公开账本</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <header class="ticker">
-    <div class="ticker-inner">
-      <span class="brand-mark">LCX</span>
-      <span class="ticker-item">公开账本</span>
-      <span class="ticker-item">模式 <b id="mode-label">只读</b></span>
-      <span class="ticker-item">数据 <b id="connection-label">快照</b></span>
-      <span class="ticker-item">更新 <b id="snap-time">—</b></span>
-      <span class="ticker-spacer"></span>
-      <span class="ticker-status" id="ticker-status"><i class="dot"></i> RUN / —</span>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-name">LCX Agent</span>
+        <span class="brand-sub">公开账本</span>
+      </div>
+      <div class="topbar-status">
+        <span class="live-badge" id="live-state">连接中</span>
+        <span class="updated-at" id="last-updated">—</span>
+      </div>
     </div>
   </header>
 
   <main>
-    <section class="masthead">
-      <p class="eyebrow">公开账本 · 只读</p>
-      <h1><span class="serif">LCX</span><span class="thin">Agent</span></h1>
-      <div class="masthead-row">
-        <p class="lede">本页记录账户权益、周期运行、当前持仓、最近成交、策略与市场状态。只读，不构成交易建议；账户标识与内部推理不出系统。</p>
-        <div class="masthead-meta">
-          <span id="live-state">快照</span>
-          <span id="last-updated">—</span>
-          <span id="masthead-date">—</span>
+    <div class="connection-banner" id="connection-banner" hidden></div>
+
+    <section class="card hero">
+      <div class="hero-top">
+        <div>
+          <p class="label">账户权益</p>
+          <div class="equity-number" id="equity-value">—</div>
+          <p class="equity-delta" id="equity-delta">—</p>
+        </div>
+        <p class="asof" id="equity-asof">—</p>
+      </div>
+
+      <div class="stat-grid">
+        <div class="stat">
+          <span class="stat-label">最大回撤</span>
+          <span class="stat-value" id="stat-drawdown">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">可用现金</span>
+          <span class="stat-value" id="stat-cash">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">总敞口</span>
+          <span class="stat-value" id="stat-exposure">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">近 7 日成交</span>
+          <span class="stat-value" id="stat-fills">—</span>
+        </div>
+      </div>
+
+      <div class="chart-wrap">
+        <div class="chart" id="equity-chart" role="img" aria-label="账户权益曲线"></div>
+        <div class="chart-foot">
+          <span class="legend"><i class="legend-line"></i>账户权益</span>
+          <span class="legend"><i class="legend-dash"></i>初始资金</span>
+          <span class="chart-note">单位：美元</span>
         </div>
       </div>
     </section>
 
-    <section class="telemetry" aria-label="实时遥测">
-      <div><span>SCHEMA</span><b>lcx_public_console_v1</b></div>
-      <div><span>SNAPSHOT</span><b id="telemetry-snapshot">—</b></div>
-      <div><span>AGE</span><b id="telemetry-age">—</b></div>
-      <div><span>SSE</span><b id="telemetry-sse">—</b></div>
-      <div><span>RUN</span><b id="telemetry-run">—</b></div>
-      <div><span>RECON</span><b id="telemetry-recon">—</b></div>
+    <section class="card">
+      <div class="card-head">
+        <h2>当前持仓</h2>
+        <span class="asof" id="positions-asof">—</span>
+      </div>
+      <div class="table-wrap">
+        <table id="positions-table">
+          <thead>
+            <tr>
+              <th>标的</th>
+              <th>方向</th>
+              <th class="num">数量</th>
+              <th class="num">成本价</th>
+              <th class="num">最新价</th>
+              <th class="num">市值</th>
+              <th class="num">浮动盈亏</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="card-foot" id="positions-foot"></p>
     </section>
 
-    <section class="pipeline" aria-label="数据链路">
-      <div class="pipe-step"><span>01 / LEDGER</span><b id="pipe-ledger">—</b></div>
-      <div class="pipe-link"></div>
-      <div class="pipe-step"><span>02 / PROJECTION</span><b id="pipe-projection">—</b></div>
-      <div class="pipe-link"></div>
-      <div class="pipe-step"><span>03 / SIGNED PUSH</span><b id="pipe-push">—</b></div>
-      <div class="pipe-link"></div>
-      <div class="pipe-step"><span>04 / API · SSE</span><b id="pipe-api">—</b></div>
-    </section>
-
-    <div class="connection-banner" id="connection-banner" hidden></div>
-
-    <section class="hero-grid">
-      <article class="panel equity-panel">
-        <header class="panel-head">
-          <h2>账户权益</h2>
-          <span class="asof" id="equity-asof">—</span>
-        </header>
-        <div class="equity-number" id="equity-value">—</div>
-        <div class="equity-sub" id="equity-delta">—</div>
-        <div class="chart" id="equity-chart" role="img" aria-label="账户权益曲线"></div>
-        <div class="chart-foot">
-          <span class="legend"><i class="legend-line"></i> 权益</span>
-          <span class="legend"><i class="legend-dash"></i> 初始资金基准</span>
-          <span class="chart-note">USD · 权益历史为 venue 记账</span>
-        </div>
-      </article>
-
-      <aside class="panel status-panel">
-        <header class="panel-head">
-          <h2>运行状态</h2>
-          <span class="pill pill-fail" id="run-pill">RUN / —</span>
-        </header>
-        <p class="status-headline" id="status-headline">—</p>
-        <p class="status-note" id="status-note">—</p>
-        <dl class="stat-list" id="status-list"></dl>
-      </aside>
-    </section>
-
-    <section class="kpi-grid" id="kpis" aria-label="关键指标"></section>
-
-    <section class="panel">
-      <header class="panel-head">
-        <h2>交付进度</h2>
-        <span class="asof" id="delivery-asof">—</span>
-      </header>
-      <div class="delivery-grid" id="delivery-grid"></div>
-    </section>
-
-    <section class="split-grid">
-      <article class="panel">
-        <header class="panel-head">
-          <h2>当前持仓</h2>
-          <span class="asof stale" id="positions-asof">—</span>
-        </header>
-        <div class="table-wrap">
-          <table id="positions-table">
-            <thead>
-              <tr><th>标的</th><th>方向</th><th>角色</th><th class="num">数量</th><th class="num">均价</th><th class="num">最新价</th><th class="num">市值</th><th class="num">未实现</th></tr>
-            </thead>
-            <tbody></tbody>
-          </table>
-        </div>
-        <p class="panel-foot" id="positions-foot"></p>
-      </article>
-
-      <aside class="panel">
-        <header class="panel-head">
-          <h2>组合暴露</h2>
-          <span class="asof" id="roles-asof">—</span>
-        </header>
-        <div class="exposure-headline">
-          <span class="exposure-value" id="exposure-net">—</span>
-          <span class="exposure-label">净敞口</span>
-        </div>
-        <div class="role-bar" id="role-bar" aria-label="目标仓位角色分布"></div>
-        <dl class="stat-list compact" id="roles-list"></dl>
-      </aside>
-    </section>
-
-    <section class="split-grid">
-      <article class="panel">
-        <header class="panel-head">
-          <h2>大盘对冲</h2>
-          <span class="asof" id="hedge-asof">—</span>
-        </header>
-        <p class="status-headline" id="hedge-headline">—</p>
-        <dl class="stat-list compact" id="hedge-list"></dl>
-        <p class="panel-foot" id="hedge-reason"></p>
-      </article>
-
-      <aside class="panel">
-        <header class="panel-head">
-          <h2>第二意见</h2>
-          <span class="asof" id="second-opinion-asof">最近一个周期</span>
-        </header>
-        <ul class="rule-list" id="second-opinion-list"></ul>
-        <p class="panel-foot">系统在多方判断不一致时的处理结果；未被采纳的意见不会改变当前仓位。</p>
-      </aside>
-    </section>
-
-    <section class="panel">
-      <header class="panel-head">
+    <section class="card">
+      <div class="card-head">
         <h2>最近成交</h2>
         <span class="asof" id="fills-asof">—</span>
-      </header>
+      </div>
       <div class="table-wrap">
         <table id="fills-table">
           <thead>
-            <tr><th>时间</th><th>标的</th><th>方向</th><th class="num">数量</th><th class="num">成交价</th><th class="num">金额</th></tr>
+            <tr>
+              <th>时间</th>
+              <th>标的</th>
+              <th>方向</th>
+              <th class="num">数量</th>
+              <th class="num">成交价</th>
+              <th class="num">金额</th>
+            </tr>
           </thead>
           <tbody></tbody>
         </table>
       </div>
-      <p class="panel-foot">来自券商回执账本的真实成交；不含账户标识。</p>
     </section>
 
-    <section class="split-grid">
-      <article class="panel">
-        <header class="panel-head">
-          <h2>最近运行</h2>
-          <span class="asof">最近 10 个周期</span>
-        </header>
-        <div class="table-wrap">
-          <table id="runs-table">
-            <thead>
-              <tr><th>周期</th><th>模式</th><th>状态</th><th>结果</th><th class="num">下单 / 意向</th><th>阻塞原因</th></tr>
-            </thead>
-            <tbody></tbody>
-          </table>
+    <section class="card">
+      <div class="card-head">
+        <h2>运行状态</h2>
+        <span class="pill" id="run-pill">—</span>
+      </div>
+      <div class="status-body">
+        <div class="status-lead">
+          <p class="status-headline" id="status-headline">—</p>
+          <p class="status-note" id="status-note">—</p>
         </div>
-      </article>
-
-      <aside class="panel">
-        <header class="panel-head">
-          <h2>策略规则</h2>
-          <span class="asof" id="strategy-asof">—</span>
-        </header>
-        <ul class="rule-list" id="strategy-rules"></ul>
-        <p class="panel-foot">样本量为 0 的活跃规则处于观察期，未产生可归因结果；权重倍数为公开归因代理。</p>
-      </aside>
-    </section>
-
-    <section class="panel" id="research-panel">
-      <header class="panel-head">
-        <h2>回测证据</h2>
-        <span class="asof" id="research-asof">—</span>
-      </header>
-      <div class="research-grid" id="research-grid"></div>
-      <p class="panel-foot" id="research-foot"></p>
-    </section>
-
-    <section class="panel" id="alpha-panel">
-      <header class="panel-head">
-        <h2>Alpha 信号</h2>
-        <span class="asof" id="alpha-asof">—</span>
-      </header>
-      <div class="table-wrap">
-        <table id="alpha-table">
-          <thead>
-            <tr><th>标的</th><th>趋势</th><th class="num">12M</th><th class="num">年化波动</th><th class="num">MA200 距离</th><th>状态</th></tr>
-          </thead>
-          <tbody></tbody>
-        </table>
+        <dl class="status-list" id="status-list"></dl>
       </div>
-      <p class="panel-foot" id="alpha-foot"></p>
-    </section>
-
-    <section class="panel">
-      <header class="panel-head">
-        <h2>市场状态</h2>
-        <span class="asof" id="market-asof">—</span>
-      </header>
-      <div class="table-wrap">
-        <table id="market-table">
-          <thead>
-            <tr><th>标的</th><th class="num">收盘</th><th class="num">日期</th><th class="num">1M</th><th class="num">3M</th><th class="num">12M</th><th class="num">年化波动</th><th>状态</th></tr>
-          </thead>
-          <tbody></tbody>
-        </table>
-      </div>
-      <p class="panel-foot">12M 收益以 0 为轴；绿色为正、红色为负。缺失数据以 — 表示。</p>
     </section>
 
     <footer class="site-foot">
-      <div>
-        <p class="foot-title">数据边界</p>
-        <p>本页是本地交易系统的公开只读投影，不包含下单、转账、凭据、账户标识或内部推理入口，无执行权限。实时更新来自签名的单向推送；通道中断时保留最后一次有效快照并明确标记。</p>
-      </div>
-      <div class="source-list" id="source-list"></div>
+      <p>本页是本地交易系统的公开只读投影，不包含下单、转账、凭据或账户标识。数据由本地系统签名推送，约每分钟更新。只读，不构成交易建议。</p>
     </footer>
   </main>
 
