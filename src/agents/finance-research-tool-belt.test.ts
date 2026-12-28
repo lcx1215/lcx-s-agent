@@ -8,7 +8,7 @@ import { buildFinanceResearchToolBelt } from "./finance-research-tool-belt.js";
 describe("finance research tool belt", () => {
   const belt = buildFinanceResearchToolBelt({ now: () => 0 });
 
-  it("exposes eighteen read-only / deterministic-compute research tools", () => {
+  it("exposes nineteen read-only / deterministic-compute research tools", () => {
     const names = belt.tools.map((tool) => tool.function.name).toSorted();
     expect(names).toEqual([
       "finance_analyst_target",
@@ -26,6 +26,7 @@ describe("finance research tool belt", () => {
       "finance_price_history",
       "finance_realtime_refresh",
       "finance_signal_fusion",
+      "finance_stock_analysis_score",
       "finance_strategy_rule_ledger_read",
       "finance_thesis_ledger_read",
       "quant_lab",

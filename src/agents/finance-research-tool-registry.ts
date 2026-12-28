@@ -16,6 +16,7 @@ import { runFinanceRealtimeRefresh } from "./finance-realtime-source-registry.js
 import type { RelativeValueBar } from "./finance-relative-value-signal.js";
 import { fuseSignals } from "./finance-signal-fusion.js";
 import { scanStatisticalRelations } from "./finance-statistical-relation-scan.js";
+import { readStockAnalysisScore } from "./finance-stock-analysis-skill.js";
 import type { AnyAgentTool } from "./tools/common.js";
 import { createFinanceCalibrationReadTool } from "./tools/finance-calibration-read-tool.js";
 import { createFinanceStrategyRuleLedgerReadTool } from "./tools/finance-strategy-rule-ledger-read-tool.js";
@@ -483,6 +484,32 @@ export function buildFinanceResearchToolRegistry(): FinanceResearchTool[] {
           ctx.signal,
         )) as { details?: unknown };
         return quant.details ?? quant;
+      },
+    },
+    {
+      name: "finance_stock_analysis_score",
+      description:
+        "Run the vendored 8-dimension stock-analysis scorer (earnings, fundamentals, analysts, historical, market context, sector, momentum, sentiment) for one US ticker via Yahoo Finance data. Returns a bounded score, recommendation and components as LLM research context only: not a current execution quote, not a second independent price source, and no order authority. Reports an explicit error when the local `uv` runtime, dependencies or data source are unavailable.",
+      parameters: {
+        type: "object",
+        properties: {
+          instrument: { type: "string", description: "US ticker, e.g. AAPL" },
+        },
+        required: ["instrument"],
+        additionalProperties: false,
+      },
+      boundary: "stock_analysis_research_only_not_execution_quote",
+      execute: async (args, ctx) => {
+        const instrument = readInstrumentArg(args);
+        if (!instrument) {
+          return INSTRUMENT_REQUIRED;
+        }
+        if (ctx.signal.aborted) {
+          throw new Error("stock-analysis tool cancelled before dispatch");
+        }
+        return await readStockAnalysisScore(instrument, {
+          observedAt: () => new Date(ctx.now()),
+        });
       },
     },
     {

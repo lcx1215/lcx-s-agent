@@ -409,8 +409,9 @@ describe("finance realtime source registry", () => {
       }),
     });
 
-    expect(registry).toHaveLength(11);
+    expect(registry).toHaveLength(12);
     expect(registry.map((adapter) => adapter.id)).toEqual([
+      "futu_cli_quote",
       "binance_public_crypto_ticker",
       "kraken_public_crypto_ticker",
       "coinbase_exchange_public_crypto_ticker",
@@ -469,6 +470,7 @@ describe("finance realtime source registry", () => {
       alpacaFeed: undefined,
       finnhubApiKey: "finnhub-secret",
       twelveDataApiKey: "twelve-secret",
+      includeFutuCliSource: true,
       includeYahooPublicSource: false,
     });
   });

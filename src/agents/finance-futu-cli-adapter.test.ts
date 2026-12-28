@@ -1,0 +1,110 @@
+import { describe, expect, it } from "vitest";
+import {
+  createFutuCliQuoteAdapter,
+  parseFutuQuoteObservation,
+  toFutuCliSymbol,
+  type FutuCliRunner,
+} from "./finance-futu-cli-adapter.js";
+
+const AUTH_OK = {
+  stdout: JSON.stringify({
+    permissions: { quote: true, trade: false },
+    token: { status: "logged in" },
+  }),
+  stderr: "",
+};
+
+const request = {
+  instrument: "AAPL",
+  assetClass: "us_equity",
+  useCase: "finance_research_run",
+  asOf: "2026-12-28T20:00:00.000Z",
+};
+
+describe("futu CLI real-time quote adapter", () => {
+  it("maps bare US tickers and MARKET.CODE symbols, refusing other asset classes", () => {
+    expect(toFutuCliSymbol("aapl", "us_equity")).toBe("US.AAPL");
+    expect(toFutuCliSymbol("HK.00700", "hk_equity")).toBe("HK.00700");
+    expect(toFutuCliSymbol("BTCUSDT", "crypto")).toBeUndefined();
+    expect(toFutuCliSymbol("AAPL", "prediction_market")).toBeUndefined();
+  });
+
+  it("reports a missing login explicitly instead of silently degrading", async () => {
+    const runner: FutuCliRunner = async () => ({
+      stdout: JSON.stringify({
+        permissions: { quote: false, trade: false },
+        token: { status: "not logged in" },
+      }),
+      stderr: "Error: not logged in",
+    });
+    const adapter = createFutuCliQuoteAdapter({ runner });
+    await expect(adapter.collect(request, new AbortController().signal)).rejects.toThrow(
+      'futu CLI is not logged in (token status: not logged in); run "futu auth login"',
+    );
+  });
+
+  it("rejects a logged-in account without quote permission", async () => {
+    const runner: FutuCliRunner = async () => ({
+      stdout: JSON.stringify({
+        permissions: { quote: false, trade: false },
+        token: { status: "logged in" },
+      }),
+      stderr: "",
+    });
+    const adapter = createFutuCliQuoteAdapter({ runner });
+    await expect(adapter.collect(request, new AbortController().signal)).rejects.toThrow(
+      "no quote permission",
+    );
+  });
+
+  it("converts a realtime futu quote into a provenance-bound observation", async () => {
+    const calls: string[][] = [];
+    const runner: FutuCliRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "auth") {
+        return AUTH_OK;
+      }
+      return {
+        stdout: JSON.stringify({
+          data: [
+            {
+              code: "US.AAPL",
+              last: 275.42,
+              update_time: "2026-12-28T20:00:00Z",
+              currency: "USD",
+            },
+          ],
+        }),
+        stderr: "",
+      };
+    };
+    const adapter = createFutuCliQuoteAdapter({ runner });
+    const observation = await adapter.collect(request, new AbortController().signal);
+    expect(calls[0]).toEqual(["auth", "status", "--format", "json"]);
+    expect(calls[1]).toEqual(["quote", "US.AAPL", "--format", "json"]);
+    expect(observation).toMatchObject({
+      providerName: "futu-cli-quote",
+      providerRole: "primary_market_data",
+      delayStatus: "realtime",
+      fields: [
+        {
+          name: "last_price",
+          value: 275.42,
+          currency: "USD",
+          adjusted: false,
+          sourceTimestamp: "2026-12-28T20:00:00.000Z",
+          sourceUrlOrArtifact: "futu-cli:quote:US.AAPL",
+        },
+      ],
+    });
+  });
+
+  it("refuses a timestamp without a timezone instead of guessing one", () => {
+    expect(() =>
+      parseFutuQuoteObservation(
+        JSON.stringify({ last: 100, update_time: "2026-12-28 15:00:00" }),
+        "US.AAPL",
+      ),
+    ).toThrow("no timezone-qualified timestamp");
+  });
+});

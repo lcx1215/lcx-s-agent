@@ -36,6 +36,7 @@ import {
   type FinanceDataGatewayObservationInput,
   type FinanceDataGatewaySnapshot,
 } from "./finance-data-gateway.js";
+import { createFutuCliQuoteAdapter } from "./finance-futu-cli-adapter.js";
 import {
   fetchYahooQuote,
   quoteToObservation,
@@ -139,6 +140,8 @@ export type FinanceRealtimeSourceRegistryOptions = Readonly<{
   twelveDataApiKey?: string;
   /** Yahoo's public chart endpoint is opt-in because it can reject automated traffic. */
   includeYahooPublicSource?: boolean;
+  /** Local official futu CLI real-time quote source; opt out with LCX_ENABLE_FUTU_CLI_SOURCE=0. */
+  includeFutuCliSource?: boolean;
   additionalAdapters?: readonly FinanceRealtimeSourceAdapter[];
 }>;
 
@@ -159,6 +162,7 @@ export function resolveFinanceRealtimeSourceRegistryOptionsFromEnv(
     finnhubApiKey: env.FINNHUB_API_KEY?.trim() || undefined,
     twelveDataApiKey: env.TWELVE_DATA_API_KEY?.trim() || undefined,
     includeYahooPublicSource: env.LCX_ENABLE_YAHOO_PUBLIC_SOURCE === "1",
+    includeFutuCliSource: env.LCX_ENABLE_FUTU_CLI_SOURCE !== "0",
   };
 }
 
@@ -619,6 +623,9 @@ export function createFinanceRealtimeSourceRegistry(
     createSecCompanyFactsAdapter({ fetchImpl: options.fetchImpl }),
     createInvescoIssuerReferenceAdapter({ fetchImpl: options.fetchImpl }),
   ];
+  if (options.includeFutuCliSource !== false) {
+    adapters.unshift(createFutuCliQuoteAdapter());
+  }
   if (options.includeYahooPublicSource) {
     adapters.unshift(createYahooDelayedMarketAdapter(options));
   }

@@ -1,0 +1,292 @@
+/**
+ * Read-only real-time market data adapter backed by the official `futu` CLI.
+ *
+ * The CLI owns its OAuth login and quote permissions; this module never reads token files
+ * and never places orders. Missing binary, `not logged in`, or `permissions.quote === false`
+ * are reported as explicit errors in the refresh receipt's `sourceAttempts`, never as
+ * "no data", so a caller can distinguish an unauthenticated source from a quiet market.
+ */
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import type { FinanceDataGatewayObservationInput } from "./finance-data-gateway.js";
+import type {
+  FinanceRealtimeSourceAdapter,
+  FinanceRealtimeSourceRequest,
+} from "./finance-realtime-source-registry.js";
+
+const execFileAsync = promisify(execFile);
+
+export type FutuCliRunResult = Readonly<{ stdout: string; stderr: string }>;
+export type FutuCliRunner = (
+  args: readonly string[],
+  timeoutMs: number,
+) => Promise<FutuCliRunResult>;
+
+export type FutuCliAuthStatus = Readonly<{
+  tokenStatus: string;
+  quotePermission: boolean;
+  tradePermission: boolean;
+}>;
+
+const FUTU_MARKET_PREFIXES = ["US", "HK", "CN", "SG", "MY", "JP"] as const;
+const PRICE_KEYS = [
+  "last",
+  "lastPrice",
+  "last_price",
+  "price",
+  "current",
+  "currentPrice",
+  "current_price",
+  "close",
+] as const;
+const TIME_KEYS = [
+  "updateTime",
+  "update_time",
+  "quoteTime",
+  "quote_time",
+  "timestamp",
+  "time",
+  "asOf",
+  "as_of",
+] as const;
+const CURRENCY_KEYS = ["currency", "quoteCurrency", "quote_currency"] as const;
+
+function defaultRunner(binary: string): FutuCliRunner {
+  return async (args, timeoutMs) => {
+    const { stdout, stderr } = await execFileAsync(binary, [...args, "--source skill"], {
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+      env: process.env,
+    });
+    return { stdout, stderr };
+  };
+}
+
+export function resolveFutuCliBinary(binary?: string): string | undefined {
+  if (binary?.trim()) {
+    return binary.trim();
+  }
+  if (process.env.FUTU_CLI_BIN?.trim()) {
+    return process.env.FUTU_CLI_BIN.trim();
+  }
+  const installed = join(homedir(), ".futu", "bin", "futu");
+  return existsSync(installed) ? installed : undefined;
+}
+
+/** `MARKET.CODE` for the futu CLI; bare US tickers are qualified as `US.<TICKER>`. */
+export function toFutuCliSymbol(instrument: string, assetClass: string): string | undefined {
+  const raw = instrument.trim().toUpperCase();
+  if (!raw) {
+    return undefined;
+  }
+  const dot = raw.indexOf(".");
+  if (dot > 0) {
+    const prefix = raw.slice(0, dot);
+    if ((FUTU_MARKET_PREFIXES as readonly string[]).includes(prefix) && raw.length > dot + 1) {
+      return raw;
+    }
+    return undefined;
+  }
+  if (assetClass.trim().toLowerCase() === "us_equity" && /^[A-Z][A-Z0-9.-]*$/.test(raw)) {
+    return `US.${raw}`;
+  }
+  return undefined;
+}
+
+function parseJsonObject(stdout: string): unknown {
+  const text = stdout.trim();
+  const start = text.indexOf("{");
+  if (start < 0) {
+    throw new Error("futu CLI returned no JSON object");
+  }
+  return JSON.parse(text.slice(start)) as unknown;
+}
+
+export async function readFutuCliAuthStatus(runner: FutuCliRunner): Promise<FutuCliAuthStatus> {
+  const { stdout, stderr } = await runner(["auth", "status", "--format", "json"], 10_000);
+  let parsed: unknown;
+  try {
+    parsed = parseJsonObject(stdout);
+  } catch {
+    throw new Error(
+      `futu auth status returned unreadable JSON: ${(stdout || stderr).trim().slice(0, 200)}`,
+    );
+  }
+  const record = parsed as {
+    token?: { status?: unknown };
+    permissions?: { quote?: unknown; trade?: unknown };
+  };
+  const tokenStatus = typeof record.token?.status === "string" ? record.token.status : "unknown";
+  if (tokenStatus !== "logged in") {
+    throw new Error(
+      `futu CLI is not logged in (token status: ${tokenStatus}); run "futu auth login" before real-time quotes`,
+    );
+  }
+  if (record.permissions?.quote !== true) {
+    throw new Error(
+      'futu CLI account has no quote permission; run "futu auth login" with quote scope',
+    );
+  }
+  return {
+    tokenStatus,
+    quotePermission: true,
+    tradePermission: record.permissions.trade === true,
+  };
+}
+
+function firstRecordWithPrice(value: unknown, depth = 0): Record<string, unknown> | undefined {
+  if (depth > 4 || value === null || typeof value !== "object") {
+    return undefined;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = firstRecordWithPrice(item, depth + 1);
+      if (found) {
+        return found;
+      }
+    }
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  if (PRICE_KEYS.some((key) => Number.isFinite(Number(record[key])) && Number(record[key]) > 0)) {
+    return record;
+  }
+  for (const nested of Object.values(record)) {
+    const found = firstRecordWithPrice(nested, depth + 1);
+    if (found) {
+      return found;
+    }
+  }
+  return undefined;
+}
+
+function pick(record: Record<string, unknown>, keys: readonly string[]): unknown {
+  for (const key of keys) {
+    if (record[key] !== undefined && record[key] !== null && record[key] !== "") {
+      return record[key];
+    }
+  }
+  return undefined;
+}
+
+function normalizeFutuTimestamp(raw: unknown): string | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    const ms = raw < 1e11 ? raw * 1000 : raw;
+    const date = new Date(ms);
+    return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\d{10,13}$/.test(trimmed)) {
+      return normalizeFutuTimestamp(Number(trimmed));
+    }
+    // Only accept unambiguous ISO timestamps with an explicit timezone or Z; a local
+    // wall-clock string without a zone must never be guessed into an observation timestamp.
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(trimmed)) {
+      const date = new Date(trimmed);
+      return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
+    }
+  }
+  return undefined;
+}
+
+export function parseFutuQuoteObservation(
+  stdout: string,
+  symbol: string,
+): { price: number; quoteTimestamp: string; currency: string } {
+  let parsed: unknown;
+  try {
+    parsed = parseJsonObject(stdout);
+  } catch {
+    throw new Error(`futu quote ${symbol} returned unreadable JSON`);
+  }
+  const record = firstRecordWithPrice(parsed);
+  if (!record) {
+    throw new Error(`futu quote ${symbol} returned no usable price field`);
+  }
+  const price = Number(pick(record, PRICE_KEYS));
+  const quoteTimestamp = normalizeFutuTimestamp(pick(record, TIME_KEYS));
+  if (!Number.isFinite(price) || price <= 0) {
+    throw new Error(`futu quote ${symbol} returned an invalid price`);
+  }
+  if (!quoteTimestamp) {
+    throw new Error(`futu quote ${symbol} returned no timezone-qualified timestamp`);
+  }
+  const currencyRaw = pick(record, CURRENCY_KEYS);
+  const currency =
+    typeof currencyRaw === "string" && currencyRaw.trim()
+      ? currencyRaw.trim().toUpperCase()
+      : "USD";
+  return { price, quoteTimestamp, currency };
+}
+
+export function createFutuCliQuoteAdapter(
+  options: {
+    binary?: string;
+    runner?: FutuCliRunner;
+    timeoutMs?: number;
+  } = {},
+): FinanceRealtimeSourceAdapter {
+  const binary = resolveFutuCliBinary(options.binary);
+  const runner = options.runner ?? (binary ? defaultRunner(binary) : undefined);
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  return {
+    id: "futu_cli_quote",
+    providerName: "futu-cli-quote",
+    providerRole: "primary_market_data",
+    priority: 1,
+    supports: (request: FinanceRealtimeSourceRequest) =>
+      toFutuCliSymbol(request.instrument, request.assetClass) !== undefined,
+    collect: async (request, signal): Promise<FinanceDataGatewayObservationInput> => {
+      if (signal.aborted) {
+        throw new Error("futu CLI adapter cancelled before dispatch");
+      }
+      if (!runner) {
+        throw new Error(
+          "futu CLI binary is not installed at ~/.futu/bin/futu (or FUTU_CLI_BIN); install the official futu CLI before requesting real-time quotes",
+        );
+      }
+      await readFutuCliAuthStatus(runner);
+      const symbol = toFutuCliSymbol(request.instrument, request.assetClass);
+      if (!symbol) {
+        throw new Error(`instrument ${request.instrument} is not a supported futu CLI symbol`);
+      }
+      const { stdout, stderr } = await runner(["quote", symbol, "--format", "json"], timeoutMs);
+      if (signal.aborted) {
+        throw new Error("futu CLI adapter cancelled after dispatch");
+      }
+      let observation: ReturnType<typeof parseFutuQuoteObservation>;
+      try {
+        observation = parseFutuQuoteObservation(stdout, symbol);
+      } catch (error) {
+        const hint = stderr.trim().slice(0, 200);
+        throw new Error(
+          hint ? `${(error as Error).message}; stderr: ${hint}` : (error as Error).message,
+          { cause: error },
+        );
+      }
+      return {
+        providerName: "futu-cli-quote",
+        providerRole: "primary_market_data",
+        sourceFamily: "market_data_api",
+        observedAt: request.asOf,
+        timezone: "UTC",
+        delayStatus: "realtime",
+        fields: [
+          {
+            name: "last_price",
+            value: observation.price,
+            currency: observation.currency,
+            adjusted: false,
+            fieldDefinition: "realtime last price from futu-cli-quote",
+            sourceTimestamp: observation.quoteTimestamp,
+            sourceUrlOrArtifact: `futu-cli:quote:${symbol}`,
+          },
+        ],
+      };
+    },
+  };
+}
