@@ -13,6 +13,7 @@ import {
 import { shouldRejectBrowserMutation } from "../browser/csrf.js";
 import { agentCommand } from "../commands/agent.js";
 import type { AgentCommandOpts } from "../commands/agent/types.js";
+import { handleFinanceQuoteHttpRequest } from "../gateway/finance-quote-http.js";
 import { isLoopbackHost } from "../gateway/net.js";
 import { resolveCommitHash } from "../infra/git-commit.js";
 import { defaultRuntime } from "../runtime.js";
@@ -479,6 +480,10 @@ export function createServeRequestHandler(options: ServeHandlerOptions) {
         tokenRequired: config.token !== undefined,
         ...(localTextWorker ? { localTextWorker } : {}),
       });
+      return;
+    }
+
+    if (await handleFinanceQuoteHttpRequest(req, res, sendJson)) {
       return;
     }
 

@@ -27,7 +27,6 @@ import {
   handleControlUiHttpRequest,
   type ControlUiRootState,
 } from "./control-ui.js";
-import { handleFinanceQuoteHttpRequest } from "./finance-quote-http.js";
 import { applyHookMappings } from "./hooks-mapping.js";
 import {
   extractHookToken,
@@ -586,10 +585,6 @@ export function createGatewayHttpServer(opts: {
               allowRealIpFallback,
               rateLimiter,
             }),
-        },
-        {
-          name: "finance-quote-api",
-          run: () => handleFinanceQuoteHttpRequest(req, res, sendJson),
         },
         {
           name: "slack",
