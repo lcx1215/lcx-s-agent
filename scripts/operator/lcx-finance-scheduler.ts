@@ -64,6 +64,7 @@ import {
 import { refreshFinanceEodBarsAndMarks } from "../../src/agents/finance-daily-cycle.js";
 import { FINANCE_RISK_BUDGET_ANY_INSTRUMENT } from "../../src/agents/finance-execution-adapter.js";
 import { FinanceExecutionSafetyFactsError } from "../../src/agents/finance-execution-safety.js";
+import { runFutuQuoteHeartbeat } from "../../src/agents/finance-futu-quote-heartbeat.js";
 import { runFinanceHistoricalPositionMaintenance } from "../../src/agents/finance-historical-position-maintenance.js";
 import {
   completeFinanceIntent,
@@ -2397,6 +2398,7 @@ type CycleContext = {
   reconciliationWake?: ReturnType<typeof createFinanceSchedulerReconciliationWake>;
   observeAccountReconciliation?: (observation: AccountReconciliationObservation) => void;
   sourceHeartbeatInFlight?: boolean;
+  futuQuoteHeartbeatInFlight?: boolean;
   positionMarkingInFlight?: boolean;
   lastPositionMarkingAtMs?: number;
   lastIntradayTick?: FinanceSchedulerIntradayLastTick | null;
@@ -5694,6 +5696,29 @@ function resolveFinancePositionMarking(
  * heartbeat: a failed price read is diagnostic degradation, never a reason to hold the trading
  * loop.
  */
+/** Keep the resident process's futu CLI quote + OAuth refresh alive without a new timer. */
+function startFutuQuoteHeartbeatIfDue(context: CycleContext): void {
+  if (context.futuQuoteHeartbeatInFlight || context.signal.aborted) {
+    return;
+  }
+  context.futuQuoteHeartbeatInFlight = true;
+  void runFutuQuoteHeartbeat({ directory: context.root.directory })
+    .then((result) => {
+      context.futuQuoteHeartbeatInFlight = false;
+      if (result.probed && result.state?.status === "error") {
+        process.stderr.write(
+          `futu-quote-heartbeat degraded: ${result.state.error ?? "unknown error"}\n`,
+        );
+      }
+    })
+    .catch((error: unknown) => {
+      context.futuQuoteHeartbeatInFlight = false;
+      process.stderr.write(
+        `futu-quote-heartbeat unavailable: ${error instanceof Error ? error.message : "unknown error"}\n`,
+      );
+    });
+}
+
 function startPositionMarkingIfDue(context: CycleContext): void {
   if (context.positionMarkingInFlight) {
     return;
@@ -5864,6 +5889,7 @@ async function tick(context: CycleContext): Promise<void> {
   // fill. Refresh them here on an interval, in flight, so a slow price source cannot delay the
   // next trading decision.
   startPositionMarkingIfDue(context);
+  startFutuQuoteHeartbeatIfDue(context);
   // Diagnostic provider probes must not hold the resident scheduling loop open. A
   // degraded source may take several bounded timeout batches, but that work is independent
   // of the next scheduler tick and trading decision.

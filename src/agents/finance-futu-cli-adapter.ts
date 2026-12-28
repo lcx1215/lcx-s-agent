@@ -429,6 +429,7 @@ export function createFutuCliQuoteAdapter(
     providerName: "futu-cli-quote",
     providerRole: "primary_market_data",
     priority: 1,
+    sampleRequest: { instrument: "AAPL", assetClass: "us_equity" },
     supports: (request: FinanceRealtimeSourceRequest) =>
       toFutuCliSymbol(request.instrument, request.assetClass) !== undefined,
     collect: async (request, signal): Promise<FinanceDataGatewayObservationInput> => {
