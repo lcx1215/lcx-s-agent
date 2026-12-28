@@ -99,6 +99,27 @@ describe("resident futu quote heartbeat", () => {
     });
   });
 
+  it("keeps the 8-dimension scorer exercised and records its explicit error", async () => {
+    const scoreReader = async () => ({
+      status: "error" as const,
+      instrument: "AAPL",
+      reason: "Yahoo Finance HTTP 403",
+      boundary: "stock_analysis_research_only_not_execution_quote" as const,
+    });
+    const result = await runFutuQuoteHeartbeat({
+      directory: dir,
+      adapter: okAdapter,
+      scoreReader,
+      now: () => new Date("2026-12-28T08:00:00.000Z"),
+    });
+    expect(result.state?.status).toBe("ok");
+    expect(result.state?.stockAnalysis).toMatchObject({
+      status: "error",
+      instrument: "AAPL",
+      reason: "Yahoo Finance HTTP 403",
+    });
+  });
+
   it("lets the probe market list be extended at runtime", () => {
     expect(resolveHeartbeatInstruments({})).toEqual(["AAPL", "HK.00700", "SH.600519"]);
     expect(

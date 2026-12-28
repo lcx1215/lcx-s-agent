@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { saveJsonFile } from "../infra/json-file.js";
 import { createFutuCliQuoteAdapter } from "./finance-futu-cli-adapter.js";
 import type { FinanceRealtimeSourceAdapter } from "./finance-realtime-source-registry.js";
+import { readStockAnalysisScore } from "./finance-stock-analysis-skill.js";
 
 export const FUTU_QUOTE_HEARTBEAT_SCHEMA = "lcx_futu_quote_heartbeat_v1" as const;
 export const FUTU_QUOTE_HEARTBEAT_FILENAME = "futu-quote-heartbeat.json";
@@ -42,6 +43,13 @@ export type FutuQuoteHeartbeatState = Readonly<{
     sourceUrlOrArtifact: string | undefined;
   }> | null;
   probes: readonly FutuQuoteHeartbeatProbe[];
+  stockAnalysis: Readonly<{
+    status: "ok" | "error";
+    instrument: string;
+    finalScore?: number;
+    recommendation?: string;
+    reason?: string;
+  }> | null;
   error: string | null;
 }>;
 
@@ -100,6 +108,7 @@ export function readFutuQuoteHeartbeatState(
 export async function runFutuQuoteHeartbeat(options: {
   directory: string;
   adapter?: FinanceRealtimeSourceAdapter;
+  scoreReader?: typeof readStockAnalysisScore;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
 }): Promise<{ probed: boolean; state: FutuQuoteHeartbeatState | undefined }> {
@@ -166,6 +175,31 @@ export async function runFutuQuoteHeartbeat(options: {
   const errors = probes
     .filter((probe) => probe.status === "error")
     .map((probe) => `${probe.instrument}: ${probe.error}`);
+  // Keep the vendored 8-dimension scorer continuously exercised by the resident loop. Its
+  // Yahoo dependency is currently blocked (HTTP 403); the explicit error is preserved here so
+  // the capability starts producing scores automatically once the external source recovers.
+  let stockAnalysis: FutuQuoteHeartbeatState["stockAnalysis"] = null;
+  try {
+    const score = await (options.scoreReader ?? readStockAnalysisScore)("AAPL", {
+      timeoutMs: 20_000,
+      observedAt: () => new Date(asOf),
+    });
+    stockAnalysis =
+      score.status === "ok"
+        ? {
+            status: "ok",
+            instrument: score.instrument,
+            finalScore: score.finalScore,
+            recommendation: score.recommendation,
+          }
+        : { status: "error", instrument: score.instrument, reason: score.reason };
+  } catch (error) {
+    stockAnalysis = {
+      status: "error",
+      instrument: "AAPL",
+      reason: (error as Error).message,
+    };
+  }
   const next: FutuQuoteHeartbeatState = {
     schemaVersion: FUTU_QUOTE_HEARTBEAT_SCHEMA,
     lastProbeAt: asOf,
@@ -173,6 +207,7 @@ export async function runFutuQuoteHeartbeat(options: {
     providerName: adapter.providerName,
     quote: primaryQuote,
     probes,
+    stockAnalysis,
     error: errors.length > 0 ? errors.join(" | ") : null,
   };
   saveJsonFile(join(options.directory, FUTU_QUOTE_HEARTBEAT_FILENAME), next);
