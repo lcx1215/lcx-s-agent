@@ -120,9 +120,8 @@ export function financeUsEquityPhaseOfClock(clock: FinanceEtClock): FinanceUsEqu
 
 /**
  * Nasdaq 23/5 trade-date attribution: 21:00-00:00 ET trades are reported with the next
- * calendar day's trade date; 00:00-20:00 ET keeps the current day. Used as the slot
- * deduplication key so a future global-session slot cannot collide with the next day's
- * regular-session slot.
+ * calendar day's trade date; 00:00-20:00 ET keeps the current day. Surfaced as the
+ * `marketTradeDate` diagnostic; slot deduplication uses the ET calendar date (`clock.date`).
  */
 export function financeUsEquityTradeDateOfClock(clock: FinanceEtClock): string {
   if (financeUsEquityPhaseOfClock(clock) === "global_overnight" && clock.minutes >= 21 * 60) {
@@ -138,11 +137,11 @@ export function financeUsEquityTradeDate(at: Date): string {
 }
 
 /**
- * Why a 23/5 phase is not eligible for resident new-risk order dispatch. moomoo's 23/5
- * overnight/premarket routing is unverified. This is a diagnostic predicate surfaced as
- * `orderPhaseIssue` in resident status; resident slot dispatch keeps its original
- * weekday / verified-holiday / slot-time guards so a process recovering after 20:00 ET
- * still completes that day's missed cycle rather than silently skipping a trading day.
+ * Diagnostic-only 23/5 phase issue surfaced as `orderPhaseIssue` in resident status.
+ * moomoo's 23/5 overnight/premarket routing is unverified, but this predicate does NOT
+ * gate dispatch: resident slots keep their original weekday / verified-holiday /
+ * slot-time / ET-calendar-date dedup guards so a process recovering after 20:00 ET still
+ * completes that day's missed cycle rather than silently skipping a trading day.
  */
 export type FinanceUsEquityNewRiskPhaseIssue =
   | "maintenance_pause"

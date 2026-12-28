@@ -16,8 +16,9 @@
  * model's mood rather than the signal's accuracy.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { saveJsonFile } from "../infra/json-file.js";
 import { readFinanceBarLedger, type FinanceBar } from "./finance-bar-ledger.js";
 import { chartStructureSignal, computeChartStructure } from "./finance-chart-structure.js";
 import { resolveFinanceCredentialEnv } from "./finance-credential-env.js";
@@ -933,11 +934,12 @@ export async function runResearchBatch(
     (params.peerBars !== undefined || peerBars.size > 0)
   ) {
     discovery = runOpportunityDiscovery(peerBars, asOf);
-    const payload = `${JSON.stringify(discovery, null, 2)}\n`;
     const stateDir = resolveFinanceStateDir({ directory: params.directory }).directory;
     mkdirSync(stateDir, { recursive: true });
-    writeFileSync(join(stateDir, `finance-discovery-${day}.json`), payload, { mode: 0o600 });
-    writeFileSync(join(stateDir, FINANCE_DISCOVERY_ARTIFACT), payload, { mode: 0o600 });
+    // Atomic replace: `readOpportunityDiscovery` treats a truncated JSON file as "no discovery",
+    // which would silently drop the day's scan on a crash mid-write.
+    saveJsonFile(join(stateDir, `finance-discovery-${day}.json`), discovery);
+    saveJsonFile(join(stateDir, FINANCE_DISCOVERY_ARTIFACT), discovery);
   }
 
   return {

@@ -103,6 +103,11 @@ const EXEMPTIONS: ReadonlyArray<{
     kind: "non-atomic-json-write",
     why: "flag 'wx' creates the per-owner choosing marker (atomic rename would overwrite an existing marker and break mutual exclusion); the ticket is written to a unique temp file and renamed into place, and readers treat an unparsable initial marker as choosing:true",
   },
+  {
+    file: "src/agents/finance-scheduler-lock.ts",
+    kind: "non-atomic-json-write",
+    why: "mutual exclusion is owned by atomic mkdir of the guard and lock directories, not by owner.json; that file is only a diagnostic identity snapshot, so a truncated read degrades inspection without admitting a second writer",
+  },
 ];
 
 /**
@@ -178,6 +183,19 @@ function resolveTarget(code: string, target: string): string {
   return resolved;
 }
 
+/** Follow a pre-serialised payload variable back to its `JSON.stringify` initializer. */
+function isJsonPayload(code: string, payload: string): boolean {
+  if (/JSON\.stringify/.test(payload)) {
+    return true;
+  }
+  const name = payload.trim();
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) {
+    return false;
+  }
+  const match = new RegExp(`\\b(?:const|let|var)\\s+${name}\\s*=\\s*([^;\\n]+)`).exec(code);
+  return match !== null && /JSON\.stringify/.test(match[1]);
+}
+
 /**
  * The blind spot above, as a sweep rather than a gate: a module whose own reader swallows read or
  * parse failures and hands back nothing, and which also writes JSON. It cannot tell whether the
@@ -222,8 +240,18 @@ function auditFile(file: string, raw: string): Finding[] {
   // requiring "no saveJsonFile anywhere" missed mixed modules, and requiring a literal `.json`
   // argument missed every write that goes through a variable — which is most of them.
   const unsafeTargets = callArgsOf(code, "writeFileSync")
-    .filter((args) => /JSON\.stringify/.test(args[1] ?? ""))
-    .map((args) => resolveTarget(code, args[0] ?? ""))
+    .map((args) => ({
+      target: resolveTarget(code, args[0] ?? ""),
+      payload: args[1] ?? "",
+    }))
+    // Judge by the target as well as the payload: a `.json` path or a pre-serialised
+    // `payload` variable is still a truncated-on-crash JSON state file. Requiring inline
+    // `JSON.stringify` missed those sites entirely.
+    .filter(
+      ({ target, payload }) =>
+        !/\.jsonl\b/.test(target) && (isJsonPayload(code, payload) || /\.json\b/.test(target)),
+    )
+    .map(({ target }) => target)
     .filter((resolved) => {
       // A sibling temp file is the atomic-write shape (`saveJsonFile` does the same thing): the
       // file only becomes visible to readers after the rename, so a crash costs nothing.
