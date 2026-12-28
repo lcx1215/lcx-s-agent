@@ -67,13 +67,12 @@
 
 ## 六、本系统整改队列（按服务判据排序）
 
-1. **23/5 时段显式化 + 交易日归属 + 新风险相位门 — 已落地 2026-12-27**：
-   - 诊断层：`financeUsEquityMarketPhase`（`src/agents/finance-cycle-schedule.ts`）+ 12 条测试，接入 `inspectFinanceSchedulerStatus` 与 `lcx-finance-resident-status.ts`；覆盖 20:00–21:00 维护窗、周日 21:00 开周、周五 20:00 闭周、周一~周四假日 21:00 开市、早收盘。
+1. **23/5 时段显式化 + 交易日归属（诊断层；不设执行门）— 已落地 2026-12-27，执行门于 12-28 回退**：
+   - 诊断层：`financeUsEquityMarketPhase`（`src/agents/finance-cycle-schedule.ts`）+ 相位测试，接入 `inspectFinanceSchedulerStatus` 与 `lcx-finance-resident-status.ts`；覆盖 20:00–21:00 维护窗、周日 21:00 开周、周五 20:00 闭周、周一~周四假日 21:00 开市、早收盘。
    - 调度判定与归属：`financeUsEquityPhaseOfClock` / `financeUsEquityTradeDateOfClock` 统一相位与 Nasdaq 21:00–00:00 ET 次日归属；`isFinanceCycleSlotDue` 与 `fire()` 的去重键改用交易日归属，`inspectFinanceSchedulerStatus` 与常驻状态输出 `marketTradeDate` / `orderPhaseIssue`。
-   - 执行门：`financeUsEquityNewRiskPhaseIssue` 只允许 `regular_session` 与 `global_afterhours` 派发新风险周期；待处理唤醒在 `maintenance_pause` / `global_overnight` / `global_premarket` / `closed` 相位**延迟认领而非失败**，避免耗尽 3 次尝试预算。手工维护与出场路径不受此门阻断；moomoo 隔夜适配核实前不新增槽位。
+   - **执行门回退（2026-12-28）**：此前 `financeUsEquityNewRiskPhaseIssue` 被套到槽位、重试、意图、唤醒四处，造成两类真实不对齐：误挡 `finance_wake` 默认 `maintenance` 唤醒（周末最长延迟 49h），以及穷举 75072 点实测 8576 点迟到补跑窗口由 due 变 not-due（进程 10:00 ET 未运行、20:00 ET 后恢复会静默漏跑当天）。现已把该谓词收回到**仅诊断**（`orderPhaseIssue`），槽位/重试/意图/唤醒恢复原有星期、已核实假日、槽位时间与去重键守卫；`inspectFinanceSchedulerStatus` 槽位状态仍按交易日归属键。不新增 23/5 槽位。
    - 假日边界修正（2026-12-27，Nasdaq 官方 FAQ 原文复核）：周一~周四假日当晚 21:00 ET 开市意味着「**假日前一晚 21:00 ET 不开市**」（其交易日归属为假日），`financeUsEquityPhaseOfClock` 的 21:00 分支改为要求次一自然日为已核实交易日；20:00–21:00 暂停分支与 21:00 开市分支统一为同一 `opensTonight` 判据（周日开周前与假日开市前的暂停不再误报 `closed`）；补 2028-07-04（周二独立日）、2026-12-25（周五圣诞）、2027-01-18（周一 MLK）边界测试。
-   - 执行门收口（2026-12-28）：`tick()` 与 `scheduledCycleDue()` 的 day 重试 / 待处理意图分支绕过 `isFinanceCycleSlotDue`，此前可在 20:00–21:00 维护暂停或隔夜段派发新风险周期；两者加入同一 `orderPhaseAllowed` 门，`inspectFinanceSchedulerStatus` 槽位状态改用交易日归属键，补 2 条重启回归测试。
-   - **moomoo 23/5 适配复核（2026-12-27/28）**：[券商适配汇总](https://stock.10jqka.com.cn/usstock/20261201/c682397869.shtml) 明确「老虎、富途（FUTU）证券（香港）、长桥尚未公告 12-06 是否接入交易所夜盘」；但 [每日经济新闻 12-05](http://baijiahao.baidu.com/s?id=1883723235841774665) 引富途创始人 11-19 业绩会称「过去几个季度，隔夜交易量占富途平台美股交易量接近一成至百分之十几」——即**富途客户端已有隔夜 ATS 交易能力，只是交易所 23/5 夜盘接入未公告**。本系统真正的闸门因此是 **OpenAPI / paper 模拟盘是否支持隔夜下单**（本地 `finance-moomoo-bridge.ts` 仅 `timeInForce: "gtc" | "day"` 保护单，无 session/overnight 字段），而非「富途完全没有隔夜」。维持在 `global_overnight` 不开放新风险下单；同步适配交易所夜盘的 IBKR / TradeStation 不在本系统车道内。
+   - **moomoo 23/5 适配复核（2026-12-27/28）**：[券商适配汇总](https://stock.10jqka.com.cn/usstock/20261201/c682397869.shtml) 明确「老虎、富途（FUTU）证券（香港）、长桥尚未公告 12-06 是否接入交易所夜盘」；但 [每日经济新闻 12-05](http://baijiahao.baidu.com/s?id=1883723235841774665) 引富途创始人 11-19 业绩会称「过去几个季度，隔夜交易量占富途平台美股交易量接近一成至百分之十几」——即**富途客户端已有隔夜 ATS 交易能力，只是交易所 23/5 夜盘接入未公告**。本系统真正的闸门因此是 **OpenAPI / paper 模拟盘是否支持隔夜下单**（本地 `finance-moomoo-bridge.ts` 仅 `timeInForce: "gtc" | "day"` 保护单，无 session/overnight 字段），而非「富途完全没有隔夜」。OpenAPI / paper 隔夜能力未证实前不新增槽位；同步适配交易所夜盘的 IBKR / TradeStation 不在本系统车道内。
 2. **评估层归因**：在已有 SPY 超额结算之上，按市场/风格/残差拆解已结算回执，并做盲测/多种子对照；先量化，不加 agent。
 3. **暂停范围核实**：实测 `execution-halt.json` 是否同时止住研究/思考链付费调用；若只止下单，再决定是否扩大暂停范围。
 4. **不可信输入边界**：核实新闻/基本面文本进入 LLM 上下文时的标注与隔离。

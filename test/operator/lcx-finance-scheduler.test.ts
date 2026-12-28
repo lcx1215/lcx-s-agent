@@ -72,11 +72,7 @@ import { readLatestFinanceReflection } from "../../src/agents/finance-reflection
 import { financeResearchPortfolioContextSchema } from "../../src/agents/finance-research-portfolio-plan.js";
 import * as researchRunner from "../../src/agents/finance-research-runner.js";
 import { runFinanceResearchRun } from "../../src/agents/finance-research-runner.js";
-import {
-  commitFinanceSchedulerDatabaseState,
-  readFinanceSchedulerWakes,
-  requestFinanceSchedulerWake,
-} from "../../src/agents/finance-scheduler-ledger.js";
+import { commitFinanceSchedulerDatabaseState } from "../../src/agents/finance-scheduler-ledger.js";
 import {
   FINANCE_SCHEDULER_LOCK,
   FINANCE_SCHEDULER_PID,
@@ -953,57 +949,6 @@ const writeRetryEligibleSchedulerState = (directory: string) =>
       execution: { reportedPlacements: null },
     },
   });
-
-it("runs a no-new-exposure maintenance wake on a closed day while deferring a day wake", async () => {
-  vi.useFakeTimers({ toFake: ["Date"] });
-  const now = "2026-12-27T16:00:00.000Z"; // Sunday 11:00 ET, market closed
-  vi.setSystemTime(new Date(now));
-  commitFinanceSchedulerDatabaseState(
-    directory,
-    JSON.stringify(readFinanceSchedulerState(directory)),
-    [],
-  );
-  requestFinanceSchedulerWake(directory, {
-    mode: "maintenance",
-    reason: "book observation",
-    dueAt: now,
-    wakeId: "wake:observation",
-    requestedAt: now,
-  });
-  requestFinanceSchedulerWake(directory, {
-    mode: "day",
-    reason: "new risk cycle",
-    dueAt: now,
-    wakeId: "wake:day",
-    requestedAt: now,
-  });
-  mocks.delay.mockReset().mockImplementationOnce(async () => {
-    emitSchedulerSignal("SIGTERM");
-  });
-  await expect(runFinanceScheduler(["--loop", "--dir", directory])).resolves.toBe(143);
-  expect(mocks.runCycle.mock.calls.some(([call]) => call.argv.includes("--maintenance-only"))).toBe(
-    true,
-  );
-  const wakes = readFinanceSchedulerWakes(directory);
-  expect(wakes.find((w) => w.wakeId === "wake:observation")?.completedAt).not.toBeNull();
-  const dayWake = wakes.find((w) => w.wakeId === "wake:day");
-  expect(dayWake?.claimedAt).toBeNull();
-  expect(dayWake?.completedAt).toBeNull();
-});
-
-it("holds a pre-venue day retry during the 23/5 20:00-21:00 pause", async () => {
-  vi.useFakeTimers({ toFake: ["Date"] });
-  // Mon 2026-12-28 20:30 ET: the retry branch bypasses isFinanceCycleSlotDue, so its
-  // own phase gate is what stops dispatch during the industry-wide pause.
-  writeRetryEligibleSchedulerState(directory);
-  vi.setSystemTime(new Date("2026-12-29T01:30:00.000Z"));
-  mocks.delay.mockReset().mockImplementationOnce(async () => {
-    emitSchedulerSignal("SIGTERM");
-  });
-  await expect(runFinanceScheduler(["--loop", "--dir", directory])).resolves.toBe(143);
-  expect(mocks.runCycle).not.toHaveBeenCalled();
-  expect(readFinanceSchedulerState(directory).lastStatus.day).toBe("failed");
-});
 
 it("still runs a pre-venue day retry during the regular session", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });

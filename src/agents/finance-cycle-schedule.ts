@@ -139,11 +139,10 @@ export function financeUsEquityTradeDate(at: Date): string {
 
 /**
  * Why a 23/5 phase is not eligible for resident new-risk order dispatch. moomoo's 23/5
- * overnight/premarket routing is unverified, so the resident loop only dispatches new-risk
- * cycles in the two phases its existing slots already exercised (regular session and
- * post-close afterhours). The predicate applies to day/night slots, pre-venue retries,
- * pending intents and day/night wakes; no-new-exposure maintenance wakes and manual operator
- * runs are not gated by it.
+ * overnight/premarket routing is unverified. This is a diagnostic predicate surfaced as
+ * `orderPhaseIssue` in resident status; resident slot dispatch keeps its original
+ * weekday / verified-holiday / slot-time guards so a process recovering after 20:00 ET
+ * still completes that day's missed cycle rather than silently skipping a trading day.
  */
 export type FinanceUsEquityNewRiskPhaseIssue =
   | "maintenance_pause"
@@ -308,17 +307,7 @@ export function isFinanceCycleSlotDue(
   if (clock.minutes < slot.hour * 60 + slot.minute) {
     return false;
   }
-  // A 23/5 phase the venue is unverified for (including the 20:00-21:00 ET industry-wide
-  // pause) must not dispatch a new-risk cycle. For the existing 10:00/17:30 ET slots this
-  // agrees with the weekday/holiday guards above; it also bounds any future global-session
-  // slot by the same phase definition used for execution and status reporting.
-  if (financeUsEquityNewRiskPhaseIssue(financeUsEquityPhaseOfClock(clock)) !== null) {
-    return false;
-  }
-  // Nasdaq 23/5 attributes 21:00-00:00 ET activity to the next calendar day's trade date.
-  // Keying dedup on the trade date prevents a 21:00 ET slot from consuming the next day's
-  // regular-session slot. For the existing regular/afterhours slots this equals clock.date.
-  return lastFired[slot.mode] !== financeUsEquityTradeDateOfClock(clock);
+  return lastFired[slot.mode] !== clock.date;
 }
 
 /**

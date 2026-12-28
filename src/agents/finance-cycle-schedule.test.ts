@@ -276,36 +276,22 @@ describe("23/5 trade-date attribution, phase gate and slot dedup", () => {
     expect(financeUsEquityNewRiskPhaseIssue("closed")).toBe("closed");
   });
 
-  it("keys slot dedup on the 23/5 trade date rather than the ET calendar date", () => {
-    const futureGlobalSlot: FinanceCycleSlot = { mode: "day", hour: 21, minute: 0 };
+  it("attributes 21:00-00:00 ET to the next trade date in diagnostics", () => {
     const mondayOvernight: Parameters<typeof isFinanceCycleSlotDue>[1] = {
       date: "2026-12-28",
       weekday: "Mon",
       minutes: 21 * 60,
     };
     expect(financeUsEquityPhaseOfClock(mondayOvernight)).toBe("global_overnight");
-    expect(financeUsEquityTradeDateOfClock(mondayOvernight) !== mondayOvernight.date).toBe(true);
-    // The phase gate still blocks a 21:00 ET new-risk slot while the venue is unverified.
-    expect(isFinanceCycleSlotDue(futureGlobalSlot, mondayOvernight, {})).toBe(false);
-    // Dedup key itself follows the trade date: a recorded Monday overnight claim consumes
-    // Tuesday's trade date, so a future regular-session slot would not fire twice.
     expect(financeUsEquityTradeDateOfClock(mondayOvernight)).toBe("2026-12-29");
+    // Dedup stays on the ET calendar date: writing a next-day key into lastFired would
+    // let a 21:00-00:00 ET late recovery re-fire the same slot repeatedly on the same night.
     expect(
       isFinanceCycleSlotDue(
         DAY_SLOT,
-        { ...mondayOvernight, date: "2026-12-29", weekday: "Tue", minutes: 10 * 60 },
-        { day: "2026-12-29" },
+        { ...mondayOvernight, minutes: 21 * 60 + 30 },
+        { day: "2026-12-28" },
       ),
     ).toBe(false);
-  });
-
-  it("never dispatches the resident slots during the 20:00-21:00 ET industry pause", () => {
-    const pause: Parameters<typeof isFinanceCycleSlotDue>[1] = {
-      date: "2026-12-28",
-      weekday: "Mon",
-      minutes: 20 * 60 + 30,
-    };
-    const lateSlot: FinanceCycleSlot = { mode: "night", hour: 20, minute: 0 };
-    expect(isFinanceCycleSlotDue(lateSlot, pause, {})).toBe(false);
   });
 });
