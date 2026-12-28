@@ -1106,8 +1106,8 @@ it("forwards explicit read-only history synchronization without enabling placeme
   expect(options.extraArgs).not.toContain("--place");
 });
 
-it("keeps provider heartbeat off by default and supports an explicit diagnostic opt-in", () => {
-  expect(parseFinanceSchedulerArgs(["--loop"]).sourceHeartbeatEnabled).toBe(false);
+it("enables provider heartbeat by default for resident operation and supports an explicit opt-out", () => {
+  expect(parseFinanceSchedulerArgs(["--loop"]).sourceHeartbeatEnabled).toBe(true);
   expect(parseFinanceSchedulerArgs(["--loop", "--source-heartbeat"]).sourceHeartbeatEnabled).toBe(
     true,
   );

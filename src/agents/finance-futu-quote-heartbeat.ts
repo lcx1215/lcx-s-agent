@@ -16,6 +16,18 @@ export const FUTU_QUOTE_HEARTBEAT_SCHEMA = "lcx_futu_quote_heartbeat_v1" as cons
 export const FUTU_QUOTE_HEARTBEAT_FILENAME = "futu-quote-heartbeat.json";
 export const FUTU_QUOTE_HEARTBEAT_DEFAULT_INTERVAL_MS = 20 * 60_000;
 
+export type FutuQuoteHeartbeatProbe = Readonly<{
+  instrument: string;
+  status: "ok" | "error";
+  price?: number;
+  currency?: string;
+  quoteTimestamp?: string;
+  quoteAgeMinutes?: number;
+  staleRelativeToDefault24h?: boolean;
+  sourceUrlOrArtifact?: string;
+  error?: string;
+}>;
+
 export type FutuQuoteHeartbeatState = Readonly<{
   schemaVersion: typeof FUTU_QUOTE_HEARTBEAT_SCHEMA;
   lastProbeAt: string;
@@ -29,8 +41,26 @@ export type FutuQuoteHeartbeatState = Readonly<{
     staleRelativeToDefault24h: boolean;
     sourceUrlOrArtifact: string | undefined;
   }> | null;
+  probes: readonly FutuQuoteHeartbeatProbe[];
   error: string | null;
 }>;
+
+const DEFAULT_HEARTBEAT_INSTRUMENTS = ["AAPL", "HK.00700", "SH.600519"] as const;
+
+/** Runtime-extensible probe list; any MARKET.CODE can be added without a code change. */
+export function resolveHeartbeatInstruments(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly string[] {
+  const raw = env.LCX_FUTU_HEARTBEAT_INSTRUMENTS?.trim();
+  if (!raw) {
+    return [...DEFAULT_HEARTBEAT_INSTRUMENTS];
+  }
+  const list = raw
+    .split(",")
+    .map((item) => item.trim().toUpperCase())
+    .filter(Boolean);
+  return list.length > 0 ? list : [...DEFAULT_HEARTBEAT_INSTRUMENTS];
+}
 
 export function resolveFutuQuoteHeartbeatIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.LCX_FUTU_HEARTBEAT_INTERVAL_MS?.trim();
@@ -85,52 +115,66 @@ export async function runFutuQuoteHeartbeat(options: {
     return { probed: false, state: previous };
   }
   const adapter = options.adapter ?? createFutuCliQuoteAdapter();
-  const sample = adapter.sampleRequest;
+  const env = options.env ?? process.env;
+  const instruments = resolveHeartbeatInstruments(env);
   const asOf = now().toISOString();
-  let next: FutuQuoteHeartbeatState;
-  try {
-    if (!sample) {
-      throw new Error("futu CLI adapter declares no sampleRequest for keepalive");
-    }
-    const observation = await adapter.collect(
-      {
-        instrument: sample.instrument,
-        assetClass: sample.assetClass,
-        useCase: "futu_quote_heartbeat",
-        asOf,
-      },
-      AbortSignal.timeout(20_000),
-    );
-    const field = observation.fields[0];
-    const quoteTime = field?.sourceTimestamp ? Date.parse(field.sourceTimestamp) : Number.NaN;
-    const ageMinutes = Number.isFinite(quoteTime)
-      ? Math.max(0, (Date.parse(asOf) - quoteTime) / 60_000)
-      : Number.NaN;
-    next = {
-      schemaVersion: FUTU_QUOTE_HEARTBEAT_SCHEMA,
-      lastProbeAt: asOf,
-      status: "ok",
-      providerName: observation.providerName,
-      quote: {
+  const probes: FutuQuoteHeartbeatProbe[] = [];
+  let primaryQuote: FutuQuoteHeartbeatState["quote"] = null;
+  for (const instrument of instruments) {
+    try {
+      const observation = await adapter.collect(
+        {
+          instrument,
+          assetClass: instrument.includes(".")
+            ? `${instrument.split(".")[0].toLowerCase()}_equity`
+            : "us_equity",
+          useCase: "futu_quote_heartbeat",
+          asOf,
+        },
+        AbortSignal.timeout(20_000),
+      );
+      const field = observation.fields[0];
+      const quoteTime = field?.sourceTimestamp ? Date.parse(field.sourceTimestamp) : Number.NaN;
+      const ageMinutes = Number.isFinite(quoteTime)
+        ? Math.max(0, (Date.parse(asOf) - quoteTime) / 60_000)
+        : Number.NaN;
+      const stale = Number.isFinite(ageMinutes) && ageMinutes > 24 * 60;
+      probes.push({
+        instrument,
+        status: "ok",
         price: Number(field?.value),
         currency: String(field?.currency ?? ""),
         quoteTimestamp: field?.sourceTimestamp,
         quoteAgeMinutes: ageMinutes,
-        staleRelativeToDefault24h: Number.isFinite(ageMinutes) && ageMinutes > 24 * 60,
+        staleRelativeToDefault24h: stale,
         sourceUrlOrArtifact: field?.sourceUrlOrArtifact,
-      },
-      error: null,
-    };
-  } catch (error) {
-    next = {
-      schemaVersion: FUTU_QUOTE_HEARTBEAT_SCHEMA,
-      lastProbeAt: asOf,
-      status: "error",
-      providerName: adapter.providerName,
-      quote: null,
-      error: (error as Error).message,
-    };
+      });
+      if (primaryQuote === null) {
+        primaryQuote = {
+          price: Number(field?.value),
+          currency: String(field?.currency ?? ""),
+          quoteTimestamp: field?.sourceTimestamp,
+          quoteAgeMinutes: ageMinutes,
+          staleRelativeToDefault24h: stale,
+          sourceUrlOrArtifact: field?.sourceUrlOrArtifact,
+        };
+      }
+    } catch (error) {
+      probes.push({ instrument, status: "error", error: (error as Error).message });
+    }
   }
+  const errors = probes
+    .filter((probe) => probe.status === "error")
+    .map((probe) => `${probe.instrument}: ${probe.error}`);
+  const next: FutuQuoteHeartbeatState = {
+    schemaVersion: FUTU_QUOTE_HEARTBEAT_SCHEMA,
+    lastProbeAt: asOf,
+    status: primaryQuote === null ? "error" : "ok",
+    providerName: adapter.providerName,
+    quote: primaryQuote,
+    probes,
+    error: errors.length > 0 ? errors.join(" | ") : null,
+  };
   saveJsonFile(join(options.directory, FUTU_QUOTE_HEARTBEAT_FILENAME), next);
   return { probed: true, state: next };
 }

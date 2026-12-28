@@ -361,11 +361,12 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
   let directory: string | undefined;
   let timeoutMs = DEFAULT_FINANCE_CYCLE_TIMEOUT_MS;
   const extraArgs: string[] = [];
-  // Off by default: the heartbeat probes every data source on every tick, writes only to
-  // the log, and no gate, plan or order reads its result — pure recurring load on a machine
-  // that cannot afford it (9 probes per tick, measured 2026-11-12). `--no-source-heartbeat`
-  // is kept as an explicit, still-valid declaration.
-  let sourceHeartbeatEnabled = false;
+  // On by default for resident continuous operation: the heartbeat owns a durable 15-minute
+  // due interval (5 minutes after failure), a diagnostic quota lane and bounded concurrency,
+  // so a 60-second scheduler tick does not fan out to every provider. It keeps provider and
+  // OAuth liveness evidence fresh (including futu CLI) without touching any gate or order.
+  // `--no-source-heartbeat` remains as the explicit opt-out.
+  let sourceHeartbeatEnabled = true;
   let nightResearchReviewEnabled = true;
   let nightTuningEnabled = true;
   let researchResumeEnabled = true;

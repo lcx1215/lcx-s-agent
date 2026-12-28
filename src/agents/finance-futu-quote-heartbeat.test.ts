@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   FUTU_QUOTE_HEARTBEAT_FILENAME,
+  resolveHeartbeatInstruments,
   readFutuQuoteHeartbeatState,
   resolveFutuQuoteHeartbeatIntervalMs,
   runFutuQuoteHeartbeat,
@@ -96,6 +97,15 @@ describe("resident futu quote heartbeat", () => {
       quote: null,
       error: expect.stringContaining("futu auth login"),
     });
+  });
+
+  it("lets the probe market list be extended at runtime", () => {
+    expect(resolveHeartbeatInstruments({})).toEqual(["AAPL", "HK.00700", "SH.600519"]);
+    expect(
+      resolveHeartbeatInstruments({
+        LCX_FUTU_HEARTBEAT_INSTRUMENTS: "US.AAPL, JP.7203, KR.005930",
+      }),
+    ).toEqual(["US.AAPL", "JP.7203", "KR.005930"]);
   });
 
   it("validates the interval override", () => {
