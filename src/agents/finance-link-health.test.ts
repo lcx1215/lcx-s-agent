@@ -125,6 +125,57 @@ describe("readFinanceLinkHealth settlement supply", () => {
     expect(check?.summary).toContain("awaiting the next trading session");
   });
 
+  it("waits for today's completed session before calling a holiday-due call unsettled", async () => {
+    await writeSamples([
+      bet({ instrument: "SPY", asOf: "2026-12-18T14:00:00.000Z", horizonDays: 7 }),
+    ]);
+    await writeScored([]);
+    // 2026-12-28 01:00 ET: the next session date has begun, but no EOD bar exists yet.
+    const beforeClose = await readFinanceLinkHealth({
+      directory: dir,
+      asOf: "2026-12-28",
+      schedulerAt: new Date("2026-12-28T06:00:00.000Z"),
+      env: {},
+    });
+    expect(beforeClose.checks.find((entry) => entry.id === "settlement_supply")).toMatchObject({
+      ok: true,
+      severity: "info",
+    });
+    expect(
+      beforeClose.checks.find((entry) => entry.id === "settlement_supply")?.detail,
+    ).toMatchObject({
+      awaitingNextSessionCount: 1,
+      calendarUnverifiedCount: 0,
+    });
+    // 2026-12-28 17:00 ET: the session closed without a scored result, so it is now overdue.
+    const afterClose = await readFinanceLinkHealth({
+      directory: dir,
+      asOf: "2026-12-28",
+      schedulerAt: new Date("2026-12-28T22:00:00.000Z"),
+      env: {},
+    });
+    const settled = afterClose.checks.find((entry) => entry.id === "settlement_supply");
+    expect(settled).toMatchObject({ ok: false, severity: "warn" });
+    expect(settled?.summary).toContain("1 with no result");
+  });
+
+  it("does not call settlement healthy when the exchange calendar year is unverified", async () => {
+    await writeSamples([
+      bet({ instrument: "SPY", asOf: "2028-12-28T14:00:00.000Z", horizonDays: 5 }),
+    ]);
+    await writeScored([]);
+    const health = await readFinanceLinkHealth({
+      directory: dir,
+      asOf: "2029-01-05",
+      schedulerAt: new Date("2029-01-05T15:00:00.000Z"),
+      env: {},
+    });
+    const check = health.checks.find((entry) => entry.id === "settlement_supply");
+    expect(check).toMatchObject({ ok: false, severity: "warn" });
+    expect(check?.summary).toContain("unverified exchange calendar year");
+    expect(check?.detail).toMatchObject({ calendarUnverifiedCount: 1 });
+  });
+
   it("stops reporting once the matured call has been settled", async () => {
     await writeSamples([bet()]);
     await writeScored([{ instrument: "SPY", conviction: 0.6, outcome: 1 }]);

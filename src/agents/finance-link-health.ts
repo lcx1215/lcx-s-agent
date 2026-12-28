@@ -25,7 +25,10 @@ import {
   FINANCE_TRADING_WEEKDAYS,
   financeEtClock,
 } from "./finance-cycle-schedule.js";
-import { isFinanceUsEquitySessionDate } from "./finance-history-coverage.js";
+import {
+  financeUsEquitySessionBounds,
+  isFinanceUsEquitySessionDate,
+} from "./finance-history-coverage.js";
 import {
   readFinanceDynamicIntradayExitTargets,
   readFinanceRetiredIntradayExitTargets,
@@ -455,38 +458,72 @@ export async function readFinanceLinkHealth(
   // session trades; the settlement owner keeps those calls pending on purpose. Counting them
   // as missing results made the detector report a false break every holiday weekend
   // (2026-12-27: 10 calls due 2026-12-25, Christmas, reported "with no result").
-  const hasSessionBetween = (dueDay: string, endDay: string): boolean => {
+  // A session date only yields a settlement bar once it has closed. Before today's close,
+  // calls due on or after today are still waiting for a completed session, not missing results.
+  const etClock = financeEtClock(observedAt);
+  const todayBounds = financeUsEquitySessionBounds(etClock.date);
+  const todayClosed = todayBounds !== undefined && etClock.minutes >= todayBounds.closeMinute;
+  const lastSettleableDay = todayClosed
+    ? today
+    : new Date(Date.parse(`${today}T00:00:00.000Z`) - 86_400_000).toISOString().slice(0, 10);
+  const sessionBetween = (
+    dueDay: string,
+    endDay: string,
+  ): "session" | "no_completed_session" | "calendar_unverified" => {
     const start = Date.parse(`${dueDay}T00:00:00.000Z`);
     const end = Date.parse(`${endDay}T00:00:00.000Z`);
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) {
-      return false;
+    if (!Number.isFinite(start) || !Number.isFinite(end)) {
+      return "calendar_unverified";
+    }
+    if (start > end) {
+      return "no_completed_session";
     }
     const days = Math.min(60, Math.floor((end - start) / 86_400_000));
+    let unverified = false;
     for (let i = 0; i <= days; i += 1) {
       const date = new Date(start + i * 86_400_000).toISOString().slice(0, 10);
-      if (isFinanceUsEquitySessionDate(date) === true) {
-        return true;
+      const session = isFinanceUsEquitySessionDate(date);
+      if (session === true) {
+        return "session";
+      }
+      if (session === undefined) {
+        unverified = true;
       }
     }
-    return false;
+    return unverified ? "calendar_unverified" : "no_completed_session";
   };
-  const awaitingNextSession = matured.filter((entry) => !hasSessionBetween(entry.dueDay, today));
+  const states = matured.map((entry) => ({
+    entry,
+    between: sessionBetween(entry.dueDay, lastSettleableDay),
+  }));
+  const awaitingNextSession = states
+    .filter(({ between }) => between === "no_completed_session")
+    .map(({ entry }) => entry);
+  const calendarUnverifiedCount = states.filter(
+    ({ between }) => between === "calendar_unverified",
+  ).length;
   const settleableMatured = matured.length - awaitingNextSession.length;
   // Maturity is compared by day and settlement accumulates, so this counts calls that are due and
   // unaccounted for — not a per-call reconciliation.
   const unsettled = Math.max(0, settleableMatured - scored.lines);
+  // An unverified calendar year cannot be dismissed as "awaiting the next session": doing so
+  // would absorb every matured call once the offline holiday table expires and keep this check
+  // green forever. Fail loud, matching finance-scheduler-health and scheduler_slots.
+  const ok = unsettled === 0 && calendarUnverifiedCount === 0;
   checks.push({
     id: "settlement_supply",
-    severity: unsettled > 0 ? "warn" : "info",
-    ok: unsettled === 0,
+    severity: ok ? "info" : "warn",
+    ok,
     summary:
-      unsettled > 0
-        ? `${settleableMatured} call(s) past their horizon, ${scored.lines} scored: ${unsettled} with no result`
-        : matured.length === 0
-          ? `${samples.lines} recorded: ${waiting.length} inside their horizon${earliestDue ? `, earliest settles ${earliestDue}` : ""}${declinedCount > 0 ? `, ${declinedCount} declined rather than bet` : ""} — nothing due yet`
-          : awaitingNextSession.length > 0
-            ? `${matured.length} call(s) past their calendar horizon, ${scored.lines} scored, ${awaitingNextSession.length} awaiting the next trading session — nothing missing`
-            : `${samples.lines} recorded, ${scored.lines} settled${declinedCount > 0 ? `, ${declinedCount} declined rather than bet` : ""}`,
+      calendarUnverifiedCount > 0
+        ? `${calendarUnverifiedCount} matured call(s) fall in an unverified exchange calendar year; settlement supply cannot be verified`
+        : unsettled > 0
+          ? `${settleableMatured} call(s) past their horizon, ${scored.lines} scored: ${unsettled} with no result`
+          : matured.length === 0
+            ? `${samples.lines} recorded: ${waiting.length} inside their horizon${earliestDue ? `, earliest settles ${earliestDue}` : ""}${declinedCount > 0 ? `, ${declinedCount} declined rather than bet` : ""} — nothing due yet`
+            : awaitingNextSession.length > 0
+              ? `${matured.length} call(s) past their calendar horizon, ${scored.lines} scored, ${awaitingNextSession.length} awaiting the next trading session — nothing missing`
+              : `${samples.lines} recorded, ${scored.lines} settled${declinedCount > 0 ? `, ${declinedCount} declined rather than bet` : ""}`,
     detail: {
       samplesFile: financeResearchSamplesPath(directory),
       scoredFile: financeResearchScoredPath(directory),
@@ -496,6 +533,7 @@ export async function readFinanceLinkHealth(
       scoredCount: scored.lines,
       maturedCount: matured.length,
       awaitingNextSessionCount: awaitingNextSession.length,
+      calendarUnverifiedCount,
       waitingCount: waiting.length,
       declinedCount,
       earliestDueDay: earliestDue,

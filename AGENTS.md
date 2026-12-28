@@ -539,9 +539,12 @@ quoting any number.
    a capital-authority decision, not a local patch. Verify: compare `plan.targets`
    against the declaration before the first fill.
 6. **The budget is enforced, not merely declared.** Partial. The risk budget caps
-   exposure per run; there is no portfolio-level drawdown stop, so a 30% limit lives in
-   the declaration and in position sizing rather than in a gate. Verify: realised
-   drawdown from the equity ledger, never from the declaration.
+   exposure per run, and the shared execution safety gate _does_ enforce a portfolio-level
+   drawdown halt (`execution_safety_authorized_drawdown_halt`, policy field
+   `maxPortfolioDrawdownFraction` = 0.2 in the live `moomoo:paper` policy; present since
+   2026-09-22). The separate 30% drawdown ceiling is the backtest selection constraint,
+   not that halt. Verify: the policy field and realised drawdown from the equity ledger,
+   never the declaration alone.
 7. **An outcome can be settled.** Not blocked by the EOD refresh (an earlier note said it
    was; retracted). Settlement reads the append-only bar book through `loadBars` in
    `finance-outcome-backfill.ts`, a different path from the live EOD adapters in

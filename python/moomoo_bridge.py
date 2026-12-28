@@ -307,9 +307,11 @@ def _ensure_live_unlocked(ctx, trd_env):
 def _protection_time_in_force(trd_env):
     """Validity for a protective stop, and the name the ledger records.
 
-    A simulation account rejects multi-day validity ("模拟交易不支持多日有效订单"), so a
-    paper stop lives for the session only and the next cycle re-arms it. Real money keeps
-    GTC, which is the only validity that protects a position overnight.
+    Real money keeps GTC, which is the only validity that protects a position overnight.
+    A simulation account accepts only NORMAL and MARKET orders, so it never holds a venue-side
+    stop at all: `_place_order` strips `stopPrice` on SIMULATE and the TS capability map sets
+    `MOOMOO_SUPPORTS_PROTECTIVE_STOPS.paper = false`. The DAY branch below is defence in depth,
+    not an active paper stop that a later cycle re-arms.
     """
     if trd_env == SDK.TrdEnv.SIMULATE:
         return SDK.TimeInForce.DAY, "day"
@@ -319,9 +321,10 @@ def _protection_time_in_force(trd_env):
 def _stop_order_spec(trd_env, stop_price):
     """place_order kwargs plus the response fields for one protective sell stop.
 
-    A simulation account refuses both multi-day validity and stop-market orders, so paper
-    uses a day-valid stop-limit whose limit equals the trigger: the recorded stop price stays
-    the risk boundary and no extra slippage room is invented. Live keeps a GTC stop-market.
+    Live keeps a GTC stop-market. A simulation account refuses every venue STOP / STOP_LIMIT
+    order (only NORMAL and MARKET are supported), so the paper STOP_LIMIT branch below is
+    defence in depth, not the paper stop path: `_place_order` strips `stopPrice` on SIMULATE,
+    the TS bridge never sends it, and the paper policy sets `requireProtectiveStop = false`.
     """
     tif, tif_name = _protection_time_in_force(trd_env)
     if trd_env == SDK.TrdEnv.SIMULATE:
