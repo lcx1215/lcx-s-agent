@@ -57,6 +57,10 @@ export async function handleFinanceQuoteHttpRequest(
       new AbortController().signal,
     );
     const field = observation.fields[0];
+    const quoteTime = field?.sourceTimestamp ? Date.parse(field.sourceTimestamp) : Number.NaN;
+    const quoteAgeMinutes = Number.isFinite(quoteTime)
+      ? Math.max(0, (Date.parse(asOf) - quoteTime) / 60_000)
+      : null;
     const body: Record<string, unknown> = {
       ok: true,
       instrument,
@@ -67,6 +71,10 @@ export async function handleFinanceQuoteHttpRequest(
         price: field?.value,
         currency: field?.currency,
         quoteTimestamp: field?.sourceTimestamp,
+        quoteAgeMinutes,
+        // Matches the gateway's default 24h freshness window, so a closed-market last trade
+        // is never mistaken for a live in-session print.
+        staleRelativeToDefault24h: quoteAgeMinutes !== null && quoteAgeMinutes > 24 * 60,
         sourceUrlOrArtifact: field?.sourceUrlOrArtifact,
       },
       boundary: BOUNDARY,
