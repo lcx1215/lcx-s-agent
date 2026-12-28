@@ -3716,13 +3716,13 @@ export async function runFinanceResearchRun(
   const hasModelEvidence = evidence.some((item) => item.id.startsWith("finance-model:"));
   const hasModel = options.modelRouting !== undefined || options.modelInvoker !== undefined;
   const source = sourceGate(batch, plan);
-  const portfolioSourceBlocked = Boolean(plan.portfolioContext) && !source.passed;
-  if (!hasModel || !hasModelEvidence || portfolioSourceBlocked) {
-    const modelBlockReason = !hasModel
-      ? "model_not_configured"
-      : !hasModelEvidence
-        ? "source_evidence_unavailable"
-        : "portfolio_source_coverage_incomplete";
+  // Thinning 2026-12-29: partial source coverage no longer skips the model. A single
+  // uncovered instrument (measured: uncovered=DBC with 46/47 covered) used to return before
+  // any model call, so the brain never produced an answer. The model now runs on the
+  // available evidence; the capital boundary is unchanged because `allGatesPassed` still
+  // requires `source.passed`, so partial coverage cannot be adopted as an executable plan.
+  if (!hasModel || !hasModelEvidence) {
+    const modelBlockReason = !hasModel ? "model_not_configured" : "source_evidence_unavailable";
     const quality = qualityGate(undefined);
     moduleExecution = finalizeModuleExecution(moduleExecution, evidence, false);
     const quarterlyOutput = buildQuarterlyOutput({
