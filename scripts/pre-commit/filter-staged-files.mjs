@@ -22,7 +22,12 @@ if (mode !== "lint" && mode !== "format") {
 
 const lintExts = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
 const formatExts = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".md", ".mdx"]);
-const isVendored = (filePath) => filePath === "vendor" || filePath.startsWith("vendor/");
+// Third-party bundled assets are kept verbatim from upstream and excluded from
+// project lint/format rules, the same way as vendor/.
+const isVendored = (filePath) =>
+  filePath === "vendor" ||
+  filePath.startsWith("vendor/") ||
+  filePath.startsWith("apps/web/lcx-trading-console/public/adminkit/");
 
 const shouldSelect = (filePath) => {
   if (isVendored(filePath)) {

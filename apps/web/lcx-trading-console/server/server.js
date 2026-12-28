@@ -27,10 +27,33 @@ const DEFAULT_PUBLIC_DIR = fs.existsSync(path.join(__dirname, 'public'))
 const STATIC_FILES = new Map([
   ['/', { file: 'index.html', type: 'text/html; charset=utf-8' }],
   ['/index.html', { file: 'index.html', type: 'text/html; charset=utf-8' }],
-  ['/styles.css', { file: 'styles.css', type: 'text/css; charset=utf-8' }],
   ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
-  ['/vendor/augmented-ui.min.css', { file: 'vendor/augmented-ui.min.css', type: 'text/css; charset=utf-8' }]
+  ['/console-theme.css', { file: 'console-theme.css', type: 'text/css; charset=utf-8' }]
 ]);
+
+// AdminKit v4.1.0 static assets (MIT, github.com/adminkit/adminkit), served under a
+// controlled prefix and extension allowlist so only public theme files are exposed.
+const ADMINKIT_EXT_TYPES = new Map([
+  ['.css', 'text/css; charset=utf-8'],
+  ['.js', 'text/javascript; charset=utf-8'],
+  ['.woff2', 'font/woff2'],
+  ['.woff', 'font/woff'],
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.svg', 'image/svg+xml'],
+  ['.webp', 'image/webp']
+]);
+function collectAdminkitAssets(dir, publicDir, out) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) { collectAdminkitAssets(full, publicDir, out); continue; }
+    const type = ADMINKIT_EXT_TYPES.get(path.extname(entry.name).toLowerCase());
+    if (!type) { continue; }
+    const rel = path.relative(publicDir, full).split(path.sep).join('/');
+    out.set(`/${rel}`, { file: rel, type });
+  }
+}
 
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -124,7 +147,10 @@ export function createApp({
   const staticCache = new Map();
   const startedAt = Date.now();
 
-  for (const [route, meta] of STATIC_FILES) {
+  const staticManifest = new Map(STATIC_FILES);
+  const adminkitDir = path.join(publicDir, 'adminkit');
+  if (fs.existsSync(adminkitDir)) { collectAdminkitAssets(adminkitDir, publicDir, staticManifest); }
+  for (const [route, meta] of staticManifest) {
     try {
       staticCache.set(route, {
         ...meta,
