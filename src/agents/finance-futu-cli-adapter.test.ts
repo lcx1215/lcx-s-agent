@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   createFutuCliQuoteAdapter,
+  ensureFutuCliAuth,
   parseFutuQuoteObservation,
   toFutuCliSymbol,
+  type FutuCliAuthCache,
   type FutuCliRunner,
 } from "./finance-futu-cli-adapter.js";
 
@@ -134,6 +136,61 @@ describe("futu CLI real-time quote adapter", () => {
     expect(() =>
       parseFutuQuoteObservation(JSON.stringify({ last: 10, data_time: 1798444131000 }), "XX.123"),
     ).toThrow("no declared currency");
+  });
+
+  it("refreshes a near-expiry token non-interactively and caches the check briefly", async () => {
+    const nowMs = Date.parse("2026-12-28T08:00:00.000Z");
+    const calls: string[][] = [];
+    let nearExpiry = true;
+    const runner: FutuCliRunner = async (args) => {
+      calls.push([...args]);
+      if (args[0] === "auth" && args[1] === "login") {
+        nearExpiry = false;
+        return { stdout: "Already signed in. Reusing the existing token.\n", stderr: "" };
+      }
+      return {
+        stdout: JSON.stringify({
+          permissions: { quote: true, trade: false },
+          token: {
+            status: "logged in",
+            expires_at: nearExpiry
+              ? Math.floor(nowMs / 1000) + 5 * 60
+              : Math.floor(nowMs / 1000) + 2 * 3600,
+          },
+        }),
+        stderr: "",
+      };
+    };
+    const cache: FutuCliAuthCache = {};
+    const status = await ensureFutuCliAuth(runner, { now: () => nowMs, cache });
+    expect(status.expiresAt).toBe("2026-12-28T10:00:00.000Z");
+    expect(calls).toEqual([
+      ["auth", "status", "--format", "json"],
+      ["auth", "login", "--reuse-token", "--no-browser"],
+      ["auth", "status", "--format", "json"],
+    ]);
+    const before = calls.length;
+    await ensureFutuCliAuth(runner, { now: () => nowMs + 10_000, cache });
+    expect(calls.length).toBe(before);
+  });
+
+  it("reports an explicit manual-login blocker when refresh fails", async () => {
+    const nowMs = Date.parse("2026-12-28T08:00:00.000Z");
+    const runner: FutuCliRunner = async (args) => {
+      if (args[1] === "login") {
+        return { stdout: "", stderr: "refresh unavailable" };
+      }
+      return {
+        stdout: JSON.stringify({
+          permissions: { quote: false, trade: false },
+          token: { status: "not logged in", expires_at: Math.floor(nowMs / 1000) - 60 },
+        }),
+        stderr: "Error: not logged in",
+      };
+    };
+    await expect(ensureFutuCliAuth(runner, { now: () => nowMs })).rejects.toThrow(
+      'run "futu auth login"',
+    );
   });
 
   it("refuses a timestamp without a timezone instead of guessing one", () => {

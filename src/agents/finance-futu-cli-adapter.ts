@@ -29,7 +29,16 @@ export type FutuCliAuthStatus = Readonly<{
   tokenStatus: string;
   quotePermission: boolean;
   tradePermission: boolean;
+  /** ISO expiry from `token.expires_at`, or null when the CLI does not report it. */
+  expiresAt: string | null;
 }>;
+
+export type FutuCliAuthCache = {
+  current?: Readonly<{ checkedAt: number; status: FutuCliAuthStatus }>;
+};
+
+const AUTH_CHECK_CACHE_MS = 30_000;
+const AUTH_REFRESH_MARGIN_MS = 10 * 60_000;
 
 const FUTU_MARKET_PREFIXES = ["US", "HK", "CN", "SG", "MY", "JP"] as const;
 const PRICE_KEYS = [
@@ -139,13 +148,18 @@ export async function readFutuCliAuthStatus(runner: FutuCliRunner): Promise<Futu
     );
   }
   const record = parsed as {
-    token?: { status?: unknown };
+    token?: { status?: unknown; expires_at?: unknown };
     permissions?: { quote?: unknown; trade?: unknown };
   };
   const tokenStatus = typeof record.token?.status === "string" ? record.token.status : "unknown";
+  const expiresRaw = Number(record.token?.expires_at);
+  const expiresAt =
+    Number.isFinite(expiresRaw) && expiresRaw > 0
+      ? new Date(expiresRaw < 1e11 ? expiresRaw * 1000 : expiresRaw).toISOString()
+      : null;
   if (tokenStatus !== "logged in") {
     throw new Error(
-      `futu CLI is not logged in (token status: ${tokenStatus}); run "futu auth login" before real-time quotes`,
+      `futu CLI is not logged in (token status: ${tokenStatus}${expiresAt ? `, expired ${expiresAt}` : ""}); run "futu auth login" before real-time quotes`,
     );
   }
   if (record.permissions?.quote !== true) {
@@ -157,7 +171,61 @@ export async function readFutuCliAuthStatus(runner: FutuCliRunner): Promise<Futu
     tokenStatus,
     quotePermission: true,
     tradePermission: record.permissions.trade === true,
+    expiresAt,
   };
+}
+
+/**
+ * Keep the CLI token valid without manual re-login every two hours. `futu auth status` refreshes
+ * a near-expiry token; `auth login --reuse-token --no-browser` is non-interactive while a valid
+ * token exists. If neither restores quote permission, fail explicitly instead of serving stale or
+ * empty quotes.
+ */
+export async function ensureFutuCliAuth(
+  runner: FutuCliRunner,
+  options: { now?: () => number; cache?: FutuCliAuthCache } = {},
+): Promise<FutuCliAuthStatus> {
+  const now = options.now ?? (() => Date.now());
+  const cache = options.cache;
+  const cached = cache?.current;
+  if (
+    cached &&
+    now() - cached.checkedAt < AUTH_CHECK_CACHE_MS &&
+    (!cached.status.expiresAt ||
+      Date.parse(cached.status.expiresAt) - now() > AUTH_REFRESH_MARGIN_MS)
+  ) {
+    return cached.status;
+  }
+  let status: FutuCliAuthStatus | undefined;
+  try {
+    status = await readFutuCliAuthStatus(runner);
+  } catch (error) {
+    if (cache) {
+      cache.current = undefined;
+    }
+    // `auth status` can itself refresh an expired token; only escalate to a reuse-token
+    // exchange when the status check did not restore a usable session.
+    try {
+      await runner(["auth", "login", "--reuse-token", "--no-browser"], 30_000);
+      status = await readFutuCliAuthStatus(runner);
+    } catch {
+      throw error;
+    }
+  }
+  if (status.expiresAt && Date.parse(status.expiresAt) - now() <= AUTH_REFRESH_MARGIN_MS) {
+    try {
+      await runner(["auth", "login", "--reuse-token", "--no-browser"], 30_000);
+      status = await readFutuCliAuthStatus(runner);
+    } catch {
+      throw new Error(
+        `futu CLI token is near expiry (${status.expiresAt}) and automatic refresh failed; run "futu auth login" manually`,
+      );
+    }
+  }
+  if (cache) {
+    cache.current = { checkedAt: now(), status };
+  }
+  return status;
 }
 
 function firstRecordWithPrice(value: unknown, depth = 0): Record<string, unknown> | undefined {
@@ -262,6 +330,7 @@ export function createFutuCliQuoteAdapter(
   const binary = resolveFutuCliBinary(options.binary);
   const runner = options.runner ?? (binary ? defaultRunner(binary) : undefined);
   const timeoutMs = options.timeoutMs ?? 15_000;
+  const authCache: FutuCliAuthCache = {};
   return {
     id: "futu_cli_quote",
     providerName: "futu-cli-quote",
@@ -278,7 +347,7 @@ export function createFutuCliQuoteAdapter(
           "futu CLI binary is not installed at ~/.futu/bin/futu (or FUTU_CLI_BIN); install the official futu CLI before requesting real-time quotes",
         );
       }
-      await readFutuCliAuthStatus(runner);
+      await ensureFutuCliAuth(runner, { cache: authCache });
       const symbol = toFutuCliSymbol(request.instrument, request.assetClass);
       if (!symbol) {
         throw new Error(`instrument ${request.instrument} is not a supported futu CLI symbol`);
