@@ -105,6 +105,21 @@ describe("8788 read-only finance quote API", () => {
     });
   });
 
+  it("derives assetClass from MARKET.CODE instead of hardcoding us_equity", async () => {
+    let seenAssetClass = "";
+    const adapter = {
+      ...okAdapter,
+      collect: async (r: { instrument: string; assetClass: string; asOf: string }) => {
+        seenAssetClass = r.assetClass;
+        return okAdapter.collect(r as never, new AbortController().signal);
+      },
+    } as unknown as FinanceRealtimeSourceAdapter;
+    const ctx = request("/api/finance/quote?instrument=HK.00700");
+    await handleFinanceQuoteHttpRequest(ctx.req, ctx.res, ctx.sendJson, { adapter });
+    expect(seenAssetClass).toBe("hk_equity");
+    expect(ctx.responses[0]?.body).toMatchObject({ ok: true, instrument: "HK.00700" });
+  });
+
   it("reports an explicit 503 when futu CLI is not logged in", async () => {
     const ctx = request("/api/finance/quote?instrument=AAPL");
     await handleFinanceQuoteHttpRequest(ctx.req, ctx.res, ctx.sendJson, {

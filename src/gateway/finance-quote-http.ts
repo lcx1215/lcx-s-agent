@@ -19,6 +19,14 @@ function isLoopback(remote: string | undefined): boolean {
   return remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
 }
 
+/** Keep the request's assetClass consistent with a MARKET.CODE symbol, not hardcoded US. */
+function assetClassForInstrument(instrument: string): string {
+  const market = instrument.includes(".")
+    ? instrument.slice(0, instrument.indexOf(".")).toUpperCase()
+    : "US";
+  return market === "US" ? "us_equity" : `${market.toLowerCase()}_equity`;
+}
+
 export async function handleFinanceQuoteHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -50,7 +58,7 @@ export async function handleFinanceQuoteHttpRequest(
     const observation = await adapter.collect(
       {
         instrument,
-        assetClass: "us_equity",
+        assetClass: assetClassForInstrument(instrument),
         useCase: "finance_quote_readonly_api",
         asOf,
       },
