@@ -35,6 +35,7 @@ import { reconcileFinanceBrokerHistory } from "../../src/agents/finance-alpaca-h
 import { syncConfiguredAlpacaPaperHistory } from "../../src/agents/finance-alpaca-history-sync.js";
 import { fetchAlpacaAccountSnapshot } from "../../src/agents/finance-alpaca-run.js";
 import { financeReadFailureDiagnostic } from "../../src/agents/finance-alpaca-safety-transport.js";
+import { readFinanceBarLedger } from "../../src/agents/finance-bar-ledger.js";
 import { resolveFinanceCredentialEnv } from "../../src/agents/finance-credential-env.js";
 import { financeEtClock } from "../../src/agents/finance-cycle-schedule.js";
 import {
@@ -2520,6 +2521,17 @@ export async function runFinanceDailyCycleOperator(
         ? await backfillOutcomes({
             samples: samples as Parameters<typeof backfillOutcomes>[0]["samples"],
             asOf: options.asOf,
+            fallbackSeriesToRemote: true,
+            // Settlement runs immediately after the night EOD refresh, so read the bars that
+            // refresh just filed rather than re-fetching a slower remote EOD source that has not
+            // published today's close yet. `fallbackSeriesToRemote` covers instruments outside
+            // the refreshed universe whose ledger series is stale.
+            seriesFor: async (instrument) => {
+              const ledger = await readFinanceBarLedger(directory, { instrument });
+              return ledger.bars
+                .filter((bar) => typeof bar.close === "number" && Number.isFinite(bar.close))
+                .map((bar) => ({ date: bar.date.slice(0, 10), close: bar.close }));
+            },
           })
         : {
             scored: [],

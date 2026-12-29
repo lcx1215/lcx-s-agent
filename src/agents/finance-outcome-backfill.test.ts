@@ -1,4 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+const remoteCollect = vi.fn(async () => [{ data: { date: "2026-02-02", close: 120 } }]);
+vi.mock("./finance-free-market-collection-adapters.js", () => ({
+  createChinaReachableUsEodHistoryCollectionAdapter: () => ({ collect: remoteCollect }),
+}));
+
 import { backfillOutcomes, type Bar, type ResearchSample } from "./finance-outcome-backfill.js";
 
 const SERIES: readonly Bar[] = [
@@ -122,6 +128,46 @@ describe("backfillOutcomes", () => {
       seriesFor,
     });
     expect(later.scored[0]).toMatchObject({ instrument: "SPY", outcome: 1, movePct: 20 });
+  });
+});
+
+describe("backfillOutcomes fallback to remote EOD", () => {
+  it("uses a supplied series that reaches the exit day without calling the remote adapter", async () => {
+    remoteCollect.mockClear();
+    const result = await backfillOutcomes({
+      samples: [sample()],
+      asOf: "2026-03-10T00:00:00.000Z",
+      seriesFor: async () => SERIES,
+      fallbackSeriesToRemote: true,
+    });
+    expect(result.scored).toHaveLength(1);
+    expect(result.issues).toEqual([]);
+    expect(remoteCollect).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the remote adapter when the supplied series is stale", async () => {
+    remoteCollect.mockClear();
+    const result = await backfillOutcomes({
+      samples: [sample()],
+      asOf: "2026-03-10T00:00:00.000Z",
+      seriesFor: async () => [{ date: "2026-01-02", close: 100 }],
+      fallbackSeriesToRemote: true,
+    });
+    expect(result.scored).toHaveLength(1);
+    expect(result.scored[0].movePct).toBeCloseTo(20, 4);
+    expect(remoteCollect).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not touch the remote adapter when fallback is not opted in", async () => {
+    remoteCollect.mockClear();
+    const result = await backfillOutcomes({
+      samples: [sample()],
+      asOf: "2026-03-10T00:00:00.000Z",
+      seriesFor: async () => [{ date: "2026-01-02", close: 100 }],
+    });
+    expect(result.scored).toHaveLength(0);
+    expect(result.pending).toHaveLength(1);
+    expect(remoteCollect).not.toHaveBeenCalled();
   });
 });
 
