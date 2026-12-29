@@ -2617,14 +2617,18 @@ it.each(["missing", "tampered"] as const)(
         "--research-ask",
         "review active strategy budgets",
       ]),
-    ).resolves.toBe(1);
-    // Research ran and refused, so the day still gets its no-new-exposure maintenance
-    // pass: one research child plus one maintenance cycle, and never a placing one.
+    ).resolves.toBe(0);
+    // The summary's handoff does not bind, so it is never adopted. The day still runs the
+    // deterministic rule lane without any plan file.
     expect(mocks.runCycle).toHaveBeenCalledTimes(2);
-    expect(mocks.runCycle.mock.calls[1][0].argv).toContain("--maintenance-only");
-    expect(mocks.runCycle.mock.calls[1][0].argv).not.toContain("--place");
+    const ruleLaneArgs: readonly string[] = mocks.runCycle.mock.calls[1][0].argv;
+    expect(ruleLaneArgs).not.toContain("--maintenance-only");
+    expect(ruleLaneArgs).not.toContain("--portfolio-plan");
+    expect(ruleLaneArgs).not.toContain("--place");
     expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-      execution: { outcome: "maintenance", blockReason: "research_plan_not_accepted" },
+      ok: true,
+      execution: { outcome: "preview_only" },
+      researchPlanRefresh: { ok: false, planPath: null },
     });
     expect(mocks.executeIntradayDecision).not.toHaveBeenCalled();
   },
@@ -2739,7 +2743,7 @@ it("refreshes a grounded research plan before the unique day cycle", async () =>
   );
 });
 
-it("refuses the original planned research receipt before any execution child", async () => {
+it("never executes a rejected research plan and runs the rule lane plan-free", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-09-29T19:35:00.000Z"));
   const contextPath = path.join(directory, "portfolio-context.json");
@@ -2796,7 +2800,7 @@ it("refuses the original planned research receipt before any execution child", a
       "--research-ask",
       "review active strategy budgets",
     ]),
-  ).resolves.toBe(1);
+  ).resolves.toBe(0);
   const producer = produced.receipt;
   const producerBytes = produced.bytes;
   expect(producer).toMatchObject({
@@ -2811,12 +2815,15 @@ it("refuses the original planned research receipt before any execution child", a
       { id: "quality", passed: false, reason: "dry plan; quality harness not executed" },
     ]),
   );
-  // Research refused, so the day gets its maintenance-only pass. The refusal guarantee is
-  // about the plan, not about the book: no child may execute the plan or place.
+  // The rejection guarantee is about the plan, not about the book: no child may execute the
+  // rejected plan or carry a placement flag. The day still runs the deterministic rule lane
+  // plan-free, so the active rule is not silenced by a research refusal.
   expect(mocks.runCycle).toHaveBeenCalledTimes(2);
-  expect(mocks.runCycle.mock.calls[1][0].argv).toContain("--maintenance-only");
+  const ruleLaneArgs: readonly string[] = mocks.runCycle.mock.calls[1][0].argv;
+  expect(ruleLaneArgs).not.toContain("--maintenance-only");
+  expect(ruleLaneArgs).not.toContain("--portfolio-plan");
   // Universe refresh legitimately spawns its own child. The refusal guarantee is that
-  // no execution child (the daily cycle) starts before the plan is refused.
+  // no detached execution child (the daily cycle) starts before the plan is refused.
   expect(
     mocks.spawn.mock.calls.filter(([, args]) =>
       (args as readonly string[]).some((arg) => arg.endsWith("/lcx-finance-daily-cycle.ts")),
@@ -2832,16 +2839,16 @@ it("refuses the original planned research receipt before any execution child", a
   expect(planExecutingChildCalls).toBe(0);
   const state = readFinanceSchedulerState(directory);
   expect(state.lastRun).toMatchObject({
-    ok: false,
-    execution: { outcome: "maintenance", blockReason: "research_plan_not_accepted" },
+    ok: true,
+    execution: { outcome: "preview_only" },
     researchPlanRefresh: { ok: false, planPath: null, processResult: { stdout: producerBytes } },
   });
-  expect(state.lastSucceeded.day).toBeUndefined();
+  expect(state.lastSucceeded.day).toBe("2026-09-29");
   expect(fs.readFileSync(planPath, "utf8")).toBe("existing-plan-must-not-be-executed");
   const log = fs.readFileSync(path.join(directory, "daily-cycle-runs.jsonl"), "utf8");
   expect(JSON.parse(log.trim())).toMatchObject({
-    ok: false,
-    execution: { outcome: "maintenance", blockReason: "research_plan_not_accepted" },
+    ok: true,
+    execution: { outcome: "preview_only" },
   });
   const evidenceDir = process.env.LCX_FINANCE_PLANNED_REFUSAL_PROOF_DIR;
   if (evidenceDir) {
@@ -3050,12 +3057,14 @@ it.each([
         "--research-ask",
         "review active strategy budgets",
       ]),
-    ).resolves.toBe(1);
+    ).resolves.toBe(0);
 
-    // Research refused on its gates; the book still gets its maintenance pass, and no
-    // child may carry the rejected plan or a placement flag.
+    // Research refused on its gates; no child may carry the rejected plan or a placement
+    // flag. The day still runs the deterministic rule lane plan-free.
     expect(mocks.runCycle).toHaveBeenCalledTimes(2);
-    expect(mocks.runCycle.mock.calls[1][0].argv).toContain("--maintenance-only");
+    const ruleLaneArgs: readonly string[] = mocks.runCycle.mock.calls[1][0].argv;
+    expect(ruleLaneArgs).not.toContain("--maintenance-only");
+    expect(ruleLaneArgs).not.toContain("--portfolio-plan");
     expect(
       mocks.runCycle.mock.calls.filter(([call]) => {
         const argv = (call as { argv: readonly string[] }).argv;
@@ -3063,8 +3072,8 @@ it.each([
       }),
     ).toHaveLength(0);
     expect(readFinanceSchedulerState(directory).lastRun).toMatchObject({
-      ok: false,
-      execution: { outcome: "maintenance", blockReason: "research_plan_not_accepted" },
+      ok: true,
+      execution: { outcome: "preview_only" },
       researchPlanRefresh: { ok: false, planPath: null },
     });
     expect(fs.readFileSync(planPath, "utf8")).toBe("existing-plan-must-not-be-executed");
@@ -3468,12 +3477,14 @@ it.each(["source_failed", "quality_failed", "missing_gates"] as const)(
   },
 );
 
-it("does not enter the day cycle when research plan refresh is unverified", async () => {
+it("runs the deterministic rule lane when research plan refresh is unverified", async () => {
   writePortfolioContext(path.join(directory, "context.json"));
-  mocks.runCycle.mockResolvedValueOnce({
-    ...success,
-    stdout: JSON.stringify({ status: "needs_review" }),
-  });
+  mocks.runCycle
+    .mockResolvedValueOnce({
+      ...success,
+      stdout: JSON.stringify({ status: "needs_review" }),
+    })
+    .mockResolvedValueOnce(success);
   await expect(
     runFinanceScheduler([
       "--once",
@@ -3485,13 +3496,20 @@ it("does not enter the day cycle when research plan refresh is unverified", asyn
       "--research-ask",
       "review active strategy budgets",
     ]),
-  ).resolves.toBe(1);
-  // One research child; the maintenance pass that follows a refusal is not a second
-  // research attempt and must not be counted as one.
-  expect(
-    mocks.runCycle.mock.calls.filter(([call]) => !call.argv.includes("--maintenance-only")),
-  ).toHaveLength(1);
-  expect(readFinanceSchedulerState(directory).lastSucceeded.day).toBeUndefined();
+  ).resolves.toBe(0);
+  // One research child plus the deterministic rule lane; the unverified plan is never
+  // adopted and no child carries a portfolio plan.
+  expect(mocks.runCycle).toHaveBeenCalledTimes(2);
+  const ruleLaneArgs: readonly string[] = mocks.runCycle.mock.calls[1][0].argv;
+  expect(ruleLaneArgs).not.toContain("--maintenance-only");
+  expect(ruleLaneArgs).not.toContain("--portfolio-plan");
+  const state = readFinanceSchedulerState(directory);
+  expect(state.lastRun).toMatchObject({
+    ok: true,
+    execution: { outcome: "preview_only" },
+    researchPlanRefresh: { ok: false, planPath: null },
+  });
+  expect(state.lastSucceeded.day).toBeDefined();
 });
 
 it("requires a complete automatic research plan binding and refuses a competing static plan", () => {
@@ -5030,6 +5048,20 @@ it.each([
       }),
     };
   });
+  // Variants whose summary never bound a candidate plan (gates failed/missing or a stale
+  // plan): the day still runs the deterministic rule lane plan-free. The remaining
+  // non-valid variants bound a payload that failed abstention/binding validation, which
+  // stays excluded as a provenance failure.
+  const ruleLane = [
+    "failed_gate",
+    "failed_source",
+    "failed_committee",
+    "stale",
+    "missing_source",
+    "missing_committee",
+    "missing_quality",
+    "missing_module",
+  ].includes(variant);
   await expect(
     runFinanceScheduler([
       "--once",
@@ -5041,17 +5073,28 @@ it.each([
       "--research-ask",
       "review active strategy budgets",
     ]),
-  ).resolves.toBe(variant === "valid" ? 0 : 1);
-  // One research child plus the day's maintenance pass; the stale plan is never executed.
+  ).resolves.toBe(variant === "valid" || ruleLane ? 0 : 1);
+  // One research child plus either the deterministic rule lane (no plan) or the day's
+  // maintenance pass; the stale plan is never executed in any variant.
   expect(mocks.runCycle).toHaveBeenCalledTimes(2);
-  expect(mocks.runCycle.mock.calls[1][0].argv).toContain("--maintenance-only");
+  const secondArgs: readonly string[] = mocks.runCycle.mock.calls[1][0].argv;
+  if (ruleLane) {
+    expect(secondArgs).not.toContain("--maintenance-only");
+    expect(secondArgs).not.toContain("--portfolio-plan");
+    expect(secondArgs).not.toContain("--place");
+  } else {
+    expect(secondArgs).toContain("--maintenance-only");
+  }
   const state = readFinanceSchedulerState(directory);
   expect(state.lastRun).toMatchObject({
-    ok: variant === "valid",
-    execution: {
-      outcome: "maintenance",
-      blockReason: variant === "valid" ? "research_no_allocation" : "research_plan_not_accepted",
-    },
+    ok: variant === "valid" || ruleLane,
+    execution: ruleLane
+      ? { outcome: "preview_only" }
+      : {
+          outcome: "maintenance",
+          blockReason:
+            variant === "valid" ? "research_no_allocation" : "research_plan_not_accepted",
+        },
     researchPlanRefresh: {
       ok: variant === "valid",
       planPath: variant === "valid" ? oldPlan : null,
@@ -5797,10 +5840,18 @@ it.each(["absent", "present"] as const)(
         "--research-ask",
         ask,
       ]),
-    ).resolves.toBe(1);
+    ).resolves.toBe(0);
+    // One research child plus the deterministic rule lane; the unverified plan is never
+    // adopted and no child carries a portfolio plan or placement flag.
     expect(
       mocks.runCycle.mock.calls.filter(([call]) => !call.argv.includes("--maintenance-only")),
-    ).toHaveLength(1);
+    ).toHaveLength(2);
+    expect(
+      mocks.runCycle.mock.calls.filter(([call]) => {
+        const argv = (call as { argv: readonly string[] }).argv;
+        return argv.includes("--portfolio-plan") || argv.includes("--place");
+      }),
+    ).toHaveLength(0);
     expect(nextFile).toBeDefined();
     expect(fs.readFileSync(filename, "utf8")).toBe(bytes);
     expect(forbiddenNetworkCalls).toBe(0);

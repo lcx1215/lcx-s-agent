@@ -101,22 +101,31 @@ describe("durable scheduler claims on the unified lifecycle", () => {
     expect(mocks.run).toHaveBeenCalledTimes(1);
   });
   it.each(["rejected", "candidate"])(
-    "does not turn unaccepted research %s into a successful trading cycle",
+    "runs the rule lane without adopting unaccepted research %s",
     async (status) => {
       const contextPath = writeResearchContext();
-      mocks.run.mockResolvedValue({
-        exitCode: 0,
-        status: "succeeded",
-        ok: true,
-        stdout: JSON.stringify({
+      mocks.run
+        .mockResolvedValueOnce({
+          exitCode: 0,
+          status: "succeeded",
           ok: true,
-          status,
-          portfolioPlanWritten: "wrong-plan.json",
-          placed: [{}],
-        }),
-        stderr: "",
-        outputTruncated: false,
-      });
+          stdout: JSON.stringify({
+            ok: true,
+            status,
+            portfolioPlanWritten: "wrong-plan.json",
+            placed: [{}],
+          }),
+          stderr: "",
+          outputTruncated: false,
+        })
+        .mockResolvedValueOnce({
+          exitCode: 0,
+          status: "succeeded",
+          ok: true,
+          stdout: JSON.stringify({ ok: true }),
+          stderr: "",
+          outputTruncated: false,
+        });
       expect(
         await runFinanceScheduler([
           "--once",
@@ -128,19 +137,21 @@ describe("durable scheduler claims on the unified lifecycle", () => {
           "--research-ask",
           "Review opportunities",
         ]),
-      ).toBe(1);
-      // Research preflight plus the no-new-exposure maintenance pass; the latter keeps
-      // marks/protection observed even when research did not produce an accepted plan.
+      ).toBe(0);
+      // Research preflight plus the deterministic rule lane. The unaccepted research
+      // output is never adopted and no child carries a portfolio plan.
       expect(mocks.run).toHaveBeenCalledTimes(2);
-      expect(mocks.run.mock.calls[1][0].argv).toContain("--maintenance-only");
+      const ruleLaneArgs: readonly string[] = mocks.run.mock.calls[1][0].argv;
+      expect(ruleLaneArgs).not.toContain("--maintenance-only");
+      expect(ruleLaneArgs).not.toContain("--portfolio-plan");
       const state = readFinanceSchedulerState(root);
-      expect(state.lastSucceeded.day).toBeUndefined();
-      expect(state.lastStatus.day).toBe("failed");
+      expect(state.lastSucceeded.day).toBe("2026-09-22");
+      expect(state.lastStatus.day).toBe("succeeded");
       expect(state.lastRun?.execution).toMatchObject({
-        outcome: "maintenance",
-        blockReason: "research_plan_not_accepted",
+        outcome: "preview_only",
         reportedPlacements: null,
       });
+      expect(state.lastRun?.researchPlanRefresh).toMatchObject({ ok: false, planPath: null });
     },
   );
   it("runs the trading cycle after an accepted research plan", async () => {

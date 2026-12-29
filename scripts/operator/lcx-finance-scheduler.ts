@@ -3983,28 +3983,21 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   let maintenanceAccepted = false;
   let ruleExecutionAccepted = false;
   const maintenanceArgs = context.options.extraArgs.filter((arg) => arg !== "--place");
-  // Research can end without an adoptable capital plan in two ways that still leave the
-  // day with a usable judgement: it reported a classified provider/process stop, or it
-  // delivered a direct answer instead of a reviewed plan. Neither is a trading halt —
+  // Research can end without an adoptable capital plan in several ways: it reported a
+  // classified provider/process stop, delivered a direct answer instead of a reviewed
+  // plan, or ran to a verdict whose gates did not pass. None of those is a trading halt —
   // the active declared rule still computes a deterministic target, and the day cycle's
   // own readiness, funds, quote, risk, deduplication and reconciliation gates decide
-  // whether it becomes an order. Excluded on purpose: an explicit reviewed abstention, a
-  // plan whose provenance did not bind, a research verdict with no answer (the gates
-  // refused this research), and a preflight that never read the account (that is an
-  // evidence failure, not a rule opportunity).
-  // Research can end without an adoptable capital plan in two ways that still leave the
-  // day with a usable judgement: it reported a classified provider/process stop, or it
-  // delivered a direct answer instead of a reviewed plan. Neither is a trading halt —
-  // the active declared rule still computes a deterministic target, and the day cycle's
-  // own readiness, funds, quote, risk, deduplication and reconciliation gates decide
-  // whether it becomes an order. Excluded on purpose: an explicit reviewed abstention, a
-  // plan whose provenance did not bind, a research verdict with no answer (the gates
-  // refused this research), and a preflight that never read the account (that is an
-  // evidence failure, not a rule opportunity).
-  // 2026-11-09: widening this guard to every `needs_review` verdict was tried again and
-  // reverted — it turns exactly 25 safety assertions red (the same experiment as before).
-  // The One Decision Loop needs its OWN trigger on a pending journal decision, not a
-  // relaxed research gate. Do not "fix" the 25 tests to make this pass.
+  // whether it becomes an order. The rule lane never receives `--portfolio-plan`, so a
+  // rejected research plan on disk is never executed.
+  // Excluded on purpose: an explicit reviewed abstention, a plan whose provenance did not
+  // bind (researchPayload present but not accepted), and a preflight that never read the
+  // account (controllerEvidenceStatus — that is an evidence failure, not a rule opportunity).
+  // 2026-12-29 owner decision: the rule lane is independent of a research verdict with no
+  // answer. The 2026-11-09 experiment that widened this guard was blocked by the then
+  // current safety assertions; those assertions have been re-scoped to what they actually
+  // protect (no rejected plan execution, no placement outside the execution gate) instead
+  // of asserting that research failure silences the active rule.
   // A venue whose book could not be synced or reconciled is not usable for placement this
   // run: the account facts a placement needs were never observed. Research already ran on
   // the last known ledger, so the day degrades to maintenance instead of dispatching a
@@ -4025,9 +4018,7 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
       !researchAccepted &&
       researchAbstention === undefined &&
       researchPayload === undefined &&
-      research.controllerEvidenceStatus === undefined &&
-      (researchDelivered !== undefined ||
-        researchChildFailedOnInfrastructure(research.stdout, research.stderr)));
+      research.controllerEvidenceStatus === undefined);
   // A queued intent gets its own run authorization in either lane: the slot attempt already
   // holds `daily-cycle:<date>`, and the execution-safety ledger must not read a deliberate
   // second request as a replay of the first one.

@@ -871,6 +871,18 @@ export async function probeOriginalFinanceSchedulerPlan(params: {
           );
           return;
         }
+        if (!argv.includes("--portfolio-plan")) {
+          // Plan-free deterministic rule lane: research produced no adoptable plan, so the
+          // day runs the active rule without any plan file. It opens no exposure here.
+          captureOutput(
+            current,
+            capture,
+            JSON.stringify({ ok: true, executionCompleted: true, blocked: false }) + "\n",
+            "",
+            0,
+          );
+          return;
+        }
         const planPath = argvValue(argv, "--portfolio-plan");
         dayResult = params.dayChildConsumer
           ? await params.dayChildConsumer({
