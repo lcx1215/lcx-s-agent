@@ -23,13 +23,48 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
  */
 import fs from "node:fs";
 import path from "node:path";
+import {
+  financeEtClock,
+  financeUsEquityPhaseOfClock,
+  type FinanceUsEquityMarketPhase,
+} from "./finance-cycle-schedule.js";
 import type {
   FinanceExecutionFill,
   FinanceExecutionIntent,
   FinanceExecutionProtection,
+  MoomooTradingSession,
 } from "./finance-execution-adapter.js";
 
+export type { MoomooTradingSession } from "./finance-execution-adapter.js";
 export type MoomooExecutionMode = "paper" | "live";
+
+/** Map a 23/5 market phase to moomoo's US order session; closed/pause admits no order. */
+export function financeMoomooSessionForPhase(
+  phase: FinanceUsEquityMarketPhase,
+): MoomooTradingSession | undefined {
+  switch (phase) {
+    case "regular_session":
+      return "rth";
+    case "global_premarket":
+    case "global_afterhours":
+      return "eth";
+    case "global_overnight":
+      return "overnight";
+    case "maintenance_pause":
+    case "closed":
+      return undefined;
+  }
+}
+
+export function financeMoomooSessionForObservation(at: string): MoomooTradingSession | undefined {
+  const timestamp = Date.parse(at);
+  if (!Number.isFinite(timestamp)) {
+    return undefined;
+  }
+  return financeMoomooSessionForPhase(
+    financeUsEquityPhaseOfClock(financeEtClock(new Date(timestamp))),
+  );
+}
 
 /**
  * Interpreter that runs the bridge. Readiness probes use the same resolution.
@@ -448,6 +483,7 @@ export const MOOMOO_SUPPORTS_PROTECTIVE_STOPS: Record<MoomooExecutionMode, boole
 export function buildMoomooOrderPayload(intent: FinanceExecutionIntent, mode: MoomooExecutionMode) {
   return {
     instrument: toMoomooCode(intent.instrument),
+    ...(intent.session === undefined ? {} : { session: intent.session }),
     side: intent.side,
     orderType: intent.orderType,
     quantity: intent.quantity,

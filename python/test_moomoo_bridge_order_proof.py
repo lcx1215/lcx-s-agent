@@ -131,6 +131,33 @@ def check_unproven_stays_unresolved(bridge):
     raise AssertionError("a refusal that proves nothing must not become a fill")
 
 
+def check_235_sessions(bridge):
+    sdk = bridge.SDK
+    real = sdk.TrdEnv.REAL
+    paper = sdk.TrdEnv.SIMULATE
+    assert bridge._resolve_order_session({}, real, "limit") == sdk.Session.RTH
+    assert bridge._resolve_order_session({"session": "ETH"}, real, "limit") == sdk.Session.ETH
+    assert (
+        bridge._resolve_order_session({"session": "overnight"}, real, "limit")
+        == sdk.Session.OVERNIGHT
+    )
+    assert bridge._resolve_order_session({"session": "ALL"}, real, "limit") == sdk.Session.ALL
+    assert bridge._protection_session(real) == sdk.Session.ALL
+    assert bridge._protection_session(paper) == sdk.Session.RTH
+    for payload, env, order_type in [
+        ({"session": "bogus"}, real, "limit"),
+        ({"session": "eth"}, real, "market"),
+        ({"session": "overnight"}, paper, "limit"),
+        ({"session": "all"}, paper, "limit"),
+    ]:
+        try:
+            bridge._resolve_order_session(payload, env, order_type)
+        except ValueError:
+            continue
+        raise AssertionError("must refuse before dispatch: %r" % (payload, env, order_type))
+    print("OK   23/5 session routing and live 23/5 protective stop")
+
+
 def main():
     try:
         import moomoo  # noqa: F401
@@ -142,6 +169,7 @@ def main():
     check_terminal_parsing(bridge)
     check_filled_proof(bridge)
     check_unproven_stays_unresolved(bridge)
+    check_235_sessions(bridge)
     print("PASS moomoo bridge order proof")
     return 0
 

@@ -192,6 +192,9 @@ REQUIRED_SDK_ENUMS = (
     "OrderType.STOP",
     "OrderType.STOP_LIMIT",
     "Session.RTH",  # doc 16640
+    "Session.ETH",  # doc 21083: US extended hours
+    "Session.OVERNIGHT",  # doc 21083: US overnight
+    "Session.ALL",  # doc 21083: 24-hour orders and 23/5 protective stops
     "TimeInForce.DAY",
     "TimeInForce.GTC",
     "TrdEnv.REAL",
@@ -525,6 +528,33 @@ def _terminal_status_from_message(message):
     return None
 
 
+ORDER_SESSIONS = ("rth", "eth", "overnight", "all")
+
+
+def _resolve_order_session(payload, trd_env, order_type):
+    """Map the declared 23/5 session to moomoo's US session enum, or refuse before dispatch.
+
+    Official moomoo OpenAPI place_order docs: 24-hour orders allow only limit orders, and
+    paper trading does not support irregular hours. Refusing here avoids sending an order the
+    venue would reject while leaving an unresolved claim that locks the account.
+    """
+    raw = str(payload.get("session") or "rth").strip().lower()
+    if raw not in ORDER_SESSIONS:
+        raise ValueError("unsupported trading session: %s" % raw)
+    if raw != "rth" and trd_env == SDK.TrdEnv.SIMULATE:
+        raise ValueError("moomoo paper trading does not support extended-hours or overnight orders")
+    if raw != "rth" and order_type != "limit":
+        raise ValueError("moomoo 24-hour trading allows limit orders only")
+    # Resolve lazily: the SDK is optional at import time (readiness and offline proof tests
+    # load this module without the package installed).
+    return getattr(SDK.Session, raw.upper())
+
+
+def _protection_session(trd_env):
+    """A live GTC protective stop must be able to fill during 23/5, not only RTH."""
+    return SDK.Session.ALL if trd_env == SDK.TrdEnv.REAL else SDK.Session.RTH
+
+
 def _place_order(payload):
     _LAST_PLACED.clear()
     ctx = _ensure_write_context()
@@ -561,11 +591,10 @@ def _place_order(payload):
         order_type=futu_order_type,
         trd_env=trd_env,
         acc_id=acc_id,
-        # The system trades the US regular session. RTH is stated explicitly instead of
-        # relying on the SDK default ('N/A'), so a pre/post-market quote can never turn
-        # into an extended-hours fill or a queued order the caller misreads as placed.
-        session=SDK.Session.RTH,
-        fill_outside_rth=False,
+        # Explicit session instead of the SDK default ('N/A'). RTH stays the default for
+        # backward compatibility; an extended-hours/overnight order must declare its session
+        # and be a limit order on a real account.
+        session=_resolve_order_session(payload, trd_env, order_type),
     )
     if ret != SDK.RET_OK:
         # The venue refused the order before assigning an id. That is a definite no-fill
@@ -728,8 +757,7 @@ def _place_order(payload):
             acc_id=acc_id,
             aux_price=stop_price,
             time_in_force=stop_tif,
-            session=SDK.Session.RTH,
-            fill_outside_rth=False,
+            session=_protection_session(trd_env),
         )
         if ret_stop != SDK.RET_OK:
             raise RuntimeError(
@@ -818,8 +846,7 @@ def _place_protection(payload):
         trd_side=SDK.TrdSide.SELL,
         trd_env=trd_env,
         acc_id=acc_id,
-        session=SDK.Session.RTH,
-        fill_outside_rth=False,
+        session=_protection_session(trd_env),
         **order_kwargs,
     )
     if ret != SDK.RET_OK:

@@ -70,6 +70,8 @@ export type CompileExecutionIntentParams = Readonly<{
   conclusion: FinanceResearchConclusion;
   /** Observed price and the time it belongs to. "Now" is never assumed. */
   market: { referencePrice: number; referencePriceAt: string };
+  /** Trusted controller-derived US trading session for 23/5 orders. */
+  session?: FinanceExecutionIntent["session"];
   /** Account equity in the same currency as the reference price. */
   equity: number;
   /** Existing position in this instrument, if any. */
@@ -482,6 +484,7 @@ export function compileExecutionIntent(
       intentId: `intent:${conclusion.conclusionId}`,
       ...(decisionRef === undefined ? {} : { decisionRef }),
       instrument,
+      ...(params.session === undefined ? {} : { session: params.session }),
       side,
       ...(limitPrice === undefined
         ? { orderType: "market" as const }

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   buildMoomooOrderPayload,
   buildMoomooSnapshotPayload,
+  financeMoomooSessionForObservation,
+  financeMoomooSessionForPhase,
   fromMoomooCode,
   mapMoomooDealsToActivities,
   mapMoomooFill,
@@ -52,6 +54,34 @@ describe("moomoo US code mapping", () => {
       instrument: "US.AAPL",
       mode: "live",
     });
+    expect(buildMoomooOrderPayload(intent, "live").session).toBeUndefined();
+  });
+
+  it("maps 23/5 market phases to moomoo order sessions and forwards the declared session", () => {
+    expect(financeMoomooSessionForPhase("regular_session")).toBe("rth");
+    expect(financeMoomooSessionForPhase("global_premarket")).toBe("eth");
+    expect(financeMoomooSessionForPhase("global_afterhours")).toBe("eth");
+    expect(financeMoomooSessionForPhase("global_overnight")).toBe("overnight");
+    expect(financeMoomooSessionForPhase("maintenance_pause")).toBeUndefined();
+    expect(financeMoomooSessionForPhase("closed")).toBeUndefined();
+
+    // 2026-12-29 ET: 15:00Z = 10:00 regular, 10:00Z = 05:00 premarket,
+    // 02:00Z = 21:00 overnight, 01:00Z = 20:00 maintenance pause.
+    expect(financeMoomooSessionForObservation("2026-12-29T15:00:00.000Z")).toBe("rth");
+    expect(financeMoomooSessionForObservation("2026-12-29T10:00:00.000Z")).toBe("eth");
+    expect(financeMoomooSessionForObservation("2026-12-29T02:00:00.000Z")).toBe("overnight");
+    expect(financeMoomooSessionForObservation("2026-12-29T01:00:00.000Z")).toBeUndefined();
+    expect(financeMoomooSessionForObservation("not-a-timestamp")).toBeUndefined();
+
+    const intent = {
+      instrument: "AAPL",
+      side: "sell",
+      orderType: "limit",
+      limitPrice: 200,
+      quantity: 10,
+      session: "overnight",
+    } as never;
+    expect(buildMoomooOrderPayload(intent, "live")).toMatchObject({ session: "overnight" });
   });
 });
 

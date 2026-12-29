@@ -29,7 +29,12 @@ import {
   type FinanceResearchConclusion,
 } from "./finance-intent-compiler.js";
 import type { FinanceStrategyClass } from "./finance-mandate.js";
-import { MoomooBridgeClient, type MoomooBridge } from "./finance-moomoo-bridge.js";
+import {
+  MoomooBridgeClient,
+  financeMoomooSessionForObservation,
+  type MoomooBridge,
+  type MoomooTradingSession,
+} from "./finance-moomoo-bridge.js";
 import { createMoomooExecutionAdapter } from "./finance-moomoo-execution-adapter.js";
 import { assertMoomooRunReady, type MoomooReadinessConfig } from "./finance-moomoo-readiness.js";
 import { assertNotPlacedToday, markPlaced } from "./finance-order-day-guard.js";
@@ -49,6 +54,8 @@ export type FinanceMoomooRunRequest = Readonly<{
   targetWeightAuthorization?: FinanceExecutionTargetWeightAuthorization;
   /** Observed price and the time it belongs to. "Now" is never assumed. */
   market: { referencePrice: number; referencePriceAt: string };
+  /** Trusted controller override for the US session; absent derives from the observed price time. */
+  session?: MoomooTradingSession;
   /** Account equity in the same currency as the reference price. */
   equity: number;
   /** The explicit authorization that admitted this run. Empty is refused. */
@@ -120,6 +127,12 @@ export function compileFinanceMoomooOrderIntent(
   return compileExecutionIntent({
     conclusion: request.conclusion,
     market: request.market,
+    ...(request.session === undefined
+      ? (() => {
+          const derived = financeMoomooSessionForObservation(request.market.referencePriceAt);
+          return derived === undefined ? {} : { session: derived };
+        })()
+      : { session: request.session }),
     equity: request.equity,
     ...(request.maxEntryNotional === undefined
       ? {}

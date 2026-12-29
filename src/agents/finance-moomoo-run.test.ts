@@ -195,6 +195,61 @@ describe("runFinanceMoomooOrder", () => {
   });
 });
 
+describe("compileFinanceMoomooOrderIntent 23/5 session", () => {
+  it("derives the US order session from the observed price time, not the wall clock", () => {
+    const base = {
+      conclusion: {
+        conclusionId: "c-235",
+        direction: "sell" as const,
+        instrument: "SPY",
+        conviction: 0.8,
+        thesis: "23/5 session routing check",
+        invalidationPrice: 101,
+        targetPrice: 95,
+      },
+      market: { referencePrice: 100, referencePriceAt: "2026-12-29T02:00:00.000Z" },
+      equity: 100_000,
+      runAuthorizationId: "auth-235",
+      strategyClass: "A" as const,
+      instruments: ["SPY"],
+      quantityOverride: 1,
+      budget: {
+        automation: "unattended" as const,
+        allowedInstruments: ["SPY"],
+        maxOrderNotional: 10_000,
+        maxInstrumentNotional: 10_000,
+        maxOrdersPerRun: 1,
+      },
+    };
+    const overnight = compileFinanceMoomooOrderIntent(base);
+    expect(overnight.ok, JSON.stringify(overnight)).toBe(true);
+    if (overnight.ok) {
+      expect(overnight.intent.session).toBe("overnight");
+    }
+    const premarket = compileFinanceMoomooOrderIntent({
+      ...base,
+      market: { referencePrice: 100, referencePriceAt: "2026-12-29T10:00:00.000Z" },
+    });
+    expect(premarket.ok, JSON.stringify(premarket)).toBe(true);
+    if (premarket.ok) {
+      expect(premarket.intent.session).toBe("eth");
+    }
+    const regular = compileFinanceMoomooOrderIntent({
+      ...base,
+      market: { referencePrice: 100, referencePriceAt: "2026-12-29T15:00:00.000Z" },
+    });
+    expect(regular.ok, JSON.stringify(regular)).toBe(true);
+    if (regular.ok) {
+      expect(regular.intent.session).toBe("rth");
+    }
+    const explicit = compileFinanceMoomooOrderIntent({ ...base, session: "all" });
+    expect(explicit.ok, JSON.stringify(explicit)).toBe(true);
+    if (explicit.ok) {
+      expect(explicit.intent.session).toBe("all");
+    }
+  });
+});
+
 describe("compileFinanceMoomooOrderIntent entry ceiling", () => {
   // 1% of 1,000,000 over a 1.50 stop distance = 6,666 shares = 666,600 notional, far
   // above the 200,000 order cap: the size the intraday path compiled on moomoo:paper.
