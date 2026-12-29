@@ -8,7 +8,8 @@
  */
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -46,9 +47,23 @@ export function resolveStockAnalysisScript(): string {
   return resolve(HERE, "..", "..", "python", "skills", "stock-analysis", "analyze_stock.py");
 }
 
+/**
+ * launchd's resident PATH omits `~/.local/bin`, where the official `uv` installer puts the
+ * binary. Resolve it explicitly (with an owner override) so the resident heartbeat can spawn
+ * the scorer instead of failing with `spawn uv ENOENT`.
+ */
+export function resolveStockAnalysisUvBinary(): string {
+  const declared = process.env.LCX_STOCK_ANALYSIS_UV?.trim();
+  if (declared) {
+    return declared;
+  }
+  const installed = join(homedir(), ".local", "bin", "uv");
+  return existsSync(installed) ? installed : "uv";
+}
+
 function defaultRunner(): StockAnalysisRunner {
   return async (args, timeoutMs) => {
-    const { stdout, stderr } = await execFileAsync("uv", args, {
+    const { stdout, stderr } = await execFileAsync(resolveStockAnalysisUvBinary(), args, {
       timeout: timeoutMs,
       maxBuffer: 2 * 1024 * 1024,
       env: process.env,
