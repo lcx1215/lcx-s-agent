@@ -358,17 +358,6 @@ def _stop_order_spec(trd_env, stop_price, requested_limit=None):
     and the paper policy sets `requireProtectiveStop = false`.
     """
     tif, tif_name = _protection_time_in_force(trd_env)
-    if trd_env == SDK.TrdEnv.SIMULATE:
-        limit = _protective_stop_limit(stop_price, requested_limit)
-        return (
-            {
-                "order_type": SDK.OrderType.STOP_LIMIT,
-                "price": limit,
-                "aux_price": stop_price,
-                "time_in_force": tif,
-            },
-            {"orderType": "stop_limit", "limitPrice": limit, "timeInForce": tif_name},
-        )
     limit = _protective_stop_limit(stop_price, requested_limit)
     return (
         {

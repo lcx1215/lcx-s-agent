@@ -32,7 +32,7 @@ import {
 import type { FinanceStrategyClass } from "./finance-mandate.js";
 import {
   MoomooBridgeClient,
-  financeMoomooSessionForObservation,
+  financeMoomooSessionForPhase,
   type MoomooBridge,
   type MoomooTradingSession,
 } from "./finance-moomoo-bridge.js";
@@ -140,7 +140,7 @@ export function compileFinanceMoomooOrderIntent(
     };
   }
   const session =
-    request.session ?? financeMoomooSessionForObservation(request.market.referencePriceAt);
+    request.session ?? (phase === undefined ? undefined : financeMoomooSessionForPhase(phase));
   if (session === undefined) {
     return {
       ok: false,

@@ -1000,16 +1000,23 @@ export async function executeFinanceIntradayDecision(params: {
     const shortQuantity = Math.abs(Math.min(0, brokerHeld));
     // A short entry is a new position from flat; a cover retires an observed short.
     // Long exits keep the existing owned-tranche quantity.
-    const sellQuantity = shortCover
+    const requestedSellQuantity = shortCover
       ? shortQuantity
       : (input.strategyBinding?.managedExitProof?.positionQuantity ?? owned);
+    // A long exit may sell at most what the broker actually holds. When a stale
+    // cross-lane ownership book claims more than the broker (observed 2026-12-29:
+    // intraday-owned 3492 vs broker 276), refusing the whole sell looped 56+ times
+    // a day without ever reducing risk. Capping to the broker total stays strictly
+    // inside the no-oversell boundary while allowing the feasible exit.
+    const sellQuantity = shortCover
+      ? requestedSellQuantity
+      : Math.min(requestedSellQuantity, Math.max(0, brokerHeld));
     const positionRefused = shortOpen
       ? owned !== 0 || brokerHeld !== 0 || input.stopPrice === undefined
       : shortCover
         ? owned >= 0 || brokerHeld >= 0 || shortQuantity <= 0 || shortQuantity > Math.abs(owned)
         : (input.action === "buy" && owned !== 0) ||
-          (input.action === "sell" &&
-            (sellQuantity <= 0 || sellQuantity > owned || sellQuantity > brokerHeld));
+          (input.action === "sell" && (sellQuantity <= 0 || sellQuantity > owned));
     if (positionRefused) {
       const outcome = await appendOutcome({
         signalId: input.signalId,
