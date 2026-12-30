@@ -2540,12 +2540,9 @@ export async function runFinanceDailyCycle(
         const free = Math.max(0, held - reserved);
         const freeWeight = (currentWeight.get(target.instrument) ?? 0) * (free / held);
         const cap = Number((freeWeight * equity).toFixed(2));
-        if (cap < notional) {
-          notional = cap;
-          refusals.push(
-            `${target.instrument}: daily sell capped at ${cap} to reserve ${reserved} intraday-owned shares`,
-          );
-        }
+        // A normal protective cap: the reduced notional (or `action: "none"`) is
+        // visible in the drift row. Do not mark the whole cycle as failed for it.
+        notional = Math.min(notional, cap);
       }
     }
     const action = notional <= 0 ? "none" : delta > 0 ? "buy" : "sell";

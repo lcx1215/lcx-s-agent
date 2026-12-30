@@ -131,20 +131,13 @@ export function compileFinanceMoomooOrderIntent(
   const observedAt = Date.parse(request.market.referencePriceAt);
   const clock = Number.isFinite(observedAt) ? financeEtClock(new Date(observedAt)) : undefined;
   const phase = clock ? financeUsEquityPhaseOfClock(clock) : undefined;
-  if (phase === "closed" || phase === "maintenance_pause") {
+  const session = request.session ?? (phase ? financeMoomooSessionForPhase(phase) : undefined);
+  if (phase === "closed" || phase === "maintenance_pause" || session === undefined) {
     return {
       ok: false,
       refusals: [
-        "refuse: US market is closed or in the 20:00-21:00 ET maintenance pause at the observed quote time; no order session",
+        "refuse: no US order session at the observed quote time (closed, 20:00-21:00 ET maintenance pause, or invalid timestamp)",
       ],
-    };
-  }
-  const session =
-    request.session ?? (phase === undefined ? undefined : financeMoomooSessionForPhase(phase));
-  if (session === undefined) {
-    return {
-      ok: false,
-      refusals: ["refuse: no US order session for the observed quote time"],
     };
   }
   return compileExecutionIntent({
