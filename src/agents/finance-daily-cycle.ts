@@ -86,6 +86,7 @@ import {
   type FinanceExecutionSafetyContextFactory,
 } from "./finance-execution-safety.js";
 import { createChinaReachableUsEodHistoryCollectionAdapter } from "./finance-free-market-collection-adapters.js";
+import { readFinanceIntradayOwnedPositions } from "./finance-intraday-position.js";
 import {
   createFinanceMarketCollectionRegistry,
   resolveFinanceMarketCollectionRegistryOptionsFromEnv,
@@ -114,6 +115,7 @@ import {
   projectFinancePositions,
   readFinanceAccountPositionLedger,
   readFinancePositionLedger,
+  readFinancePositionRecords,
 } from "./finance-position-ledger.js";
 import {
   assignFinancePositionRoles,
@@ -2061,6 +2063,32 @@ export async function runFinanceDailyCycle(
     dataIssues.push(`${instrument}: ${issue}`);
   }
 
+  // Cross-lane ownership boundary: the intraday overlay tracks its own lots by
+  // `intent:intraday-` receipts while the daily cycle sees only broker totals. Without
+  // reserving those lots a daily rebalance can sell intraday-owned shares (observed
+  // 2026-12-29: 3217 EEM sold out of 3492 intraday-owned, leaving the intraday lane
+  // refusing its own exits 56 times/day against a 276-share broker book).
+  let intradayOwnedQuantity: Map<string, number> | undefined;
+  if (accountBook && params.accountId && (params.venue === "moomoo" || params.venue === "alpaca")) {
+    try {
+      const records = await readFinancePositionRecords(directory);
+      const owned = await readFinanceIntradayOwnedPositions({
+        directory,
+        accountId: params.accountId,
+        venue: financeCycleVenueScope(params.venue, params.moomooMode),
+        receipts: records.receipts,
+      });
+      intradayOwnedQuantity = new Map(
+        owned.positions.map((position) => [position.instrument, position.quantity]),
+      );
+    } catch (error) {
+      dataIssues.push(
+        `intraday-owned positions unreadable: ${error instanceof Error ? error.message : String(error)}; refusing daily sells`,
+      );
+      intradayOwnedQuantity = new Map();
+    }
+  }
+
   // A rule whose budget was withheld (retire proposal) or whose ledger record is retired stops
   // emitting a target, so its held instruments would silently drop out of `targets`. They would
   // then be counted as unmanaged exposure: the book keeps the position forever, and the funding
@@ -2494,11 +2522,31 @@ export async function runFinanceDailyCycle(
               Math.floor((caps.maxInstrumentNotional - Math.abs(current) * equity) * 100) / 100,
             )
           : Number.POSITIVE_INFINITY;
-    const notional = Number(Math.min(desiredNotional, caps.maxOrderNotional, headroom).toFixed(2));
+    let notional = Number(Math.min(desiredNotional, caps.maxOrderNotional, headroom).toFixed(2));
     if (delta > 0 && desiredNotional >= 0.01 && headroom < 0.01) {
       refusals.push(
         `${target.instrument}: instrument exposure at declared cap; target remains unmet`,
       );
+    }
+    if (
+      notional > 0 &&
+      delta < 0 &&
+      (currentWeight.get(target.instrument) ?? 0) > 0 &&
+      intradayOwnedQuantity !== undefined
+    ) {
+      const held = ledgerQuantity.get(target.instrument) ?? 0;
+      const reserved = intradayOwnedQuantity.get(target.instrument) ?? 0;
+      if (reserved > 0 && held > 0) {
+        const free = Math.max(0, held - reserved);
+        const freeWeight = (currentWeight.get(target.instrument) ?? 0) * (free / held);
+        const cap = Number((freeWeight * equity).toFixed(2));
+        if (cap < notional) {
+          notional = cap;
+          refusals.push(
+            `${target.instrument}: daily sell capped at ${cap} to reserve ${reserved} intraday-owned shares`,
+          );
+        }
+      }
     }
     const action = notional <= 0 ? "none" : delta > 0 ? "buy" : "sell";
     const positionEffect =
