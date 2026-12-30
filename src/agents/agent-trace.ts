@@ -140,6 +140,37 @@ export function buildAgentRunTraceFromReceipt(receipt: unknown): AgentRunTrace {
     }
   }
   const committee = isRecord(receipt.committee) ? receipt.committee : undefined;
+  const committeeModel = committee && isRecord(committee.model) ? committee.model : undefined;
+  // The research child records the classified provider error in `committee.model.roleStatuses`
+  // even when it has no top-level `failure` block (observed 2026-12-29: role error
+  // "model routing failed: provider_payment_required"). Ignoring it made every nightly
+  // self-assessment report swallowed failures and "cannot tell a provider stop from a bug".
+  const roleErrors = new Map<string, { failureClass?: AgentFailureClass; detail?: string }>();
+  for (const role of Array.isArray(committeeModel?.roleStatuses)
+    ? committeeModel.roleStatuses
+    : []) {
+    if (!isRecord(role) || role.status !== "failed") {
+      continue;
+    }
+    const reason = bounded(role.error);
+    const classified = classifyTraceReason(reason);
+    const info = {
+      ...(classified ? { failureClass: classified } : {}),
+      ...(reason ? { detail: reason } : {}),
+    };
+    const id =
+      typeof role.taskId === "string"
+        ? role.taskId
+        : typeof role.role === "string"
+          ? role.role
+          : undefined;
+    if (id !== undefined) {
+      roleErrors.set(id, info);
+      if (!events.some((event) => event.id === id)) {
+        events.push({ kind: "model_call", id, status: "failed", ...info });
+      }
+    }
+  }
   const coverage = committee && isRecord(committee.coverage) ? committee.coverage : undefined;
   if (coverage) {
     for (const lane of [
@@ -147,8 +178,16 @@ export function buildAgentRunTraceFromReceipt(receipt: unknown): AgentRunTrace {
       ...(Array.isArray(coverage.missingRequiredLanes) ? coverage.missingRequiredLanes : []),
     ]) {
       if (typeof lane === "string" && !events.some((event) => event.id === lane)) {
-        // The receipt names the lane but not why it stopped: unclassified on purpose.
-        events.push({ kind: "model_call", id: lane, status: "failed" });
+        // An exact role error is evidence; a lane with no recorded error stays
+        // unclassified rather than borrowing a cause from another lane.
+        const info = roleErrors.get(lane);
+        events.push({
+          kind: "model_call",
+          id: lane,
+          status: "failed",
+          ...(info?.failureClass ? { failureClass: info.failureClass } : {}),
+          ...(info?.detail ? { detail: info.detail } : {}),
+        });
       }
     }
   }

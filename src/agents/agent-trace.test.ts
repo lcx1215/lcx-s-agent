@@ -19,6 +19,33 @@ describe("agent trace extraction", () => {
     expect(classifyTraceReason(undefined)).toBeUndefined();
   });
 
+  it("classifies a committee role failure from its recorded provider error", () => {
+    const trace = buildAgentRunTraceFromReceipt({
+      gates: [{ id: "committee", passed: false, reason: "committee status=failed" }],
+      committee: {
+        coverage: { missingLanes: ["research_draft", "risk_check"] },
+        model: {
+          roleStatuses: [
+            { taskId: "data_cleaning", status: "completed" },
+            {
+              taskId: "research_draft",
+              status: "failed",
+              error: "model routing failed: provider_payment_required",
+            },
+          ],
+        },
+      },
+    });
+    const byId = new Map(trace.events.map((event) => [event.id, event]));
+    expect(byId.get("research_draft")).toMatchObject({
+      kind: "model_call",
+      status: "failed",
+      failureClass: "provider_billing",
+    });
+    // A lane with no recorded individual error stays unclassified, not borrowed.
+    expect(byId.get("risk_check")?.failureClass).toBeUndefined();
+  });
+
   it("extracts gates, missing lanes and failed jobs from a real receipt shape", () => {
     const trace = buildAgentRunTraceFromReceipt({
       gates: [
