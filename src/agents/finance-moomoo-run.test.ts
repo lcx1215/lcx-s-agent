@@ -67,6 +67,8 @@ const readyProbes = {
 };
 
 const observedAt = new Date().toISOString();
+// Fixed regular-hours observation so sizing/ceiling tests are deterministic.
+const rthObservedAt = "2026-12-29T15:00:00.000Z";
 
 const base = {
   credentialStateDirectory: "/tmp/lcx-moomoo-test",
@@ -248,6 +250,63 @@ describe("compileFinanceMoomooOrderIntent 23/5 session", () => {
       expect(explicit.intent.session).toBe("all");
     }
   });
+
+  it("compiles a marketable limit for 23/5 sessions even under an exact-quantity override", () => {
+    const overnight = compileFinanceMoomooOrderIntent({
+      ...base,
+      quantityOverride: 1,
+      market: { referencePrice: 100, referencePriceAt: "2026-12-29T02:00:00.000Z" },
+    });
+    expect(overnight.ok, JSON.stringify(overnight)).toBe(true);
+    if (overnight.ok) {
+      expect(overnight.intent.session).toBe("overnight");
+      expect(overnight.intent.orderType).toBe("limit");
+      expect(overnight.intent.limitPrice).toBeGreaterThan(100); // marketable buy limit
+      expect(overnight.intent.quantity).toBe(1);
+    }
+    const sell = compileFinanceMoomooOrderIntent({
+      ...base,
+      conclusion: {
+        ...base.conclusion,
+        direction: "sell",
+        invalidationPrice: 101,
+        targetPrice: 95,
+      },
+      quantityOverride: 1,
+      market: { referencePrice: 100, referencePriceAt: "2026-12-29T02:00:00.000Z" },
+    });
+    expect(sell.ok, JSON.stringify(sell)).toBe(true);
+    if (sell.ok) {
+      expect(sell.intent.orderType).toBe("limit");
+      expect(sell.intent.limitPrice).toBeLessThan(100); // marketable sell limit
+      expect(sell.intent.quantity).toBe(1);
+    }
+    const buy = compileFinanceMoomooOrderIntent({
+      ...base,
+      conclusion: { ...base.conclusion, direction: "buy", invalidationPrice: 99, targetPrice: 105 },
+      quantityOverride: 1,
+      market: { referencePrice: 100, referencePriceAt: "2026-12-29T02:00:00.000Z" },
+    });
+    expect(buy.ok, JSON.stringify(buy)).toBe(true);
+    if (buy.ok) {
+      expect(buy.intent.orderType).toBe("limit");
+      expect(buy.intent.limitPrice).toBeGreaterThan(100);
+      expect(buy.intent.quantity).toBe(1);
+    }
+  });
+
+  it("refuses closed and 20:00-21:00 ET maintenance pause observations, including explicit all", () => {
+    for (const at of ["2026-12-29T01:00:00.000Z", "2026-12-20T05:00:00.000Z"]) {
+      for (const session of [undefined, "all"] as const) {
+        const result = compileFinanceMoomooOrderIntent({
+          ...base,
+          market: { referencePrice: 100, referencePriceAt: at },
+          ...(session === undefined ? {} : { session }),
+        });
+        expect(result.ok, `${at} session=${session}`).toBe(false);
+      }
+    }
+  });
 });
 
 describe("compileFinanceMoomooOrderIntent entry ceiling", () => {
@@ -262,7 +321,7 @@ describe("compileFinanceMoomooOrderIntent entry ceiling", () => {
       targetPrice: 103,
       horizonDays: 1,
     },
-    market: { referencePrice: 100, referencePriceAt: observedAt },
+    market: { referencePrice: 100, referencePriceAt: rthObservedAt },
     equity: 1_000_000,
     strategyClass: "A" as const,
     mode: "paper" as const,
@@ -313,7 +372,7 @@ describe("paper entry clamp parity between Alpaca and moomoo compilers", () => {
         targetPrice: 103,
         horizonDays: 1,
       },
-      market: { referencePrice: 100, referencePriceAt: observedAt },
+      market: { referencePrice: 100, referencePriceAt: rthObservedAt },
       equity: 1_000_000,
       strategyClass: "A" as const,
       budget: {

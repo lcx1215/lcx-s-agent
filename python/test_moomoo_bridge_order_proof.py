@@ -90,6 +90,7 @@ def _place(bridge):
             "orderType": "limit",
             "quantity": 51,
             "limitPrice": 529.03,
+            "session": "rth",
             "mode": "paper",
         }
     )
@@ -135,7 +136,13 @@ def check_235_sessions(bridge):
     sdk = bridge.SDK
     real = sdk.TrdEnv.REAL
     paper = sdk.TrdEnv.SIMULATE
-    assert bridge._resolve_order_session({}, real, "limit") == sdk.Session.RTH
+    assert bridge._resolve_order_session({"session": "rth"}, real, "limit") == sdk.Session.RTH
+    try:
+        bridge._resolve_order_session({}, real, "limit")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a missing session must never default to RTH")
     assert bridge._resolve_order_session({"session": "ETH"}, real, "limit") == sdk.Session.ETH
     assert (
         bridge._resolve_order_session({"session": "overnight"}, real, "limit")

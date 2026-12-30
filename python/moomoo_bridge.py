@@ -568,7 +568,9 @@ def _resolve_order_session(payload, trd_env, order_type):
     paper trading does not support irregular hours. Refusing here avoids sending an order the
     venue would reject while leaving an unresolved claim that locks the account.
     """
-    raw = str(payload.get("session") or "rth").strip().lower()
+    raw = str(payload.get("session") or "").strip().lower()
+    if not raw:
+        raise ValueError("trading session is required; refusing to default to RTH")
     if raw not in ORDER_SESSIONS:
         raise ValueError("unsupported trading session: %s" % raw)
     if raw != "rth" and trd_env == SDK.TrdEnv.SIMULATE:

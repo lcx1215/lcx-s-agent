@@ -27,7 +27,7 @@ function mockBridge(result: MoomooOrderResult): MoomooBridge & {
     })),
     placeProtection: vi.fn(
       async (
-        instrument: string,
+        _instrument: string,
         quantity: number,
         stopPrice: number,
         _signal: AbortSignal,

@@ -1,3 +1,4 @@
+import { financeEtClock, financeUsEquityPhaseOfClock } from "./finance-cycle-schedule.js";
 /**
  * Moomoo venue call site: conclusion -> readiness gate -> compiled intent -> moomoo order -> receipt.
  *
@@ -124,15 +125,32 @@ export type FinanceMoomooRunResult = Readonly<
 export function compileFinanceMoomooOrderIntent(
   request: FinanceMoomooRunRequest,
 ): FinanceIntentCompilationResult {
+  // NYSE Arca Rule 7.34-E(T)(b)(1): an order without a session designation is rejected.
+  // Refusing here prevents a closed/pause observation from silently defaulting to RTH
+  // in the Python bridge and dispatching a stale-hours order.
+  const observedAt = Date.parse(request.market.referencePriceAt);
+  const clock = Number.isFinite(observedAt) ? financeEtClock(new Date(observedAt)) : undefined;
+  const phase = clock ? financeUsEquityPhaseOfClock(clock) : undefined;
+  if (phase === "closed" || phase === "maintenance_pause") {
+    return {
+      ok: false,
+      refusals: [
+        "refuse: US market is closed or in the 20:00-21:00 ET maintenance pause at the observed quote time; no order session",
+      ],
+    };
+  }
+  const session =
+    request.session ?? financeMoomooSessionForObservation(request.market.referencePriceAt);
+  if (session === undefined) {
+    return {
+      ok: false,
+      refusals: ["refuse: no US order session for the observed quote time"],
+    };
+  }
   return compileExecutionIntent({
     conclusion: request.conclusion,
     market: request.market,
-    ...(request.session === undefined
-      ? (() => {
-          const derived = financeMoomooSessionForObservation(request.market.referencePriceAt);
-          return derived === undefined ? {} : { session: derived };
-        })()
-      : { session: request.session }),
+    session,
     equity: request.equity,
     ...(request.maxEntryNotional === undefined
       ? {}
