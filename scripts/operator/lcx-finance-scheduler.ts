@@ -368,10 +368,13 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
   // OAuth liveness evidence fresh (including futu CLI) without touching any gate or order.
   // `--no-source-heartbeat` remains as the explicit opt-out.
   let sourceHeartbeatEnabled = true;
-  let nightResearchReviewEnabled = true;
+  // Expensive 10-stage research DAG produced no adoptable plan (2026-12-29/30: 10 CNY
+  // spent, allGatesPassed never reached). Default off; the deterministic lane plus the
+  // direct LLM approval seat (`tradeDecisionReviewer`) carry decisions at ~1 call/candidate.
+  let nightResearchReviewEnabled = false;
   let nightTuningEnabled = true;
   let researchResumeEnabled = true;
-  let premarketResearchEnabled = true;
+  let premarketResearchEnabled = false;
   let nightUniverseRefreshEnabled = true;
   let worldResearchEnabled = true;
   const seen = new Set<string>();
@@ -3873,7 +3876,10 @@ async function fire(context: CycleContext, mode: Mode, slotKey: string = mode): 
   // request is exactly the opposite and must run it.
   const intentSkipsResearch = pendingIntent?.intent.kind === "rebalance";
   const research =
-    mode === "day" && context.options.researchPlan && !intentSkipsResearch
+    mode === "day" &&
+    context.options.premarketResearchEnabled &&
+    context.options.researchPlan &&
+    !intentSkipsResearch
       ? dayPreflightProgressFailure
         ? failedDayResearchPreflight("read_failed", dayPreflightProgressFailure.error)
         : await runDayResearchPreflight({
@@ -5428,6 +5434,7 @@ async function runTradingTickOnAccountLane(
             : {}),
           venue: tickVenueLabel,
           instrument,
+          muse: true,
           intervalSeconds: context.options.intraday.intervalSeconds,
           feed: context.options.intraday.feed,
           openingRangeBars: context.options.intraday.openingRangeBars,

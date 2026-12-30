@@ -1043,9 +1043,13 @@ export async function executeFinanceIntradayDecision(params: {
     const protectiveExit =
       shortCover ||
       (input.action === "sell" &&
-        ["opening_range_stop", "reward_target", "pre_close", "opening_range_flip_exit"].includes(
-          input.reason,
-        ));
+        [
+          "opening_range_stop",
+          "reward_target",
+          "pre_close",
+          "opening_range_flip_exit",
+          "muse_position_sigma",
+        ].includes(input.reason));
     let capitalBudget: FinanceStrategyCapitalBudget | undefined;
     let portfolioPlanRef: string | undefined;
     let capitalBudgetFailure = "plan_read";

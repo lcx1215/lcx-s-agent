@@ -147,6 +147,8 @@ export type FinanceIntradayMonitorOptions = Readonly<{
    */
   strategyContracts?: readonly FinanceIntradayActiveRuleContract[];
   scope?: FinanceIntradayMonitorScope;
+  /** Enable the deterministic MUSE position-sigma radar alongside opening-range signals. */
+  muse?: boolean;
   now?: Date;
   signal?: AbortSignal;
   sync?: typeof syncAlpacaIntradayBars;
@@ -480,6 +482,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
         openingRangeBars: observed.openingRangeBars,
         rewardRisk: observed.rewardRisk,
         direction: observed.direction,
+        muse: options.muse,
         ...(observed.preCloseExitEnabled ? { marketOpenAt: marketSession.openAt } : {}),
       }),
       datasetHeadRef: intraday.headRef,
@@ -744,6 +747,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
       openingRangeBars: contract.openingRangeBars,
       rewardRisk: contract.rewardRisk,
       direction: contract.direction,
+      muse: options.muse,
       ...(contract.preCloseExitEnabled ? { marketOpenAt: marketSession.openAt } : {}),
       ...(position && entryDecision
         ? {

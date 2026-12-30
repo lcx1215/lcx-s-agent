@@ -128,6 +128,7 @@ export type FinanceIntradayTradeDecisionCandidate = Readonly<{
   signalReason:
     | "opening_range_breakout"
     | "opening_range_breakdown"
+    | "muse_position_sigma"
     | "opening_range_stop"
     | "reward_target"
     | "pre_close"

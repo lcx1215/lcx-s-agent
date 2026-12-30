@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { FinanceIntradayBar } from "./finance-intraday-ledger.js";
 import { evaluateFinanceIntradaySignal } from "./finance-intraday-signal.js";
+import { computeMuseRadar } from "./finance-muse-radar.js";
 
 function bars(closes: readonly number[]): FinanceIntradayBar[] {
   const base = Date.parse("2026-01-05T14:30:00Z");
@@ -270,5 +271,25 @@ it("keeps the real VCSH missing 13:55 slot from expanding the opening range", ()
       missingBarStarts: ["2026-10-01T13:55:00.000Z"],
       expectedEndAt: "2026-10-01T14:00:00.000Z",
     },
+  });
+});
+
+describe("MUSE position-sigma intraday radar", () => {
+  it("emits a deterministic mean-reversion buy when price sits below the EMA midline", () => {
+    // 25 flat bars then a 1.5 ATR drop: price below midline, positive position sigma.
+    const input = bars([...Array(25).fill(100), 97]);
+    const radar = computeMuseRadar(input);
+    expect(radar).toBeDefined();
+    expect(radar!.positionSigma).toBeGreaterThan(0.5);
+    const signal = evaluateFinanceIntradaySignal({ bars: input, muse: true });
+    expect(signal).toMatchObject({
+      action: "buy",
+      reason: "muse_position_sigma",
+      executionAuthority: "none",
+    });
+    expect(signal.stopPrice).toBeLessThan(signal.referencePrice);
+    expect(signal.targetPrice).toBeGreaterThan(signal.referencePrice);
+    // Without opt-in, the existing opening-range rule is unchanged.
+    expect(evaluateFinanceIntradaySignal({ bars: input }).reason).toBe("no_trigger");
   });
 });

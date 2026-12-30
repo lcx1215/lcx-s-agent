@@ -247,6 +247,7 @@ export const FinanceIntradayDecisionInput = z
     reason: z.enum([
       "opening_range_breakout",
       "opening_range_breakdown",
+      "muse_position_sigma",
       "opening_range_stop",
       "reward_target",
       "pre_close",
@@ -299,6 +300,7 @@ const IntradayReviewCandidateSchema = z
     signalReason: z.enum([
       "opening_range_breakout",
       "opening_range_breakdown",
+      "muse_position_sigma",
       "opening_range_stop",
       "reward_target",
       "pre_close",
