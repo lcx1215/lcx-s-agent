@@ -184,6 +184,8 @@ export type MoomooOpenOrder = {
   orderType?: "market" | "limit" | "stop" | "stop_limit";
   /** Trigger price for a stop order when the venue reports it. */
   stopPrice?: number;
+  /** Limit price of a stop-limit order when the venue reports it. */
+  limitPrice?: number;
 };
 
 /** The seam every moomoo consumer depends on. Injectable for tests. */
@@ -191,12 +193,13 @@ export interface MoomooBridge {
   placeOrder(intent: FinanceExecutionIntent, signal: AbortSignal): Promise<MoomooOrderResult>;
   /** Cancel one working order and prove its final state. */
   cancelOrder?(orderId: string, signal: AbortSignal): Promise<MoomooOrderResult>;
-  /** Place a GTC sell stop for an existing long position. */
+  /** Place a GTC 23/5-capable sell stop-limit for an existing long position. */
   placeProtection?(
     instrument: string,
     quantity: number,
     stopPrice: number,
     signal: AbortSignal,
+    limitPrice?: number,
   ): Promise<MoomooProtectionOrder>;
   getAccount(signal: AbortSignal): Promise<MoomooAccountSnapshot>;
   getPositions(signal: AbortSignal): Promise<MoomooPosition[]>;
@@ -378,10 +381,17 @@ export class MoomooBridgeClient implements MoomooBridge {
     quantity: number,
     stopPrice: number,
     signal: AbortSignal,
+    limitPrice?: number,
   ): Promise<MoomooProtectionOrder> {
     return (await this.request(
       "place_protection",
-      { instrument, quantity, stopPrice, mode: this.mode },
+      {
+        instrument,
+        quantity,
+        stopPrice,
+        mode: this.mode,
+        ...(limitPrice === undefined ? {} : { limitPrice }),
+      },
       signal,
     )) as MoomooProtectionOrder;
   }

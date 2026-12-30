@@ -3121,6 +3121,15 @@ export async function runFinanceDailyCycle(
       // Veto enforcement applies to every review-capable venue, not just Alpaca. Without
       // this, a moomoo review could veto a candidate but the order would still dispatch.
       if (params.venue === "alpaca" || params.venue === "moomoo") {
+        // Paper treats model review as advisory (f4176d2bb4); real money does not. The
+        // model is the approval brain: without a completed review there is no authority
+        // to place live orders, even when the deterministic rule lane produced the plan.
+        if (params.moomooMode === "live" && tradeDecisionReview.status !== "completed") {
+          refusals.push(
+            item.instrument + ": model review unavailable; refusing live venue placement",
+          );
+          continue;
+        }
         const candidateId = reviewCandidateId(item);
         if (tradeDecisionReview.status === "completed" && !reviewCandidateById.has(candidateId)) {
           refusals.push(

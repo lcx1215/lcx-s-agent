@@ -755,6 +755,7 @@ export function createFinanceMoomooCycleController(options: {
                   stopPrice: order.stopPrice!,
                   orderType:
                     order.orderType === "stop_limit" ? ("stop_limit" as const) : ("stop" as const),
+                  ...(order.limitPrice === undefined ? {} : { limitPrice: order.limitPrice }),
                 })),
               }),
           openOrderIds: workingOrderIds,
