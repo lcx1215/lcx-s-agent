@@ -21,9 +21,11 @@ import { readFinanceBarLedger } from "./finance-bar-ledger.js";
 import { readFinanceBrokerReconciliation } from "./finance-broker-reconciliation.js";
 import { resolveFinanceCredentialEnv } from "./finance-credential-env.js";
 import {
-  DEFAULT_FINANCE_CYCLE_SLOTS,
   FINANCE_TRADING_WEEKDAYS,
+  financeCycleSlotKey,
+  financeCycleSlotsForVenue,
   financeEtClock,
+  isFinanceCycleSlotDue,
 } from "./finance-cycle-schedule.js";
 import {
   financeUsEquitySessionBounds,
@@ -608,18 +610,22 @@ export async function readFinanceLinkHealth(
   // A verified exchange holiday has no due slots (the resident scheduler skips them too);
   // an unverified calendar year stays due rather than declaring the loop healthy by silence.
   const sessionDateVerified = isFinanceUsEquitySessionDate(schedulerClock.date) !== false;
-  const dueSlots = DEFAULT_FINANCE_CYCLE_SLOTS.filter(
-    (slot) =>
-      sessionDateVerified &&
-      FINANCE_TRADING_WEEKDAYS.includes(schedulerClock.weekday) &&
-      schedulerClock.minutes >= slot.hour * 60 + slot.minute,
+  const slots = financeCycleSlotsForVenue(options.venue);
+  const dueSlots = slots.filter((slot) =>
+    slot.phase !== undefined
+      ? isFinanceCycleSlotDue(slot, schedulerClock, lastFired)
+      : sessionDateVerified &&
+        FINANCE_TRADING_WEEKDAYS.includes(schedulerClock.weekday) &&
+        schedulerClock.minutes >= slot.hour * 60 + slot.minute,
   );
-  const unresolvedDueSlots = dueSlots.filter(
-    (slot) =>
-      lastFired[slot.mode] !== schedulerClock.date ||
-      lastSucceeded[slot.mode] !== schedulerClock.date ||
-      lastStatus[slot.mode] !== "succeeded",
-  );
+  const unresolvedDueSlots = dueSlots.filter((slot) => {
+    const key = financeCycleSlotKey(slot);
+    return (
+      lastFired[key] !== schedulerClock.date ||
+      lastSucceeded[key] !== schedulerClock.date ||
+      lastStatus[key] !== "succeeded"
+    );
+  });
   const lastRunDate =
     typeof schedulerState?.lastRun?.firedAt === "string" &&
     Number.isFinite(Date.parse(schedulerState.lastRun.firedAt))

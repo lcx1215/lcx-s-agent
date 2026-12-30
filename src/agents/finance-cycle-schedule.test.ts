@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_FINANCE_CYCLE_SLOTS,
+  FINANCE_235_LIVE_CYCLE_SLOTS,
   financeClosedDatesFor,
+  financeCycleSlotKey,
+  financeCycleSlotsForVenue,
   financeEtClock,
   financeUsEquityMarketPhase,
   financeUsEquityNewRiskPhaseIssue,
@@ -267,12 +270,12 @@ describe("23/5 trade-date attribution, phase gate and slot dedup", () => {
     expect(financeUsEquityTradeDate(new Date("2026-12-26T03:00:00.000Z"))).toBe("2026-12-25"); // Fri 22:00 ET closed
   });
 
-  it("permits new-risk dispatch only in the two venue-supported phases", () => {
+  it("permits 23/5 new-risk phases and refuses only the pause and closure", () => {
     expect(financeUsEquityNewRiskPhaseIssue("regular_session")).toBeNull();
     expect(financeUsEquityNewRiskPhaseIssue("global_afterhours")).toBeNull();
+    expect(financeUsEquityNewRiskPhaseIssue("global_overnight")).toBeNull();
+    expect(financeUsEquityNewRiskPhaseIssue("global_premarket")).toBeNull();
     expect(financeUsEquityNewRiskPhaseIssue("maintenance_pause")).toBe("maintenance_pause");
-    expect(financeUsEquityNewRiskPhaseIssue("global_overnight")).toBe("unverified_session");
-    expect(financeUsEquityNewRiskPhaseIssue("global_premarket")).toBe("unverified_session");
     expect(financeUsEquityNewRiskPhaseIssue("closed")).toBe("closed");
   });
 
@@ -293,5 +296,60 @@ describe("23/5 trade-date attribution, phase gate and slot dedup", () => {
         { day: "2026-12-28" },
       ),
     ).toBe(false);
+  });
+
+  describe("23/5 live slots (paper stays RTH-only)", () => {
+    it("keeps paper on the two regular-session slots and enables 23/5 only on live", () => {
+      expect(financeCycleSlotsForVenue("moomoo:paper")).toBe(DEFAULT_FINANCE_CYCLE_SLOTS);
+      expect(financeCycleSlotsForVenue("alpaca:paper")).toBe(DEFAULT_FINANCE_CYCLE_SLOTS);
+      expect(financeCycleSlotsForVenue("moomoo:live")).toBe(FINANCE_235_LIVE_CYCLE_SLOTS);
+      expect(financeCycleSlotsForVenue("moomoo")).toBe(FINANCE_235_LIVE_CYCLE_SLOTS);
+      expect(new Set(FINANCE_235_LIVE_CYCLE_SLOTS.map(financeCycleSlotKey)).size).toBe(
+        FINANCE_235_LIVE_CYCLE_SLOTS.length,
+      );
+    });
+
+    it("fires in every 23/5 phase and never in the 20:00-21:00 pause or weekend closure", () => {
+      const cases = [
+        { at: "2026-12-28T03:00:00Z", id: "overnight_early" }, // Sun 22:00 ET (week opens)
+        { at: "2026-12-29T07:00:00Z", id: "overnight_late" }, // Mon 02:00 ET
+        { at: "2026-12-29T12:00:00Z", id: "premarket" }, // Mon 07:00 ET
+        { at: "2026-12-29T15:00:00Z", id: "day" }, // Mon 10:00 ET
+        { at: "2026-12-29T22:30:00Z", id: "night" }, // Mon 17:30 ET
+        { at: "2026-12-29T23:30:00Z", id: "afterhours" }, // Mon 18:30 ET
+        { at: "2026-12-30T03:00:00Z", id: "overnight_early" }, // Mon 22:00 ET
+      ];
+      for (const { at, id } of cases) {
+        const clock = financeEtClock(new Date(at));
+        // A late start can owe earlier slots in the same phase (e.g. 17:30 night + 18:30
+        // afterhours at 18:30 ET); each named slot must be due, never in pause/closure.
+        expect(
+          FINANCE_235_LIVE_CYCLE_SLOTS.filter((slot) => isFinanceCycleSlotDue(slot, clock, {})).map(
+            financeCycleSlotKey,
+          ),
+          `at=${at}`,
+        ).toContain(id);
+      }
+      // Mon 20:30 ET pause and Fri 22:00 ET / Sat 10:00 ET closure admit no slot.
+      for (const at of ["2026-12-29T01:30:00Z", "2026-12-26T03:00:00Z", "2026-12-27T15:00:00Z"]) {
+        const clock = financeEtClock(new Date(at));
+        expect(
+          FINANCE_235_LIVE_CYCLE_SLOTS.filter((slot) => isFinanceCycleSlotDue(slot, clock, {})),
+          `at=${at}`,
+        ).toEqual([]);
+      }
+    });
+
+    it("dedups each live slot independently by ET calendar date", () => {
+      const clock = financeEtClock(new Date("2026-12-30T03:00:00Z")); // Tue 22:00 ET
+      const afterFirst = FINANCE_235_LIVE_CYCLE_SLOTS.filter((slot) =>
+        isFinanceCycleSlotDue(slot, clock, { overnight_early: clock.date }),
+      ).map(financeCycleSlotKey);
+      expect(afterFirst).toEqual([]);
+      const overnightSlot = FINANCE_235_LIVE_CYCLE_SLOTS.find(
+        (slot) => financeCycleSlotKey(slot) === "overnight_early",
+      ) as FinanceCycleSlot;
+      expect(isFinanceCycleSlotDue(overnightSlot, clock, { day: clock.date })).toBe(true);
+    });
   });
 });

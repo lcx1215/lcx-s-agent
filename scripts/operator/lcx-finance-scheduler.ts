@@ -48,10 +48,11 @@ import {
 import { caseflowFingerprint } from "../../src/agents/finance-caseflow.js";
 import { resolveFinanceCredentialEnv } from "../../src/agents/finance-credential-env.js";
 import {
-  DEFAULT_FINANCE_CYCLE_SLOTS,
   FINANCE_MARKET_TZ,
   FINANCE_TRADING_WEEKDAYS,
   financeClosedDatesFor,
+  financeCycleSlotKey,
+  financeCycleSlotsForVenue,
   financeEtClock,
   financeUsEquityMarketPhase,
   financeUsEquityNewRiskPhaseIssue,
@@ -3750,7 +3751,7 @@ export function financeDayRetryEligibility(
   });
 }
 
-async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
+async function fire(context: CycleContext, mode: Mode, slotKey: string = mode): Promise<boolean> {
   if (context.signal.aborted) {
     return false;
   }
@@ -3772,7 +3773,11 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   const startedAt = Date.now();
   const state = readFinanceSchedulerState(directory);
   const firedEtDate = financeEtClock(new Date(startedAt)).date;
-  const recovered = reconcileStaleSchedulerRunningState(state, firedEtDate);
+  const recovered = reconcileStaleSchedulerRunningState(
+    state,
+    firedEtDate,
+    effectiveCycleSlots(context).map(financeCycleSlotKey),
+  );
   if (recovered.length > 0) {
     process.stderr.write(
       `cycle recovered: stale running ${recovered
@@ -3781,9 +3786,10 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     );
     writeFinanceSchedulerState(directory, state);
   }
-  const intentPending = mode === "day" && readPendingFinanceIntent(directory) !== undefined;
+  const intentPending =
+    mode === "day" && slotKey === "day" && readPendingFinanceIntent(directory) !== undefined;
   const retry =
-    mode === "day" && state.lastFired.day === firedEtDate
+    mode === "day" && slotKey === "day" && state.lastFired.day === firedEtDate
       ? financeDayRetryEligibility(state, firedEtDate, startedAt)
       : undefined;
   const attempt = {
@@ -3827,16 +3833,16 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
       `cycle retry: day ${attempt.etDate} failed before the venue (${retry.reason}); one autonomous retry\n`,
     );
   }
-  if (state.lastStatus[mode] === "running") {
+  if (state.lastStatus[slotKey] === "running") {
     process.stderr.write(
-      `cycle blocked: ${mode} is still marked running for ET ${state.lastFired[mode] ?? "unknown"}; the previous attempt must be reconciled before replay\n`,
+      `cycle blocked: ${slotKey} is still marked running for ET ${state.lastFired[slotKey] ?? "unknown"}; the previous attempt must be reconciled before replay\n`,
     );
     return false;
   }
   // Persist before spawning, for both scheduled and manual attempts. A crash is
   // uncertain execution, not permission to repeat a possible venue action.
-  state.lastFired[mode] = attempt.etDate;
-  state.lastStatus[mode] = "running";
+  state.lastFired[slotKey] = attempt.etDate;
+  state.lastStatus[slotKey] = "running";
   state.lastRun = { ...attempt, status: "running" };
   writeFinanceSchedulerState(directory, state);
   let dayPreflightProgressFailure: { error: unknown } | undefined;
@@ -4451,9 +4457,9 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   };
 
   if (record.ok) {
-    state.lastSucceeded[mode] = attempt.etDate;
+    state.lastSucceeded[slotKey] = attempt.etDate;
   }
-  state.lastStatus[mode] = record.status;
+  state.lastStatus[slotKey] = record.status;
   state.lastRun = record;
   writeFinanceSchedulerState(directory, state);
   fs.appendFileSync(path.join(directory, RUNS_LOG), `${JSON.stringify(record)}\n`);
@@ -5617,18 +5623,30 @@ async function runTradingTickOnAccountLane(
   }
 }
 
+/** Effective venue after a standing moomoo switch; paper stays RTH-only, live gets 23/5 slots. */
+function effectiveCycleSlots(context: CycleContext) {
+  const args = applyMoomooVenueSwitch(
+    context.options.extraArgs,
+    readMoomooVenueSwitch(context.root.directory),
+  );
+  const index = args.indexOf("--venue");
+  return financeCycleSlotsForVenue(index < 0 ? undefined : args[index + 1]);
+}
+
 function scheduledCycleDue(context: CycleContext): boolean {
   const clock = financeEtClock(new Date());
   const state = readFinanceSchedulerState(context.root.directory);
-  return DEFAULT_FINANCE_CYCLE_SLOTS.some(
+  const slots = effectiveCycleSlots(context);
+  return slots.some(
     (slot) =>
       isFinanceCycleSlotDue(slot, clock, state.lastFired) ||
       // The pending autonomous retry is a due cycle for this guard: the intraday tick must
       // not start an order while the retrying day cycle is about to read the same book.
-      (slot.mode === "day" &&
+      (financeCycleSlotKey(slot) === "day" &&
         clock.minutes >= slot.hour * 60 + slot.minute &&
         financeDayRetryEligibility(state, clock.date, Date.now()).allowed) ||
-      (slot.mode === "day" && readPendingFinanceIntent(context.root.directory) !== undefined),
+      (financeCycleSlotKey(slot) === "day" &&
+        readPendingFinanceIntent(context.root.directory) !== undefined),
   );
 }
 
@@ -5850,7 +5868,7 @@ async function tick(context: CycleContext): Promise<void> {
   // before the fixed slots so a day wake becomes today's attempt and the slot dedupes
   // through the existing lastFired guard instead of firing twice.
   await runDueFinanceWakes(context);
-  for (const slot of DEFAULT_FINANCE_CYCLE_SLOTS) {
+  for (const slot of effectiveCycleSlots(context)) {
     if (context.signal.aborted) {
       break;
     }
@@ -5863,16 +5881,16 @@ async function tick(context: CycleContext): Promise<void> {
     // never be consulted (2026-12-08: the 10:00 ET attempt degraded to maintenance and the
     // session stayed at zero until a human ran the cycle).
     const intentDue =
-      slot.mode === "day" &&
+      financeCycleSlotKey(slot) === "day" &&
       !isFinanceCycleSlotDue(slot, clock, state.lastFired) &&
       readPendingFinanceIntent(context.root.directory) !== undefined;
     const retryDue =
-      slot.mode === "day" &&
+      financeCycleSlotKey(slot) === "day" &&
       !isFinanceCycleSlotDue(slot, clock, state.lastFired) &&
       clock.minutes >= slot.hour * 60 + slot.minute &&
       financeDayRetryEligibility(state, clock.date, Date.now()).allowed;
     if (intentDue || retryDue || isFinanceCycleSlotDue(slot, clock, state.lastFired)) {
-      await fire(context, slot.mode);
+      await fire(context, slot.mode, financeCycleSlotKey(slot));
     }
   }
   // Recovery has its existing bounded child and must not delay an already-due phase.
@@ -6975,6 +6993,17 @@ function inspectFinanceRuntimeIdentity(directory: string) {
   };
 }
 
+function readStatusVenue(directory: string): string | undefined {
+  try {
+    const status = JSON.parse(
+      fs.readFileSync(path.join(directory, "resident-status.json"), "utf8"),
+    ) as { venue?: unknown };
+    return typeof status.venue === "string" ? status.venue : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Date()) {
   const state = readFinanceSchedulerState(root.directory);
   const clock = financeEtClock(at);
@@ -7005,29 +7034,33 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
     progress: inspectFinanceSchedulerProgress(root.directory, pid, processPresent, at.getTime()),
     runtimeIdentity: inspectFinanceRuntimeIdentity(root.directory),
     executionHealthVerified: false,
-    slots: DEFAULT_FINANCE_CYCLE_SLOTS.map((slot) => ({
-      mode: slot.mode,
-      scheduledTime: `${String(slot.hour).padStart(2, "0")}:${String(slot.minute).padStart(2, "0")}`,
-      status:
-        state.lastStatus[slot.mode] === "running" && state.lastFired[slot.mode] !== clock.date
-          ? "reconciliation_required"
-          : state.lastFired[slot.mode] === clock.date
-            ? (state.lastStatus[slot.mode] ??
-              (state.lastSucceeded[slot.mode] === clock.date
-                ? "succeeded"
-                : "attempted_outcome_unknown"))
-            : !FINANCE_TRADING_WEEKDAYS.includes(clock.weekday)
-              ? "outside_schedule"
-              : isFinanceCycleSlotDue(slot, clock, state.lastFired)
-                ? "due_unattempted"
-                : "not_due",
-      researchFailureClass:
-        slot.mode === "day" && isObjectRecord(state.lastRun?.researchFailure)
-          ? String(state.lastRun.researchFailure.failureClass)
-          : null,
-      attemptedDate: state.lastFired[slot.mode] ?? null,
-      succeededDate: state.lastSucceeded[slot.mode] ?? null,
-    })),
+    slots: financeCycleSlotsForVenue(readStatusVenue(root.directory)).map((slot) => {
+      const key = financeCycleSlotKey(slot);
+      return {
+        mode: slot.mode,
+        id: key,
+        scheduledTime: `${String(slot.hour).padStart(2, "0")}:${String(slot.minute).padStart(2, "0")}`,
+        status:
+          state.lastStatus[key] === "running" && state.lastFired[key] !== clock.date
+            ? "reconciliation_required"
+            : state.lastFired[key] === clock.date
+              ? (state.lastStatus[key] ??
+                (state.lastSucceeded[key] === clock.date
+                  ? "succeeded"
+                  : "attempted_outcome_unknown"))
+              : !FINANCE_TRADING_WEEKDAYS.includes(clock.weekday) && slot.phase === undefined
+                ? "outside_schedule"
+                : isFinanceCycleSlotDue(slot, clock, state.lastFired)
+                  ? "due_unattempted"
+                  : "not_due",
+        researchFailureClass:
+          key === "day" && isObjectRecord(state.lastRun?.researchFailure)
+            ? String(state.lastRun.researchFailure.failureClass)
+            : null,
+        attemptedDate: state.lastFired[key] ?? null,
+        succeededDate: state.lastSucceeded[key] ?? null,
+      };
+    }),
     lastRun: state.lastRun
       ? {
           runId: state.lastRun.runId,

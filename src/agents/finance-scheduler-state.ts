@@ -110,9 +110,10 @@ export type SchedulerState = {
 export function reconcileStaleSchedulerRunningState(
   state: SchedulerState,
   etDate: string,
+  keys: readonly string[] = ["day", "night"],
 ): Array<{ mode: string; attemptedDate: string | null }> {
   const recovered: Array<{ mode: string; attemptedDate: string | null }> = [];
-  for (const mode of ["day", "night"] as const) {
+  for (const mode of keys) {
     if (state.lastStatus[mode] !== "running") {
       continue;
     }
