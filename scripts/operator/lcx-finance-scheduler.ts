@@ -241,13 +241,15 @@ const lastDiagnosticMonitorStatus = new Map<string, string>();
  * was never this ceiling (124 of 512 dispatched) but the per-job reservation; see
  * `finance-run-checkpoints.ts` for that fix.
  */
+// Bounded so the unattended LLM research conclusion costs a fraction of the old
+// 256-call / 512-API DAG while still producing a genuine model view to feed decisions.
 const FINANCE_RESEARCH_CHILD_BUDGET_ARGS = [
   "--max-api-calls",
-  "512",
+  "64",
   "--max-model-calls",
-  "256",
+  "12",
   "--run-timeout-ms",
-  "1800000",
+  "600000",
 ] as const;
 const UNIVERSE_SELECTION_SCRIPT = path.join(
   REPO_ROOT,
@@ -368,13 +370,13 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
   // OAuth liveness evidence fresh (including futu CLI) without touching any gate or order.
   // `--no-source-heartbeat` remains as the explicit opt-out.
   let sourceHeartbeatEnabled = true;
-  // Expensive 10-stage research DAG produced no adoptable plan (2026-12-29/30: 10 CNY
-  // spent, allGatesPassed never reached). Default off; the deterministic lane plus the
-  // direct LLM approval seat (`tradeDecisionReviewer`) carry decisions at ~1 call/candidate.
-  let nightResearchReviewEnabled = false;
+  // LLM research stays ON, but bounded to 12 model calls / 64 API calls (was 256/512),
+  // and its conclusion is fed into the direct approval seat. Turning research off entirely
+  // would leave only per-candidate veto with no model market view.
+  let nightResearchReviewEnabled = true;
   let nightTuningEnabled = true;
   let researchResumeEnabled = true;
-  let premarketResearchEnabled = false;
+  let premarketResearchEnabled = true;
   let nightUniverseRefreshEnabled = true;
   let worldResearchEnabled = true;
   const seen = new Set<string>();
@@ -1338,11 +1340,11 @@ async function runNightResearchReview(params: {
         "--native-tools",
         ...FINANCE_RESEARCH_CHILD_BUDGET_ARGS,
         "--max-concurrency",
-        "8",
+        "4",
         "--max-sources-per-job",
         "6",
         "--retry-attempts",
-        "2",
+        "1",
         "--execute-modules",
         "--write",
         "--scheduler-summary",
@@ -2101,11 +2103,11 @@ async function runDayResearchPreflight(params: {
         "--native-tools",
         ...FINANCE_RESEARCH_CHILD_BUDGET_ARGS,
         "--max-concurrency",
-        "8",
+        "4",
         "--max-sources-per-job",
         "6",
         "--retry-attempts",
-        "2",
+        "1",
         "--execute-modules",
         "--write",
         "--scheduler-summary",
@@ -5529,7 +5531,22 @@ async function runTradingTickOnAccountLane(
                 ),
               },
               tradeDecisionReviewer: createIntradayTradeDecisionReviewer(
-                context.options.researchPlan?.ask,
+                [
+                  context.options.researchPlan?.ask,
+                  (() => {
+                    const conclusion = readLatestResearchConclusion(
+                      context.root.directory,
+                      financeEtClock(new Date()).date,
+                    );
+                    return conclusion === undefined
+                      ? undefined
+                      : `LLM research conclusion (context only, no execution authority):\n${conclusion}`;
+                  })(),
+                ]
+                  .filter(
+                    (part): part is string => typeof part === "string" && part.trim().length > 0,
+                  )
+                  .join("\n\n"),
                 {
                   directory: context.root.directory,
                   accountId: context.intradayController.accountId,
@@ -6519,6 +6536,40 @@ export type PremarketResearchAttempt = Readonly<{
 
 function premarketAttemptStdoutPath(directory: string, etDate: string, attempt: number): string {
   return path.join(directory, `premarket-research-${etDate}.attempt-${attempt}.stdout.json`);
+}
+
+/**
+ * Read the newest genuine LLM research conclusion, if any, so the direct approval seat
+ * sees the model's own market view rather than only the static ask prompt. Zero extra
+ * model calls; unreviewed research stays context only, never execution authority.
+ */
+function readLatestResearchConclusion(directory: string, etDate: string): string | undefined {
+  for (const date of [etDate, financeEtClock(new Date(Date.now() - 86_400_000)).date]) {
+    for (let attempt = 5; attempt >= 1; attempt -= 1) {
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(
+          fs.readFileSync(premarketAttemptStdoutPath(directory, date, attempt), "utf8"),
+        ) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const direct = parsed.directAnswer as { answer?: unknown } | undefined;
+      const quarterly = parsed.quarterlyOutput as { directAnswer?: unknown } | undefined;
+      const quality = parsed.quality as { finalArtifact?: { answer?: unknown } } | undefined;
+      const raw =
+        (typeof direct?.answer === "string" ? direct.answer : undefined) ??
+        (typeof quarterly?.directAnswer === "string" ? quarterly.directAnswer : undefined) ??
+        (typeof quality?.finalArtifact?.answer === "string"
+          ? quality.finalArtifact.answer
+          : undefined);
+      const text = typeof raw === "string" ? raw.trim() : "";
+      if (text.length >= 40) {
+        return text.slice(0, 1200);
+      }
+    }
+  }
+  return undefined;
 }
 
 /**
