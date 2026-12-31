@@ -22,7 +22,7 @@ import path from "node:path";
 import {
   alignFinanceBacktestCloses,
   appendFinanceBacktestRecord,
-  countPersistedBacktestTrials,
+  readPersistedBacktestTrialKeys,
   runFinanceBacktestTrials,
   type FinanceBacktestMetric,
   type FinanceBacktestRecord,
@@ -396,7 +396,7 @@ export async function runBacktestLab(params: {
         ...(params.cumulativeTrials === undefined
           ? []
           : [
-              `DSR deflated over ${params.cumulativeTrials} durable recorded candidate trials; unrecorded manual trials are outside N.`,
+              `DSR deflated over ${params.cumulativeTrials} distinct recorded candidate×window trials; repeat evaluations of the same grid do not inflate N, and unrecorded manual trials are outside N.`,
             ]),
       ],
       now: () => now,
@@ -573,9 +573,14 @@ export async function runBacktestLabSweep(params: {
     windows,
     objectives,
   });
-  const priorTrials = await countPersistedBacktestTrials(params.directory);
-  const sweepTrials = objectives.length * windows.length * grid.candidates.length;
-  const cumulativeTrials = priorTrials + sweepTrials;
+  const trialKeys = await readPersistedBacktestTrialKeys(params.directory);
+  const priorTrials = trialKeys.size;
+  for (const window of windows) {
+    for (const candidate of grid.candidates) {
+      trialKeys.add(`${candidate.candidateId}|${window.fromDate}|${window.toDate}`);
+    }
+  }
+  const cumulativeTrials = trialKeys.size;
   const reports: BacktestLabReport[] = [];
   let savedRecords = 0;
   for (const objective of objectives) {

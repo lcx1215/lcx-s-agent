@@ -23,6 +23,9 @@ const HIGH_WIN_RATE = 0.75;
 const LOW_WIN_RATE = 0.25;
 const MATERIAL_EXCESS_PCT = 1.5;
 const FDR_ALPHA = 0.05;
+const HOLDOUT_FRACTION = 0.3;
+const MIN_HOLDOUT_SAMPLES = 3;
+const MIN_HOLDOUT_EXCESS_PCT = 0.25;
 const MAX_AGE_HOURS = 36;
 
 export type FinanceSelfClue = Readonly<{
@@ -32,6 +35,11 @@ export type FinanceSelfClue = Readonly<{
   evidence: readonly string[];
   /** Hash of the evidence strings; a different hash proves fresh evidence on reinstatement. */
   evidenceSha256: string;
+  holdout: Readonly<{
+    samples: number;
+    meanExcessPct: number;
+    agrees: boolean;
+  }>;
   falsifier: string;
   nextCheck: string;
 }>;
@@ -44,13 +52,21 @@ export type FinanceSelfClues = Readonly<{
   sampleSize: number;
   instruments: number;
   journalContext: Readonly<{ filled: number; refused: number }>;
-  /** Multiple-testing correction over the full eligible instrument family (HLZ 2016; BH 1995). */
+  /** Multiple-testing correction over the full eligible in-sample family (HLZ 2016; BH 1995). */
   multipleTesting: Readonly<{
     method: "benjamini_hochberg";
     alpha: number;
     instrumentsTested: number;
     rawSignificant: number;
     adjustedSignificant: number;
+  }>;
+  /** Chronological holdout untouched by discovery, guarding against in-sample decay (McLean & Pontiff 2016). */
+  validation: Readonly<{
+    method: "chronological_70_30_holdout";
+    inSampleRows: number;
+    holdoutRows: number;
+    holdoutFrom: string | null;
+    holdoutSurvivors: number;
   }>;
   clues: readonly FinanceSelfClue[];
   /** Set when the persisted artifact is too old to describe today's book. */
@@ -93,6 +109,16 @@ export function mineSelfClues(params: {
   journal: readonly Record<string, unknown>[];
   asOf: string;
 }): FinanceSelfClues {
+  // Chronological split: discovery (FDR + materiality) may touch only the earlier 70%;
+  // the latest 30% is a single untouched holdout, so an in-sample skew must persist forward
+  // before it becomes an open question.
+  const chronological = params.scored
+    .filter((row) => typeof row.asOf === "string" && typeof row.instrument === "string")
+    .toSorted((left, right) => String(left.asOf).localeCompare(String(right.asOf)));
+  const splitAt = Math.floor(chronological.length * (1 - HOLDOUT_FRACTION));
+  const inSample = chronological.slice(0, splitAt);
+  const holdout = chronological.slice(splitAt);
+  const holdoutFrom = holdout[0] ? shortDate(String(holdout[0].asOf)) : null;
   const groups = new Map<
     string,
     {
@@ -103,7 +129,7 @@ export function mineSelfClues(params: {
       last: string;
     }
   >();
-  for (const row of params.scored) {
+  for (const row of inSample) {
     const instrument = typeof row.instrument === "string" ? row.instrument.trim() : "";
     const asOf = typeof row.asOf === "string" ? row.asOf : "";
     if (!instrument || !asOf) {
@@ -179,12 +205,33 @@ export function mineSelfClues(params: {
           item.winRate <= LOW_WIN_RATE ||
           Math.abs(item.avgExcess) >= MATERIAL_EXCESS_PCT),
     )
+    .map((item) => {
+      const values = holdout
+        .filter((row) => String(row.instrument).trim() === item.instrument)
+        .map((row) => row.excessMovePct)
+        .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+      const meanExcessPct =
+        values.length > 0 ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
+      return {
+        ...item,
+        holdout: {
+          samples: values.length,
+          meanExcessPct,
+          agrees:
+            values.length >= MIN_HOLDOUT_SAMPLES &&
+            Math.sign(meanExcessPct) === Math.sign(item.avgExcess) &&
+            Math.abs(meanExcessPct) >= MIN_HOLDOUT_EXCESS_PCT,
+        },
+      };
+    })
+    .filter((item) => item.holdout.agrees)
     .toSorted(
       (left, right) =>
         Math.abs(right.avgExcess) - Math.abs(left.avgExcess) ||
         Math.abs(right.winRate - 0.5) - Math.abs(left.winRate - 0.5),
     )
     .slice(0, MAX_CLUES);
+  const holdoutSurvivors = candidates.length;
 
   const dated = params.scored
     .map((row) => (typeof row.asOf === "string" ? row.asOf : ""))
@@ -195,11 +242,13 @@ export function mineSelfClues(params: {
       ? `${shortDate(dated[0])}..${shortDate(dated.at(-1) ?? dated[0])}`
       : shortDate(params.asOf);
   const clues: FinanceSelfClue[] = candidates.map(
-    ({ instrument, stats, winRate, avgExcess, excessN, tStat, fdrQ }) => {
+    ({ instrument, stats, winRate, avgExcess, excessN, tStat, fdrQ, holdout: heldOut }) => {
       const pct = `${avgExcess >= 0 ? "+" : ""}${avgExcess.toFixed(3)}%`;
+      const holdoutPct = `${heldOut.meanExcessPct >= 0 ? "+" : ""}${heldOut.meanExcessPct.toFixed(3)}%`;
       const evidence = [
-        `${stats.wins}/${stats.n} scored outcomes with outcome=1 (${(winRate * 100).toFixed(0)}%).`,
-        `Mean excess move ${pct} over ${excessN} scored samples; two-sided t=${tStat.toFixed(2)}, BH-FDR q=${fdrQ.toFixed(4)} across ${eligible.length} eligible instruments (alpha=${FDR_ALPHA}).`,
+        `${stats.wins}/${stats.n} in-sample scored outcomes with outcome=1 (${(winRate * 100).toFixed(0)}%).`,
+        `Mean excess move ${pct} over ${excessN} in-sample samples; two-sided t=${tStat.toFixed(2)}, BH-FDR q=${fdrQ.toFixed(4)} across ${eligible.length} eligible instruments (alpha=${FDR_ALPHA}).`,
+        `Chronological holdout from ${holdoutFrom ?? "n/a"}: ${heldOut.samples} samples, mean excess ${holdoutPct} (same sign, |excess|>=${MIN_HOLDOUT_EXCESS_PCT}%).`,
         `Scored history window ${window}; source research-scored.jsonl (read-only).`,
       ];
       return {
@@ -207,9 +256,10 @@ export function mineSelfClues(params: {
         label:
           `Own scored outcomes for ${instrument}: ${stats.wins}/${stats.n} wins, ` +
           `mean excess ${pct} vs benchmark over ${shortDate(stats.first)}..${shortDate(stats.last)} ` +
-          `(BH-FDR q=${fdrQ.toFixed(4)}); explain this skew before generalising it`,
+          `(BH-FDR q=${fdrQ.toFixed(4)}, holdout ${holdoutPct}); explain this skew before generalising it`,
         evidence,
         evidenceSha256: createHash("sha256").update(evidence.join("\n")).digest("hex"),
+        holdout: heldOut,
         falsifier:
           "A small in-sample window, benchmark choice, scoring horizon, or a single regime can " +
           "produce this skew with no predictive edge; published predictors decay ~26% out of " +
@@ -238,6 +288,13 @@ export function mineSelfClues(params: {
       instrumentsTested: eligible.length,
       rawSignificant: correction?.rawSignificant ?? 0,
       adjustedSignificant: correction?.adjustedSignificant ?? 0,
+    },
+    validation: {
+      method: "chronological_70_30_holdout",
+      inSampleRows: inSample.length,
+      holdoutRows: holdout.length,
+      holdoutFrom,
+      holdoutSurvivors,
     },
     clues,
   };

@@ -1,7 +1,12 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   FINANCE_BACKTEST_RECORD_SCHEMA,
   alignFinanceBacktestCloses,
+  appendFinanceBacktestRecord,
+  countPersistedBacktestTrials,
   evaluateFinanceBacktestTrial,
   financeBacktestActivationIssue,
   judgeFinanceBacktestTrials,
@@ -299,6 +304,44 @@ describe("judgeFinanceBacktestTrials", () => {
     expect(cumulative.trials).toBe(120);
     expect(cumulative.expectedMaxSharpe).toBeGreaterThan(single.expectedMaxSharpe);
     expect(cumulative.deflatedSharpeRatio).toBeLessThan(single.deflatedSharpeRatio);
+  });
+});
+
+describe("countPersistedBacktestTrials", () => {
+  it("counts distinct candidate × window trials, so re-running the same grid does not inflate N", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lcx-bt-keys-"));
+    try {
+      const record = {
+        schemaVersion: FINANCE_BACKTEST_RECORD_SCHEMA as typeof FINANCE_BACKTEST_RECORD_SCHEMA,
+        recordId: "rec-1",
+        recordedAt: "2026-12-31T00:00:00.000Z",
+        benchmarkTrialId: "spy_buy_and_hold",
+        question: "q",
+        instruments: ["SPY"],
+        fromDate: "2016-02-01",
+        toDate: "2026-12-31",
+        costModel: { turnoverCostBps: 10, shortBorrowAnnualBps: 0 },
+        dataFingerprint: "fp",
+        trials: [
+          { trialId: "spy_buy_and_hold", metric: {} as never },
+          { trialId: "top1_vol26", metric: {} as never },
+          { trialId: "top4_vol26", metric: {} as never },
+        ],
+        caveats: [],
+      };
+      await appendFinanceBacktestRecord(dir, record);
+      expect(await countPersistedBacktestTrials(dir)).toBe(2);
+      await appendFinanceBacktestRecord(dir, { ...record, recordId: "rec-2" });
+      expect(await countPersistedBacktestTrials(dir)).toBe(2);
+      await appendFinanceBacktestRecord(dir, {
+        ...record,
+        recordId: "rec-3",
+        fromDate: "2023-01-01",
+      });
+      expect(await countPersistedBacktestTrials(dir)).toBe(4);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

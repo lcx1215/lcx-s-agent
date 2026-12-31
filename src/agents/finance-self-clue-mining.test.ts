@@ -25,11 +25,11 @@ describe("finance-self-clue-mining", () => {
   });
 
   it("emits falsifiable clues only for material enough samples, never directives", () => {
-    const scored = Array.from({ length: 10 }, (_, index) => ({
+    const scored = Array.from({ length: 20 }, (_, index) => ({
       instrument: "QQQ",
       asOf: `2026-12-${String(index + 1).padStart(2, "0")}T22:00:00.000Z`,
       outcome: index === 0 ? 1 : 0,
-      excessMovePct: -2.2,
+      excessMovePct: -2.2 + (index % 3) * 0.2,
     }));
     scored.push(
       { instrument: "TINY", asOf: "2026-12-01T22:00:00.000Z", outcome: 1, excessMovePct: 9 },
@@ -45,10 +45,12 @@ describe("finance-self-clue-mining", () => {
     expect(result.journalContext).toEqual({ filled: 1, refused: 1 });
     expect(result.multipleTesting.method).toBe("benjamini_hochberg");
     expect(result.multipleTesting.instrumentsTested).toBe(1);
+    expect(result.validation.method).toBe("chronological_70_30_holdout");
     expect(result.clues).toHaveLength(1);
     expect(result.clues[0].id).toBe("self:QQQ");
     expect(result.clues[0].evidenceSha256).toMatch(/^[a-f\d]{64}$/);
-    expect(result.clues[0].label).toContain("QQQ: 1/10 wins");
+    expect(result.clues[0].label).toContain("QQQ: 1/13 wins");
+    expect(result.clues[0].holdout.agrees).toBe(true);
     expect(result.clues[0].falsifier).toContain("no predictive edge");
     expect(result.clues[0].nextCheck).toContain("lcx-backtest-lab");
   });
@@ -70,16 +72,16 @@ describe("finance-self-clue-mining", () => {
   });
 
   it("applies BH-FDR across the whole eligible instrument family", () => {
-    const scored = Array.from({ length: 10 }, (_, index) => [
+    const scored = Array.from({ length: 20 }, (_, index) => [
       {
         instrument: "STRONG",
-        asOf: `2026-12-${String(index + 1).padStart(2, "0")}T00:00:00.000Z`,
+        asOf: `2026-11-${String(index + 1).padStart(2, "0")}T00:00:00.000Z`,
         outcome: 1,
         excessMovePct: 3.5 + (index % 3) * 0.2,
       },
       {
         instrument: "WEAK",
-        asOf: `2026-12-${String(index + 1).padStart(2, "0")}T00:00:00.000Z`,
+        asOf: `2026-11-${String(index + 1).padStart(2, "0")}T00:00:00.000Z`,
         outcome: 1,
         excessMovePct: index % 2 === 0 ? 0.15 : -0.15,
       },
@@ -88,6 +90,19 @@ describe("finance-self-clue-mining", () => {
     expect(result.multipleTesting.instrumentsTested).toBe(2);
     expect(result.clues.map((clue) => clue.id)).toEqual(["self:STRONG"]);
     expect(result.clues[0].evidence.join(" ")).toContain("BH-FDR q=");
+  });
+
+  it("rejects an in-sample skew that reverses on the untouched chronological holdout", () => {
+    const scored = Array.from({ length: 20 }, (_, index) => ({
+      instrument: "TLT",
+      asOf: `2026-12-${String(index + 1).padStart(2, "0")}T22:00:00.000Z`,
+      outcome: index < 14 ? 0 : 1,
+      excessMovePct: (index < 14 ? 3.0 : -2.0) + (index % 3) * 0.2,
+    }));
+    const result = mineSelfClues({ scored, journal: [], asOf: "2026-12-31T00:00:00.000Z" });
+    expect(result.multipleTesting.adjustedSignificant).toBe(1);
+    expect(result.validation.holdoutSurvivors).toBe(0);
+    expect(result.clues).toEqual([]);
   });
 
   it("injects own-trade open questions into the research ask without changing the no-clue path", () => {

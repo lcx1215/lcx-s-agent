@@ -610,31 +610,50 @@ export async function appendFinanceBacktestRecord(
 
 /**
  * Count candidate trials already recorded in the durable backtest log (excluding each record's
- * benchmark). This is the N for multiple-testing deflation across sweeps, per Harvey & Liu (2015).
+ * benchmark), keyed by (trialId, window) so re-running an unchanged grid does NOT inflate N.
+ *
+ * Naively summing every persisted record makes N grow by one full grid every night until no
+ * candidate can ever clear the deflated-Sharpe bar — a slow-motion research deadlock, not
+ * multiple-testing control. Harvey & Liu (2015) require a judgment on how many distinct tests
+ * were conducted; re-measuring the same candidate on the same window is not a new test.
  */
-export async function countPersistedBacktestTrials(directory: string): Promise<number> {
+export async function readPersistedBacktestTrialKeys(directory: string): Promise<Set<string>> {
   const dir = join(directory, BACKTEST_RECORDS_SUBDIR);
   let entries: string[];
   try {
     entries = await readdir(dir);
   } catch {
-    return 0;
+    return new Set<string>();
   }
-  let total = 0;
+  const keys = new Set<string>();
   for (const entry of entries) {
     if (!entry.endsWith(".json")) {
       continue;
     }
     try {
       const parsed = JSON.parse(await readFile(join(dir, entry), "utf8")) as FinanceBacktestRecord;
-      if (parsed.schemaVersion === FINANCE_BACKTEST_RECORD_SCHEMA && Array.isArray(parsed.trials)) {
-        total += Math.max(0, parsed.trials.length - 1);
+      if (
+        parsed.schemaVersion !== FINANCE_BACKTEST_RECORD_SCHEMA ||
+        !Array.isArray(parsed.trials)
+      ) {
+        continue;
+      }
+      for (const trial of parsed.trials) {
+        if (trial.trialId === parsed.benchmarkTrialId) {
+          continue;
+        }
+        keys.add(`${trial.trialId}|${parsed.fromDate}|${parsed.toDate}`);
       }
     } catch {
       // One malformed file must not erase the rest of the search log.
     }
   }
-  return total;
+  return keys;
+}
+
+/** Number of distinct candidate × window trials in the durable backtest log. */
+export async function countPersistedBacktestTrials(directory: string): Promise<number> {
+  return (await readPersistedBacktestTrialKeys(directory)).size;
 }
 
 /** Read every persisted record tagged with `ruleId`, most recent first by `recordedAt`. */
