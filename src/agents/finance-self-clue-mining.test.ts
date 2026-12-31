@@ -44,6 +44,8 @@ describe("finance-self-clue-mining", () => {
     expect(result.executionAuthority).toBe("none");
     expect(result.journalContext).toEqual({ filled: 1, refused: 1 });
     expect(result.clues).toHaveLength(1);
+    expect(result.clues[0].id).toBe("self:QQQ");
+    expect(result.clues[0].evidenceSha256).toMatch(/^[a-f\d]{64}$/);
     expect(result.clues[0].label).toContain("QQQ: 1/10 wins");
     expect(result.clues[0].falsifier).toContain("no predictive edge");
     expect(result.clues[0].nextCheck).toContain("lcx-backtest-lab");

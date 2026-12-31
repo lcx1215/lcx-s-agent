@@ -45,6 +45,11 @@ import {
   FinanceAccountReadError,
   financeReadFailureDiagnostic,
 } from "../../src/agents/finance-alpaca-safety-transport.js";
+import {
+  readAlphaLifecycle,
+  reconcileAlphaLifecycle,
+} from "../../src/agents/finance-alpha-lifecycle.js";
+import { runBacktestLabSweep } from "../../src/agents/finance-backtest-lab.js";
 import { caseflowFingerprint } from "../../src/agents/finance-caseflow.js";
 import { resolveFinanceCredentialEnv } from "../../src/agents/finance-credential-env.js";
 import {
@@ -2206,6 +2211,34 @@ function runNightTuning(params: {
  * A failure here must not take the night cycle down, but it must not vanish
  * either: the result is returned and written into the run receipt.
  */
+/**
+ * Refresh full-history backtest evidence before the night strategy-iteration gate reads it.
+ * Zero model calls and zero network: local bar-ledger only, bounded to one sweep per night
+ * settlement. A lab failure is returned explicitly, never treated as a passing verdict.
+ */
+async function runBacktestLabStage(params: { directory: string; firedAt: string }) {
+  try {
+    const { reports, savedRecords, bundlePath } = await runBacktestLabSweep({
+      directory: params.directory,
+      persistRecords: true,
+      now: () => new Date(params.firedAt),
+    });
+    return Object.freeze({
+      ok: true,
+      status: "completed",
+      savedRecords,
+      shortlist: reports.flatMap((report) => report.shortlist),
+      bundlePath,
+    });
+  } catch (error) {
+    return Object.freeze({
+      ok: false,
+      status: "failed",
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 async function runStrategyIterationStage(params: { directory: string; firedAt: string }) {
   try {
     const result = await runStrategyIteration({
@@ -4248,6 +4281,10 @@ async function fire(context: CycleContext, mode: Mode, slotKey: string = mode): 
   // gated on settlement (there must be a new outcome to learn from) but not on
   // nightTuningEnabled: the owner asked for the system to iterate its own paper
   // strategy, and that switch has been off.
+  const backtestSweep =
+    settlement && mode === "night"
+      ? await runBacktestLabStage({ directory, firedAt: attempt.firedAt })
+      : undefined;
   const strategyIteration =
     settlement && mode === "night"
       ? await runStrategyIterationStage({ directory, firedAt: attempt.firedAt })
@@ -4467,6 +4504,7 @@ async function fire(context: CycleContext, mode: Mode, slotKey: string = mode): 
     ...(intradayCloseCapture ? { intradayCloseCapture } : {}),
     ...(universeSelection ? { universeSelection } : {}),
     ...(tuningLifecycle ? { tuningLifecycle } : {}),
+    ...(backtestSweep ? { backtestSweep } : {}),
     ...(strategyIteration ? { strategyIteration } : {}),
     ...(nightLearning === undefined ? {} : { nightLearning }),
     ...(settlement?.sampleSource ? { nightSampleSourceRead: settlement.sampleSource } : {}),
@@ -6739,6 +6777,13 @@ export async function startPremarketResearch(
   // so an operator who never asked for this keeps their text byte-for-byte and the target
   // extraction from the ask is untouched.
   const selfClues = buildSelfClues(root.directory, new Date());
+  const alphaLifecycle = reconcileAlphaLifecycle({
+    directory: root.directory,
+    active: selfClues.clues.map((clue) => ({
+      id: clue.id,
+      evidenceSha256: clue.evidenceSha256,
+    })),
+  });
   try {
     writeSelfClues(root.directory, selfClues);
   } catch (error) {
@@ -6825,7 +6870,7 @@ export async function startPremarketResearch(
               id: `finance-self-clues:${etDate}`,
               source: "finance-self-clue-mining",
               timestamp: premarketAsOf,
-              text: JSON.stringify(clues),
+              text: JSON.stringify({ ...clues, alphaLifecycle }),
             },
           ];
     })(),
@@ -7104,6 +7149,14 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
       return inspection.available
         ? { available: true as const, ...inspection.provenance }
         : inspection;
+    })(),
+    alphaLifecycle: (() => {
+      const entries = [...readAlphaLifecycle(root.directory).values()];
+      return {
+        active: entries.filter((entry) => entry.action !== "retired").length,
+        retired: entries.filter((entry) => entry.action === "retired").length,
+        reinstated: entries.filter((entry) => entry.action === "reinstated").length,
+      };
     })(),
     executionHealthVerified: false,
     slots: financeCycleSlotsForVenue(readStatusVenue(root.directory)).map((slot) => {

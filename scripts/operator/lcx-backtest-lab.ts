@@ -9,6 +9,7 @@
  *
  * The shortlist is a RECOMMENDATION with attached backtest records tagged by ruleId — it
  * does not declare or activate anything. The strategy-iteration gate consumes those records.
+ * The resident night stage calls the same `runBacktestLabSweep` owner.
  *
  * Usage:
  *   node --import tsx scripts/operator/lcx-backtest-lab.ts [--objectives cagr,sharpe,max_drawdown]
@@ -16,27 +17,13 @@
  *        [--top-n 1 --vol 0.26 --base-rule-id trend_risk_normalised_v2] [--cost-bps 10]
  *        [--json] [--apply-records]
  */
-import fs from "node:fs/promises";
-import path from "node:path";
-import {
-  alignFinanceBacktestCloses,
-  appendFinanceBacktestRecord,
-} from "../../src/agents/finance-backtest-engine.js";
 import {
   BACKTEST_LAB_OBJECTIVES,
-  planBacktestLabGrid,
-  planDefaultWindows,
-  runBacktestLab,
+  runBacktestLabSweep,
   type BacktestLabObjective,
   type BacktestLabReport,
 } from "../../src/agents/finance-backtest-lab.js";
-import { readFinanceBarLedger } from "../../src/agents/finance-bar-ledger.js";
 import { resolveFinanceStateDir } from "../../src/agents/finance-state-dir.js";
-import { TREND_BACKTEST_WARMUP_CLOSES } from "../../src/agents/finance-trend-backtest-signal.js";
-
-const UNIVERSE = ["SPY", "QQQ", "IWM", "EFA", "EEM", "TLT", "GLD", "DBC"] as const;
-const BAR_ORIGIN = "sina-us-eod-history";
-const REPORTS_DIR = "backtest-lab";
 
 function valueAfter(args: readonly string[], flag: string): string | undefined {
   const index = args.indexOf(flag);
@@ -89,8 +76,8 @@ function renderReport(report: BacktestLabReport): string {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const objectives = parseObjectives(valueAfter(args, "--objectives"));
-  const toDate = valueAfter(args, "--to-date") ?? new Date().toISOString().slice(0, 10);
-  const fromDate = valueAfter(args, "--from-date") ?? "2016-02-01";
+  const toDate = valueAfter(args, "--to-date");
+  const fromDate = valueAfter(args, "--from-date");
   const recentYears = Number(valueAfter(args, "--recent-years") ?? "3");
   const topN = Number(valueAfter(args, "--top-n") ?? "1");
   const volTarget = Number(valueAfter(args, "--vol") ?? "0.26");
@@ -111,97 +98,19 @@ async function main(): Promise<void> {
   }
 
   const { directory } = resolveFinanceStateDir();
-  const ledger = await readFinanceBarLedger(directory, {
-    instruments: [...UNIVERSE],
-    source: { origin: BAR_ORIGIN },
-  });
-  const byInstrument = new Map<string, { date: string; close: number }[]>();
-  // source filter above already restricts to BAR_ORIGIN; the parser rejects other bases.
-  for (const bar of ledger.bars) {
-    const list = byInstrument.get(bar.instrument) ?? [];
-    list.push({ date: bar.date, close: bar.close });
-    byInstrument.set(bar.instrument, list);
-  }
-  for (const instrument of UNIVERSE) {
-    if (!byInstrument.has(instrument)) {
-      throw new Error(`no ${BAR_ORIGIN} bars for ${instrument}`);
-    }
-  }
-  const { dates, closes } = alignFinanceBacktestCloses(byInstrument);
-  if (dates.length < TREND_BACKTEST_WARMUP_CLOSES + 60) {
-    throw new Error(`insufficient aligned history: ${dates.length} bars`);
-  }
-  const windows = planDefaultWindows({ fromDate, toDate, recentYears });
-  const grid = planBacktestLabGrid({
-    currentTopN: topN,
-    currentVolTarget: volTarget,
+  const { bundle, reports, savedRecords, bundlePath } = await runBacktestLabSweep({
+    directory,
+    objectives,
+    ...(fromDate === undefined ? {} : { fromDate }),
+    ...(toDate === undefined ? {} : { toDate }),
+    recentYears,
+    topN,
+    volTarget,
     baseRuleId,
-    windows,
-    objectives,
-  });
-
-  const reports: BacktestLabReport[] = [];
-  let savedRecords = 0;
-  for (const objective of objectives) {
-    const { report, records } = await runBacktestLab({
-      objective,
-      grid,
-      dates,
-      closesByInstrument: closes,
-      costModel: { turnoverCostBps: costBps, shortBorrowAnnualBps: 0 },
-      evaluationStartIndex: Math.min(
-        dates.length - 1,
-        Math.max(
-          TREND_BACKTEST_WARMUP_CLOSES,
-          dates.findIndex((date) => date >= fromDate),
-        ),
-      ),
-    });
-    reports.push(report);
-    if (persistRecords) {
-      for (const record of records) {
-        // Tag each candidate's record with its own ruleId so the activation gate can find it.
-        for (const candidate of grid.candidates) {
-          const tagged = record.trials.some((trial) => trial.trialId === candidate.candidateId);
-          if (tagged) {
-            // Each candidate needs its own recordId — otherwise repeated appends of one
-            // recordId overwrite the same file and only the last ruleId survives.
-            await appendFinanceBacktestRecord(directory, {
-              ...record,
-              recordId: `${record.recordId}-${candidate.candidateId}`,
-              ruleId: candidate.ruleId,
-              ruleTrialId: candidate.candidateId,
-            });
-            savedRecords += 1;
-          }
-        }
-      }
-    }
-  }
-
-  const bundle = {
-    schemaVersion: "lcx_finance_backtest_lab_bundle_v1",
-    generatedAt: new Date().toISOString(),
-    universe: [...UNIVERSE],
-    objectives,
-    fromDate,
-    toDate,
     costBps,
-    grid: {
-      windows,
-      candidates: grid.candidates.map((candidate) => ({
-        candidateId: candidate.candidateId,
-        ruleId: candidate.ruleId,
-        topN: candidate.topN,
-        volTarget: candidate.volTarget,
-      })),
-    },
-    reports,
-  };
-  const outDir = path.join(directory, REPORTS_DIR);
-  await fs.mkdir(outDir, { recursive: true });
-  const outPath = path.join(outDir, `lab-${new Date().toISOString().replace(/[:.]/gu, "-")}.json`);
-  await fs.writeFile(outPath, `${JSON.stringify(bundle, null, 2)}\n`, "utf8");
+    persistRecords,
+    writeBundle: true,
+  });
 
   if (json) {
     process.stdout.write(`${JSON.stringify(bundle, null, 2)}\n`);
@@ -210,7 +119,7 @@ async function main(): Promise<void> {
       console.log(renderReport(report));
       console.log("");
     }
-    console.log(`persisted lab bundle: ${outPath}`);
+    console.log(`persisted lab bundle: ${bundlePath}`);
     console.log(`persisted backtest records: ${savedRecords}`);
   }
 }

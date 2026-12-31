@@ -17,6 +17,8 @@
  * from quant-math-foundations.ts via the backtest engine — there is no second
  * implementation of "is this edge real" here.
  */
+import fs from "node:fs/promises";
+import path from "node:path";
 import {
   alignFinanceBacktestCloses,
   appendFinanceBacktestRecord,
@@ -472,4 +474,136 @@ export async function runBacktestLab(params: {
   });
 
   return { report, records };
+}
+
+/**
+ * One shared sweep owner for both the manual CLI and the resident night stage.
+ *
+ * Runs every (objective x window x candidate) over the same aligned local closes and cost
+ * model, optionally persists ruleId-tagged backtest records for the activation gate, and
+ * returns the shortlist as a recommendation only. Zero model calls, zero network.
+ */
+export async function runBacktestLabSweep(params: {
+  directory: string;
+  objectives?: readonly BacktestLabObjective[];
+  fromDate?: string;
+  toDate?: string;
+  recentYears?: number;
+  topN?: number;
+  volTarget?: number;
+  baseRuleId?: string;
+  costBps?: number;
+  persistRecords?: boolean;
+  writeBundle?: boolean;
+  now?: () => Date;
+}): Promise<{
+  bundle: {
+    schemaVersion: "lcx_finance_backtest_lab_bundle_v1";
+    generatedAt: string;
+    universe: readonly string[];
+    objectives: readonly BacktestLabObjective[];
+    fromDate: string;
+    toDate: string;
+    costBps: number;
+    grid: {
+      windows: readonly BacktestLabWindow[];
+      candidates: readonly {
+        candidateId: string;
+        ruleId: string;
+        topN: number;
+        volTarget: number;
+      }[];
+    };
+    reports: readonly BacktestLabReport[];
+  };
+  reports: readonly BacktestLabReport[];
+  savedRecords: number;
+  bundlePath?: string;
+}> {
+  const now = (params.now ?? (() => new Date()))();
+  const toDate = params.toDate ?? now.toISOString().slice(0, 10);
+  const fromDate = params.fromDate ?? "2016-02-01";
+  const recentYears = params.recentYears ?? 3;
+  const topN = params.topN ?? 1;
+  const volTarget = params.volTarget ?? 0.26;
+  const baseRuleId = params.baseRuleId ?? "trend_risk_normalised_v2";
+  const costBps = params.costBps ?? 10;
+  const objectives = params.objectives ?? BACKTEST_LAB_OBJECTIVES;
+  const { dates, closesByInstrument } = await loadLocalBacktestCloses({
+    directory: params.directory,
+  });
+  if (dates.length < TREND_BACKTEST_WARMUP_CLOSES + 60) {
+    throw new Error(`insufficient aligned history: ${dates.length} bars`);
+  }
+  const windows = planDefaultWindows({ fromDate, toDate, recentYears });
+  const grid = planBacktestLabGrid({
+    currentTopN: topN,
+    currentVolTarget: volTarget,
+    baseRuleId,
+    windows,
+    objectives,
+  });
+  const reports: BacktestLabReport[] = [];
+  let savedRecords = 0;
+  for (const objective of objectives) {
+    const { report, records } = await runBacktestLab({
+      objective,
+      grid,
+      dates,
+      closesByInstrument,
+      costModel: { turnoverCostBps: costBps, shortBorrowAnnualBps: 0 },
+      evaluationStartIndex: Math.min(
+        dates.length - 1,
+        Math.max(
+          TREND_BACKTEST_WARMUP_CLOSES,
+          dates.findIndex((date) => date >= fromDate),
+        ),
+      ),
+      now: () => now,
+    });
+    reports.push(report);
+    if (params.persistRecords) {
+      for (const record of records) {
+        for (const candidate of grid.candidates) {
+          if (!record.trials.some((trial) => trial.trialId === candidate.candidateId)) {
+            continue;
+          }
+          await appendFinanceBacktestRecord(params.directory, {
+            ...record,
+            recordId: `${record.recordId}-${candidate.candidateId}`,
+            ruleId: candidate.ruleId,
+            ruleTrialId: candidate.candidateId,
+          });
+          savedRecords += 1;
+        }
+      }
+    }
+  }
+  const bundle = {
+    schemaVersion: "lcx_finance_backtest_lab_bundle_v1" as const,
+    generatedAt: now.toISOString(),
+    universe: DEFAULT_LAB_UNIVERSE,
+    objectives,
+    fromDate,
+    toDate,
+    costBps,
+    grid: {
+      windows,
+      candidates: grid.candidates.map((candidate) => ({
+        candidateId: candidate.candidateId,
+        ruleId: candidate.ruleId,
+        topN: candidate.topN,
+        volTarget: candidate.volTarget,
+      })),
+    },
+    reports,
+  };
+  let bundlePath: string | undefined;
+  if (params.writeBundle) {
+    const outDir = path.join(params.directory, "backtest-lab");
+    await fs.mkdir(outDir, { recursive: true });
+    bundlePath = path.join(outDir, `lab-${now.toISOString().replace(/[:.]/gu, "-")}.json`);
+    await fs.writeFile(bundlePath, `${JSON.stringify(bundle, null, 2)}\n`, "utf8");
+  }
+  return { bundle, reports, savedRecords, ...(bundlePath ? { bundlePath } : {}) };
 }

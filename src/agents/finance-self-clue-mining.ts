@@ -7,6 +7,7 @@
  * never a direction, never execution authority, never a backtested claim of edge.
  */
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -23,9 +24,12 @@ const MATERIAL_EXCESS_PCT = 1.5;
 const MAX_AGE_HOURS = 36;
 
 export type FinanceSelfClue = Readonly<{
+  /** Date-independent so an append-only alpha lifecycle can track retirement/reinstatement. */
   id: string;
   label: string;
   evidence: readonly string[];
+  /** Hash of the evidence strings; a different hash proves fresh evidence on reinstatement. */
+  evidenceSha256: string;
   falsifier: string;
   nextCheck: string;
 }>;
@@ -145,17 +149,19 @@ export function mineSelfClues(params: {
       : shortDate(params.asOf);
   const clues: FinanceSelfClue[] = candidates.map(({ instrument, stats, winRate, avgExcess }) => {
     const pct = `${avgExcess >= 0 ? "+" : ""}${avgExcess.toFixed(3)}%`;
+    const evidence = [
+      `${stats.wins}/${stats.n} scored outcomes with outcome=1 (${(winRate * 100).toFixed(0)}%).`,
+      `Mean excess move ${pct} over ${stats.excessN} scored samples with excessMovePct.`,
+      `Scored history window ${window}; source research-scored.jsonl (read-only).`,
+    ];
     return {
-      id: `self:${instrument}:${shortDate(params.asOf)}`,
+      id: `self:${instrument}`,
       label:
         `Own scored outcomes for ${instrument}: ${stats.wins}/${stats.n} wins, ` +
         `mean excess ${pct} vs benchmark over ${shortDate(stats.first)}..${shortDate(stats.last)}; ` +
         `explain this skew before generalising it`,
-      evidence: [
-        `${stats.wins}/${stats.n} scored outcomes with outcome=1 (${(winRate * 100).toFixed(0)}%).`,
-        `Mean excess move ${pct} over ${stats.excessN} scored samples with excessMovePct.`,
-        `Scored history window ${window}; source research-scored.jsonl (read-only).`,
-      ],
+      evidence,
+      evidenceSha256: createHash("sha256").update(evidence.join("\n")).digest("hex"),
       falsifier:
         "A small in-sample window, benchmark choice, scoring horizon, or a single regime can " +
         "produce this skew with no predictive edge; out-of-sample or attribution evidence that " +
@@ -222,7 +228,8 @@ export function readSelfClues(params: {
         typeof clue.id === "string" &&
         typeof clue.label === "string" &&
         typeof clue.falsifier === "string" &&
-        Array.isArray(clue.evidence),
+        Array.isArray(clue.evidence) &&
+        typeof clue.evidenceSha256 === "string",
     )
   ) {
     return undefined;
