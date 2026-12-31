@@ -68,6 +68,7 @@ import {
   universeSnapshotSessionIsCurrent,
 } from "../../src/agents/finance-cycle-schedule.js";
 import { refreshFinanceEodBarsAndMarks } from "../../src/agents/finance-daily-cycle.js";
+import { inspectFinanceEvidencePlane } from "../../src/agents/finance-evidence-plane.js";
 import { FINANCE_RISK_BUDGET_ANY_INSTRUMENT } from "../../src/agents/finance-execution-adapter.js";
 import { FinanceExecutionSafetyFactsError } from "../../src/agents/finance-execution-safety.js";
 import { runFutuQuoteHeartbeat } from "../../src/agents/finance-futu-quote-heartbeat.js";
@@ -6777,12 +6778,23 @@ export async function startPremarketResearch(
   // so an operator who never asked for this keeps their text byte-for-byte and the target
   // extraction from the ask is untouched.
   const selfClues = buildSelfClues(root.directory, new Date());
+  const plane = await inspectFinanceEvidencePlane(root.directory);
   const alphaLifecycle = reconcileAlphaLifecycle({
     directory: root.directory,
     active: selfClues.clues.map((clue) => ({
       id: clue.id,
       evidenceSha256: clue.evidenceSha256,
     })),
+    ...(plane.backtest
+      ? {
+          evidencePlane: {
+            dataFingerprint: plane.backtest.dataFingerprint,
+            costBps: plane.backtest.costBps,
+            ...(plane.statistics ? { discoveryAsOf: plane.statistics.asOf } : {}),
+            ...(plane.backtest.recordId ? { backtestRecordId: plane.backtest.recordId } : {}),
+          },
+        }
+      : {}),
   });
   try {
     writeSelfClues(root.directory, selfClues);

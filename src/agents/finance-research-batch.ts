@@ -22,6 +22,7 @@ import { saveJsonFile } from "../infra/json-file.js";
 import { readFinanceBarLedger, type FinanceBar } from "./finance-bar-ledger.js";
 import { chartStructureSignal, computeChartStructure } from "./finance-chart-structure.js";
 import { resolveFinanceCredentialEnv } from "./finance-credential-env.js";
+import { readLatestFinanceBacktestRecord } from "./finance-evidence-plane.js";
 import {
   defaultEvidenceWindow,
   parseAvPublishedAgeDays,
@@ -935,6 +936,19 @@ export async function runResearchBatch(
   ) {
     discovery = runOpportunityDiscovery(peerBars, asOf);
     const stateDir = resolveFinanceStateDir({ directory: params.directory }).directory;
+    // Declare the same bar-ledger/cost plane the backtest desk uses so statistical
+    // candidates and macro verdicts can be compared on one basis.
+    const backtest = readLatestFinanceBacktestRecord(stateDir);
+    if (backtest) {
+      discovery = {
+        ...discovery,
+        evidencePlaneRef: {
+          dataFingerprint: backtest.dataFingerprint,
+          costBps: backtest.costModel.turnoverCostBps,
+          backtestRecordId: backtest.recordId,
+        },
+      };
+    }
     mkdirSync(stateDir, { recursive: true });
     // Atomic replace: `readOpportunityDiscovery` treats a truncated JSON file as "no discovery",
     // which would silently drop the day's scan on a crash mid-write.

@@ -38,6 +38,12 @@ export type FinanceDiscovery = Readonly<{
   pairs: readonly PairOpportunity[];
   anomalies: readonly MarketAnomaly[];
   relations: readonly StatisticalFinding[];
+  /** Shared bar-ledger/cost plane declared by the latest canonical backtest record. */
+  evidencePlaneRef?: Readonly<{
+    dataFingerprint: string;
+    costBps: number;
+    backtestRecordId: string;
+  }>;
   /** Set when the persisted artifact is too old to describe today's market. */
   note?: string;
 }>;

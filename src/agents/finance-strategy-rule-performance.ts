@@ -18,6 +18,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
+import { readLatestFinanceBacktestRecordForRule } from "./finance-backtest-engine.js";
 import {
   OUTCOME_CORRELATION_FLOOR,
   SHRINK_Z,
@@ -88,6 +89,16 @@ export type FinanceStrategyRulePerformanceEntry = Readonly<{
   /** Always in [0, 1]; this owner never widens an allocation. */
   suggestedWeightMultiplier: number;
   reasons: readonly string[];
+  /** Latest full-history backtest verdict for this rule, linking micro attribution to macro evidence. */
+  backtestEvidence?: Readonly<{
+    recordId: string;
+    recordedAt: string;
+    dataFingerprint: string;
+    costBps: number;
+    winnerTrialId?: string;
+    ruleTrialId?: string;
+    selectionLikelyNoise?: boolean;
+  }>;
 }>;
 
 export type FinanceStrategyRulePerformance = Readonly<{
@@ -467,16 +478,42 @@ export async function buildFinanceStrategyRulePerformanceFromState(params: {
                 (params.venue === undefined || receipt.venue === params.venue),
             ),
           );
+    const base = buildFinanceStrategyRulePerformance({
+      asOf: params.asOf,
+      rules: ruleRead.ledger.rules,
+      receipts: positionRead.receipts,
+      positions: performancePositions,
+      ...(params.accountId === undefined ? {} : { accountId: params.accountId }),
+      ...(params.venue === undefined ? {} : { venue: params.venue }),
+    });
+    // Link each rule's realised-outcome attribution to the same bar-ledger/cost plane its
+    // activation gate uses, so macro backtest and micro attribution can be read together.
+    const rules = await Promise.all(
+      base.rules.map(async (entry) => {
+        const record = await readLatestFinanceBacktestRecordForRule(params.directory, entry.ruleId);
+        return record === undefined
+          ? entry
+          : {
+              ...entry,
+              backtestEvidence: {
+                recordId: record.recordId,
+                recordedAt: record.recordedAt,
+                dataFingerprint: record.dataFingerprint,
+                costBps: record.costModel.turnoverCostBps,
+                ...(record.verdict?.winnerTrialId
+                  ? { winnerTrialId: record.verdict.winnerTrialId }
+                  : {}),
+                ...(record.ruleTrialId ? { ruleTrialId: record.ruleTrialId } : {}),
+                ...(record.verdict?.selectionLikelyNoise === undefined
+                  ? {}
+                  : { selectionLikelyNoise: record.verdict.selectionLikelyNoise }),
+              },
+            };
+      }),
+    );
     return {
       status: "read",
-      performance: buildFinanceStrategyRulePerformance({
-        asOf: params.asOf,
-        rules: ruleRead.ledger.rules,
-        receipts: positionRead.receipts,
-        positions: performancePositions,
-        ...(params.accountId === undefined ? {} : { accountId: params.accountId }),
-        ...(params.venue === undefined ? {} : { venue: params.venue }),
-      }),
+      performance: { ...base, rules },
     };
   } catch (error) {
     return {

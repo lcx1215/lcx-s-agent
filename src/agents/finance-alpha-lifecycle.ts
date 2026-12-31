@@ -28,6 +28,13 @@ export type AlphaLifecycleEntry = Readonly<{
   action: AlphaLifecycleAction;
   reason: string;
   evidenceSha256: string;
+  /** The shared statistics/backtest plane current at the moment of this decision. */
+  evidencePlane?: Readonly<{
+    dataFingerprint: string;
+    costBps: number;
+    backtestRecordId?: string;
+    discoveryAsOf?: string;
+  }>;
 }>;
 
 export type AlphaLifecycleResult = Readonly<{
@@ -63,7 +70,8 @@ export function readAlphaLifecycle(directory: string): Map<string, AlphaLifecycl
         typeof parsed.action === "string" &&
         typeof parsed.evidenceSha256 === "string" &&
         typeof parsed.at === "string" &&
-        typeof parsed.reason === "string"
+        typeof parsed.reason === "string" &&
+        (parsed.evidencePlane === undefined || isRecord(parsed.evidencePlane))
       ) {
         latest.set(parsed.alphaId, parsed as unknown as AlphaLifecycleEntry);
       }
@@ -79,6 +87,7 @@ export function reconcileAlphaLifecycle(params: {
   directory: string;
   active: readonly Readonly<{ id: string; evidenceSha256: string }>[];
   at?: string;
+  evidencePlane?: AlphaLifecycleEntry["evidencePlane"];
 }): AlphaLifecycleResult {
   const at = params.at ?? new Date().toISOString();
   const prior = readAlphaLifecycle(params.directory);
@@ -102,6 +111,7 @@ export function reconcileAlphaLifecycle(params: {
     action,
     reason,
     evidenceSha256,
+    ...(params.evidencePlane ? { evidencePlane: params.evidencePlane } : {}),
   });
 
   for (const [alphaId, item] of activeById) {
