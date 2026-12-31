@@ -131,6 +131,10 @@ import {
 import { runFinancePositionMarkingPass } from "../../src/agents/finance-position-marking.js";
 import { createFinanceRealtimeSourceRegistry } from "../../src/agents/finance-realtime-source-registry.js";
 import { buildFinanceReflectionCycle } from "../../src/agents/finance-reflection-cycle.js";
+import {
+  formatResearchConclusionObjective,
+  inspectLatestResearchConclusion,
+} from "../../src/agents/finance-research-conclusion.js";
 import { buildFinanceHistoricalResearchFeedback } from "../../src/agents/finance-research-evidence.js";
 import {
   financeResearchPortfolioAbstentionSchema,
@@ -5534,13 +5538,16 @@ async function runTradingTickOnAccountLane(
                 [
                   context.options.researchPlan?.ask,
                   (() => {
-                    const conclusion = readLatestResearchConclusion(
+                    const clock = financeEtClock(new Date());
+                    const inspection = inspectLatestResearchConclusion(
                       context.root.directory,
-                      financeEtClock(new Date()).date,
+                      clock.date,
+                      financeEtClock(new Date(Date.now() - 86_400_000)).date,
+                      FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS,
                     );
-                    return conclusion === undefined
-                      ? undefined
-                      : `LLM research conclusion (context only, no execution authority):\n${conclusion}`;
+                    return inspection.available
+                      ? formatResearchConclusionObjective(inspection)
+                      : undefined;
                   })(),
                 ]
                   .filter(
@@ -6539,40 +6546,6 @@ function premarketAttemptStdoutPath(directory: string, etDate: string, attempt: 
 }
 
 /**
- * Read the newest genuine LLM research conclusion, if any, so the direct approval seat
- * sees the model's own market view rather than only the static ask prompt. Zero extra
- * model calls; unreviewed research stays context only, never execution authority.
- */
-function readLatestResearchConclusion(directory: string, etDate: string): string | undefined {
-  for (const date of [etDate, financeEtClock(new Date(Date.now() - 86_400_000)).date]) {
-    for (let attempt = 5; attempt >= 1; attempt -= 1) {
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(
-          fs.readFileSync(premarketAttemptStdoutPath(directory, date, attempt), "utf8"),
-        ) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      const direct = parsed.directAnswer as { answer?: unknown } | undefined;
-      const quarterly = parsed.quarterlyOutput as { directAnswer?: unknown } | undefined;
-      const quality = parsed.quality as { finalArtifact?: { answer?: unknown } } | undefined;
-      const raw =
-        (typeof direct?.answer === "string" ? direct.answer : undefined) ??
-        (typeof quarterly?.directAnswer === "string" ? quarterly.directAnswer : undefined) ??
-        (typeof quality?.finalArtifact?.answer === "string"
-          ? quality.finalArtifact.answer
-          : undefined);
-      const text = typeof raw === "string" ? raw.trim() : "";
-      if (text.length >= 40) {
-        return text.slice(0, 1200);
-      }
-    }
-  }
-  return undefined;
-}
-
-/**
  * Read one attempt's captured stdout. A compact failure is the only shape that
  * qualifies for a resume: the child writes a receipt only after the research ran, so
  * "failed" proves nothing downstream (theses, strategy drafts) was persisted.
@@ -7091,6 +7064,19 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
         : "no_process_observed",
     progress: inspectFinanceSchedulerProgress(root.directory, pid, processPresent, at.getTime()),
     runtimeIdentity: inspectFinanceRuntimeIdentity(root.directory),
+    // Visibility for the approval-seat context: attested LLM conclusion provenance only,
+    // never the deterministic fallback brief and never execution authority.
+    researchConclusion: (() => {
+      const inspection = inspectLatestResearchConclusion(
+        root.directory,
+        clock.date,
+        financeEtClock(new Date(at.getTime() - 86_400_000)).date,
+        FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS,
+      );
+      return inspection.available
+        ? { available: true as const, ...inspection.provenance }
+        : inspection;
+    })(),
     executionHealthVerified: false,
     slots: financeCycleSlotsForVenue(readStatusVenue(root.directory)).map((slot) => {
       const key = financeCycleSlotKey(slot);

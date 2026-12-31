@@ -78,6 +78,11 @@ import { readFinancePositionLedger } from "../../src/agents/finance-position-led
 import { createProtectiveStopPriceLookup } from "../../src/agents/finance-protective-stop.js";
 import { buildReflection } from "../../src/agents/finance-reflection.js";
 import { runResearchBatch } from "../../src/agents/finance-research-batch.js";
+import {
+  formatResearchConclusionObjective,
+  inspectLatestResearchConclusion,
+  type ResearchConclusionProvenance,
+} from "../../src/agents/finance-research-conclusion.js";
 
 /**
  * Symbol -> annualised volatility, written by `lcx-protection-coverage-plan.ts`.
@@ -1701,6 +1706,7 @@ export async function runFinanceDailyCycleOperator(
       }
       let reviewer: FinanceTradeDecisionReviewer | undefined;
       let reviewerUnavailable = false;
+      let researchConclusionProvenance: ResearchConclusionProvenance | undefined;
       // Model review is a venue-agnostic veto capability: any placement venue with an
       // execution quote (Alpaca and moomoo both supply one) can be reviewed. A reviewer
       // that cannot be built stays unavailable/advisory and never blocks the run.
@@ -1714,7 +1720,21 @@ export async function runFinanceDailyCycleOperator(
                     deps.createTradeDecisionReviewer ??
                     ((scope) => {
                       const config = loadConfig();
+                      const etDate = financeEtClock(new Date(options.asOf)).date;
+                      const inspection = inspectLatestResearchConclusion(
+                        directory,
+                        etDate,
+                        financeEtClock(new Date(Date.parse(options.asOf) - 86_400_000)).date,
+                      );
+                      if (inspection.available) {
+                        researchConclusionProvenance = inspection.provenance;
+                      }
                       return createFinanceTradeDecisionReviewer(config, {
+                        ...(inspection.available
+                          ? {
+                              taskObjective: formatResearchConclusionObjective(inspection),
+                            }
+                          : {}),
                         evidenceScope: scope
                           ? {
                               ...scope,
@@ -2302,6 +2322,9 @@ export async function runFinanceDailyCycleOperator(
         modelCalls: report.modelCalls,
         ...(optionExitResults.length > 0 ? { optionExits: optionExitResults } : {}),
         ...(report.tradeDecisionReview ? { tradeDecisionReview: report.tradeDecisionReview } : {}),
+        ...(researchConclusionProvenance
+          ? { researchConclusion: researchConclusionProvenance }
+          : {}),
         positionBook: report.positionBook,
         signalAnchor: report.signalAnchor,
         coreWeightFraction: report.coreWeightFraction,
