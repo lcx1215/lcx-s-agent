@@ -1948,7 +1948,7 @@ async function runDayResearchPreflight(params: {
     // Carry both diagnostics in ONE read-only evidence item: the next research run sees
     // where the loop is broken without a new evidence shape or any execution authority.
     const disabledThinkingSteps = [
-      ...(!params.context.options.premarketResearchEnabled ? ["premarket_research"] : []),
+      ...((params.context.options.premarketResearchEnabled ?? true) ? [] : ["premarket_research"]),
       ...(params.context.options.worldResearchEnabled ? [] : ["overnight_world_scan"]),
       ...(params.context.options.nightResearchReviewEnabled ? [] : ["night_review"]),
     ];
@@ -3988,7 +3988,7 @@ async function fire(context: CycleContext, mode: Mode, slotKey: string = mode): 
   const intentSkipsResearch = pendingIntent?.intent.kind === "rebalance";
   const research =
     mode === "day" &&
-    context.options.premarketResearchEnabled &&
+    (context.options.premarketResearchEnabled ?? true) &&
     context.options.researchPlan &&
     !intentSkipsResearch
       ? dayPreflightProgressFailure
@@ -6836,7 +6836,7 @@ export async function startPremarketResearch(
   root: FinanceStateDir,
   options: SchedulerOptions,
 ): Promise<void> {
-  if (!options.premarketResearchEnabled) {
+  if (!(options.premarketResearchEnabled ?? true)) {
     return;
   }
   const plan = options.researchPlan;
