@@ -270,6 +270,10 @@ export function scanStatisticalRelations(
   // (2) Screen all date-aligned pairs cheaply, then run the full battery on top K.
   // ---------------------------------------------------------------------------
   const candidates: Candidate[] = [];
+  // Every date-aligned pair's correlation p-value belongs to the correction family, including
+  // pairs below the screening threshold. Screening on |r| and then correcting only survivors is
+  // selection-before-correction and understates the family size.
+  const screenedCorrPValues: { key: string; pValue: number }[] = [];
   for (let i = 0; i < names.length; i += 1) {
     for (let j = i + 1; j < names.length; j += 1) {
       const a = names[i];
@@ -284,7 +288,11 @@ export function scanStatisticalRelations(
       const retsA = returns(aligned.a);
       const retsB = returns(aligned.b);
       const test = safe(() => correlationTest(retsA, retsB));
-      if (!test || Math.abs(test.pearson) < cfg.screenCorrelation) {
+      if (!test) {
+        continue;
+      }
+      screenedCorrPValues.push({ key: `${a}|${b}`, pValue: test.pValue });
+      if (Math.abs(test.pearson) < cfg.screenCorrelation) {
         continue;
       }
       candidates.push({
@@ -355,20 +363,27 @@ export function scanStatisticalRelations(
   // top-K shortlist is cut by |r| before correction, and nothing is corrected per pair or per
   // lag alone. No relation findings are emitted if either BH family fails.
   const corrFdr =
-    candidates.length > 0
+    screenedCorrPValues.length > 0
       ? safe(() =>
           adjustPValues({
-            pValues: candidates.map((c) => c.corrPValue),
+            pValues: screenedCorrPValues.map((item) => item.pValue),
             method: "benjamini_hochberg",
             alpha: cfg.alpha,
           }),
         )
       : undefined;
-  const corrQByCandidate = new Map<Candidate, number>();
+  const corrQByPair = new Map<string, number>();
   if (corrFdr) {
-    candidates.forEach((candidate, index) => {
-      corrQByCandidate.set(candidate, corrFdr.adjusted[index]);
+    screenedCorrPValues.forEach((item, index) => {
+      corrQByPair.set(item.key, corrFdr.adjusted[index]);
     });
+  }
+  const corrQByCandidate = new Map<Candidate, number>();
+  for (const candidate of candidates) {
+    const q = corrQByPair.get(`${candidate.a}|${candidate.b}`);
+    if (q !== undefined) {
+      corrQByCandidate.set(candidate, q);
+    }
   }
   const confirmatoryAllP = evaluated.flatMap((e) => e.pValues);
   const fdr =
@@ -391,7 +406,7 @@ export function scanStatisticalRelations(
     const qLeadLag = q[1 + e.leadLag.byLag.findIndex((entry) => entry.lag === e.leadLag.bestLag)];
     const qGrangerAB = q[q.length - 2];
     const qGrangerBA = q[q.length - 1];
-    const qCorr = corrQByCandidate.get(e.candidate)!;
+    const qCorr = corrQByCandidate.get(e.candidate) ?? 1;
     offset += e.pValues.length;
     const { a, b, aligned } = e.candidate;
     const lastDate = aligned.dates.at(-1)!;

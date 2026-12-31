@@ -247,4 +247,49 @@ describe("scanStatisticalRelations", () => {
     expect(one.qCorr).toBeGreaterThan(one.rawP);
     expect(all.qCorr).toBeGreaterThanOrEqual(one.qCorr);
   });
+
+  it("counts below-screen pairs in the BH family instead of screening before correction", () => {
+    const rng = (seed: number) => {
+      let s = seed >>> 0;
+      return () => {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 2 ** 32 - 0.5;
+      };
+    };
+    const makePair = (rho: number, seedA: number, seedB: number, n = 60) => {
+      const rA = rng(seedA);
+      const rB = rng(seedB);
+      const a = [100];
+      const b = [100];
+      for (let i = 0; i < n; i += 1) {
+        const ra = rA();
+        const rb = rho * ra + Math.sqrt(1 - rho * rho) * rB();
+        a.push(a.at(-1)! * (1 + ra * 0.03));
+        b.push(b.at(-1)! * (1 + rb * 0.03));
+      }
+      return { a: toBars(a), b: toBars(b) };
+    };
+    const p1 = makePair(0.55, 101, 202);
+    const p2 = makePair(0.05, 303, 404);
+    const base = new Map<string, readonly RelativeValueBar[]>([
+      ["AAA", p1.a],
+      ["BBB", p1.b],
+    ]);
+    const withWeakPair = new Map([...base, ["EEE", p2.a], ["FFF", p2.b]]);
+    const readQ = (input: typeof base) => {
+      const finding = scanStatisticalRelations(input, {
+        observedAt: OBSERVED_AT,
+        maxItems: 2,
+        maxStalenessDays: 150,
+        alpha: 0.5,
+      }).find((f) => f.kind === "concurrent_relation");
+      expect(finding).toBeDefined();
+      const match = finding!.evidence[1].match(/raw p=([0-9.]+), FDR q=([0-9.]+)/u);
+      expect(match).not.toBeNull();
+      return { rawP: Number(match![1]), qCorr: Number(match![2]) };
+    };
+    const one = readQ(base);
+    const all = readQ(withWeakPair);
+    expect(all.qCorr).toBeGreaterThan(one.qCorr);
+  });
 });

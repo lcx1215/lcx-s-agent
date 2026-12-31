@@ -20,6 +20,7 @@
 import {
   BACKTEST_LAB_OBJECTIVES,
   DEFAULT_BACKTEST_PROFILES,
+  resolveBacktestLabDefaults,
   runBacktestLabProfiles,
   runBacktestLabSweep,
   type BacktestLabObjective,
@@ -82,12 +83,16 @@ async function main(): Promise<void> {
   const toDate = valueAfter(args, "--to-date");
   const fromDate = valueAfter(args, "--from-date");
   const recentYears = Number(valueAfter(args, "--recent-years") ?? "3");
-  const topN = Number(valueAfter(args, "--top-n") ?? "1");
-  const volTarget = Number(valueAfter(args, "--vol") ?? "0.26");
-  const baseRuleId = valueAfter(args, "--base-rule-id") ?? "trend_risk_normalised_v2";
   const costBps = Number(valueAfter(args, "--cost-bps") ?? "10");
   const json = args.includes("--json");
   const persistRecords = args.includes("--apply-records");
+  const { directory } = resolveFinanceStateDir();
+  // Centre the grid on the active declared rule instead of a hardcoded snapshot; explicit
+  // flags still override.
+  const ruleDefaults = await resolveBacktestLabDefaults(directory);
+  const topN = Number(valueAfter(args, "--top-n") ?? String(ruleDefaults.topN));
+  const volTarget = Number(valueAfter(args, "--vol") ?? String(ruleDefaults.volTarget));
+  const baseRuleId = valueAfter(args, "--base-rule-id") ?? ruleDefaults.baseRuleId;
 
   if (
     !Number.isInteger(topN) ||
@@ -100,7 +105,6 @@ async function main(): Promise<void> {
     throw new Error("invalid --top-n / --vol / --cost-bps");
   }
 
-  const { directory } = resolveFinanceStateDir();
   const explicitProfile =
     fromDate !== undefined ||
     toDate !== undefined ||

@@ -58,6 +58,18 @@ export type FinanceSelfClues = Readonly<{
   instruments: number;
   horizonDays: number;
   independentBlocks: number;
+  /** Actual policy used for this run, so threshold changes are self-describing, not hidden law. */
+  parameters: Readonly<{
+    fdrAlpha: number;
+    materialExcessPct: number;
+    highWinRate: number;
+    lowWinRate: number;
+    minInSampleBlocks: number;
+    minHoldoutBlocks: number;
+    holdoutFraction: number;
+    holdoutMinExcessPct: number;
+    maxClues: number;
+  }>;
   journalContext: Readonly<{ filled: number; refused: number }>;
   multipleTesting: Readonly<{
     method: "benjamini_hochberg";
@@ -117,8 +129,31 @@ export function mineSelfClues(params: {
   asOf: string;
   /** Non-overlap block length; defaults to the scoring producer's declared horizon, never a local guess. */
   horizonDays?: number;
+  /** Optional policy overrides; defaults are the module's declared constants, not hidden law. */
+  thresholds?: Readonly<{
+    fdrAlpha?: number;
+    materialExcessPct?: number;
+    highWinRate?: number;
+    lowWinRate?: number;
+    minInSampleBlocks?: number;
+    minHoldoutBlocks?: number;
+    holdoutFraction?: number;
+    holdoutMinExcessPct?: number;
+    maxClues?: number;
+  }>;
 }): FinanceSelfClues {
   const horizonDays = params.horizonDays ?? DEFAULT_OUTCOME_HORIZON_DAYS;
+  const policy = {
+    fdrAlpha: params.thresholds?.fdrAlpha ?? FDR_ALPHA,
+    materialExcessPct: params.thresholds?.materialExcessPct ?? MATERIAL_EXCESS_PCT,
+    highWinRate: params.thresholds?.highWinRate ?? HIGH_WIN_RATE,
+    lowWinRate: params.thresholds?.lowWinRate ?? LOW_WIN_RATE,
+    minInSampleBlocks: params.thresholds?.minInSampleBlocks ?? MIN_IN_SAMPLE_BLOCKS,
+    minHoldoutBlocks: params.thresholds?.minHoldoutBlocks ?? MIN_HOLDOUT_BLOCKS,
+    holdoutFraction: params.thresholds?.holdoutFraction ?? HOLDOUT_FRACTION,
+    holdoutMinExcessPct: params.thresholds?.holdoutMinExcessPct ?? MIN_HOLDOUT_EXCESS_PCT,
+    maxClues: params.thresholds?.maxClues ?? MAX_CLUES,
+  };
   const filled = params.journal.filter((row) => row.status === "filled").length;
   const refused = params.journal.filter((row) => row.status === "refused").length;
   const empty = (reason: "insufficient_independent_blocks", blocks: number): FinanceSelfClues => ({
@@ -130,10 +165,11 @@ export function mineSelfClues(params: {
     instruments: 0,
     horizonDays,
     independentBlocks: blocks,
+    parameters: policy,
     journalContext: { filled, refused },
     multipleTesting: {
       method: "benjamini_hochberg",
-      alpha: FDR_ALPHA,
+      alpha: policy.fdrAlpha,
       instrumentsTested: 0,
       rawSignificant: 0,
       adjustedSignificant: 0,
@@ -168,7 +204,7 @@ export function mineSelfClues(params: {
   const blockIndexOf = (date: string): number =>
     Math.floor((Date.parse(`${date}T00:00:00.000Z`) - originMs) / (horizonDays * MS_PER_DAY));
   const blockIndices = [...new Set(dates.map(blockIndexOf))].toSorted((a, b) => a - b);
-  const holdoutCount = Math.max(1, Math.ceil(blockIndices.length * HOLDOUT_FRACTION));
+  const holdoutCount = Math.max(1, Math.ceil(blockIndices.length * policy.holdoutFraction));
   const inSampleBlocks = Math.max(0, blockIndices.length - holdoutCount);
   const holdoutBlockSet = new Set(blockIndices.slice(inSampleBlocks));
 
@@ -211,7 +247,7 @@ export function mineSelfClues(params: {
     }
   }
 
-  if (blockIndices.length < MIN_IN_SAMPLE_BLOCKS + MIN_HOLDOUT_BLOCKS) {
+  if (blockIndices.length < policy.minInSampleBlocks + policy.minHoldoutBlocks) {
     return empty("insufficient_independent_blocks", blockIndices.length);
   }
 
@@ -233,14 +269,14 @@ export function mineSelfClues(params: {
       const pValue = n > 2 ? fDistributionUpperTailP(tStat * tStat, 1, n - 1) : 1;
       return { instrument, entry, n, avgExcess, winRate, tStat, pValue };
     })
-    .filter((item) => item.n >= MIN_IN_SAMPLE_BLOCKS)
+    .filter((item) => item.n >= policy.minInSampleBlocks)
     .toSorted((left, right) => left.instrument.localeCompare(right.instrument));
   const correction =
     eligible.length > 0
       ? adjustPValues({
           pValues: eligible.map((item) => item.pValue),
           method: "benjamini_hochberg",
-          alpha: FDR_ALPHA,
+          alpha: policy.fdrAlpha,
         })
       : undefined;
   const candidates = eligible
@@ -258,9 +294,9 @@ export function mineSelfClues(params: {
           blocks: holdoutValues.length,
           meanExcessPct,
           agrees:
-            holdoutValues.length >= MIN_HOLDOUT_BLOCKS &&
+            holdoutValues.length >= policy.minHoldoutBlocks &&
             Math.sign(meanExcessPct) === Math.sign(item.avgExcess) &&
-            Math.abs(meanExcessPct) >= MIN_HOLDOUT_EXCESS_PCT,
+            Math.abs(meanExcessPct) >= policy.holdoutMinExcessPct,
         },
       };
     })
@@ -268,12 +304,12 @@ export function mineSelfClues(params: {
       (item) =>
         item.fdrRejected &&
         item.holdout.agrees &&
-        (item.winRate >= HIGH_WIN_RATE ||
-          item.winRate <= LOW_WIN_RATE ||
-          Math.abs(item.avgExcess) >= MATERIAL_EXCESS_PCT),
+        (item.winRate >= policy.highWinRate ||
+          item.winRate <= policy.lowWinRate ||
+          Math.abs(item.avgExcess) >= policy.materialExcessPct),
     )
     .toSorted((left, right) => Math.abs(right.avgExcess) - Math.abs(left.avgExcess))
-    .slice(0, MAX_CLUES);
+    .slice(0, policy.maxClues);
 
   const window = `${dates[0]}..${dates.at(-1) ?? dates[0]}`;
   const clues: FinanceSelfClue[] = candidates.map(
@@ -282,7 +318,7 @@ export function mineSelfClues(params: {
       const holdoutPct = `${holdout.meanExcessPct >= 0 ? "+" : ""}${holdout.meanExcessPct.toFixed(3)}%`;
       const evidence = [
         `Independent non-overlapping ${horizonDays}-day blocks in-sample: ${n}; block-mean excess ${pct}, win share ${(winRate * 100).toFixed(0)}%.`,
-        `Block-level two-sided t=${tStat.toFixed(2)}, BH-FDR q=${fdrQ.toFixed(4)} across ${eligible.length} eligible instruments (alpha=${FDR_ALPHA}).`,
+        `Block-level two-sided t=${tStat.toFixed(2)}, BH-FDR q=${fdrQ.toFixed(4)} across ${eligible.length} eligible instruments (alpha=${policy.fdrAlpha}).`,
         `Untouched chronological holdout (${holdout.blocks} independent blocks, ${window}): mean excess ${holdoutPct}.`,
         `Source research-scored.jsonl (${params.scored.length} overlapping rows collapsed into ${blockIndices.length} independent blocks).`,
       ];
@@ -317,10 +353,11 @@ export function mineSelfClues(params: {
     instruments: byInstrument.size,
     horizonDays,
     independentBlocks: blockIndices.length,
+    parameters: policy,
     journalContext: { filled, refused },
     multipleTesting: {
       method: "benjamini_hochberg",
-      alpha: FDR_ALPHA,
+      alpha: policy.fdrAlpha,
       instrumentsTested: eligible.length,
       rawSignificant: correction?.rawSignificant ?? 0,
       adjustedSignificant: correction?.adjustedSignificant ?? 0,

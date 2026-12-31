@@ -30,6 +30,7 @@ import {
   type FinanceBacktestSignal,
 } from "./finance-backtest-engine.js";
 import { readFinanceBarLedger } from "./finance-bar-ledger.js";
+import { readFinanceStrategyRuleLedger } from "./finance-strategy-rule-ledger.js";
 import {
   equalWeightBuyAndHoldSignal,
   makeNovyMarx12To7Signal,
@@ -37,6 +38,58 @@ import {
   spyBuyAndHoldSignal,
   TREND_BACKTEST_WARMUP_CLOSES,
 } from "./finance-trend-backtest-signal.js";
+
+/**
+ * Resolve the lab's centre point (topN / vol target / base ruleId) from the active declared
+ * cross-asset-trend rule rather than hardcoding a snapshot of it. Falls back explicitly when
+ * the ledger is empty, and says which source was used so staleness is visible.
+ */
+export async function resolveBacktestLabDefaults(directory: string): Promise<{
+  topN: number;
+  volTarget: number;
+  baseRuleId: string;
+  source: "active_rule" | "fallback";
+}> {
+  const fallback = {
+    topN: 1,
+    volTarget: 0.26,
+    baseRuleId: "trend_risk_normalised_v2",
+    source: "fallback" as const,
+  };
+  try {
+    const read = await readFinanceStrategyRuleLedger(directory);
+    const active = read.ledger.rules.find(
+      (rule) => rule.state === "active" && rule.form === "cross_asset_trend",
+    );
+    if (!active) {
+      return fallback;
+    }
+    const body = active.body as unknown;
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      return fallback;
+    }
+    const frozen = (body as Record<string, unknown>).frozenRule;
+    if (typeof frozen !== "object" || frozen === null || Array.isArray(frozen)) {
+      return fallback;
+    }
+    const selection = (frozen as Record<string, unknown>).selection;
+    const riskBudget = (frozen as Record<string, unknown>).riskBudget;
+    const topN =
+      typeof selection === "object" && selection !== null
+        ? Number((selection as Record<string, unknown>).topN)
+        : Number.NaN;
+    const volTarget =
+      typeof riskBudget === "object" && riskBudget !== null
+        ? Number((riskBudget as Record<string, unknown>).annualisedVolTarget)
+        : Number.NaN;
+    if (!Number.isInteger(topN) || topN < 1 || !Number.isFinite(volTarget) || volTarget <= 0) {
+      return fallback;
+    }
+    return { topN, volTarget, baseRuleId: active.ruleId, source: "active_rule" };
+  } catch {
+    return fallback;
+  }
+}
 
 /** Declared evidence bases; callers may supply their own, so no single window/cost/benchmark is written in stone. */
 export type BacktestProfile = Readonly<{
@@ -751,6 +804,13 @@ export async function runBacktestLabProfiles(params: {
 }> {
   const now = (params.now ?? (() => new Date()))();
   const profiles = params.profiles ?? DEFAULT_BACKTEST_PROFILES;
+  const resolved =
+    params.topN === undefined || params.volTarget === undefined || params.baseRuleId === undefined
+      ? await resolveBacktestLabDefaults(params.directory)
+      : undefined;
+  const topN = params.topN ?? resolved?.topN;
+  const volTarget = params.volTarget ?? resolved?.volTarget;
+  const baseRuleId = params.baseRuleId ?? resolved?.baseRuleId;
   const results: {
     profile: BacktestProfile;
     bundle: Awaited<ReturnType<typeof runBacktestLabSweep>>["bundle"];
@@ -765,9 +825,9 @@ export async function runBacktestLabProfiles(params: {
       fromDate: profile.fromDate,
       toDate: profile.toDate ?? now.toISOString().slice(0, 10),
       recentYears: profile.recentYears,
-      topN: params.topN,
-      volTarget: params.volTarget,
-      baseRuleId: params.baseRuleId,
+      ...(topN === undefined ? {} : { topN }),
+      ...(volTarget === undefined ? {} : { volTarget }),
+      ...(baseRuleId === undefined ? {} : { baseRuleId }),
       costBps: profile.costBps,
       benchmarkTrialId: profile.benchmarkTrialId,
       persistRecords: params.persistRecords,
