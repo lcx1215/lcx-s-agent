@@ -75,6 +75,25 @@ describe("finance-alpha-lifecycle", () => {
     ).toHaveLength(5);
   });
 
+  it("records relation candidates with their own kind alongside self clues", () => {
+    const dir = makeDir();
+    reconcileAlphaLifecycle({
+      directory: dir,
+      active: [
+        { id: "self:EEM", evidenceSha256: "aaa", kind: "self_clue" },
+        {
+          id: "relation:relation_pair_IWM_SPY_v1",
+          evidenceSha256: "bbb",
+          kind: "relation_candidate",
+        },
+      ],
+      at: "2026-12-31T00:00:00.000Z",
+    });
+    const latest = readAlphaLifecycle(dir);
+    expect(latest.get("self:EEM")?.kind).toBe("self_clue");
+    expect(latest.get("relation:relation_pair_IWM_SPY_v1")?.kind).toBe("relation_candidate");
+  });
+
   it("ignores malformed lines without erasing prior state", () => {
     const dir = makeDir();
     fs.writeFileSync(path.join(dir, FINANCE_ALPHA_LIFECYCLE_FILENAME), "{not-json\n");

@@ -24,7 +24,7 @@ export type AlphaLifecycleEntry = Readonly<{
   schemaVersion: typeof FINANCE_ALPHA_LIFECYCLE_SCHEMA;
   at: string;
   alphaId: string;
-  kind: "self_clue";
+  kind: "self_clue" | "relation_candidate";
   action: AlphaLifecycleAction;
   reason: string;
   evidenceSha256: string;
@@ -85,7 +85,11 @@ export function readAlphaLifecycle(directory: string): Map<string, AlphaLifecycl
 /** Reconcile current active alpha hypotheses against the ledger; append only state changes. */
 export function reconcileAlphaLifecycle(params: {
   directory: string;
-  active: readonly Readonly<{ id: string; evidenceSha256: string }>[];
+  active: readonly Readonly<{
+    id: string;
+    evidenceSha256: string;
+    kind?: "self_clue" | "relation_candidate";
+  }>[];
   at?: string;
   evidencePlane?: AlphaLifecycleEntry["evidencePlane"];
 }): AlphaLifecycleResult {
@@ -103,11 +107,12 @@ export function reconcileAlphaLifecycle(params: {
     action: AlphaLifecycleAction,
     reason: string,
     evidenceSha256: string,
+    kind: AlphaLifecycleEntry["kind"] = "self_clue",
   ): AlphaLifecycleEntry => ({
     schemaVersion: FINANCE_ALPHA_LIFECYCLE_SCHEMA,
     at,
     alphaId,
-    kind: "self_clue",
+    kind,
     action,
     reason,
     evidenceSha256,
@@ -116,13 +121,17 @@ export function reconcileAlphaLifecycle(params: {
 
   for (const [alphaId, item] of activeById) {
     const previous = prior.get(alphaId);
+    const kind = item.kind ?? "self_clue";
     if (previous === undefined) {
       transitions.push(
         make(
           alphaId,
           "activated",
-          "material scored-outcome skew observed on current history",
+          kind === "relation_candidate"
+            ? "relation strategy passed the backtest DSR/PBO gate"
+            : "material scored-outcome skew observed on current history",
           item.evidenceSha256,
+          kind,
         ),
       );
       activated.push(alphaId);
@@ -137,6 +146,7 @@ export function reconcileAlphaLifecycle(params: {
           "reinstated",
           "new scored evidence hash after retirement; context-only re-admission",
           item.evidenceSha256,
+          kind,
         ),
       );
       reinstated.push(alphaId);

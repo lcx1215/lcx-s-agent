@@ -40,6 +40,13 @@ export type FinanceEvidencePlane = Readonly<{
   }> | null;
   alpha: Readonly<{ active: number; retired: number; reinstated: number; clueCount: number }>;
   strategy: Readonly<{ active: number; retired: number; linkedBacktestRules: number }>;
+  /** Latest discovery→strategy validation run (DSR/PBO judged, execution authority none). */
+  relationValidation: Readonly<{
+    asOf: string;
+    evaluated: number;
+    passed: number;
+    rejected: number;
+  }> | null;
   linkage: Readonly<{
     statisticsToAlpha: "linked" | "no_candidates" | "unavailable";
     alphaToBacktest: "linked" | "no_backtest_record" | "unavailable";
@@ -50,6 +57,33 @@ export type FinanceEvidencePlane = Readonly<{
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readRelationValidationSummary(
+  directory: string,
+): { asOf: string; evaluated: number; passed: number; rejected: number } | null {
+  try {
+    const parsed: unknown = JSON.parse(
+      fs.readFileSync(path.join(directory, "finance-relation-validation-latest.json"), "utf8"),
+    );
+    if (
+      isRecord(parsed) &&
+      typeof parsed.asOf === "string" &&
+      typeof parsed.evaluated === "number" &&
+      Array.isArray(parsed.passed) &&
+      Array.isArray(parsed.rejected)
+    ) {
+      return {
+        asOf: parsed.asOf,
+        evaluated: parsed.evaluated,
+        passed: parsed.passed.length,
+        rejected: parsed.rejected.length,
+      };
+    }
+  } catch {
+    // Absent artifact is normal before the first night settlement.
+  }
+  return null;
 }
 
 /** The newest valid backtest record, without duplicating the engine's own computation. */
@@ -144,6 +178,7 @@ export async function inspectFinanceEvidencePlane(
       retired: retiredStrategies.length,
       linkedBacktestRules,
     },
+    relationValidation: readRelationValidationSummary(directory),
     linkage: {
       // Discovery candidates and own-trade clues feed the same research ask and alpha ledger.
       statisticsToAlpha:

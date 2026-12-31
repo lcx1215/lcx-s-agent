@@ -2267,12 +2267,35 @@ async function runRelationValidationStage(params: { directory: string; firedAt: 
       now: () => new Date(params.firedAt),
     });
     writeRelationValidation(params.directory, result);
+    // Passed relation strategies enter the same alpha lifecycle ledger as self-mined clues,
+    // so a relation that later fails the gate is retired by the same append-only rule.
+    const existingActive = [...readAlphaLifecycle(params.directory).values()]
+      .filter((entry) => entry.action !== "retired" && entry.kind === "self_clue")
+      .map((entry) => ({
+        id: entry.alphaId,
+        kind: "self_clue" as const,
+        evidenceSha256: entry.evidenceSha256,
+      }));
+    const lifecycle = reconcileAlphaLifecycle({
+      directory: params.directory,
+      active: [
+        ...existingActive,
+        ...result.passed.map((item) => ({
+          id: `relation:${item.ruleId}`,
+          kind: "relation_candidate" as const,
+          evidenceSha256: createHash("sha256")
+            .update(`${item.ruleId}|${item.deflatedSharpeRatio.toFixed(6)}|${item.trials}`)
+            .digest("hex"),
+        })),
+      ],
+    });
     return Object.freeze({
       ok: true,
       status: "completed",
       evaluated: result.evaluated,
       passed: result.passed.map((item) => item.ruleId),
       rejected: result.rejected.length,
+      lifecycle,
     });
   } catch (error) {
     return Object.freeze({
@@ -6827,12 +6850,22 @@ export async function startPremarketResearch(
   // extraction from the ask is untouched.
   const selfClues = buildSelfClues(root.directory, new Date());
   const plane = await inspectFinanceEvidencePlane(root.directory);
+  const activeRelationCandidates = [...readAlphaLifecycle(root.directory).values()]
+    .filter((entry) => entry.action !== "retired" && entry.kind === "relation_candidate")
+    .map((entry) => ({
+      id: entry.alphaId,
+      kind: "relation_candidate" as const,
+      evidenceSha256: entry.evidenceSha256,
+    }));
   const alphaLifecycle = reconcileAlphaLifecycle({
     directory: root.directory,
-    active: selfClues.clues.map((clue) => ({
-      id: clue.id,
-      evidenceSha256: clue.evidenceSha256,
-    })),
+    active: [
+      ...selfClues.clues.map((clue) => ({
+        id: clue.id,
+        evidenceSha256: clue.evidenceSha256,
+      })),
+      ...activeRelationCandidates,
+    ],
     ...(plane.backtest
       ? {
           evidencePlane: {
