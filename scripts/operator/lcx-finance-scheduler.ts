@@ -138,6 +138,10 @@ import { runFinancePositionMarkingPass } from "../../src/agents/finance-position
 import { createFinanceRealtimeSourceRegistry } from "../../src/agents/finance-realtime-source-registry.js";
 import { buildFinanceReflectionCycle } from "../../src/agents/finance-reflection-cycle.js";
 import {
+  validateRelationFindings,
+  writeRelationValidation,
+} from "../../src/agents/finance-relation-strategy.js";
+import {
   formatResearchConclusionObjective,
   inspectLatestResearchConclusion,
 } from "../../src/agents/finance-research-conclusion.js";
@@ -2245,6 +2249,40 @@ async function runBacktestLabStage(params: { directory: string; firedAt: string 
   }
 }
 
+/**
+ * Turn tonight's statistical relation findings into concrete testable strategies and judge
+ * them with the same DSR/PBO discipline as every other candidate. Passing candidates are
+ * implementation requests only — this stage never declares, activates or places anything.
+ */
+async function runRelationValidationStage(params: { directory: string; firedAt: string }) {
+  try {
+    const discovery = readOpportunityDiscovery({ directory: params.directory, at: params.firedAt });
+    if (discovery === undefined) {
+      return Object.freeze({ ok: true, status: "skipped", reason: "no_fresh_discovery" });
+    }
+    const result = await validateRelationFindings({
+      directory: params.directory,
+      discovery,
+      persistRecords: true,
+      now: () => new Date(params.firedAt),
+    });
+    writeRelationValidation(params.directory, result);
+    return Object.freeze({
+      ok: true,
+      status: "completed",
+      evaluated: result.evaluated,
+      passed: result.passed.map((item) => item.ruleId),
+      rejected: result.rejected.length,
+    });
+  } catch (error) {
+    return Object.freeze({
+      ok: false,
+      status: "failed",
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 async function runStrategyIterationStage(params: { directory: string; firedAt: string }) {
   try {
     const result = await runStrategyIteration({
@@ -4291,6 +4329,10 @@ async function fire(context: CycleContext, mode: Mode, slotKey: string = mode): 
     settlement && mode === "night"
       ? await runBacktestLabStage({ directory, firedAt: attempt.firedAt })
       : undefined;
+  const relationValidation =
+    settlement && mode === "night"
+      ? await runRelationValidationStage({ directory, firedAt: attempt.firedAt })
+      : undefined;
   const strategyIteration =
     settlement && mode === "night"
       ? await runStrategyIterationStage({ directory, firedAt: attempt.firedAt })
@@ -4511,6 +4553,7 @@ async function fire(context: CycleContext, mode: Mode, slotKey: string = mode): 
     ...(universeSelection ? { universeSelection } : {}),
     ...(tuningLifecycle ? { tuningLifecycle } : {}),
     ...(backtestSweep ? { backtestSweep } : {}),
+    ...(relationValidation ? { relationValidation } : {}),
     ...(strategyIteration ? { strategyIteration } : {}),
     ...(nightLearning === undefined ? {} : { nightLearning }),
     ...(settlement?.sampleSource ? { nightSampleSourceRead: settlement.sampleSource } : {}),
