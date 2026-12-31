@@ -1,22 +1,29 @@
 /**
  * Mine falsifiable open questions from our own scored trade outcomes.
  *
- * This is the second research source: not "what is happening in the world", but "what
- * keeps showing up in our own book and scored history". It is deterministic and zero-token.
- * Every clue is a small-sample observation with an explicit falsifier and next check —
- * never a direction, never execution authority, never a backtested claim of edge.
+ * This is the second research source: not "what is happening in the world", but "what keeps
+ * showing up in our own book and scored history". It is deterministic and zero-token.
+ *
+ * Advanced-statistics discipline (2026-12-31 audit): scored outcomes are 30-day forward
+ * returns captured on overlapping daily asOf dates. Treating 127 rows as 127 independent
+ * observations inflates t-statistics and FDR significance by ~sqrt(rows / independent periods).
+ * This module therefore collapses rows into NON-OVERLAPPING horizon blocks FIRST, and only
+ * then applies BH-FDR and a chronological holdout. When the history contains too few
+ * independent blocks to support inference, it emits no clues and says so explicitly —
+ * refusing to speak is preferable to manufacturing significance from repeated readings of
+ * the same market move.
  */
 
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { DEFAULT_OUTCOME_HORIZON_DAYS } from "./finance-outcome-backfill.js";
 import { adjustPValues, fDistributionUpperTailP } from "./quant-math-foundations.js";
 
 export const FINANCE_SELF_CLUES_SCHEMA = "lcx_finance_self_clues_v1" as const;
 export const FINANCE_SELF_CLUES_BOUNDARY = "opportunity_candidates_not_orders" as const;
 export const FINANCE_SELF_CLUES_ARTIFACT = "finance-self-clues-latest.json" as const;
 
-const MIN_SAMPLE = 8;
 const MAX_CLUES = 6;
 const MAX_LINES = 2_000;
 const HIGH_WIN_RATE = 0.75;
@@ -24,9 +31,11 @@ const LOW_WIN_RATE = 0.25;
 const MATERIAL_EXCESS_PCT = 1.5;
 const FDR_ALPHA = 0.05;
 const HOLDOUT_FRACTION = 0.3;
-const MIN_HOLDOUT_SAMPLES = 3;
+const MIN_IN_SAMPLE_BLOCKS = 3;
+const MIN_HOLDOUT_BLOCKS = 2;
 const MIN_HOLDOUT_EXCESS_PCT = 0.25;
 const MAX_AGE_HOURS = 36;
+const MS_PER_DAY = 86_400_000;
 
 export type FinanceSelfClue = Readonly<{
   /** Date-independent so an append-only alpha lifecycle can track retirement/reinstatement. */
@@ -35,11 +44,7 @@ export type FinanceSelfClue = Readonly<{
   evidence: readonly string[];
   /** Hash of the evidence strings; a different hash proves fresh evidence on reinstatement. */
   evidenceSha256: string;
-  holdout: Readonly<{
-    samples: number;
-    meanExcessPct: number;
-    agrees: boolean;
-  }>;
+  holdout: Readonly<{ blocks: number; meanExcessPct: number; agrees: boolean }>;
   falsifier: string;
   nextCheck: string;
 }>;
@@ -51,25 +56,27 @@ export type FinanceSelfClues = Readonly<{
   asOf: string;
   sampleSize: number;
   instruments: number;
+  horizonDays: number;
+  independentBlocks: number;
   journalContext: Readonly<{ filled: number; refused: number }>;
-  /** Multiple-testing correction over the full eligible in-sample family (HLZ 2016; BH 1995). */
   multipleTesting: Readonly<{
     method: "benjamini_hochberg";
     alpha: number;
     instrumentsTested: number;
     rawSignificant: number;
     adjustedSignificant: number;
+    unit: "non_overlapping_horizon_blocks";
   }>;
-  /** Chronological holdout untouched by discovery, guarding against in-sample decay (McLean & Pontiff 2016). */
   validation: Readonly<{
-    method: "chronological_70_30_holdout";
-    inSampleRows: number;
-    holdoutRows: number;
-    holdoutFrom: string | null;
+    method: "non_overlapping_horizon_holdout";
+    horizonDays: number;
+    independentBlocks: number;
+    inSampleBlocks: number;
+    holdoutBlocks: number;
     holdoutSurvivors: number;
+    reason?: "insufficient_independent_blocks";
   }>;
   clues: readonly FinanceSelfClue[];
-  /** Set when the persisted artifact is too old to describe today's book. */
   note?: string;
 }>;
 
@@ -103,86 +110,130 @@ function shortDate(value: string): string {
   return value.slice(0, 10);
 }
 
-/** Pure kernel: scored outcomes + journal status counts -> bounded falsifiable clues. */
+/** Pure kernel: overlapping scored rows -> independent horizon blocks -> FDR -> holdout. */
 export function mineSelfClues(params: {
   scored: readonly Record<string, unknown>[];
   journal: readonly Record<string, unknown>[];
   asOf: string;
+  /** Non-overlap block length; defaults to the scoring producer's declared horizon, never a local guess. */
+  horizonDays?: number;
 }): FinanceSelfClues {
-  // Chronological split: discovery (FDR + materiality) may touch only the earlier 70%;
-  // the latest 30% is a single untouched holdout, so an in-sample skew must persist forward
-  // before it becomes an open question.
-  const chronological = params.scored
-    .filter((row) => typeof row.asOf === "string" && typeof row.instrument === "string")
-    .toSorted((left, right) => String(left.asOf).localeCompare(String(right.asOf)));
-  const splitAt = Math.floor(chronological.length * (1 - HOLDOUT_FRACTION));
-  const inSample = chronological.slice(0, splitAt);
-  const holdout = chronological.slice(splitAt);
-  const holdoutFrom = holdout[0] ? shortDate(String(holdout[0].asOf)) : null;
-  const groups = new Map<
+  const horizonDays = params.horizonDays ?? DEFAULT_OUTCOME_HORIZON_DAYS;
+  const filled = params.journal.filter((row) => row.status === "filled").length;
+  const refused = params.journal.filter((row) => row.status === "refused").length;
+  const empty = (reason: "insufficient_independent_blocks", blocks: number): FinanceSelfClues => ({
+    schemaVersion: FINANCE_SELF_CLUES_SCHEMA,
+    boundary: FINANCE_SELF_CLUES_BOUNDARY,
+    executionAuthority: "none",
+    asOf: params.asOf,
+    sampleSize: params.scored.length,
+    instruments: 0,
+    horizonDays,
+    independentBlocks: blocks,
+    journalContext: { filled, refused },
+    multipleTesting: {
+      method: "benjamini_hochberg",
+      alpha: FDR_ALPHA,
+      instrumentsTested: 0,
+      rawSignificant: 0,
+      adjustedSignificant: 0,
+      unit: "non_overlapping_horizon_blocks",
+    },
+    validation: {
+      method: "non_overlapping_horizon_holdout",
+      horizonDays,
+      independentBlocks: blocks,
+      inSampleBlocks: 0,
+      holdoutBlocks: 0,
+      holdoutSurvivors: 0,
+      reason,
+    },
+    clues: [],
+    note: "overlapping scored rows collapsed into non-overlapping horizon blocks; too few independent blocks for inference",
+  });
+
+  const dated = params.scored
+    .map((row) => ({
+      instrument: typeof row.instrument === "string" ? row.instrument.trim() : "",
+      date: typeof row.asOf === "string" ? shortDate(row.asOf) : "",
+      excess: row.excessMovePct,
+      outcome: row.outcome,
+    }))
+    .filter((row) => row.instrument.length > 0 && /^\d{4}-\d{2}-\d{2}$/u.test(row.date));
+  if (dated.length === 0 || !(horizonDays > 0) || !Number.isFinite(horizonDays)) {
+    return empty("insufficient_independent_blocks", 0);
+  }
+  const dates = [...new Set(dated.map((row) => row.date))].toSorted();
+  const originMs = Date.parse(`${dates[0]}T00:00:00.000Z`);
+  const blockIndexOf = (date: string): number =>
+    Math.floor((Date.parse(`${date}T00:00:00.000Z`) - originMs) / (horizonDays * MS_PER_DAY));
+  const blockIndices = [...new Set(dates.map(blockIndexOf))].toSorted((a, b) => a - b);
+  const holdoutCount = Math.max(1, Math.ceil(blockIndices.length * HOLDOUT_FRACTION));
+  const inSampleBlocks = Math.max(0, blockIndices.length - holdoutCount);
+  const holdoutBlockSet = new Set(blockIndices.slice(inSampleBlocks));
+
+  const byInstrument = new Map<
     string,
-    {
-      n: number;
-      wins: number;
-      excessValues: number[];
-      first: string;
-      last: string;
-    }
+    { inSample: { mean: number; wins: number; rows: number }[]; holdout: number[]; rows: number }
   >();
-  for (const row of inSample) {
-    const instrument = typeof row.instrument === "string" ? row.instrument.trim() : "";
-    const asOf = typeof row.asOf === "string" ? row.asOf : "";
-    if (!instrument || !asOf) {
+  for (const row of dated) {
+    const entry = byInstrument.get(row.instrument) ?? { inSample: [], holdout: [], rows: 0 };
+    entry.rows += 1;
+    byInstrument.set(row.instrument, entry);
+  }
+  // One observation per (instrument, non-overlapping horizon block).
+  const bucket = new Map<string, { sum: number; n: number; wins: number }>();
+  for (const row of dated) {
+    if (typeof row.excess !== "number" || !Number.isFinite(row.excess)) {
       continue;
     }
-    const entry = groups.get(instrument) ?? {
-      n: 0,
-      wins: 0,
-      excessValues: [],
-      first: asOf,
-      last: asOf,
-    };
-    entry.n += 1;
+    const key = `${row.instrument}|${blockIndexOf(row.date)}`;
+    const cell = bucket.get(key) ?? { sum: 0, n: 0, wins: 0 };
+    cell.sum += row.excess;
+    cell.n += 1;
     if (row.outcome === 1) {
-      entry.wins += 1;
+      cell.wins += 1;
     }
-    const excess = row.excessMovePct;
-    if (typeof excess === "number" && Number.isFinite(excess)) {
-      entry.excessValues.push(excess);
-    }
-    if (asOf < entry.first) {
-      entry.first = asOf;
-    }
-    if (asOf > entry.last) {
-      entry.last = asOf;
-    }
-    groups.set(instrument, entry);
+    bucket.set(key, cell);
   }
-  // Correct across the full eligible instrument family, not just the survivors: counting
-  // only winners is how a 14-instrument scan manufactures "significant" skews (HLZ 2016).
-  // Two-sided Student-t p-value via t^2 ~ F(1, n-1), reusing the existing tail function.
-  const eligible = [...groups.entries()]
-    .map(([instrument, stats]) => {
-      const values = stats.excessValues;
+  for (const [key, cell] of bucket) {
+    const separator = key.lastIndexOf("|");
+    const instrument = key.slice(0, separator);
+    const block = Number(key.slice(separator + 1));
+    const entry = byInstrument.get(instrument);
+    if (!entry) {
+      continue;
+    }
+    if (holdoutBlockSet.has(block)) {
+      entry.holdout.push(cell.sum / cell.n);
+    } else {
+      entry.inSample.push({ mean: cell.sum / cell.n, wins: cell.wins, rows: cell.n });
+    }
+  }
+
+  if (blockIndices.length < MIN_IN_SAMPLE_BLOCKS + MIN_HOLDOUT_BLOCKS) {
+    return empty("insufficient_independent_blocks", blockIndices.length);
+  }
+
+  const eligible = [...byInstrument.entries()]
+    .map(([instrument, entry]) => {
+      const values = entry.inSample.map((block) => block.mean);
       const n = values.length;
       const avgExcess = n > 0 ? values.reduce((sum, value) => sum + value, 0) / n : 0;
       const variance =
         n > 1 ? values.reduce((sum, value) => sum + (value - avgExcess) ** 2, 0) / (n - 1) : 0;
       const se = n > 1 ? Math.sqrt(variance / n) : Number.NaN;
       const tStat = Number.isFinite(se) && se > 0 ? avgExcess / se : 0;
-      const pValue =
-        n > 2 && Number.isFinite(tStat) ? fDistributionUpperTailP(tStat * tStat, 1, n - 1) : 1;
-      return {
-        instrument,
-        stats,
-        winRate: stats.wins / stats.n,
-        avgExcess,
-        excessN: n,
-        tStat,
-        pValue,
-      };
+      const winRate =
+        entry.inSample.reduce((sum, block) => sum + block.wins, 0) /
+        Math.max(
+          1,
+          entry.inSample.reduce((sum, block) => sum + block.rows, 0),
+        );
+      const pValue = n > 2 ? fDistributionUpperTailP(tStat * tStat, 1, n - 1) : 1;
+      return { instrument, entry, n, avgExcess, winRate, tStat, pValue };
     })
-    .filter((item) => item.stats.n >= MIN_SAMPLE && item.excessN >= 3)
+    .filter((item) => item.n >= MIN_IN_SAMPLE_BLOCKS)
     .toSorted((left, right) => left.instrument.localeCompare(right.instrument));
   const correction =
     eligible.length > 0
@@ -193,76 +244,60 @@ export function mineSelfClues(params: {
         })
       : undefined;
   const candidates = eligible
-    .map((item, index) => ({
-      ...item,
-      fdrQ: correction?.adjusted[index] ?? 1,
-      fdrRejected: correction?.rejected[index] ?? false,
-    }))
-    .filter(
-      (item) =>
-        item.fdrRejected &&
-        (item.winRate >= HIGH_WIN_RATE ||
-          item.winRate <= LOW_WIN_RATE ||
-          Math.abs(item.avgExcess) >= MATERIAL_EXCESS_PCT),
-    )
-    .map((item) => {
-      const values = holdout
-        .filter((row) => String(row.instrument).trim() === item.instrument)
-        .map((row) => row.excessMovePct)
-        .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+    .map((item, index) => {
+      const holdoutValues = item.entry.holdout;
       const meanExcessPct =
-        values.length > 0 ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
+        holdoutValues.length > 0
+          ? holdoutValues.reduce((sum, value) => sum + value, 0) / holdoutValues.length
+          : 0;
       return {
         ...item,
+        fdrQ: correction?.adjusted[index] ?? 1,
+        fdrRejected: correction?.rejected[index] ?? false,
         holdout: {
-          samples: values.length,
+          blocks: holdoutValues.length,
           meanExcessPct,
           agrees:
-            values.length >= MIN_HOLDOUT_SAMPLES &&
+            holdoutValues.length >= MIN_HOLDOUT_BLOCKS &&
             Math.sign(meanExcessPct) === Math.sign(item.avgExcess) &&
             Math.abs(meanExcessPct) >= MIN_HOLDOUT_EXCESS_PCT,
         },
       };
     })
-    .filter((item) => item.holdout.agrees)
-    .toSorted(
-      (left, right) =>
-        Math.abs(right.avgExcess) - Math.abs(left.avgExcess) ||
-        Math.abs(right.winRate - 0.5) - Math.abs(left.winRate - 0.5),
+    .filter(
+      (item) =>
+        item.fdrRejected &&
+        item.holdout.agrees &&
+        (item.winRate >= HIGH_WIN_RATE ||
+          item.winRate <= LOW_WIN_RATE ||
+          Math.abs(item.avgExcess) >= MATERIAL_EXCESS_PCT),
     )
+    .toSorted((left, right) => Math.abs(right.avgExcess) - Math.abs(left.avgExcess))
     .slice(0, MAX_CLUES);
-  const holdoutSurvivors = candidates.length;
 
-  const dated = params.scored
-    .map((row) => (typeof row.asOf === "string" ? row.asOf : ""))
-    .filter((value) => value.length > 0)
-    .toSorted();
-  const window =
-    dated.length > 0
-      ? `${shortDate(dated[0])}..${shortDate(dated.at(-1) ?? dated[0])}`
-      : shortDate(params.asOf);
+  const window = `${dates[0]}..${dates.at(-1) ?? dates[0]}`;
   const clues: FinanceSelfClue[] = candidates.map(
-    ({ instrument, stats, winRate, avgExcess, excessN, tStat, fdrQ, holdout: heldOut }) => {
+    ({ instrument, n, avgExcess, winRate, tStat, fdrQ, holdout }) => {
       const pct = `${avgExcess >= 0 ? "+" : ""}${avgExcess.toFixed(3)}%`;
-      const holdoutPct = `${heldOut.meanExcessPct >= 0 ? "+" : ""}${heldOut.meanExcessPct.toFixed(3)}%`;
+      const holdoutPct = `${holdout.meanExcessPct >= 0 ? "+" : ""}${holdout.meanExcessPct.toFixed(3)}%`;
       const evidence = [
-        `${stats.wins}/${stats.n} in-sample scored outcomes with outcome=1 (${(winRate * 100).toFixed(0)}%).`,
-        `Mean excess move ${pct} over ${excessN} in-sample samples; two-sided t=${tStat.toFixed(2)}, BH-FDR q=${fdrQ.toFixed(4)} across ${eligible.length} eligible instruments (alpha=${FDR_ALPHA}).`,
-        `Chronological holdout from ${holdoutFrom ?? "n/a"}: ${heldOut.samples} samples, mean excess ${holdoutPct} (same sign, |excess|>=${MIN_HOLDOUT_EXCESS_PCT}%).`,
-        `Scored history window ${window}; source research-scored.jsonl (read-only).`,
+        `Independent non-overlapping ${horizonDays}-day blocks in-sample: ${n}; block-mean excess ${pct}, win share ${(winRate * 100).toFixed(0)}%.`,
+        `Block-level two-sided t=${tStat.toFixed(2)}, BH-FDR q=${fdrQ.toFixed(4)} across ${eligible.length} eligible instruments (alpha=${FDR_ALPHA}).`,
+        `Untouched chronological holdout (${holdout.blocks} independent blocks, ${window}): mean excess ${holdoutPct}.`,
+        `Source research-scored.jsonl (${params.scored.length} overlapping rows collapsed into ${blockIndices.length} independent blocks).`,
       ];
       return {
         id: `self:${instrument}`,
         label:
-          `Own scored outcomes for ${instrument}: ${stats.wins}/${stats.n} wins, ` +
-          `mean excess ${pct} vs benchmark over ${shortDate(stats.first)}..${shortDate(stats.last)} ` +
-          `(BH-FDR q=${fdrQ.toFixed(4)}, holdout ${holdoutPct}); explain this skew before generalising it`,
+          `Own scored outcomes for ${instrument}: independent block-mean excess ${pct} ` +
+          `(n=${n} blocks, BH-FDR q=${fdrQ.toFixed(4)}, holdout ${holdoutPct}); ` +
+          `explain this skew before generalising it`,
         evidence,
         evidenceSha256: createHash("sha256").update(evidence.join("\n")).digest("hex"),
-        holdout: heldOut,
+        holdout,
         falsifier:
-          "A small in-sample window, benchmark choice, scoring horizon, or a single regime can " +
-          "produce this skew with no predictive edge; published predictors decay ~26% out of " +
+          "A handful of independent blocks, benchmark choice, scoring horizon, or a single regime " +
+          "can produce this skew with no predictive edge; published predictors decay ~26% out of " +
           "sample and ~58% post-publication (McLean & Pontiff 2016), so out-of-sample or " +
           "attribution evidence that contradicts it kills the clue.",
         nextCheck:
@@ -272,15 +307,16 @@ export function mineSelfClues(params: {
       };
     },
   );
-  const filled = params.journal.filter((row) => row.status === "filled").length;
-  const refused = params.journal.filter((row) => row.status === "refused").length;
+
   return {
     schemaVersion: FINANCE_SELF_CLUES_SCHEMA,
     boundary: FINANCE_SELF_CLUES_BOUNDARY,
     executionAuthority: "none",
     asOf: params.asOf,
     sampleSize: params.scored.length,
-    instruments: groups.size,
+    instruments: byInstrument.size,
+    horizonDays,
+    independentBlocks: blockIndices.length,
     journalContext: { filled, refused },
     multipleTesting: {
       method: "benjamini_hochberg",
@@ -288,24 +324,31 @@ export function mineSelfClues(params: {
       instrumentsTested: eligible.length,
       rawSignificant: correction?.rawSignificant ?? 0,
       adjustedSignificant: correction?.adjustedSignificant ?? 0,
+      unit: "non_overlapping_horizon_blocks",
     },
     validation: {
-      method: "chronological_70_30_holdout",
-      inSampleRows: inSample.length,
-      holdoutRows: holdout.length,
-      holdoutFrom,
-      holdoutSurvivors,
+      method: "non_overlapping_horizon_holdout",
+      horizonDays,
+      independentBlocks: blockIndices.length,
+      inSampleBlocks,
+      holdoutBlocks: blockIndices.length - inSampleBlocks,
+      holdoutSurvivors: candidates.length,
     },
     clues,
   };
 }
 
 /** Read both ledgers and produce the artifact; pure read over existing files. */
-export function buildSelfClues(directory: string, at = new Date()): FinanceSelfClues {
+export function buildSelfClues(
+  directory: string,
+  at = new Date(),
+  horizonDays?: number,
+): FinanceSelfClues {
   return mineSelfClues({
     scored: readJsonl(path.join(directory, "research-scored.jsonl"), MAX_LINES),
     journal: readJsonl(path.join(directory, "trade-journal.jsonl"), MAX_LINES),
     asOf: at.toISOString(),
+    ...(horizonDays === undefined ? {} : { horizonDays }),
   });
 }
 

@@ -160,4 +160,11 @@ export const spyBuyAndHoldSignal: FinanceBacktestSignal = ({ closesByInstrument 
     [...closesByInstrument.keys()].map((instrument) => [instrument, instrument === "SPY" ? 1 : 0]),
   );
 
+/** Equal-weight buy-and-hold across the declared universe (the full-system verdict baseline). */
+export const equalWeightBuyAndHoldSignal: FinanceBacktestSignal = ({ closesByInstrument }) => {
+  const names = [...closesByInstrument.keys()];
+  const weight = names.length > 0 ? 1 / names.length : 0;
+  return new Map(names.map((instrument) => [instrument, weight]));
+};
+
 export const TREND_BACKTEST_WARMUP_CLOSES = FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES + 260;

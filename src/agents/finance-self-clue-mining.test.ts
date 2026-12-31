@@ -39,17 +39,19 @@ describe("finance-self-clue-mining", () => {
       scored,
       journal: [{ status: "filled" }, { status: "refused" }],
       asOf: "2026-12-31T00:00:00.000Z",
+      horizonDays: 1,
     });
     expect(result.schemaVersion).toBe(FINANCE_SELF_CLUES_SCHEMA);
     expect(result.executionAuthority).toBe("none");
     expect(result.journalContext).toEqual({ filled: 1, refused: 1 });
     expect(result.multipleTesting.method).toBe("benjamini_hochberg");
     expect(result.multipleTesting.instrumentsTested).toBe(1);
-    expect(result.validation.method).toBe("chronological_70_30_holdout");
+    expect(result.validation.method).toBe("non_overlapping_horizon_holdout");
+    expect(result.independentBlocks).toBe(20);
     expect(result.clues).toHaveLength(1);
     expect(result.clues[0].id).toBe("self:QQQ");
     expect(result.clues[0].evidenceSha256).toMatch(/^[a-f\d]{64}$/);
-    expect(result.clues[0].label).toContain("QQQ: 1/13 wins");
+    expect(result.clues[0].label).toContain("n=14 blocks");
     expect(result.clues[0].holdout.agrees).toBe(true);
     expect(result.clues[0].falsifier).toContain("no predictive edge");
     expect(result.clues[0].nextCheck).toContain("lcx-backtest-lab");
@@ -86,7 +88,12 @@ describe("finance-self-clue-mining", () => {
         excessMovePct: index % 2 === 0 ? 0.15 : -0.15,
       },
     ]).flat();
-    const result = mineSelfClues({ scored, journal: [], asOf: "2026-12-31T00:00:00.000Z" });
+    const result = mineSelfClues({
+      scored,
+      journal: [],
+      asOf: "2026-12-31T00:00:00.000Z",
+      horizonDays: 1,
+    });
     expect(result.multipleTesting.instrumentsTested).toBe(2);
     expect(result.clues.map((clue) => clue.id)).toEqual(["self:STRONG"]);
     expect(result.clues[0].evidence.join(" ")).toContain("BH-FDR q=");
@@ -99,9 +106,29 @@ describe("finance-self-clue-mining", () => {
       outcome: index < 14 ? 0 : 1,
       excessMovePct: (index < 14 ? 3.0 : -2.0) + (index % 3) * 0.2,
     }));
-    const result = mineSelfClues({ scored, journal: [], asOf: "2026-12-31T00:00:00.000Z" });
+    const result = mineSelfClues({
+      scored,
+      journal: [],
+      asOf: "2026-12-31T00:00:00.000Z",
+      horizonDays: 1,
+    });
     expect(result.multipleTesting.adjustedSignificant).toBe(1);
     expect(result.validation.holdoutSurvivors).toBe(0);
+    expect(result.clues).toEqual([]);
+  });
+
+  it("refuses inference when overlapping rows collapse to too few independent horizon blocks", () => {
+    const scored = Array.from({ length: 40 }, (_, index) => ({
+      instrument: "QQQ",
+      asOf: `2026-12-${String((index % 20) + 1).padStart(2, "0")}T22:00:00.000Z`,
+      outcome: 1,
+      excessMovePct: 4.0 + (index % 3) * 0.1,
+    }));
+    // 20 overlapping daily snapshots of one 30-day horizon = 1 independent block.
+    const result = mineSelfClues({ scored, journal: [], asOf: "2026-12-31T00:00:00.000Z" });
+    expect(result.sampleSize).toBe(40);
+    expect(result.independentBlocks).toBe(1);
+    expect(result.validation.reason).toBe("insufficient_independent_blocks");
     expect(result.clues).toEqual([]);
   });
 

@@ -49,7 +49,7 @@ import {
   readAlphaLifecycle,
   reconcileAlphaLifecycle,
 } from "../../src/agents/finance-alpha-lifecycle.js";
-import { runBacktestLabSweep } from "../../src/agents/finance-backtest-lab.js";
+import { runBacktestLabProfiles } from "../../src/agents/finance-backtest-lab.js";
 import { caseflowFingerprint } from "../../src/agents/finance-caseflow.js";
 import { resolveFinanceCredentialEnv } from "../../src/agents/finance-credential-env.js";
 import {
@@ -2219,7 +2219,7 @@ function runNightTuning(params: {
  */
 async function runBacktestLabStage(params: { directory: string; firedAt: string }) {
   try {
-    const { reports, savedRecords, bundlePath } = await runBacktestLabSweep({
+    const result = await runBacktestLabProfiles({
       directory: params.directory,
       persistRecords: true,
       now: () => new Date(params.firedAt),
@@ -2227,9 +2227,14 @@ async function runBacktestLabStage(params: { directory: string; firedAt: string 
     return Object.freeze({
       ok: true,
       status: "completed",
-      savedRecords,
-      shortlist: reports.flatMap((report) => report.shortlist),
-      bundlePath,
+      savedRecords: result.totalSavedRecords,
+      profiles: result.profiles.map((item) => ({
+        profileId: item.profile.profileId,
+        costBps: item.profile.costBps,
+        benchmarkTrialId: item.profile.benchmarkTrialId,
+        cumulativeTrials: item.bundle.cumulativeTrials,
+        shortlist: item.reports.flatMap((report) => report.shortlist),
+      })),
     });
   } catch (error) {
     return Object.freeze({

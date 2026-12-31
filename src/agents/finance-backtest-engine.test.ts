@@ -487,7 +487,7 @@ describe("financeBacktestActivationIssue — judge the rule, not the family winn
     expect(issue).toMatch(/non-positive CAGR/u);
   });
 
-  it("passes a rule trial that beats the benchmark on Sharpe when the family is not judged noise", () => {
+  it("blocks a non-winner rule trial that beats the benchmark but not the selection-bias barrier", () => {
     const issue = financeBacktestActivationIssue(
       record({
         ruleTrialId: "rule",
@@ -496,6 +496,22 @@ describe("financeBacktestActivationIssue — judge the rule, not the family winn
           { trialId: "rule", metric: metric(0.15, 0.055) },
           { trialId: "spy", metric: metric(0.12, 0.04) },
           { trialId: "other", metric: metric(0.2, 0.06) },
+        ],
+        verdict: verdict({ winnerTrialId: "other", trials: 3 }),
+      }),
+    );
+    expect(issue).toMatch(/selection-bias barrier/u);
+  });
+
+  it("passes a non-winner rule trial that clears both the benchmark and the selection-bias barrier", () => {
+    const issue = financeBacktestActivationIssue(
+      record({
+        ruleTrialId: "rule",
+        benchmarkTrialId: "spy",
+        trials: [
+          { trialId: "rule", metric: metric(0.15, 0.45) },
+          { trialId: "spy", metric: metric(0.12, 0.04) },
+          { trialId: "other", metric: metric(0.2, 0.6) },
         ],
         verdict: verdict({ winnerTrialId: "other", trials: 3 }),
       }),

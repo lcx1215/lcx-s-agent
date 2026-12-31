@@ -19,9 +19,12 @@
  */
 import {
   BACKTEST_LAB_OBJECTIVES,
+  DEFAULT_BACKTEST_PROFILES,
+  runBacktestLabProfiles,
   runBacktestLabSweep,
   type BacktestLabObjective,
   type BacktestLabReport,
+  type BacktestProfile,
 } from "../../src/agents/finance-backtest-lab.js";
 import { resolveFinanceStateDir } from "../../src/agents/finance-state-dir.js";
 
@@ -98,29 +101,70 @@ async function main(): Promise<void> {
   }
 
   const { directory } = resolveFinanceStateDir();
-  const { bundle, reports, savedRecords, bundlePath } = await runBacktestLabSweep({
+  const explicitProfile =
+    fromDate !== undefined ||
+    toDate !== undefined ||
+    args.includes("--cost-bps") ||
+    args.includes("--benchmark");
+  if (explicitProfile) {
+    const benchmarkArg = valueAfter(args, "--benchmark");
+    const benchmarkTrialId =
+      benchmarkArg === "equal_weight_buy_and_hold"
+        ? "equal_weight_buy_and_hold"
+        : "spy_buy_and_hold";
+    const { bundle, reports, savedRecords, bundlePath } = await runBacktestLabSweep({
+      directory,
+      objectives,
+      ...(fromDate === undefined ? {} : { fromDate }),
+      ...(toDate === undefined ? {} : { toDate }),
+      recentYears,
+      topN,
+      volTarget,
+      baseRuleId,
+      costBps,
+      benchmarkTrialId,
+      persistRecords,
+      writeBundle: true,
+    });
+    if (json) {
+      process.stdout.write(`${JSON.stringify(bundle, null, 2)}\n`);
+    } else {
+      for (const report of reports) {
+        console.log(renderReport(report));
+        console.log("");
+      }
+      console.log(`persisted lab bundle: ${bundlePath}`);
+      console.log(`persisted backtest records: ${savedRecords}`);
+    }
+    return;
+  }
+  // No explicit profile: report every declared evidence basis side by side rather than
+  // silently choosing one hardcoded window/cost/benchmark.
+  const profiles: readonly BacktestProfile[] = DEFAULT_BACKTEST_PROFILES;
+  const result = await runBacktestLabProfiles({
     directory,
+    profiles,
     objectives,
-    ...(fromDate === undefined ? {} : { fromDate }),
-    ...(toDate === undefined ? {} : { toDate }),
-    recentYears,
     topN,
     volTarget,
     baseRuleId,
-    costBps,
     persistRecords,
     writeBundle: true,
   });
-
   if (json) {
-    process.stdout.write(`${JSON.stringify(bundle, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else {
-    for (const report of reports) {
-      console.log(renderReport(report));
-      console.log("");
+    for (const item of result.profiles) {
+      console.log(
+        `=== profile: ${item.profile.profileId} (${item.profile.costBps}bps, ${item.profile.benchmarkTrialId}) ===`,
+      );
+      for (const report of item.reports) {
+        console.log(renderReport(report));
+        console.log("");
+      }
+      console.log(`persisted lab bundle: ${item.bundlePath}`);
     }
-    console.log(`persisted lab bundle: ${bundlePath}`);
-    console.log(`persisted backtest records: ${savedRecords}`);
+    console.log(`persisted backtest records: ${result.totalSavedRecords}`);
   }
 }
 
