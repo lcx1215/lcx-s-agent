@@ -672,6 +672,8 @@ export function selectOpenQuestions(
 export function composeResearchAskWithOpenQuestions(params: {
   ask: string;
   opportunities: readonly WorldOpportunity[];
+  /** Falsifiable clues mined from our own scored outcomes; context only, never directives. */
+  selfClues?: readonly Readonly<{ label: string; falsifier: string }>[];
   maxItems?: number;
   maxBytes?: number;
 }): { ask: string; injected: boolean; used: number; reason?: string } {
@@ -688,13 +690,26 @@ export function composeResearchAskWithOpenQuestions(params: {
   const usable = selectOpenQuestions(params.opportunities, maxItems);
   const lines: string[] = [];
   let bytes = 0;
-  for (const opportunity of usable.slice(0, maxItems)) {
-    const line = `- ${opportunity.label}. Falsifier: ${opportunity.falsifier}`;
+  const append = (line: string): boolean => {
     if (bytes + Buffer.byteLength(line, "utf8") > maxBytes) {
-      break;
+      return false;
     }
     lines.push(line);
     bytes += Buffer.byteLength(line, "utf8");
+    return true;
+  };
+  for (const opportunity of usable.slice(0, maxItems)) {
+    if (!append(`- ${opportunity.label}. Falsifier: ${opportunity.falsifier}`)) {
+      break;
+    }
+  }
+  for (const clue of (params.selfClues ?? []).slice(0, maxItems)) {
+    if (
+      lines.length >= maxItems ||
+      !append(`- [own-trade] ${clue.label}. Falsifier: ${clue.falsifier}`)
+    ) {
+      break;
+    }
   }
   const block =
     lines.length === 0

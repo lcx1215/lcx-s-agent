@@ -1,0 +1,80 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  buildSelfClues,
+  FINANCE_SELF_CLUES_SCHEMA,
+  mineSelfClues,
+  readSelfClues,
+  writeSelfClues,
+} from "./finance-self-clue-mining.js";
+import { composeResearchAskWithOpenQuestions } from "./finance-thinking-cycle.js";
+
+describe("finance-self-clue-mining", () => {
+  const dirs: string[] = [];
+  const makeDir = (): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lcx-self-clues-"));
+    dirs.push(dir);
+    return dir;
+  };
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits falsifiable clues only for material enough samples, never directives", () => {
+    const scored = Array.from({ length: 10 }, (_, index) => ({
+      instrument: "QQQ",
+      asOf: `2026-12-${String(index + 1).padStart(2, "0")}T22:00:00.000Z`,
+      outcome: index === 0 ? 1 : 0,
+      excessMovePct: -2.2,
+    }));
+    scored.push(
+      { instrument: "TINY", asOf: "2026-12-01T22:00:00.000Z", outcome: 1, excessMovePct: 9 },
+      { instrument: "TINY", asOf: "2026-12-02T22:00:00.000Z", outcome: 0, excessMovePct: -9 },
+    );
+    const result = mineSelfClues({
+      scored,
+      journal: [{ status: "filled" }, { status: "refused" }],
+      asOf: "2026-12-31T00:00:00.000Z",
+    });
+    expect(result.schemaVersion).toBe(FINANCE_SELF_CLUES_SCHEMA);
+    expect(result.executionAuthority).toBe("none");
+    expect(result.journalContext).toEqual({ filled: 1, refused: 1 });
+    expect(result.clues).toHaveLength(1);
+    expect(result.clues[0].label).toContain("QQQ: 1/10 wins");
+    expect(result.clues[0].falsifier).toContain("no predictive edge");
+    expect(result.clues[0].nextCheck).toContain("lcx-backtest-lab");
+  });
+
+  it("reads the artifact with a freshness boundary and rejects malformed shapes", () => {
+    const dir = makeDir();
+    fs.writeFileSync(
+      path.join(dir, "research-scored.jsonl"),
+      `${JSON.stringify({ instrument: "EEM", asOf: "2026-12-01T00:00:00.000Z", outcome: 1, excessMovePct: 2 })}\n`,
+    );
+    const clues = buildSelfClues(dir, new Date("2026-12-31T00:00:00.000Z"));
+    writeSelfClues(dir, clues);
+    expect(readSelfClues({ directory: dir, at: "2026-12-31T01:00:00.000Z" })?.clues).toEqual([]);
+    expect(readSelfClues({ directory: dir, at: "2027-01-05T00:00:00.000Z" })?.note).toContain(
+      "freshness window",
+    );
+    fs.writeFileSync(path.join(dir, "finance-self-clues-latest.json"), '{"schemaVersion":"bad"}\n');
+    expect(readSelfClues({ directory: dir, at: "2026-12-31T01:00:00.000Z" })).toBeUndefined();
+  });
+
+  it("injects own-trade open questions into the research ask without changing the no-clue path", () => {
+    const ask = "Study the market.\n{{OPEN_QUESTIONS}}\nStay objective.";
+    const without = composeResearchAskWithOpenQuestions({ ask, opportunities: [] });
+    expect(without.ask).toContain("none: the last overnight scan");
+    const withClues = composeResearchAskWithOpenQuestions({
+      ask,
+      opportunities: [],
+      selfClues: [{ label: "QQQ skew", falsifier: "regime shift" }],
+    });
+    expect(withClues.used).toBe(1);
+    expect(withClues.ask).toContain("- [own-trade] QQQ skew. Falsifier: regime shift");
+  });
+});

@@ -1,0 +1,240 @@
+/**
+ * Mine falsifiable open questions from our own scored trade outcomes.
+ *
+ * This is the second research source: not "what is happening in the world", but "what
+ * keeps showing up in our own book and scored history". It is deterministic and zero-token.
+ * Every clue is a small-sample observation with an explicit falsifier and next check —
+ * never a direction, never execution authority, never a backtested claim of edge.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+
+export const FINANCE_SELF_CLUES_SCHEMA = "lcx_finance_self_clues_v1" as const;
+export const FINANCE_SELF_CLUES_BOUNDARY = "opportunity_candidates_not_orders" as const;
+export const FINANCE_SELF_CLUES_ARTIFACT = "finance-self-clues-latest.json" as const;
+
+const MIN_SAMPLE = 8;
+const MAX_CLUES = 6;
+const MAX_LINES = 2_000;
+const HIGH_WIN_RATE = 0.75;
+const LOW_WIN_RATE = 0.25;
+const MATERIAL_EXCESS_PCT = 1.5;
+const MAX_AGE_HOURS = 36;
+
+export type FinanceSelfClue = Readonly<{
+  id: string;
+  label: string;
+  evidence: readonly string[];
+  falsifier: string;
+  nextCheck: string;
+}>;
+
+export type FinanceSelfClues = Readonly<{
+  schemaVersion: typeof FINANCE_SELF_CLUES_SCHEMA;
+  boundary: typeof FINANCE_SELF_CLUES_BOUNDARY;
+  executionAuthority: "none";
+  asOf: string;
+  sampleSize: number;
+  instruments: number;
+  journalContext: Readonly<{ filled: number; refused: number }>;
+  clues: readonly FinanceSelfClue[];
+  /** Set when the persisted artifact is too old to describe today's book. */
+  note?: string;
+}>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readJsonl(file: string, maxLines: number): Record<string, unknown>[] {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch {
+    return [];
+  }
+  const lines = raw.split("\n").filter((line) => line.trim().length > 0);
+  const result: Record<string, unknown>[] = [];
+  for (const line of lines.slice(-maxLines)) {
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (isRecord(parsed)) {
+        result.push(parsed);
+      }
+    } catch {
+      // One malformed append must not hide the rest of the history.
+    }
+  }
+  return result;
+}
+
+function shortDate(value: string): string {
+  return value.slice(0, 10);
+}
+
+/** Pure kernel: scored outcomes + journal status counts -> bounded falsifiable clues. */
+export function mineSelfClues(params: {
+  scored: readonly Record<string, unknown>[];
+  journal: readonly Record<string, unknown>[];
+  asOf: string;
+}): FinanceSelfClues {
+  const groups = new Map<
+    string,
+    { n: number; wins: number; excessSum: number; excessN: number; first: string; last: string }
+  >();
+  for (const row of params.scored) {
+    const instrument = typeof row.instrument === "string" ? row.instrument.trim() : "";
+    const asOf = typeof row.asOf === "string" ? row.asOf : "";
+    if (!instrument || !asOf) {
+      continue;
+    }
+    const entry = groups.get(instrument) ?? {
+      n: 0,
+      wins: 0,
+      excessSum: 0,
+      excessN: 0,
+      first: asOf,
+      last: asOf,
+    };
+    entry.n += 1;
+    if (row.outcome === 1) {
+      entry.wins += 1;
+    }
+    const excess = row.excessMovePct;
+    if (typeof excess === "number" && Number.isFinite(excess)) {
+      entry.excessSum += excess;
+      entry.excessN += 1;
+    }
+    if (asOf < entry.first) {
+      entry.first = asOf;
+    }
+    if (asOf > entry.last) {
+      entry.last = asOf;
+    }
+    groups.set(instrument, entry);
+  }
+  const candidates = [...groups.entries()]
+    .map(([instrument, stats]) => ({
+      instrument,
+      stats,
+      winRate: stats.wins / stats.n,
+      avgExcess: stats.excessN > 0 ? stats.excessSum / stats.excessN : 0,
+    }))
+    .filter(
+      (item) =>
+        item.stats.n >= MIN_SAMPLE &&
+        (item.winRate >= HIGH_WIN_RATE ||
+          item.winRate <= LOW_WIN_RATE ||
+          Math.abs(item.avgExcess) >= MATERIAL_EXCESS_PCT),
+    )
+    .toSorted(
+      (left, right) =>
+        Math.abs(right.avgExcess) - Math.abs(left.avgExcess) ||
+        Math.abs(right.winRate - 0.5) - Math.abs(left.winRate - 0.5),
+    )
+    .slice(0, MAX_CLUES);
+
+  const dated = params.scored
+    .map((row) => (typeof row.asOf === "string" ? row.asOf : ""))
+    .filter((value) => value.length > 0)
+    .toSorted();
+  const window =
+    dated.length > 0
+      ? `${shortDate(dated[0])}..${shortDate(dated.at(-1) ?? dated[0])}`
+      : shortDate(params.asOf);
+  const clues: FinanceSelfClue[] = candidates.map(({ instrument, stats, winRate, avgExcess }) => {
+    const pct = `${avgExcess >= 0 ? "+" : ""}${avgExcess.toFixed(3)}%`;
+    return {
+      id: `self:${instrument}:${shortDate(params.asOf)}`,
+      label:
+        `Own scored outcomes for ${instrument}: ${stats.wins}/${stats.n} wins, ` +
+        `mean excess ${pct} vs benchmark over ${shortDate(stats.first)}..${shortDate(stats.last)}; ` +
+        `explain this skew before generalising it`,
+      evidence: [
+        `${stats.wins}/${stats.n} scored outcomes with outcome=1 (${(winRate * 100).toFixed(0)}%).`,
+        `Mean excess move ${pct} over ${stats.excessN} scored samples with excessMovePct.`,
+        `Scored history window ${window}; source research-scored.jsonl (read-only).`,
+      ],
+      falsifier:
+        "A small in-sample window, benchmark choice, scoring horizon, or a single regime can " +
+        "produce this skew with no predictive edge; out-of-sample or attribution evidence that " +
+        "contradicts it kills the clue.",
+      nextCheck:
+        "Cross-check against finance-reflection and active rule attribution, then verify on " +
+        "local bar-ledger data with lcx-backtest-lab (zero model calls, full statistical " +
+        "verdicts) before treating it as a hypothesis.",
+    };
+  });
+  const filled = params.journal.filter((row) => row.status === "filled").length;
+  const refused = params.journal.filter((row) => row.status === "refused").length;
+  return {
+    schemaVersion: FINANCE_SELF_CLUES_SCHEMA,
+    boundary: FINANCE_SELF_CLUES_BOUNDARY,
+    executionAuthority: "none",
+    asOf: params.asOf,
+    sampleSize: params.scored.length,
+    instruments: groups.size,
+    journalContext: { filled, refused },
+    clues,
+  };
+}
+
+/** Read both ledgers and produce the artifact; pure read over existing files. */
+export function buildSelfClues(directory: string, at = new Date()): FinanceSelfClues {
+  return mineSelfClues({
+    scored: readJsonl(path.join(directory, "research-scored.jsonl"), MAX_LINES),
+    journal: readJsonl(path.join(directory, "trade-journal.jsonl"), MAX_LINES),
+    asOf: at.toISOString(),
+  });
+}
+
+export function writeSelfClues(directory: string, clues: FinanceSelfClues): string {
+  const file = path.join(directory, FINANCE_SELF_CLUES_ARTIFACT);
+  fs.writeFileSync(file, `${JSON.stringify(clues, null, 2)}\n`, { mode: 0o600 });
+  return file;
+}
+
+/** Read the single persisted artifact, enforcing one freshness rule for every consumer. */
+export function readSelfClues(params: {
+  directory: string;
+  at: string;
+  maxAgeHours?: number;
+}): FinanceSelfClues | undefined {
+  const file = path.join(params.directory, FINANCE_SELF_CLUES_ARTIFACT);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return undefined;
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.schemaVersion !== FINANCE_SELF_CLUES_SCHEMA ||
+    parsed.boundary !== FINANCE_SELF_CLUES_BOUNDARY ||
+    parsed.executionAuthority !== "none" ||
+    typeof parsed.asOf !== "string" ||
+    typeof parsed.sampleSize !== "number" ||
+    !Array.isArray(parsed.clues) ||
+    !parsed.clues.every(
+      (clue) =>
+        isRecord(clue) &&
+        typeof clue.id === "string" &&
+        typeof clue.label === "string" &&
+        typeof clue.falsifier === "string" &&
+        Array.isArray(clue.evidence),
+    )
+  ) {
+    return undefined;
+  }
+  const maxAgeMs = (params.maxAgeHours ?? MAX_AGE_HOURS) * 3_600_000;
+  const ageMs = Date.parse(params.at) - Date.parse(parsed.asOf);
+  const note =
+    !Number.isFinite(ageMs) || ageMs < -3_600_000 || ageMs > maxAgeMs
+      ? "self clue artifact outside freshness window"
+      : undefined;
+  return {
+    ...(parsed as unknown as FinanceSelfClues),
+    ...(note ? { note } : {}),
+  };
+}

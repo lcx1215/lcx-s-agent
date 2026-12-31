@@ -181,6 +181,11 @@ import {
   writeFinanceSchedulerState,
   initializeFinanceSchedulerDatabase,
 } from "../../src/agents/finance-scheduler-state.js";
+import {
+  buildSelfClues,
+  readSelfClues,
+  writeSelfClues,
+} from "../../src/agents/finance-self-clue-mining.js";
 import { runFinanceSourceHeartbeat } from "../../src/agents/finance-source-heartbeat.js";
 import {
   FINANCE_DAILY_CYCLE_RUNS_FILENAME,
@@ -6729,12 +6734,22 @@ export async function startPremarketResearch(
     return;
   }
   const etDate = financeEtClock(new Date()).date;
-  // The overnight scan asks the day a question. Opt-in: only an ask file that contains
-  // the placeholder is filled, so an operator who never asked for this keeps their text
-  // byte-for-byte and the target extraction from the ask is untouched.
+  // The overnight scan asks the day a question, joined by falsifiable clues mined from our
+  // own scored outcomes. Opt-in: only an ask file that contains the placeholder is filled,
+  // so an operator who never asked for this keeps their text byte-for-byte and the target
+  // extraction from the ask is untouched.
+  const selfClues = buildSelfClues(root.directory, new Date());
+  try {
+    writeSelfClues(root.directory, selfClues);
+  } catch (error) {
+    process.stderr.write(
+      `self clues not recorded: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
   const composed = composeResearchAskWithOpenQuestions({
     ask: plan.ask,
     opportunities: readLatestWorldOpportunities(root.directory)?.opportunities ?? [],
+    selfClues: selfClues.clues,
   });
   // The day plan is rewritten every tick, before any early return: it is the one place
   // that says which thinking is due and which hand-off is still open. Writing it only
@@ -6798,6 +6813,19 @@ export async function startPremarketResearch(
               source: "finance-opportunity-discovery",
               timestamp: premarketAsOf,
               text: JSON.stringify(discovery),
+            },
+          ];
+    })(),
+    ...(() => {
+      const clues = readSelfClues({ directory: root.directory, at: premarketAsOf });
+      return clues === undefined
+        ? []
+        : [
+            {
+              id: `finance-self-clues:${etDate}`,
+              source: "finance-self-clue-mining",
+              timestamp: premarketAsOf,
+              text: JSON.stringify(clues),
             },
           ];
     })(),
