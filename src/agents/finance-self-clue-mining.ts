@@ -10,6 +10,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { adjustPValues, fDistributionUpperTailP } from "./quant-math-foundations.js";
 
 export const FINANCE_SELF_CLUES_SCHEMA = "lcx_finance_self_clues_v1" as const;
 export const FINANCE_SELF_CLUES_BOUNDARY = "opportunity_candidates_not_orders" as const;
@@ -21,6 +22,7 @@ const MAX_LINES = 2_000;
 const HIGH_WIN_RATE = 0.75;
 const LOW_WIN_RATE = 0.25;
 const MATERIAL_EXCESS_PCT = 1.5;
+const FDR_ALPHA = 0.05;
 const MAX_AGE_HOURS = 36;
 
 export type FinanceSelfClue = Readonly<{
@@ -42,6 +44,14 @@ export type FinanceSelfClues = Readonly<{
   sampleSize: number;
   instruments: number;
   journalContext: Readonly<{ filled: number; refused: number }>;
+  /** Multiple-testing correction over the full eligible instrument family (HLZ 2016; BH 1995). */
+  multipleTesting: Readonly<{
+    method: "benjamini_hochberg";
+    alpha: number;
+    instrumentsTested: number;
+    rawSignificant: number;
+    adjustedSignificant: number;
+  }>;
   clues: readonly FinanceSelfClue[];
   /** Set when the persisted artifact is too old to describe today's book. */
   note?: string;
@@ -85,7 +95,13 @@ export function mineSelfClues(params: {
 }): FinanceSelfClues {
   const groups = new Map<
     string,
-    { n: number; wins: number; excessSum: number; excessN: number; first: string; last: string }
+    {
+      n: number;
+      wins: number;
+      excessValues: number[];
+      first: string;
+      last: string;
+    }
   >();
   for (const row of params.scored) {
     const instrument = typeof row.instrument === "string" ? row.instrument.trim() : "";
@@ -96,8 +112,7 @@ export function mineSelfClues(params: {
     const entry = groups.get(instrument) ?? {
       n: 0,
       wins: 0,
-      excessSum: 0,
-      excessN: 0,
+      excessValues: [],
       first: asOf,
       last: asOf,
     };
@@ -107,8 +122,7 @@ export function mineSelfClues(params: {
     }
     const excess = row.excessMovePct;
     if (typeof excess === "number" && Number.isFinite(excess)) {
-      entry.excessSum += excess;
-      entry.excessN += 1;
+      entry.excessValues.push(excess);
     }
     if (asOf < entry.first) {
       entry.first = asOf;
@@ -118,16 +132,49 @@ export function mineSelfClues(params: {
     }
     groups.set(instrument, entry);
   }
-  const candidates = [...groups.entries()]
-    .map(([instrument, stats]) => ({
-      instrument,
-      stats,
-      winRate: stats.wins / stats.n,
-      avgExcess: stats.excessN > 0 ? stats.excessSum / stats.excessN : 0,
+  // Correct across the full eligible instrument family, not just the survivors: counting
+  // only winners is how a 14-instrument scan manufactures "significant" skews (HLZ 2016).
+  // Two-sided Student-t p-value via t^2 ~ F(1, n-1), reusing the existing tail function.
+  const eligible = [...groups.entries()]
+    .map(([instrument, stats]) => {
+      const values = stats.excessValues;
+      const n = values.length;
+      const avgExcess = n > 0 ? values.reduce((sum, value) => sum + value, 0) / n : 0;
+      const variance =
+        n > 1 ? values.reduce((sum, value) => sum + (value - avgExcess) ** 2, 0) / (n - 1) : 0;
+      const se = n > 1 ? Math.sqrt(variance / n) : Number.NaN;
+      const tStat = Number.isFinite(se) && se > 0 ? avgExcess / se : 0;
+      const pValue =
+        n > 2 && Number.isFinite(tStat) ? fDistributionUpperTailP(tStat * tStat, 1, n - 1) : 1;
+      return {
+        instrument,
+        stats,
+        winRate: stats.wins / stats.n,
+        avgExcess,
+        excessN: n,
+        tStat,
+        pValue,
+      };
+    })
+    .filter((item) => item.stats.n >= MIN_SAMPLE && item.excessN >= 3)
+    .toSorted((left, right) => left.instrument.localeCompare(right.instrument));
+  const correction =
+    eligible.length > 0
+      ? adjustPValues({
+          pValues: eligible.map((item) => item.pValue),
+          method: "benjamini_hochberg",
+          alpha: FDR_ALPHA,
+        })
+      : undefined;
+  const candidates = eligible
+    .map((item, index) => ({
+      ...item,
+      fdrQ: correction?.adjusted[index] ?? 1,
+      fdrRejected: correction?.rejected[index] ?? false,
     }))
     .filter(
       (item) =>
-        item.stats.n >= MIN_SAMPLE &&
+        item.fdrRejected &&
         (item.winRate >= HIGH_WIN_RATE ||
           item.winRate <= LOW_WIN_RATE ||
           Math.abs(item.avgExcess) >= MATERIAL_EXCESS_PCT),
@@ -147,31 +194,34 @@ export function mineSelfClues(params: {
     dated.length > 0
       ? `${shortDate(dated[0])}..${shortDate(dated.at(-1) ?? dated[0])}`
       : shortDate(params.asOf);
-  const clues: FinanceSelfClue[] = candidates.map(({ instrument, stats, winRate, avgExcess }) => {
-    const pct = `${avgExcess >= 0 ? "+" : ""}${avgExcess.toFixed(3)}%`;
-    const evidence = [
-      `${stats.wins}/${stats.n} scored outcomes with outcome=1 (${(winRate * 100).toFixed(0)}%).`,
-      `Mean excess move ${pct} over ${stats.excessN} scored samples with excessMovePct.`,
-      `Scored history window ${window}; source research-scored.jsonl (read-only).`,
-    ];
-    return {
-      id: `self:${instrument}`,
-      label:
-        `Own scored outcomes for ${instrument}: ${stats.wins}/${stats.n} wins, ` +
-        `mean excess ${pct} vs benchmark over ${shortDate(stats.first)}..${shortDate(stats.last)}; ` +
-        `explain this skew before generalising it`,
-      evidence,
-      evidenceSha256: createHash("sha256").update(evidence.join("\n")).digest("hex"),
-      falsifier:
-        "A small in-sample window, benchmark choice, scoring horizon, or a single regime can " +
-        "produce this skew with no predictive edge; out-of-sample or attribution evidence that " +
-        "contradicts it kills the clue.",
-      nextCheck:
-        "Cross-check against finance-reflection and active rule attribution, then verify on " +
-        "local bar-ledger data with lcx-backtest-lab (zero model calls, full statistical " +
-        "verdicts) before treating it as a hypothesis.",
-    };
-  });
+  const clues: FinanceSelfClue[] = candidates.map(
+    ({ instrument, stats, winRate, avgExcess, excessN, tStat, fdrQ }) => {
+      const pct = `${avgExcess >= 0 ? "+" : ""}${avgExcess.toFixed(3)}%`;
+      const evidence = [
+        `${stats.wins}/${stats.n} scored outcomes with outcome=1 (${(winRate * 100).toFixed(0)}%).`,
+        `Mean excess move ${pct} over ${excessN} scored samples; two-sided t=${tStat.toFixed(2)}, BH-FDR q=${fdrQ.toFixed(4)} across ${eligible.length} eligible instruments (alpha=${FDR_ALPHA}).`,
+        `Scored history window ${window}; source research-scored.jsonl (read-only).`,
+      ];
+      return {
+        id: `self:${instrument}`,
+        label:
+          `Own scored outcomes for ${instrument}: ${stats.wins}/${stats.n} wins, ` +
+          `mean excess ${pct} vs benchmark over ${shortDate(stats.first)}..${shortDate(stats.last)} ` +
+          `(BH-FDR q=${fdrQ.toFixed(4)}); explain this skew before generalising it`,
+        evidence,
+        evidenceSha256: createHash("sha256").update(evidence.join("\n")).digest("hex"),
+        falsifier:
+          "A small in-sample window, benchmark choice, scoring horizon, or a single regime can " +
+          "produce this skew with no predictive edge; published predictors decay ~26% out of " +
+          "sample and ~58% post-publication (McLean & Pontiff 2016), so out-of-sample or " +
+          "attribution evidence that contradicts it kills the clue.",
+        nextCheck:
+          "Cross-check against finance-reflection and active rule attribution, then verify on " +
+          "local bar-ledger data with lcx-backtest-lab (zero model calls, full statistical " +
+          "verdicts) before treating it as a hypothesis.",
+      };
+    },
+  );
   const filled = params.journal.filter((row) => row.status === "filled").length;
   const refused = params.journal.filter((row) => row.status === "refused").length;
   return {
@@ -182,6 +232,13 @@ export function mineSelfClues(params: {
     sampleSize: params.scored.length,
     instruments: groups.size,
     journalContext: { filled, refused },
+    multipleTesting: {
+      method: "benjamini_hochberg",
+      alpha: FDR_ALPHA,
+      instrumentsTested: eligible.length,
+      rawSignificant: correction?.rawSignificant ?? 0,
+      adjustedSignificant: correction?.adjustedSignificant ?? 0,
+    },
     clues,
   };
 }

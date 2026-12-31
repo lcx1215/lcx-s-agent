@@ -22,6 +22,7 @@ import path from "node:path";
 import {
   alignFinanceBacktestCloses,
   appendFinanceBacktestRecord,
+  countPersistedBacktestTrials,
   runFinanceBacktestTrials,
   type FinanceBacktestMetric,
   type FinanceBacktestRecord,
@@ -29,6 +30,7 @@ import {
 } from "./finance-backtest-engine.js";
 import { readFinanceBarLedger } from "./finance-bar-ledger.js";
 import {
+  makeNovyMarx12To7Signal,
   makeTrendSignal,
   spyBuyAndHoldSignal,
   TREND_BACKTEST_WARMUP_CLOSES,
@@ -168,6 +170,22 @@ export function planBacktestLabGrid(params: {
   }
   for (const delta of [-2, -1, 1, 2]) {
     add(params.currentTopN, params.currentVolTarget + delta * volStep);
+  }
+  // Novy-Marx (2012) intermediate-horizon control: 12-to-7 month formation on the same
+  // concentration/vol basis, so recent-month reversal cannot be mistaken for momentum edge.
+  const nmVol = Math.round(params.currentVolTarget * 100) / 100;
+  const nmId = `top${params.currentTopN}_vol${Math.round(nmVol * 100)}_nm12to7`;
+  if (Number.isInteger(params.currentTopN) && params.currentTopN >= 1 && !candidates.has(nmId)) {
+    candidates.set(
+      nmId,
+      Object.freeze({
+        candidateId: nmId,
+        ruleId: `${base}_${nmId}`,
+        topN: params.currentTopN,
+        volTarget: nmVol,
+        signal: makeNovyMarx12To7Signal(params.currentTopN, nmVol),
+      }),
+    );
   }
 
   return Object.freeze({
@@ -309,6 +327,8 @@ export async function runBacktestLab(params: {
   closesByInstrument: ReadonlyMap<string, readonly number[]>;
   costModel: { turnoverCostBps: number; shortBorrowAnnualBps: number };
   evaluationStartIndex: number;
+  /** Cumulative candidate trials across the durable search log, for DSR deflation. */
+  cumulativeTrials?: number;
   now?: () => Date;
 }): Promise<{
   report: BacktestLabReport;
@@ -366,10 +386,18 @@ export async function runBacktestLab(params: {
       costModel: params.costModel,
       evaluationStartIndex: warmup,
       benchmarkTrialId: grid.benchmarkTrialId,
+      ...(params.cumulativeTrials === undefined
+        ? {}
+        : { cumulativeTrials: params.cumulativeTrials }),
       caveats: [
         "Research reconstruction of the live rule, not the production code path.",
         `Objective=${params.objective} only; a winner here may lose under another objective.`,
         "A candidate must win across multiple windows to be shortlisted.",
+        ...(params.cumulativeTrials === undefined
+          ? []
+          : [
+              `DSR deflated over ${params.cumulativeTrials} durable recorded candidate trials; unrecorded manual trials are outside N.`,
+            ]),
       ],
       now: () => now,
     });
@@ -505,6 +533,8 @@ export async function runBacktestLabSweep(params: {
     fromDate: string;
     toDate: string;
     costBps: number;
+    cumulativeTrials: number;
+    priorTrials: number;
     grid: {
       windows: readonly BacktestLabWindow[];
       candidates: readonly {
@@ -543,6 +573,9 @@ export async function runBacktestLabSweep(params: {
     windows,
     objectives,
   });
+  const priorTrials = await countPersistedBacktestTrials(params.directory);
+  const sweepTrials = objectives.length * windows.length * grid.candidates.length;
+  const cumulativeTrials = priorTrials + sweepTrials;
   const reports: BacktestLabReport[] = [];
   let savedRecords = 0;
   for (const objective of objectives) {
@@ -559,6 +592,7 @@ export async function runBacktestLabSweep(params: {
           dates.findIndex((date) => date >= fromDate),
         ),
       ),
+      cumulativeTrials,
       now: () => now,
     });
     reports.push(report);
@@ -587,6 +621,8 @@ export async function runBacktestLabSweep(params: {
     fromDate,
     toDate,
     costBps,
+    cumulativeTrials,
+    priorTrials,
     grid: {
       windows,
       candidates: grid.candidates.map((candidate) => ({

@@ -275,6 +275,31 @@ describe("judgeFinanceBacktestTrials", () => {
     expect(typeof verdict.probabilityOfBacktestOverfitting).toBe("number");
     expect(typeof verdict.selectionLikelyNoise).toBe("boolean");
   });
+
+  it("deflates against the cumulative durable trial count, not only trials in one record", () => {
+    let seed = 19;
+    const rand = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed / 0x7fffffff;
+    };
+    const results = Array.from({ length: 4 }, (_, index) => {
+      const dailyReturns = Array.from(
+        { length: 500 },
+        () => 0.0003 + index * 0.0001 + (rand() - 0.5) * 0.012,
+      );
+      return {
+        trialId: `trial-${index}`,
+        dailyReturns,
+        metric: summarizeFinanceBacktest(dailyReturns, [1], [1], 0),
+      };
+    });
+    const single = judgeFinanceBacktestTrials(results);
+    const cumulative = judgeFinanceBacktestTrials(results, { cumulativeTrials: 120 });
+    expect(single.trials).toBe(4);
+    expect(cumulative.trials).toBe(120);
+    expect(cumulative.expectedMaxSharpe).toBeGreaterThan(single.expectedMaxSharpe);
+    expect(cumulative.deflatedSharpeRatio).toBeLessThan(single.deflatedSharpeRatio);
+  });
 });
 
 describe("runFinanceBacktestTrials", () => {

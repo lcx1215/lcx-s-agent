@@ -112,6 +112,48 @@ export function makeTrendSignal(
   };
 }
 
+/**
+ * Novy-Marx (2012, JFE 103(3)) intermediate-horizon momentum: cumulative return from
+ * month t-12 to month t-7, skipping the six most recent months (where short-term reversal
+ * dominates). Same topN / vol-target construction as `makeTrendSignal`; a research variant
+ * only — it never changes the production rule without passing the backtest activation gate.
+ */
+export function makeNovyMarx12To7Signal(topN: number, volTarget: number): FinanceBacktestSignal {
+  return ({ dates, closesByInstrument, index }) => {
+    const asOfMonth = monthKey(dates[index]);
+    // addMonths subtracts delta (same convention as monthlyTrendSignal): +7 -> t-7, +12 -> t-12.
+    const endMonth = addMonths(asOfMonth, 7);
+    const startMonth = addMonths(asOfMonth, 12);
+    const availableDates = dates.slice(0, index);
+    const signals: { instrument: string; totalReturn: number; vol: number }[] = [];
+    for (const instrument of closesByInstrument.keys()) {
+      const availableCloses = (closesByInstrument.get(instrument) ?? []).slice(0, index);
+      const months = monthEndBars(availableDates, availableCloses);
+      const end = months.find((bar) => monthKey(bar.date) === endMonth);
+      const start = months.find((bar) => monthKey(bar.date) === startMonth);
+      if (!end || !start || !(end.close > 0) || !(start.close > 0)) {
+        continue;
+      }
+      const totalReturn = end.close / start.close - 1;
+      const vol = annualisedVol(availableCloses.slice(-FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES));
+      if (totalReturn > 0 && Number.isFinite(vol) && vol > 0) {
+        signals.push({ instrument, totalReturn, vol });
+      }
+    }
+    const held = signals.toSorted((a, b) => b.totalReturn - a.totalReturn).slice(0, topN);
+    const inverseSum = held.reduce((sum, row) => sum + 1 / row.vol, 0);
+    const exposure =
+      held.length === 1 && Number.isFinite(held[0].vol) && held[0].vol > 0
+        ? Math.min(1, volTarget / held[0].vol)
+        : 1;
+    const weights = new Map<string, number>();
+    for (const row of held) {
+      weights.set(row.instrument, inverseSum > 0 ? (1 / row.vol / inverseSum) * exposure : 0);
+    }
+    return weights;
+  };
+}
+
 /** SPY buy-and-hold: the declared buy-and-hold baseline for every window. */
 export const spyBuyAndHoldSignal: FinanceBacktestSignal = ({ closesByInstrument }) =>
   new Map(

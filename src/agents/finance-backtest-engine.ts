@@ -324,6 +324,7 @@ export type FinanceBacktestVerdict = Readonly<{
  */
 export function judgeFinanceBacktestTrials(
   results: readonly FinanceBacktestTrialResult[],
+  options?: { cumulativeTrials?: number },
 ): FinanceBacktestVerdict {
   if (results.length < 2) {
     throw new Error("judging multiple-testing bias requires at least two trials");
@@ -332,9 +333,16 @@ export function judgeFinanceBacktestTrials(
     item.metric.sharpe > best.metric.sharpe ? item : best,
   );
   const years = winner.dailyReturns.length / 252;
+  // Harvey & Liu (2015): the haircut depends on the number of tests conducted across the
+  // whole research effort, not merely the candidates inside one record. Persisted records
+  // are the durable log; unrecorded manual trials remain outside it and are caveated.
+  const cumulativeTrials = Math.max(
+    results.length,
+    Math.floor(options?.cumulativeTrials ?? results.length),
+  );
   const dsr = deflatedSharpe({
     returns: [...winner.dailyReturns],
-    trials: results.length,
+    trials: cumulativeTrials,
     years,
   });
   const pbo = backtestOverfitProbability({
@@ -343,7 +351,7 @@ export function judgeFinanceBacktestTrials(
   const selectionLikelyNoise = pbo.pbo >= 0.5;
   return Object.freeze({
     winnerTrialId: winner.trialId,
-    trials: results.length,
+    trials: cumulativeTrials,
     years,
     expectedMaxSharpe: dsr.expectedMaxSharpe,
     winnerSharpe: winner.metric.sharpe,
@@ -525,6 +533,8 @@ export async function runFinanceBacktestTrials(params: {
   /** When supplied, every signal's optional `fetch` can reach any registered collection kind. */
   adapters?: readonly FinanceMarketCollectionAdapter[];
   caveats?: readonly string[];
+  /** Total candidate trials in the durable search log including this run (for DSR). */
+  cumulativeTrials?: number;
   now?: () => Date;
 }): Promise<FinanceBacktestRecord> {
   if (params.trials.length === 0) {
@@ -560,7 +570,10 @@ export async function runFinanceBacktestTrials(params: {
       metric: evaluated.metric,
     });
   }
-  const verdict = results.length >= 2 ? judgeFinanceBacktestTrials(results) : undefined;
+  const verdict =
+    results.length >= 2
+      ? judgeFinanceBacktestTrials(results, { cumulativeTrials: params.cumulativeTrials })
+      : undefined;
   const now = (params.now ?? (() => new Date()))();
   return Object.freeze({
     schemaVersion: FINANCE_BACKTEST_RECORD_SCHEMA,
@@ -593,6 +606,35 @@ export async function appendFinanceBacktestRecord(
   const path = join(dir, `${record.recordedAt.replace(/[:.]/gu, "-")}-${record.recordId}.json`);
   await writeFile(path, JSON.stringify(record, null, 2), "utf8");
   return path;
+}
+
+/**
+ * Count candidate trials already recorded in the durable backtest log (excluding each record's
+ * benchmark). This is the N for multiple-testing deflation across sweeps, per Harvey & Liu (2015).
+ */
+export async function countPersistedBacktestTrials(directory: string): Promise<number> {
+  const dir = join(directory, BACKTEST_RECORDS_SUBDIR);
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  for (const entry of entries) {
+    if (!entry.endsWith(".json")) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(await readFile(join(dir, entry), "utf8")) as FinanceBacktestRecord;
+      if (parsed.schemaVersion === FINANCE_BACKTEST_RECORD_SCHEMA && Array.isArray(parsed.trials)) {
+        total += Math.max(0, parsed.trials.length - 1);
+      }
+    } catch {
+      // One malformed file must not erase the rest of the search log.
+    }
+  }
+  return total;
 }
 
 /** Read every persisted record tagged with `ruleId`, most recent first by `recordedAt`. */

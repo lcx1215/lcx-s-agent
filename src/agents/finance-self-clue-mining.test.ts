@@ -43,6 +43,8 @@ describe("finance-self-clue-mining", () => {
     expect(result.schemaVersion).toBe(FINANCE_SELF_CLUES_SCHEMA);
     expect(result.executionAuthority).toBe("none");
     expect(result.journalContext).toEqual({ filled: 1, refused: 1 });
+    expect(result.multipleTesting.method).toBe("benjamini_hochberg");
+    expect(result.multipleTesting.instrumentsTested).toBe(1);
     expect(result.clues).toHaveLength(1);
     expect(result.clues[0].id).toBe("self:QQQ");
     expect(result.clues[0].evidenceSha256).toMatch(/^[a-f\d]{64}$/);
@@ -65,6 +67,27 @@ describe("finance-self-clue-mining", () => {
     );
     fs.writeFileSync(path.join(dir, "finance-self-clues-latest.json"), '{"schemaVersion":"bad"}\n');
     expect(readSelfClues({ directory: dir, at: "2026-12-31T01:00:00.000Z" })).toBeUndefined();
+  });
+
+  it("applies BH-FDR across the whole eligible instrument family", () => {
+    const scored = Array.from({ length: 10 }, (_, index) => [
+      {
+        instrument: "STRONG",
+        asOf: `2026-12-${String(index + 1).padStart(2, "0")}T00:00:00.000Z`,
+        outcome: 1,
+        excessMovePct: 3.5 + (index % 3) * 0.2,
+      },
+      {
+        instrument: "WEAK",
+        asOf: `2026-12-${String(index + 1).padStart(2, "0")}T00:00:00.000Z`,
+        outcome: 1,
+        excessMovePct: index % 2 === 0 ? 0.15 : -0.15,
+      },
+    ]).flat();
+    const result = mineSelfClues({ scored, journal: [], asOf: "2026-12-31T00:00:00.000Z" });
+    expect(result.multipleTesting.instrumentsTested).toBe(2);
+    expect(result.clues.map((clue) => clue.id)).toEqual(["self:STRONG"]);
+    expect(result.clues[0].evidence.join(" ")).toContain("BH-FDR q=");
   });
 
   it("injects own-trade open questions into the research ask without changing the no-clue path", () => {

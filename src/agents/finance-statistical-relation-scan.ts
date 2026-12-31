@@ -26,7 +26,7 @@
 
 import { alignByDate, type RelativeValueBar } from "./finance-relative-value-signal.js";
 import { moments, autocorrelationFunction } from "./quant-math-advanced.js";
-import { adfTest, adjustPValues, grangerCausality } from "./quant-math-foundations.js";
+import { adfTest, adjustPValues, grangerCausality, olsFit } from "./quant-math-foundations.js";
 import {
   correlationTest,
   leadLagCorrelation,
@@ -98,6 +98,43 @@ function fresh(observedAt: string, lastDate: string, maxStalenessDays: number): 
   }
   const age = (observedMs - lastMs) / 86_400_000;
   return age >= -1 && age <= maxStalenessDays;
+}
+
+/** Remove a common market factor (SPY) with the existing OLS implementation. */
+function residualize(
+  dependent: readonly number[],
+  factor: readonly number[],
+): number[] | undefined {
+  if (dependent.length !== factor.length || dependent.length <= 2) {
+    return undefined;
+  }
+  try {
+    const fit = olsFit([...dependent], [[...factor]]);
+    const beta = fit.coefficients[0];
+    return dependent.map((value, index) => value - beta * factor[index]);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Market-neutral lead/lag check: a bivariate lead can be a shared beta in disguise. */
+function marketNeutralLeadLag(
+  retsA: readonly number[],
+  retsB: readonly number[],
+  marketRets: readonly number[],
+  maxLag: number,
+): { bestLag: number; bestCorrelation: number } | undefined {
+  const resA = residualize(retsA, marketRets);
+  const resB = residualize(retsB, marketRets);
+  if (!resA || !resB) {
+    return undefined;
+  }
+  try {
+    const neutral = leadLagCorrelation(resA, resB, maxLag);
+    return { bestLag: neutral.bestLag, bestCorrelation: neutral.bestCorrelation };
+  } catch {
+    return undefined;
+  }
 }
 
 type Candidate = {
@@ -344,6 +381,9 @@ export function scanStatisticalRelations(
           }),
         )
       : undefined;
+  const spyClosesByDate = new Map(
+    (prepared.get("SPY")?.bars ?? []).map((bar) => [bar.date, bar.close]),
+  );
   let offset = 0;
   for (const e of fdr && corrFdr ? evaluated : []) {
     const q = fdr!.adjusted.slice(offset, offset + e.pValues.length);
@@ -408,7 +448,26 @@ export function scanStatisticalRelations(
       e.leadLag.bestLag < 0 &&
       qGrangerAB <= cfg.alpha &&
       e.grangerAB.predictivePrecedence;
-    if (leaderAB || leaderBA) {
+    const alignedSpyCloses = e.candidate.aligned.dates.map((date) => spyClosesByDate.get(date));
+    const spyRets =
+      alignedSpyCloses.length > 3 &&
+      alignedSpyCloses.every((close) => typeof close === "number" && close > 0)
+        ? returns(alignedSpyCloses as number[])
+        : undefined;
+    // Confounding by a common market factor is the main bivariate Granger false positive. When
+    // SPY is in the pool, require the SPY-residualised lead-lag to agree in lag and sign.
+    const neutral =
+      spyRets !== undefined
+        ? safe(() =>
+            marketNeutralLeadLag(e.candidate.retsA, e.candidate.retsB, spyRets, cfg.maxLag),
+          )
+        : undefined;
+    const neutralAgrees =
+      neutral === undefined
+        ? undefined
+        : neutral.bestLag === e.leadLag.bestLag &&
+          Math.sign(neutral.bestCorrelation) === Math.sign(e.leadLag.bestCorrelation);
+    if ((leaderAB || leaderBA) && neutralAgrees !== false) {
       const leader = leaderAB ? a : b;
       const follower = leaderAB ? b : a;
       const granger = leaderAB ? e.grangerBA : e.grangerAB;
@@ -425,6 +484,10 @@ export function scanStatisticalRelations(
             shared,
             `${leader} leads ${follower} by ${leaderLag} session(s) (pair bestLag=${e.leadLag.bestLag}) r=${fmt(e.leadLag.bestCorrelation)} raw p=${fmt(e.leadLag.bestPValue, 5)} FDR q=${fmt(qLeadLag, 5)}`,
             `Granger predictive precedence ${leader} -> ${follower}: F=${fmt(granger.fStatistic, 2)} raw p=${fmt(granger.pValue, 5)} FDR q=${fmt(qGranger, 5)}; predictive precedence is not causation`,
+            neutral
+              ? `SPY-residualised lead/lag control: bestLag=${neutral.bestLag}, r=${fmt(neutral.bestCorrelation)} (${neutralAgrees ? "agrees" : "not computed"}).`
+              : "SPY-residualised control unavailable (SPY absent from pool); bivariate precedence not market-neutralised.",
+            "Exact date alignment enforced; intraday close timestamps are not present in daily bars.",
           ],
           falsifier:
             "a common hidden factor, stale quotes, or asynchronous closes can make one series appear to lead without any genuine information flow",

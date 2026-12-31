@@ -6,6 +6,7 @@ import {
   runBacktestLab,
   type BacktestLabCandidate,
 } from "./finance-backtest-lab.js";
+import { makeNovyMarx12To7Signal } from "./finance-trend-backtest-signal.js";
 
 /**
  * The desk exists to bound an unbounded search. These tests pin the two properties that
@@ -45,10 +46,14 @@ describe("planBacktestLabGrid", () => {
     expect(grid.candidates.length).toBeGreaterThan(1);
     for (const candidate of grid.candidates) {
       expect(candidate.ruleId).toBe(`trend_risk_normalised_v2_${candidate.candidateId}`);
-      expect(candidate.candidateId).toMatch(/^top\d+_vol\d+$/u);
+      expect(candidate.candidateId).toMatch(/^top\d+_vol\d+(?:_nm12to7)?$/u);
     }
     // Current parameters must be in the grid — the desk always measures the status quo.
     expect(grid.candidates.some((candidate) => candidate.candidateId === "top1_vol26")).toBe(true);
+    // Novy-Marx (2012) 12-to-7 formation control is measured on the same basis.
+    expect(
+      grid.candidates.some((candidate) => candidate.candidateId === "top1_vol26_nm12to7"),
+    ).toBe(true);
   });
 
   it("keeps the current rule when it is already at a bound", () => {
@@ -192,5 +197,24 @@ describe("runBacktestLab", () => {
       expect(entry?.robustBest).toBe(false);
       expect(report.shortlist).not.toContain(id);
     }
+  });
+});
+
+describe("makeNovyMarx12To7Signal", () => {
+  it("finds month t-12 to t-7 formation bars (no future-month sign error)", async () => {
+    const dates: string[] = [];
+    for (let year = 2020; year <= 2022; year += 1) {
+      for (let month = 1; month <= 12; month += 1) {
+        dates.push(`${year}-${String(month).padStart(2, "0")}-15`);
+      }
+    }
+    const closes = dates.map((_, index) => 100 + index * 0.5);
+    const signal = makeNovyMarx12To7Signal(1, 0.26);
+    const weights = await signal({
+      dates,
+      closesByInstrument: new Map([["GROW", closes]]),
+      index: dates.length - 1,
+    });
+    expect(weights.get("GROW")).toBeGreaterThan(0);
   });
 });
