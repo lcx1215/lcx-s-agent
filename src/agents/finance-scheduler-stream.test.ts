@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FinanceAlpacaOrderStreamOptions } from "./finance-alpaca-order-stream.js";
 import { FinanceExecutionSafetyFactsError } from "./finance-execution-safety.js";
 import {
@@ -43,6 +43,12 @@ import {
 } from "./finance-alpaca-safety-transport.js";
 
 let root: string;
+beforeEach(() => {
+  // Pin a deterministic off-slot instant (weekend): stream reconciliation tests assert no
+  // day cycle child is dispatched unless they explicitly set a due slot and cycle mock.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-10-03T16:00:00.000Z"));
+});
 afterEach(() => {
   mocks.slots.length = 0;
   vi.useRealTimers();

@@ -45,7 +45,7 @@ import {
   type FinanceDailyCycleVenue,
 } from "../../src/agents/finance-daily-cycle.js";
 import {
-  bindFinanceDailyStrategy,
+  bindFinanceDailyRule,
   readFinanceDailyUniversePolicy,
 } from "../../src/agents/finance-daily-strategy.js";
 import { summarizeFinanceFailures } from "../../src/agents/finance-failure-policy.js";
@@ -1436,8 +1436,8 @@ export async function runFinanceDailyCycleOperator(
   try {
     let instruments: readonly string[] = [];
     let ruleIds: readonly string[] = [];
-    let strategy: ReturnType<typeof bindFinanceDailyStrategy> | undefined;
-    let strategies: ReturnType<typeof bindFinanceDailyStrategy>[] = [];
+    let strategy: ReturnType<typeof bindFinanceDailyRule> | undefined;
+    let strategies: ReturnType<typeof bindFinanceDailyRule>[] = [];
     let strategyReadiness: FinanceRuleReadinessState | undefined;
     let deferredStrategyIds: string[] = [];
     let dayEodRefresh: Awaited<ReturnType<typeof refreshFinanceEodBarsAndMarks>> | undefined;
@@ -1461,7 +1461,10 @@ export async function runFinanceDailyCycleOperator(
       // by the Scheduler's intraday monitor and must not make the monthly trend binder think that
       // multiple daily strategies are competing for one budget.
       const activeDailyTrendRules = activeRules.filter(
-        (rule) => rule.schedule.kind === "monthly" && rule.emits === "target_weights",
+        (rule) =>
+          rule.emits === "target_weights" &&
+          (rule.schedule.kind === "monthly" ||
+            (rule.schedule.kind === "daily" && rule.form === "relation_lead_lag_follow")),
       );
       if (portfolioPlan) {
         const intradayIds = new Set(
@@ -1531,7 +1534,7 @@ export async function runFinanceDailyCycleOperator(
               ? [...universeSnapshot.selected]
               : [...rule.instruments],
         }));
-      strategies = universeBoundDailyTrendRules.map((rule) => bindFinanceDailyStrategy([rule]));
+      strategies = universeBoundDailyTrendRules.map((rule) => bindFinanceDailyRule([rule]));
       strategy = strategies[0];
       instruments = [
         ...new Set([
@@ -2199,7 +2202,8 @@ export async function runFinanceDailyCycleOperator(
       const report = await runFinanceDailyCycle({
         instruments,
         exitOnlyInstruments: heldSymbols,
-        lookbackMonths: strategy?.lookbackMonths,
+        lookbackMonths:
+          strategy && "lookbackMonths" in strategy ? strategy.lookbackMonths : undefined,
         ...(outcomeFeedbackPolicy === undefined ? {} : { outcomeFeedbackPolicy }),
         ...(planForCycle ? { portfolioPlan: planForCycle, trendStrategies: strategies } : {}),
         ...(researchCandidates.length > 0 ? { researchCandidates } : {}),
@@ -2315,7 +2319,11 @@ export async function runFinanceDailyCycleOperator(
         ruleIds,
         strategyExecution: planForCycle
           ? strategies
-          : { ruleId: "daily-trend", lookbackMonths: strategy?.lookbackMonths ?? null },
+          : {
+              ruleId: "daily-trend",
+              lookbackMonths:
+                strategy && "lookbackMonths" in strategy ? strategy.lookbackMonths : null,
+            },
         ...(deferredStrategyIds.length > 0 ? { deferredStrategyIds } : {}),
         ...(strategyReadiness ? financeRuleReadinessSection(strategyReadiness) : {}),
         ...(report.portfolio ? { portfolio: report.portfolio } : {}),

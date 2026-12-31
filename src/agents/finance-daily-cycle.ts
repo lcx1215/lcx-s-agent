@@ -54,6 +54,7 @@ import { readFinanceDailyDecisionHistory } from "./finance-daily-decision-histor
 import {
   annualisedVol,
   FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES,
+  financeLeadLagFollowDecision,
   financeMonthlyTrendReturn,
 } from "./finance-daily-strategy.js";
 import {
@@ -579,15 +580,26 @@ export type FinanceDailyCycleParams = Readonly<{
   exposureScale?: number;
   /** Controller-declared account budgets and reviewed research targets. Never model authority. */
   portfolioPlan?: FinancePortfolioPlan;
-  trendStrategies?: readonly {
-    ruleId: string;
-    lookbackMonths: number;
-    instruments: readonly string[];
-    /** Optional ranking; absent keeps "every instrument with a positive trend". */
-    selection?: FinanceSelectionDeclaration;
-    /** Optional absolute exposure budget; absent keeps the fully-invested core/tactical split. */
-    riskBudget?: FinanceRiskBudgetDeclaration;
-  }[];
+  trendStrategies?: readonly (
+    | {
+        form?: "cross_asset_trend";
+        ruleId: string;
+        lookbackMonths: number;
+        instruments: readonly string[];
+        /** Optional ranking; absent keeps "every instrument with a positive trend". */
+        selection?: FinanceSelectionDeclaration;
+        /** Optional absolute exposure budget; absent keeps the fully-invested core/tactical split. */
+        riskBudget?: FinanceRiskBudgetDeclaration;
+      }
+    | {
+        form: "relation_lead_lag_follow";
+        ruleId: string;
+        leader: string;
+        follower: string;
+        lagSessions: number;
+        instruments: readonly string[];
+      }
+  )[];
   /**
    * Controller-reviewed portfolio candidates emitted by a non-trend research strategy
    * (pair/stat-arb, options, cross-asset, …). They are composed into the same
@@ -1755,6 +1767,45 @@ export async function runFinanceDailyCycle(
           allocation.strategyId === strategy.ruleId && allocation.budgetFraction === 0,
       )
     ) {
+      continue;
+    }
+    if (strategy.form === "relation_lead_lag_follow") {
+      const leaderCloses = closes.get(strategy.leader);
+      const followerCloses = closes.get(strategy.follower);
+      if (!leaderCloses || !followerCloses) {
+        throw new Error(
+          `strategy ${strategy.ruleId}: missing completed bars for ${strategy.leader}/${strategy.follower}`,
+        );
+      }
+      const decision = financeLeadLagFollowDecision({
+        leaderCloses,
+        lagSessions: strategy.lagSessions,
+      });
+      const vol = annualisedVol(followerCloses);
+      if (!Number.isFinite(vol) || vol <= 0) {
+        throw new Error(`strategy ${strategy.ruleId}: invalid volatility for ${strategy.follower}`);
+      }
+      const followerTargets: FinanceDailyCycleTarget[] = strategy.instruments.map((instrument) => ({
+        instrument,
+        signal: instrument === strategy.follower && decision.holdFollower ? "hold" : "cash",
+        weight: instrument === strategy.follower && decision.holdFollower ? 1 : 0,
+        annualisedVol: instrument === strategy.follower ? vol : Number.NaN,
+        lastBarDate: lastBar.get(instrument)?.date ?? "",
+        close: lastBar.get(instrument)?.close ?? Number.NaN,
+      }));
+      for (const target of followerTargets) {
+        metadata.set(target.instrument, target);
+      }
+      candidates.push({
+        strategyId: strategy.ruleId,
+        basis: "price_strategy",
+        evidenceReceiptId: `relation_follow:${strategy.ruleId}:${lastBar.get(strategy.leader)?.date ?? ""}:${strategy.lagSessions}`,
+        targets: followerTargets.map((target) => ({
+          instrument: target.instrument,
+          weight: target.weight,
+          stance: target.signal === "hold" ? "accumulate" : "reduce",
+        })),
+      });
       continue;
     }
     const raw: {

@@ -1948,7 +1948,7 @@ async function runDayResearchPreflight(params: {
     // Carry both diagnostics in ONE read-only evidence item: the next research run sees
     // where the loop is broken without a new evidence shape or any execution authority.
     const disabledThinkingSteps = [
-      ...(params.context.options.premarketResearchEnabled ? [] : ["premarket_research"]),
+      ...(!params.context.options.premarketResearchEnabled ? ["premarket_research"] : []),
       ...(params.context.options.worldResearchEnabled ? [] : ["overnight_world_scan"]),
       ...(params.context.options.nightResearchReviewEnabled ? [] : ["night_review"]),
     ];
@@ -5668,7 +5668,7 @@ async function runTradingTickOnAccountLane(
                   .filter(
                     (part): part is string => typeof part === "string" && part.trim().length > 0,
                   )
-                  .join("\n\n"),
+                  .join("\n\n") || undefined,
                 {
                   directory: context.root.directory,
                   accountId: context.intradayController.accountId,

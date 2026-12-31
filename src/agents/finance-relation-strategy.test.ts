@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { FinanceDiscovery } from "./finance-opportunity-discovery.js";
-import { buildRelationStrategies, makePairZScoreSignal } from "./finance-relation-strategy.js";
+import {
+  buildRelationFollowRuleDeclaration,
+  buildRelationStrategies,
+  makePairZScoreSignal,
+} from "./finance-relation-strategy.js";
 
 function discoveryWith(relation: FinanceDiscovery["relations"][number]): FinanceDiscovery {
   return {
@@ -79,6 +83,34 @@ describe("finance-relation-strategy", () => {
       index: 4,
     }) as Map<string, number>;
     expect(weights.get("BBB")).toBe(1);
+  });
+
+  it("builds a native long-only declaration for passed lead-lag relations only", () => {
+    const passed = {
+      candidateId: "leadlag_IWM_SPY_2",
+      ruleId: "relation_leadlag_IWM_SPY_v1",
+      instruments: ["IWM", "SPY"] as readonly [string, string],
+      kind: "lead_lag_relation",
+      deflatedSharpeRatio: 0.98,
+      probabilityOfBacktestOverfitting: 0.2,
+      trials: 10,
+    };
+    const declaration = buildRelationFollowRuleDeclaration({
+      passed,
+      observedAt: "2026-12-31T00:00:00.000Z",
+    });
+    expect(declaration.form).toBe("relation_lead_lag_follow");
+    expect((declaration.body as Record<string, unknown>).frozenRule).toEqual({
+      leader: "IWM",
+      follower: "SPY",
+      lagSessions: 2,
+    });
+    expect(() =>
+      buildRelationFollowRuleDeclaration({
+        passed: { ...passed, kind: "concurrent_relation" },
+        observedAt: "2026-12-31T00:00:00.000Z",
+      }),
+    ).toThrow(/short pair legs/u);
   });
 
   it("returns no weights before the pair lookback is available", () => {

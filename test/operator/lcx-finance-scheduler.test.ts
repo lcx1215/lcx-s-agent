@@ -726,9 +726,7 @@ it.each(["explicit", "env"])(
         directory,
         "--cycle-timeout-ms",
         "5000",
-        // The provider heartbeat is opt-in (9 probes per tick, 2026-11-12); the detached child
-        // carries the parent's resolved choice explicitly.
-        "--no-source-heartbeat",
+        // Resident source heartbeat is enabled by default (2026-12); no opt-out flag.
         "--venue",
         "paper",
         "--max-orders",
@@ -3173,9 +3171,9 @@ it.each(["candidate", "needs_review"])(
         "--as-of",
         "2026-09-22T22:05:00.000Z",
         "--controller-research-scope",
-        // 512 is the shared bound: the old 160/48 pair starved a 20-job batch.
+        // Bounded research budget (12 model / 64 API calls, c95be844e5).
         "--max-api-calls",
-        "512",
+        "64",
         "--controller-evidence",
         evidencePath,
         "--persist-theses",
@@ -6977,9 +6975,17 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   expect(evidenceIndex).toBeGreaterThan(-1);
   const evidencePath = spawnedArgs[evidenceIndex + 1];
   expect(fs.existsSync(evidencePath)).toBe(true);
-  const evidence = JSON.parse(fs.readFileSync(evidencePath, "utf8"));
-  expect(evidence).toHaveLength(1);
-  const diagnostic = JSON.parse(evidence[0].text);
+  const evidence = JSON.parse(fs.readFileSync(evidencePath, "utf8")) as {
+    text: string;
+    timestamp: string;
+  }[];
+  // The evidence channel also carries discovery and self-clue entries (2026-12); pin the
+  // diagnostic entry's contract without pinning the total channel length.
+  const diagnosticEntry = evidence.find((entry) =>
+    entry.text.includes("thinking_cycle_diagnostic_only_no_authority"),
+  );
+  expect(diagnosticEntry).toBeDefined();
+  const diagnostic = JSON.parse(diagnosticEntry!.text);
   expect(diagnostic).toMatchObject({
     boundary: "thinking_cycle_diagnostic_only_no_authority",
     gaps: expect.any(Array),
@@ -6987,7 +6993,7 @@ it("spawns premarket attempt 2 only after the quota backoff and captures each at
   });
   // normalizeControllerEvidence rejects timestamps newer than --as-of; both come from
   // the same instant so the hand-off cannot be rejected at the child's boundary.
-  expect(spawnedArgs[spawnedArgs.indexOf("--as-of") + 1]).toBe(evidence[0].timestamp);
+  expect(spawnedArgs[spawnedArgs.indexOf("--as-of") + 1]).toBe(diagnosticEntry!.timestamp);
 });
 
 it("re-points a declared premarket portfolio context to the active same-form successor", async () => {

@@ -26,6 +26,50 @@ export const FINANCE_RELATION_VALIDATION_SCHEMA = "lcx_finance_relation_validati
 export const FINANCE_RELATION_VALIDATION_ARTIFACT =
   "finance-relation-validation-latest.json" as const;
 
+/** Build a native long-only declaration for a passed lead-lag relation (draft only, no activation). */
+export function buildRelationFollowRuleDeclaration(params: {
+  passed: RelationValidationResult["passed"][number];
+  observedAt: string;
+}): Record<string, unknown> {
+  const { passed, observedAt } = params;
+  if (passed.kind !== "lead_lag_relation") {
+    throw new Error(
+      `${passed.ruleId}: only long-only lead-lag relations have a paper-compatible execution owner; short pair legs require a venue that supports shorting`,
+    );
+  }
+  const match = /^relation_leadlag_(\S+?)_(\S+?)_v\d+$/u.exec(passed.ruleId);
+  const [leader, follower] = match
+    ? [match[1], match[2]]
+    : [passed.instruments[0], passed.instruments[1]];
+  const lagMatch = /_(\d+)$/u.exec(passed.candidateId);
+  const lagSessions = lagMatch ? Number(lagMatch[1]) : 1;
+  return {
+    kind: "declared",
+    ruleId: passed.ruleId,
+    form: "relation_lead_lag_follow",
+    formVersion: "1",
+    displayName: `Long-only lead-lag follower ${leader} -> ${follower} (${lagSessions} sessions)`,
+    instruments: [leader, follower],
+    emits: "target_weights",
+    schedule: { kind: "daily" },
+    body: {
+      frozenRule: { leader, follower, lagSessions },
+      validation: {
+        deflatedSharpeRatio: passed.deflatedSharpeRatio,
+        probabilityOfBacktestOverfitting: passed.probabilityOfBacktestOverfitting,
+        trials: passed.trials,
+        benchmarkTrialId: "equal_weight_buy_and_hold",
+      },
+    },
+    provenance: {
+      origin: "finance-relation-strategy",
+      notes:
+        "Draft execution owner for a validated long-only lead-lag relation; activation still requires the backtest gate and the model approval seat.",
+    },
+    observedAt,
+  };
+}
+
 export function writeRelationValidation(
   directory: string,
   result: RelationValidationResult,
