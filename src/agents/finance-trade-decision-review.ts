@@ -59,6 +59,8 @@ export const FINANCE_INTRADAY_QUOTE_APPROVAL_POLICY = "within_reviewed_bid_ask_v
  * provider into a refusal. The value stays below the adapter's 300s hard ceiling.
  */
 export const FINANCE_TRADE_DECISION_REVIEW_TIMEOUT_MS = 180_000;
+/** Fits the declared ask file + a bounded attested conclusion, with headroom; still bounds prompt size. */
+export const MAX_TASK_OBJECTIVE_BYTES = 16_384;
 
 export type FinanceTradeDecisionCandidate = Readonly<{
   candidateId: string;
@@ -702,16 +704,17 @@ export function createFinanceTradeDecisionReviewer(
   dependencies: ReviewerDependencies = {},
 ): FinanceTradeDecisionReviewer {
   const taskObjective = dependencies.taskObjective;
-  // The task objective is the research ask. It grew past the old 4096-byte bound
-  // (ops/prompts/finance-research-ask.md is ~4.8 KB) when the two-classifier paragraph
-  // was added, so every intraday review failed instantly with prompt_input_invalid and
-  // no order could ever be placed. The bound still guards against an unbounded objective;
-  // 8192 leaves headroom for the ask to evolve without re-breaking execution.
+  // The task objective is the research ask plus an optional attested LLM conclusion.
+  // Measured 2027-01-01: ops/prompts/finance-research-ask.md is 8198 bytes, already above
+  // the old 8192 bound, so every intraday review failed pre-call with prompt_input_invalid
+  // (latencyMs=0, modelCalls=0) even before provider billing was considered. The bound
+  // still guards against an unbounded objective but must fit the declared ask (8198 B)
+  // plus a bounded 1200-char conclusion (up to 3 B/char UTF-8) with headroom.
   const invalidObjective =
     taskObjective !== undefined &&
     (typeof taskObjective !== "string" ||
       !taskObjective.trim() ||
-      Buffer.byteLength(taskObjective, "utf8") > 8192);
+      Buffer.byteLength(taskObjective, "utf8") > MAX_TASK_OBJECTIVE_BYTES);
   if (invalidObjective) {
     return async () => ({
       status: "failed",

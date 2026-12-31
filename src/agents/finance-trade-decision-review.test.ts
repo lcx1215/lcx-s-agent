@@ -1513,7 +1513,7 @@ it("binds the trusted economic objective into the actual adapter payload and rec
     taskObjectiveSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
   });
 });
-it.each(["", "中".repeat(2731)])(
+it.each(["", "中".repeat(5462)])(
   "rejects invalid UTF8 objectives locally without creating or invoking an adapter",
   async (taskObjective) => {
     const factory = vi.fn(() => adapter(null));
@@ -1530,6 +1530,22 @@ it.each(["", "中".repeat(2731)])(
     expect(factory).not.toHaveBeenCalled();
   },
 );
+
+it("accepts the real declared ask plus a bounded research conclusion without pre-call failure", async () => {
+  const model: LogicalAgentModelAdapter = {
+    ...adapter(null),
+    invoke: vi.fn(async () => null),
+  };
+  const objective = `${"a".repeat(8198)}\n\n${"b".repeat(1200)}`;
+  expect(Buffer.byteLength(objective, "utf8")).toBeGreaterThan(8192);
+  const reviewer = createFinanceTradeDecisionReviewer({} as OpenClawConfig, {
+    taskObjective: objective,
+    adapterFactory: () => model,
+  });
+  const result = await reviewer(request, new AbortController().signal);
+  expect(model.invoke).toHaveBeenCalledTimes(1);
+  expect(result).not.toMatchObject({ failureCode: "prompt_input_invalid" });
+});
 
 it("does not trust a stored packet objective when the host supplies none", async () => {
   const model: LogicalAgentModelAdapter = {
