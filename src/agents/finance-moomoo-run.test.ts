@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, type Mock } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { syntheticSafetyContext } from "./finance-execution-safety.test-support.js";
 import {
   MoomooOrderTerminalError,
@@ -85,7 +85,10 @@ const base = {
     thesis: "test",
     invalidationCondition: "test",
   },
-  market: { referencePrice: 100, referencePriceAt: observedAt },
+  // Wall-clock observations made these three placement tests fail whenever the suite ran
+  // outside US regular hours (2027-01-01 17:17 CST: "no US order session"). Pin the
+  // observation to the fixed RTH timestamp the rest of this file already uses.
+  market: { referencePrice: 100, referencePriceAt: rthObservedAt },
   equity: 100_000,
   runAuthorizationId: "run-1",
   budget: {
@@ -100,6 +103,17 @@ const base = {
 };
 
 describe("runFinanceMoomooOrder", () => {
+  // compileFinanceMoomooOrderIntent derives the session from market.referencePriceAt and the
+  // safety gate ages facts against Date.now(). Pinning Date to the fixed RTH observation keeps
+  // these tests independent of when the suite runs (2027-01-01 17:17 CST failed as "closed").
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(rthObservedAt));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("refuses before touching the bridge when readiness fails, naming the missing check", async () => {
     const bridge = mockBridge(fill());
     const result = await runFinanceMoomooOrder({

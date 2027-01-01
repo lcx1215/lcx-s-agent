@@ -115,7 +115,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for line in lines {
             guard let marker = line.range(of: "?token=") else { continue }
             let tail = line[marker.upperBound...]
-            let token = tail.prefix(while: { $0.isLetter || $0.isNumber })
+            // dsh tokens are base64url: letters, digits, '-' and '_' are all valid.
+            let token = tail.prefix(while: {
+                $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
+            })
             if token.count >= 20 { return String(token) }
         }
         return nil

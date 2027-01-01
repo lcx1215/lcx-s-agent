@@ -50,6 +50,22 @@ function ledgerRoot(): string {
   return path.join(home, "workspace", "logs", "rsi-ledger");
 }
 
+/** Never overwrite prior RSI ledger iterations: append by continuing the sequence. */
+async function readLatestIteration(): Promise<number> {
+  try {
+    const entries = await fs.readdir(ledgerRoot());
+    let max = 0;
+    for (const entry of entries) {
+      if (/^\d{4}$/u.test(entry)) {
+        max = Math.max(max, Number(entry));
+      }
+    }
+    return max;
+  } catch {
+    return 0;
+  }
+}
+
 type RsiConfig = {
   mission: string;
   evidence: string[];
@@ -125,6 +141,32 @@ export async function readSystemKnowledge(): Promise<KnowledgePipeline[]> {
       ageDays: null,
       status: "missing",
       source: repairPath,
+    });
+  }
+
+  const portalPath = path.join(ws, "memory", "portal-decisions.md");
+  try {
+    const lines = (await fs.readFile(portalPath, "utf8"))
+      .split("\n")
+      .filter((line) => /^- \[[^\]]+\] \[[^\]]+\] /u.test(line.trim()));
+    const last = lines.at(-1);
+    const atMatch = last ? /^- \[([^\]]+)\]/u.exec(last.trim()) : null;
+    const at = atMatch ? new Date(atMatch[1]) : null;
+    out.push({
+      kind: "portalDecisions",
+      lastAt: at && !Number.isNaN(at.getTime()) ? at.toISOString() : null,
+      ageDays:
+        at && !Number.isNaN(at.getTime()) ? Math.round((now - at.getTime()) / 86_400_000) : null,
+      status: last ? last.trim().slice(0, 160) : "none",
+      source: portalPath,
+    });
+  } catch {
+    out.push({
+      kind: "portalDecisions",
+      lastAt: null,
+      ageDays: null,
+      status: "missing",
+      source: portalPath,
     });
   }
 
@@ -596,8 +638,9 @@ export async function runLoop(
   const iterations: IterationRecord[] = [];
   let consecutiveFailures = 0;
   let halted: string | null = null;
+  const startIteration = await readLatestIteration();
 
-  for (let i = 1; i <= config.maxIterations; i += 1) {
+  for (let i = startIteration + 1; i <= startIteration + config.maxIterations; i += 1) {
     const observation = await runEvidence(config.evidence);
     const history = await readHistory(config.historyMaxEntries ?? 8);
     const knowledge = await readSystemKnowledge();
@@ -608,7 +651,9 @@ export async function runLoop(
       } catch {
         plan = null;
       }
-    } else {
+    } else if (!options.dryRun) {
+      // A scheduled dry-run is an observation round: it records evidence and defects
+      // into the ledger without spending a model call on a plan it will not apply.
       plan = await askPlanner(config, observation, history, knowledge);
     }
 

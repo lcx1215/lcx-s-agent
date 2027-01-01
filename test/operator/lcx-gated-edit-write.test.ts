@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
-const probeDir = path.join(repoRoot, "test", "__gated_probe__");
+// Own probe directory: sibling test files run in parallel in one checkout and must
+// not delete each other's fixtures (2027-01-01: shared dir made both pagination tests flaky).
+const probeDir = path.join(repoRoot, "test", "__gated_probe_cli__");
 const EDITOR = "scripts/operator/lcx-gated-edit.ts";
 
 // These tests exercise the real CLI (the same one the MCP server spawns), not a
@@ -69,7 +71,7 @@ describe("gated edit write behaviour (real CLI)", () => {
 
   it("applies a unique targeted replace without rewriting the whole file", async () => {
     await fs.mkdir(probeDir, { recursive: true });
-    const rel = "test/__gated_probe__/sample.ts";
+    const rel = "test/__gated_probe_cli__/sample.ts";
     const abs = path.join(repoRoot, rel);
     await fs.writeFile(abs, "export const A = 1;\nexport const B = 2;\n", "utf8");
 
@@ -87,7 +89,7 @@ describe("gated edit write behaviour (real CLI)", () => {
 
   it("refuses an ambiguous oldString and leaves the file untouched", async () => {
     await fs.mkdir(probeDir, { recursive: true });
-    const rel = "test/__gated_probe__/ambiguous.ts";
+    const rel = "test/__gated_probe_cli__/ambiguous.ts";
     const abs = path.join(repoRoot, rel);
     const original = "export const A = 1;\nexport const B = 2;\n";
     await fs.writeFile(abs, original, "utf8");
@@ -106,7 +108,7 @@ describe("gated edit write behaviour (real CLI)", () => {
 
   it("refuses a missing oldString and leaves the file untouched", async () => {
     await fs.mkdir(probeDir, { recursive: true });
-    const rel = "test/__gated_probe__/missing.ts";
+    const rel = "test/__gated_probe_cli__/missing.ts";
     const abs = path.join(repoRoot, rel);
     const original = "export const A = 1;\n";
     await fs.writeFile(abs, original, "utf8");
@@ -125,7 +127,7 @@ describe("gated edit write behaviour (real CLI)", () => {
 
   it("never turns a replace request into an empty full-file write", async () => {
     await fs.mkdir(probeDir, { recursive: true });
-    const rel = "test/__gated_probe__/keep.ts";
+    const rel = "test/__gated_probe_cli__/keep.ts";
     const abs = path.join(repoRoot, rel);
     const original = "keep me\n";
     await fs.writeFile(abs, original, "utf8");
@@ -150,7 +152,7 @@ describe("gated read (real CLI)", () => {
 
   it("pages a large file by line and reports hasMore/nextOffset", async () => {
     await fs.mkdir(probeDir, { recursive: true });
-    const rel = "test/__gated_probe__/big.txt";
+    const rel = "test/__gated_probe_cli__/big.txt";
     const abs = path.join(repoRoot, rel);
     const lines = Array.from({ length: 100 }, (_, i) => `line-${i + 1}`);
     await fs.writeFile(abs, `${lines.join("\n")}\n`, "utf8");

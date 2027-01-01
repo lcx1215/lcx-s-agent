@@ -124,6 +124,7 @@ import {
 } from "../../src/agents/finance-night-review-context.js";
 import { readOpportunityDiscovery } from "../../src/agents/finance-opportunity-discovery.js";
 import { captureFinancePaperEconomicWindow } from "../../src/agents/finance-paper-economic-window.js";
+import { readPortalDecisionContext } from "../../src/agents/finance-portal-context.js";
 import {
   FINANCE_RESEARCH_PORTFOLIO_PLAN_FILENAME,
   financePortfolioPlanSchema,
@@ -5664,6 +5665,7 @@ async function runTradingTickOnAccountLane(
                       ? formatResearchConclusionObjective(inspection)
                       : undefined;
                   })(),
+                  readPortalDecisionContext().text,
                 ]
                   .filter(
                     (part): part is string => typeof part === "string" && part.trim().length > 0,
