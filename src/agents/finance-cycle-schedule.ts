@@ -9,7 +9,10 @@
  * transitions are the runtime's problem rather than a hard-coded UTC offset.
  */
 
-import { isFinanceUsEquitySessionDate } from "./finance-history-coverage.js";
+import {
+  financeUsEquitySessionBounds,
+  isFinanceUsEquitySessionDate,
+} from "./finance-history-coverage.js";
 
 export const FINANCE_MARKET_TZ = "America/New_York";
 
@@ -17,6 +20,12 @@ export const FINANCE_TRADING_WEEKDAYS = Object.freeze(["Mon", "Tue", "Wed", "Thu
 
 export type FinanceCycleSlot = Readonly<{
   mode: "day" | "night";
+  /** Dedup key in scheduler state; defaults to `mode` for legacy slots. */
+  id?: string;
+  /** Required 23/5 market phase for live-only slots; legacy slots keep weekday/holiday gating. */
+  phase?: FinanceUsEquityMarketPhase;
+  /** Overnight spans midnight: evening (21:00-24:00) vs after-midnight (00:00-04:00). */
+  overnightHalf?: "evening" | "after_midnight";
   hour: number;
   minute: number;
 }>;
@@ -28,9 +37,54 @@ export type FinanceCycleSlot = Readonly<{
  * whole session for fills. `night` sits after the close, which is where matured outcomes are settled.
  */
 export const DEFAULT_FINANCE_CYCLE_SLOTS: readonly FinanceCycleSlot[] = Object.freeze([
-  Object.freeze({ mode: "day", hour: 10, minute: 0 }),
-  Object.freeze({ mode: "night", hour: 17, minute: 30 }),
+  Object.freeze({ mode: "day", id: "day", hour: 10, minute: 0 }),
+  Object.freeze({ mode: "night", id: "night", hour: 17, minute: 30 }),
 ]);
+
+/**
+ * 23/5 live slots (NYSE Arca / Nasdaq, effective 2026-12-06). Each slot is pinned to the
+ * market phase it may trade in, so none can fire during the 20:00-21:00 ET pause or the
+ * weekend closure. moomoo paper (`SIMULATE`) rejects irregular-hours orders, so these slots
+ * are used **only** on `moomoo:live`; paper keeps the two regular-session slots above.
+ */
+export const FINANCE_235_LIVE_CYCLE_SLOTS: readonly FinanceCycleSlot[] = Object.freeze([
+  Object.freeze({
+    mode: "day",
+    id: "overnight_late",
+    phase: "global_overnight",
+    overnightHalf: "after_midnight",
+    hour: 2,
+    minute: 0,
+  }),
+  Object.freeze({ mode: "day", id: "premarket", phase: "global_premarket", hour: 7, minute: 0 }),
+  Object.freeze({ mode: "day", id: "day", phase: "regular_session", hour: 10, minute: 0 }),
+  Object.freeze({ mode: "night", id: "night", phase: "global_afterhours", hour: 17, minute: 30 }),
+  Object.freeze({
+    mode: "day",
+    id: "afterhours",
+    phase: "global_afterhours",
+    hour: 18,
+    minute: 30,
+  }),
+  Object.freeze({
+    mode: "day",
+    id: "overnight_early",
+    phase: "global_overnight",
+    overnightHalf: "evening",
+    hour: 22,
+    minute: 0,
+  }),
+]);
+
+export function financeCycleSlotsForVenue(venue: string | undefined): readonly FinanceCycleSlot[] {
+  return venue === "moomoo" || venue === "moomoo:live"
+    ? FINANCE_235_LIVE_CYCLE_SLOTS
+    : DEFAULT_FINANCE_CYCLE_SLOTS;
+}
+
+export function financeCycleSlotKey(slot: FinanceCycleSlot): string {
+  return slot.id ?? slot.mode;
+}
 
 export type FinanceEtClock = Readonly<{
   /** Calendar date in the market time zone, `YYYY-MM-DD`. */
@@ -40,6 +94,123 @@ export type FinanceEtClock = Readonly<{
   /** Minutes past midnight in the market time zone. */
   minutes: number;
 }>;
+
+/**
+ * Verified exchange-closed ET dates for the moment `at`, in the shape the thinking-cycle
+ * planner consumes. An unverified calendar year contributes nothing (the planner treats the
+ * date as trading rather than reporting a false holiday).
+ */
+export function financeClosedDatesFor(at: Date): readonly string[] {
+  const clock = financeEtClock(at);
+  return isFinanceUsEquitySessionDate(clock.date) === false ? [clock.date] : [];
+}
+
+export type FinanceUsEquityMarketPhase =
+  | "regular_session"
+  | "global_afterhours"
+  | "maintenance_pause"
+  | "global_overnight"
+  | "global_premarket"
+  | "closed";
+
+/**
+ * The 23/5 US equity session phase (Nasdaq/NYSE Arca, effective 2026-12-06;
+ * https://www.nasdaq.com/23-5-trading). The two resident slots stay on the regular
+ * session: this classifier is diagnostic only, so an operator can tell a 23/5 global
+ * session or the daily 20:00-21:00 ET industry-wide pause from a closed market.
+ *
+ * Trading week: Sunday 21:00 ET -> Friday 20:00 ET; 21:00-00:00 ET trades carry the
+ * next calendar day's trade date; a Mon-Thu exchange holiday still opens at 21:00 ET.
+ */
+export function financeUsEquityMarketPhase(at: Date): FinanceUsEquityMarketPhase {
+  return financeUsEquityPhaseOfClock(financeEtClock(at));
+}
+
+/** Clock-based core so scheduling and execution share one phase definition. */
+export function financeUsEquityPhaseOfClock(clock: FinanceEtClock): FinanceUsEquityMarketPhase {
+  const weekday = clock.weekday;
+  const minutes = clock.minutes;
+  const holiday = isFinanceUsEquitySessionDate(clock.date) === false;
+  const tradingWeekday = FINANCE_TRADING_WEEKDAYS.includes(weekday);
+
+  // Nasdaq FAQ: Sunday 21:00 ET opens the week; Mon-Thu 21:00 ET opens the next
+  // calendar day's session, including on a verified holiday evening ("if a holiday
+  // falls between Monday and Thursday, trading will commence at 9 p.m. ET on the
+  // holiday evening"). Therefore the evening before a verified exchange holiday does
+  // NOT open: e.g. Monday 2028-07-03 21:00 ET closes for Tuesday Independence Day,
+  // and trading commences Tuesday 2028-07-04 21:00 ET. Friday/Saturday 21:00+ is
+  // outside the trading week. The 20:00-21:00 ET industry-wide pause precedes the
+  // same open, so both branches share one predicate.
+  const nextDate = new Date(Date.parse(`${clock.date}T00:00:00.000Z`) + 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+  const opensTonight =
+    weekday !== "Fri" && weekday !== "Sat" && isFinanceUsEquitySessionDate(nextDate) !== false;
+  if (minutes >= 20 * 60 && minutes < 21 * 60) {
+    return opensTonight ? "maintenance_pause" : "closed";
+  }
+  if (minutes >= 21 * 60) {
+    return opensTonight ? "global_overnight" : "closed";
+  }
+  // 00:00-04:00 ET belongs to the global session opened the previous evening (Sun-Thu).
+  if (minutes < 4 * 60) {
+    return tradingWeekday && !holiday ? "global_overnight" : "closed";
+  }
+  if (!tradingWeekday || holiday) {
+    return "closed";
+  }
+  if (minutes < 9 * 60 + 30) {
+    return "global_premarket";
+  }
+  const bounds = financeUsEquitySessionBounds(clock.date);
+  if (bounds && minutes >= bounds.openMinute && minutes < bounds.closeMinute) {
+    return "regular_session";
+  }
+  return "global_afterhours";
+}
+
+/**
+ * Nasdaq 23/5 trade-date attribution: 21:00-00:00 ET trades are reported with the next
+ * calendar day's trade date; 00:00-20:00 ET keeps the current day. Surfaced as the
+ * `marketTradeDate` diagnostic; slot deduplication uses the ET calendar date (`clock.date`).
+ */
+export function financeUsEquityTradeDateOfClock(clock: FinanceEtClock): string {
+  if (financeUsEquityPhaseOfClock(clock) === "global_overnight" && clock.minutes >= 21 * 60) {
+    return new Date(Date.parse(`${clock.date}T00:00:00.000Z`) + 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+  }
+  return clock.date;
+}
+
+export function financeUsEquityTradeDate(at: Date): string {
+  return financeUsEquityTradeDateOfClock(financeEtClock(at));
+}
+
+/**
+ * Diagnostic-only 23/5 phase issue surfaced as `orderPhaseIssue` in resident status.
+ * moomoo live supports 23/5 limit orders in overnight, premarket and afterhours
+ * (verified against official OpenAPI docs on 2026-12-30); only the 20:00-21:00 ET
+ * industry-wide pause and the weekend closure admit no new orders. Paper stays RTH-only
+ * through its venue slot set, not through this phase diagnostic.
+ */
+export type FinanceUsEquityNewRiskPhaseIssue = "maintenance_pause" | "closed";
+
+export function financeUsEquityNewRiskPhaseIssue(
+  phase: FinanceUsEquityMarketPhase,
+): FinanceUsEquityNewRiskPhaseIssue | null {
+  switch (phase) {
+    case "regular_session":
+    case "global_afterhours":
+    case "global_overnight":
+    case "global_premarket":
+      return null;
+    case "maintenance_pause":
+      return "maintenance_pause";
+    case "closed":
+      return "closed";
+  }
+}
 
 export function financeEtClock(at: Date, timeZone: string = FINANCE_MARKET_TZ): FinanceEtClock {
   const parts = new Intl.DateTimeFormat("en-US", {
@@ -169,13 +340,36 @@ export function isFinanceCycleSlotDue(
   clock: FinanceEtClock,
   lastFired: Readonly<Record<string, string>>,
 ): boolean {
-  if (!FINANCE_TRADING_WEEKDAYS.includes(clock.weekday)) {
-    return false;
+  const phase = financeUsEquityPhaseOfClock(clock);
+  // 23/5 phase-pinned slots: Sunday 21:00 ET and holiday evenings are open, while the
+  // 20:00-21:00 ET industry-wide pause and the weekend closure are not.
+  if (slot.phase !== undefined) {
+    if (phase !== slot.phase || phase === "closed" || phase === "maintenance_pause") {
+      return false;
+    }
+    if (slot.overnightHalf === "evening" && clock.minutes < 21 * 60) {
+      return false;
+    }
+    if (slot.overnightHalf === "after_midnight" && clock.minutes >= 4 * 60) {
+      return false;
+    }
+  } else {
+    // Legacy regular-session slots keep their weekday/holiday gating unchanged.
+    if (!FINANCE_TRADING_WEEKDAYS.includes(clock.weekday)) {
+      return false;
+    }
+    // A verified exchange holiday (e.g. Christmas 2026-12-25) is not a trading day: firing the
+    // cycle anyway spent a research/API budget and recorded a "succeeded" day whose intents were
+    // all refused against a closed market. An unverified calendar year (undefined) stays due so
+    // the loop keeps running rather than silently stopping when the table runs out.
+    if (isFinanceUsEquitySessionDate(clock.date) === false) {
+      return false;
+    }
   }
   if (clock.minutes < slot.hour * 60 + slot.minute) {
     return false;
   }
-  return lastFired[slot.mode] !== clock.date;
+  return lastFired[financeCycleSlotKey(slot)] !== clock.date;
 }
 
 /**

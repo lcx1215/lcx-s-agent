@@ -35,6 +35,7 @@ import { reconcileFinanceBrokerHistory } from "../../src/agents/finance-alpaca-h
 import { syncConfiguredAlpacaPaperHistory } from "../../src/agents/finance-alpaca-history-sync.js";
 import { fetchAlpacaAccountSnapshot } from "../../src/agents/finance-alpaca-run.js";
 import { financeReadFailureDiagnostic } from "../../src/agents/finance-alpaca-safety-transport.js";
+import { readFinanceBarLedger } from "../../src/agents/finance-bar-ledger.js";
 import { resolveFinanceCredentialEnv } from "../../src/agents/finance-credential-env.js";
 import { financeEtClock } from "../../src/agents/finance-cycle-schedule.js";
 import {
@@ -44,7 +45,7 @@ import {
   type FinanceDailyCycleVenue,
 } from "../../src/agents/finance-daily-cycle.js";
 import {
-  bindFinanceDailyStrategy,
+  bindFinanceDailyRule,
   readFinanceDailyUniversePolicy,
 } from "../../src/agents/finance-daily-strategy.js";
 import { summarizeFinanceFailures } from "../../src/agents/finance-failure-policy.js";
@@ -77,6 +78,11 @@ import { readFinancePositionLedger } from "../../src/agents/finance-position-led
 import { createProtectiveStopPriceLookup } from "../../src/agents/finance-protective-stop.js";
 import { buildReflection } from "../../src/agents/finance-reflection.js";
 import { runResearchBatch } from "../../src/agents/finance-research-batch.js";
+import {
+  formatResearchConclusionObjective,
+  inspectLatestResearchConclusion,
+  type ResearchConclusionProvenance,
+} from "../../src/agents/finance-research-conclusion.js";
 
 /**
  * Symbol -> annualised volatility, written by `lcx-protection-coverage-plan.ts`.
@@ -1430,8 +1436,8 @@ export async function runFinanceDailyCycleOperator(
   try {
     let instruments: readonly string[] = [];
     let ruleIds: readonly string[] = [];
-    let strategy: ReturnType<typeof bindFinanceDailyStrategy> | undefined;
-    let strategies: ReturnType<typeof bindFinanceDailyStrategy>[] = [];
+    let strategy: ReturnType<typeof bindFinanceDailyRule> | undefined;
+    let strategies: ReturnType<typeof bindFinanceDailyRule>[] = [];
     let strategyReadiness: FinanceRuleReadinessState | undefined;
     let deferredStrategyIds: string[] = [];
     let dayEodRefresh: Awaited<ReturnType<typeof refreshFinanceEodBarsAndMarks>> | undefined;
@@ -1455,7 +1461,10 @@ export async function runFinanceDailyCycleOperator(
       // by the Scheduler's intraday monitor and must not make the monthly trend binder think that
       // multiple daily strategies are competing for one budget.
       const activeDailyTrendRules = activeRules.filter(
-        (rule) => rule.schedule.kind === "monthly" && rule.emits === "target_weights",
+        (rule) =>
+          rule.emits === "target_weights" &&
+          (rule.schedule.kind === "monthly" ||
+            (rule.schedule.kind === "daily" && rule.form === "relation_lead_lag_follow")),
       );
       if (portfolioPlan) {
         const intradayIds = new Set(
@@ -1525,9 +1534,7 @@ export async function runFinanceDailyCycleOperator(
               ? [...universeSnapshot.selected]
               : [...rule.instruments],
         }));
-      strategies = portfolioPlan
-        ? universeBoundDailyTrendRules.map((rule) => bindFinanceDailyStrategy([rule]))
-        : [bindFinanceDailyStrategy(universeBoundDailyTrendRules)];
+      strategies = universeBoundDailyTrendRules.map((rule) => bindFinanceDailyRule([rule]));
       strategy = strategies[0];
       instruments = [
         ...new Set([
@@ -1702,6 +1709,7 @@ export async function runFinanceDailyCycleOperator(
       }
       let reviewer: FinanceTradeDecisionReviewer | undefined;
       let reviewerUnavailable = false;
+      let researchConclusionProvenance: ResearchConclusionProvenance | undefined;
       // Model review is a venue-agnostic veto capability: any placement venue with an
       // execution quote (Alpaca and moomoo both supply one) can be reviewed. A reviewer
       // that cannot be built stays unavailable/advisory and never blocks the run.
@@ -1715,7 +1723,21 @@ export async function runFinanceDailyCycleOperator(
                     deps.createTradeDecisionReviewer ??
                     ((scope) => {
                       const config = loadConfig();
+                      const etDate = financeEtClock(new Date(options.asOf)).date;
+                      const inspection = inspectLatestResearchConclusion(
+                        directory,
+                        etDate,
+                        financeEtClock(new Date(Date.parse(options.asOf) - 86_400_000)).date,
+                      );
+                      if (inspection.available) {
+                        researchConclusionProvenance = inspection.provenance;
+                      }
                       return createFinanceTradeDecisionReviewer(config, {
+                        ...(inspection.available
+                          ? {
+                              taskObjective: formatResearchConclusionObjective(inspection),
+                            }
+                          : {}),
                         evidenceScope: scope
                           ? {
                               ...scope,
@@ -1895,28 +1917,36 @@ export async function runFinanceDailyCycleOperator(
         });
         validateFinancePortfolioPlan(planForCycle, options.asOf, options.venue);
       }
-      // When research produced no adoptable plan, the day still runs the active rule without a
-      // plan. Options cannot compose without one, so build a controller-owned fallback plan:
-      // the active rule keeps 1 - optionBudget and the option sleeve gets its declared share.
-      // This is not model output and not new authority; the rule was already active and the
-      // option budget is declared in the execution policy.
+      // When research produced no adoptable plan, the day still runs the active declared
+      // trend rule(s) — never a synthetic "daily-trend" basket that drops their selection
+      // and volatility budget. Build a controller-owned plan for this cycle's budget so
+      // compose, rule-performance multipliers and receipt lineage all read the same rule
+      // allocation. It is not model output: allocationPolicy and research provenance are
+      // omitted (provenance.kind only allows finance_research_allocation), and the plan is
+      // rebuilt each run from the rule ledger rather than frozen across runs. Option sleeves
+      // share the budget only when they actually emitted candidates; otherwise their share
+      // would point at a non-existent candidate and compose would refuse.
       if (
         planForCycle === undefined &&
-        options.venue === "moomoo" &&
-        optionSleeveBudgetFraction > 0 &&
-        optionCandidates.length > 0 &&
         strategies.length > 0 &&
         typeof executionPolicy?.accountId === "string"
       ) {
-        const sleeveIds = [...new Set(optionCandidates.map((candidate) => candidate.strategyId))];
-        const totalOptionBudget = Math.min(optionSleeveBudgetFraction, 0.05);
-        const perSleeve = totalOptionBudget / sleeveIds.length;
+        const withOptions =
+          options.venue === "moomoo" &&
+          optionSleeveBudgetFraction > 0 &&
+          optionCandidates.length > 0;
+        const sleeveIds = withOptions
+          ? [...new Set(optionCandidates.map((candidate) => candidate.strategyId))]
+          : [];
+        const totalOptionBudget =
+          sleeveIds.length > 0 ? Math.min(optionSleeveBudgetFraction, 0.05) : 0;
+        const perSleeve = sleeveIds.length > 0 ? totalOptionBudget / sleeveIds.length : 0;
         const trendBudget = (1 - totalOptionBudget) / strategies.length;
+        const cycleVenue = asFinanceDailyCycleVenue(options.venue);
         planForCycle = financePortfolioPlanSchema.parse({
           asOf: options.asOf,
-          validUntil: null,
-          allocationPolicy: "until_replaced_v1",
-          venue: "moomoo",
+          validUntil: new Date(Date.parse(options.asOf) + 86_400_000).toISOString(),
+          venue: cycleVenue,
           accountId: executionPolicy.accountId,
           conflictPolicy: "block",
           allocations: [
@@ -1927,13 +1957,8 @@ export async function runFinanceDailyCycleOperator(
             ...sleeveIds.map((strategyId) => ({ strategyId, budgetFraction: perSleeve })),
           ],
           candidates: [],
-          provenance: {
-            kind: "finance_research_allocation",
-            receiptId: `daily-rule-fallback:${options.asOf}`,
-            evidenceIds: ["daily-rule-fallback"],
-          },
         });
-        validateFinancePortfolioPlan(planForCycle, options.asOf, options.venue);
+        validateFinancePortfolioPlan(planForCycle, options.asOf, cycleVenue);
       }
 
       // The moomoo readiness gate already ran above (before this call) and refused an unready run,
@@ -2177,7 +2202,8 @@ export async function runFinanceDailyCycleOperator(
       const report = await runFinanceDailyCycle({
         instruments,
         exitOnlyInstruments: heldSymbols,
-        lookbackMonths: strategy?.lookbackMonths,
+        lookbackMonths:
+          strategy && "lookbackMonths" in strategy ? strategy.lookbackMonths : undefined,
         ...(outcomeFeedbackPolicy === undefined ? {} : { outcomeFeedbackPolicy }),
         ...(planForCycle ? { portfolioPlan: planForCycle, trendStrategies: strategies } : {}),
         ...(researchCandidates.length > 0 ? { researchCandidates } : {}),
@@ -2291,13 +2317,22 @@ export async function runFinanceDailyCycleOperator(
         // this field says whether the day counts as a traded day, not whether an order ran.
         blocked: failurePolicy.runBlocking,
         ruleIds,
-        strategyExecution: portfolioPlan ? strategies : strategy,
+        strategyExecution: planForCycle
+          ? strategies
+          : {
+              ruleId: "daily-trend",
+              lookbackMonths:
+                strategy && "lookbackMonths" in strategy ? strategy.lookbackMonths : null,
+            },
         ...(deferredStrategyIds.length > 0 ? { deferredStrategyIds } : {}),
         ...(strategyReadiness ? financeRuleReadinessSection(strategyReadiness) : {}),
         ...(report.portfolio ? { portfolio: report.portfolio } : {}),
         modelCalls: report.modelCalls,
         ...(optionExitResults.length > 0 ? { optionExits: optionExitResults } : {}),
         ...(report.tradeDecisionReview ? { tradeDecisionReview: report.tradeDecisionReview } : {}),
+        ...(researchConclusionProvenance
+          ? { researchConclusion: researchConclusionProvenance }
+          : {}),
         positionBook: report.positionBook,
         signalAnchor: report.signalAnchor,
         coreWeightFraction: report.coreWeightFraction,
@@ -2413,6 +2448,7 @@ export async function runFinanceDailyCycleOperator(
               instruments: [...pool],
               horizonDays: 7,
               enableRelativeValueSignal: true,
+              enableOpportunityDiscovery: true,
             }),
             new Promise<never>((_, reject) =>
               setTimeout(
@@ -2516,6 +2552,17 @@ export async function runFinanceDailyCycleOperator(
         ? await backfillOutcomes({
             samples: samples as Parameters<typeof backfillOutcomes>[0]["samples"],
             asOf: options.asOf,
+            fallbackSeriesToRemote: true,
+            // Settlement runs immediately after the night EOD refresh, so read the bars that
+            // refresh just filed rather than re-fetching a slower remote EOD source that has not
+            // published today's close yet. `fallbackSeriesToRemote` covers instruments outside
+            // the refreshed universe whose ledger series is stale.
+            seriesFor: async (instrument) => {
+              const ledger = await readFinanceBarLedger(directory, { instrument });
+              return ledger.bars
+                .filter((bar) => typeof bar.close === "number" && Number.isFinite(bar.close))
+                .map((bar) => ({ date: bar.date.slice(0, 10), close: bar.close }));
+            },
           })
         : {
             scored: [],

@@ -9,7 +9,9 @@ import {
 } from "../../src/agents/finance-position-ledger.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
-const probeDir = path.join(repoRoot, "test", "__gated_probe__");
+// Own probe directory: sibling test files run in parallel in one checkout and must
+// not delete each other's fixtures (2027-01-01: shared dir made pagination tests flaky).
+const probeDir = path.join(repoRoot, "test", "__gated_probe_mcp__");
 const SERVER = path.join(repoRoot, "scripts", "mcp", "gated-edit-server.mjs");
 
 // The MCP server is what the model actually talks to. It once coerced a missing
@@ -80,7 +82,7 @@ describe("gated-edit MCP server", () => {
 
   it("does not synthesize an empty content when only oldString/newString are given", async () => {
     await fs.mkdir(probeDir, { recursive: true });
-    const rel = "test/__gated_probe__/mcp-keep.ts";
+    const rel = "test/__gated_probe_mcp__/mcp-keep.ts";
     const abs = path.join(repoRoot, rel);
     await fs.writeFile(abs, "alpha\nbeta\n", "utf8");
 
@@ -97,7 +99,7 @@ describe("gated-edit MCP server", () => {
 
   it("exposes gated_read with paging fields", async () => {
     await fs.mkdir(probeDir, { recursive: true });
-    const rel = "test/__gated_probe__/mcp-big.txt";
+    const rel = "test/__gated_probe_mcp__/mcp-big.txt";
     const abs = path.join(repoRoot, rel);
     await fs.writeFile(
       abs,

@@ -1,0 +1,65 @@
+/* AdminKit surface palette tuned for a restrained high-tech instrument look. */
+:root {
+  --lcx-bg-deep: #08101a;
+  --lcx-bg-panel: #101b29;
+  --lcx-bg-soft: #142234;
+  --lcx-line: #1d2f44;
+  --lcx-accent: #4fb6d8;
+  --lcx-ink: #e3ecf6;
+  --lcx-muted: #8699b0;
+}
+
+[data-bs-theme="dark"] {
+  --bs-body-bg: var(--lcx-bg-deep);
+  --bs-body-color: var(--lcx-ink);
+  --bs-secondary-color: var(--lcx-muted);
+  --bs-border-color: var(--lcx-line);
+  --bs-primary: var(--lcx-accent);
+  --bs-primary-rgb: 79, 182, 216;
+  --bs-tertiary-bg: var(--lcx-bg-soft);
+  --bs-emphasis-color: #f4f9ff;
+}
+[data-bs-theme="dark"] body {
+  background: linear-gradient(180deg, #0a1522 0%, #08101a 100%);
+}
+[data-bs-theme="dark"] .sidebar,
+[data-bs-theme="dark"] .navbar-bg {
+  background: #0b1521;
+  border-color: var(--lcx-line);
+}
+[data-bs-theme="dark"] .card {
+  background: linear-gradient(160deg, #122031 0%, #0e1927 100%);
+  border: 1px solid var(--lcx-line);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(120, 190, 230, 0.07);
+}
+[data-bs-theme="dark"] .sidebar-link.active,
+[data-bs-theme="dark"] .sidebar-item.active > .sidebar-link {
+  background: rgba(79, 182, 216, 0.12);
+  color: var(--lcx-accent);
+}
+[data-bs-theme="dark"] .table > :not(caption) > * > * {
+  border-bottom-color: var(--lcx-line);
+}
+[data-bs-theme="dark"] .progress { background: #1a2b3f; }
+[data-bs-theme="dark"] .progress-bar { background: var(--lcx-accent); }
+[data-bs-theme="dark"] .swatch { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+
+[data-bs-theme="light"] {
+  --bs-body-bg: #eef3f8;
+  --bs-body-color: #1a2736;
+  --bs-secondary-color: #64778e;
+  --bs-border-color: #d3dde8;
+  --bs-primary: #2d7a9c;
+  --bs-primary-rgb: 45, 122, 156;
+  --bs-tertiary-bg: #e4ecf4;
+}
+[data-bs-theme="light"] body {
+  background: linear-gradient(180deg, #f4f8fc 0%, #e9eff6 100%);
+}
+[data-bs-theme="light"] .sidebar,
+[data-bs-theme="light"] .navbar-bg { background: #f7fafd; }
+[data-bs-theme="light"] .card {
+  background: linear-gradient(160deg, #ffffff 0%, #f6f9fc 100%);
+  box-shadow: 0 6px 20px rgba(26, 39, 54, 0.05), inset 0 1px 0 #ffffff;
+}
+[data-bs-theme="light"] .swatch { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }

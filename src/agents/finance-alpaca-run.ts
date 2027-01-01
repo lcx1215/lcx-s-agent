@@ -311,6 +311,11 @@ export type FinanceAlpacaRunRequest = Readonly<{
   protectionLimitPrice?: number;
   committedInstrumentNotional?: number;
   ordersPlacedThisRun?: number;
+  /**
+   * Controller-only entry notional ceiling (e.g. observed cash headroom). Combined with
+   * the paper-cap clamp below as a minimum; it can only shrink a buy, never widen it.
+   */
+  maxEntryNotional?: number;
   recordedAt?: string;
   /** `"paper"` (default) or `"live"`. Live must be asked for explicitly. */
   mode?: "paper" | "live";
@@ -376,9 +381,13 @@ export function compileFinanceAlpacaOrderIntent(
     instrumentCap > 0 &&
     Number.isFinite(committed) &&
     committed >= 0;
-  const entryHeadroom = sizeWithinPaperCaps
+  const paperEntryHeadroom = sizeWithinPaperCaps
     ? Math.max(0, Math.min(orderCap, instrumentCap - committed))
     : undefined;
+  const entryCeilings = [paperEntryHeadroom, request.maxEntryNotional].filter(
+    (value): value is number => value !== undefined,
+  );
+  const entryHeadroom = entryCeilings.length === 0 ? undefined : Math.min(...entryCeilings);
   return compileExecutionIntent({
     conclusion: request.conclusion,
     market: request.market,

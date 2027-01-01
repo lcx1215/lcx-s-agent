@@ -1,924 +1,520 @@
 (function () {
   const $ = (sel) => document.querySelector(sel);
-  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const API = '/api/v1/public/snapshot';
+  const PALETTE = ['#3b7ea1', '#6f8fa8', '#b08d57', '#8c9fb2', '#5b9c8a', '#9d8bb5', '#c2a17f', '#7b90a6'];
 
   let current = null;
   let lastRenderedId = null;
   let lastPublishedAt = null;
-  let connection = 'snapshot';
   let pollTimer = null;
-  let waitTimer = null;
   let eventSource = null;
+  let equityChart = null;
+  let allocChart = null;
+  const ui = { chartRange: 'all', marketFilter: 'all', activeTab: 'fills', openRunRow: null };
 
-  /* ---------- formatters ---------- */
-
-  const fmtMoney = (v, digits = 2) =>
-    v == null ? '—' : '$' + Number(v).toLocaleString('en-US', {
-      minimumFractionDigits: digits, maximumFractionDigits: digits
-    });
-
-  const fmtSignedMoney = (v) => {
-    if (v == null) {return '—';}
-    const sign = v > 0 ? '+' : v < 0 ? '−' : '';
-    return sign + '$' + Math.abs(v).toLocaleString('en-US', {
-      minimumFractionDigits: 2, maximumFractionDigits: 2
-    });
+  const fmtMoney = (v, digits = 2) => v == null || v === '' ? '—' : '$' + Number(v).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  const fmtSignedMoney = (v, digits = 2) => {
+    if (v == null || v === '') { return '—'; }
+    const n = Number(v);
+    return (n > 0 ? '+' : n < 0 ? '-' : '') + '$' + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
   };
-
   const fmtPct = (v, digits = 1, signed = false) => {
-    if (v == null) {return '—';}
-    const n = v * 100;
-    const sign = signed && n > 0 ? '+' : '';
-    return sign + n.toFixed(digits) + '%';
+    if (v == null || v === '') { return '—'; }
+    const n = Number(v) * 100;
+    return (signed && n > 0 ? '+' : '') + n.toFixed(digits) + '%';
   };
-
-  const fmtNum = (v) => v == null ? '—' : Number(v).toLocaleString('en-US');
-
-  const dtf = new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hour12: false
-  });
-
+  const fmtNum = (v, digits = 0) => v == null || v === '' ? '—' : Number(v).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: digits });
+  const compactMoney = (v) => Math.abs(v) >= 1e6 ? '$' + (v / 1e6).toFixed(2) + 'M' : Math.abs(v) >= 1e3 ? '$' + (v / 1e3).toFixed(1) + 'K' : '$' + Math.round(v);
+  // Chinese convention: up = red (Bootstrap text-danger), down = green (text-success).
+  const clsOf = (v) => Number(v) > 0 ? 'text-danger' : Number(v) < 0 ? 'text-success' : 'text-body-secondary';
   const fmtDateTime = (iso) => {
-    if (!iso) {return '—';}
+    if (!iso) { return '—'; }
     const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) {return '—';}
-    return dtf.format(d).replace(/\//g, '-') + ' UTC+8';
+    if (Number.isNaN(d.getTime())) { return '—'; }
+    return new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(d).replace(/\//g, '-');
   };
-
   const fmtShortDate = (iso) => {
-    if (!iso) {return '—';}
+    if (!iso) { return '—'; }
     const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) {return String(iso).slice(5, 10);}
-    return new Intl.DateTimeFormat('zh-CN', {
-      timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit'
-    }).format(d).replace(/\//g, '-');
+    if (Number.isNaN(d.getTime())) { return String(iso).slice(5, 10); }
+    return new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit' }).format(d).replace(/\//g, '-');
   };
-
-  const fmtClock = (iso) => {
-    if (!iso) {return '—';}
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) {return '—';}
-    return new Intl.DateTimeFormat('zh-CN', {
-      timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
-    }).format(d);
+  const modeLabel = (m) => ({ day: '日间', night: '夜间' }[m] || '自动');
+  const runStatusLabel = (s) => ({ succeeded: '成功', failed: '失败', timed_out: '超时', not_run: '未运行' }[s] || '未知');
+  const outcomeLabel = (o) => ({ maintenance: '维护', settlement: '结算', failed_or_unknown: '执行失败', blocked_or_partial: '部分执行', venue_unavailable: '交易通道不可用', not_run: '未运行' }[o] || '');
+  const blockLabel = (b) => ({ venue_unavailable_execution_skipped: '交易通道不可用', research_plan_not_accepted: '本轮未交易' }[b] || '');
+  // Internal machine identifiers never surface in the public ledger.
+  const LABELS = {
+    benchmark_ahead: '基准领先', blocked_by_readiness: '未就绪', blocked_or_partial: '部分执行',
+    cash_difference: '现金差异', cross_asset_trend: '跨资产趋势', failed_or_unknown: '执行失败',
+    intraday_opening_range_breakdown: '盘中开盘区间跌破', intraday_opening_range_breakout: '盘中开盘区间突破',
+    lcx_public_console_v1: '公开账本 v1', live_rule_replica_all_positive_invvol: '实盘规则复制 · 逆波动加权',
+    not_run: '未运行', opening_range_breakdown_short_v1: '开盘区间跌破 · 空头 v1',
+    opening_range_breakout_long_dynamic_universe_v3: '开盘区间突破 · 动态池 v3',
+    opening_range_breakout_long_next_bar_v1: '开盘区间突破 · 次根 v1',
+    opening_range_breakout_long_pre_close_v2: '开盘区间突破 · 尾盘 v2',
+    placement_reported: '已下单', public_read_only_projection: '公开账本',
+    research_plan_not_accepted: '本轮未交易', small_sample: '小样本', spy_buy_and_hold: 'SPY 买入持有',
+    timed_out: '超时', trend_long: '趋势多头', trend_risk_normalised_v1: '趋势风险归一化 v1',
+    trend_risk_normalised_v2_top1_vol18: '趋势风险归一化 v2 · 18%波动',
+    trend_risk_normalised_v2_top1_vol26: '趋势风险归一化 v2 · 26%波动',
+    trend_risk_normalised_v3_top1_vol26: '趋势风险归一化 v3 · 26%波动',
+    venue_unavailable: '交易通道不可用', active: '启用', retired: '退役', strong: '强证据',
+    moderate: '中等证据', insufficient: '证据不足', weak: '弱证据', ready: '就绪', pending: '待对账',
+    blocked: '已阻断', clear: '正常', succeeded: '成功', failed: '失败', up: '上行', down: '下行',
+    flat: '震荡', low: '低位', mid: '中位', high: '高位', day: '日间', night: '夜间',
+    maintenance: '维护', settlement: '结算', long: '多头', short: '空头',
+    declared_and_activated: '已启用', too_conservative: '过于保守', not_ready: '尚未就绪',
+    data_profile: '数据画像', relative_value: '相对价值', tail_anomaly: '尾部异常',
+    lead_lag: '领先滞后', statistical_relation: '统计关系', observed: '继续观察',
+    rule_ahead: '规则领先', selection_likely_noise: '选择可能噪声',
+    scale_up: '提高权重', scale_down: '降低权重', retire: '退役', hold: '保持',
+    tentative: '初步', promising: '有迹象', established: '已确立', concurrent_relation: '同期关系'
   };
-
-  const fmtDuration = (ms) => {
-    if (!ms) {return '—';}
-    const h = Math.floor(ms / 3600000);
-    const m = Math.round((ms % 3600000) / 60000);
-    return h > 0 ? `${h}h ${m}m` : `${m}m`;
+  const cleanLabel = (v) => {
+    const s = String(v == null ? '—' : v);
+    if (LABELS[s]) { return LABELS[s]; }
+    return s.includes('_') ? s.replace(/_/g, ' ').replace(/\s+/g, ' ').trim() : s;
   };
-
-  const modeLabel = (m) => m === 'day' ? '日间' : m === 'night' ? '夜间' : (m || '—');
-  const statusMeta = (s) => ({
-    succeeded: { label: 'OK', cls: 'pill-ok' },
-    failed: { label: 'FAIL', cls: 'pill-fail' },
-    timed_out: { label: 'TIMEOUT', cls: 'pill-warn' },
-    not_run: { label: 'IDLE', cls: 'pill-idle' }
-  }[s] || { label: String(s || '—').toUpperCase(), cls: 'pill-idle' });
-
-  const outcomeLabel = (o) => ({
-    maintenance: '维护',
-    settlement: '结算',
-    failed_or_unknown: '失败/未知',
-    blocked_or_partial: '阻塞/部分',
-    venue_unavailable: '通道不可用',
-    not_run: '未运行'
-  }[o] || (o || '—'));
-
-  const blockLabel = (b) => ({
-    venue_unavailable_execution_skipped: '交易通道不可用 · 执行跳过',
-    research_plan_not_accepted: '研究计划未通过'
-  }[b] || (b || '—'));
-
-  const researchLabel = (r) => ({
-    timed_out: '超时', failed: '失败', succeeded: '完成'
-  }[r] || (r || '—'));
-
-  const regimeLabel = (r) => ({
-    lowest: '低波动', mid: '中波动', highest: '高波动'
-  }[r] || (r || '—'));
-
-  const STANCE_LABELS = {
-    long: '多头', short: '空头', hedge: '对冲', watch: '观察',
-    exit: '退出中', unmanaged: '未纳入策略'
-  };
-  const roleLabel = (p) => {
-    if (!p || !p.role) {return p?.familyLabel ? p.familyLabel : '—';}
-    const stance = String(p.role).split('_').pop();
-    const stanceLabel = STANCE_LABELS[stance] || stance;
-    return p.familyLabel ? `${p.familyLabel}·${stanceLabel}` : stanceLabel;
-  };
-  const verdictLabel = (v) => ({
-    unproven_disagreement: '分歧未获采信', adopted: '已采纳', overruled: '被否决'
-  }[v] || (v || '—'));
-
-  const formLabel = (f) => ({
-    intraday_opening_range_breakdown: 'ORB 做空',
-    intraday_opening_range_breakout: 'ORB 突破',
-    cross_asset_trend: '跨资产趋势'
-  }[f] || (f || '—'));
-
-  const esc = (s) => String(s == null ? '—' : s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-
-  /* ---------- connection ---------- */
+  const esc = (s) => cleanLabel(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const setText = (id, v) => { const el = $(`#${id}`); if (el) { el.textContent = v; } };
+  const setHtml = (id, html) => { const el = $(`#${id}`); if (el) { el.innerHTML = html; } };
 
   const CONNECTION = {
-    live: { label: '实时', code: 'LIVE', banner: null, cls: 'conn-live' },
-    reconnecting: {
-      label: '重连中',
-      code: 'RETRY',
-      banner: '实时通道重连中，已启用轮询兜底；当前展示最后一次有效快照。',
-      cls: 'conn-warn'
-    },
-    waiting: {
-      label: '等待数据',
-      code: 'WAIT',
-      banner: '认证后端已上线，等待本地系统推送第一份签名快照。',
-      cls: 'conn-wait'
-    },
-    snapshot: {
-      label: '快照',
-      code: 'SNAP',
-      banner: '当前为部署时的静态快照，非实时数据。',
-      cls: 'conn-warn'
-    },
-    offline: {
-      label: '离线',
-      code: 'DOWN',
-      banner: '实时与快照数据均不可用。',
-      cls: 'conn-bad'
-    }
+    live: { label: '实时', cls: 'text-success', banner: null },
+    reconnecting: { label: '重连中', cls: 'text-warning', banner: '重连中，显示最近一次数据' },
+    waiting: { label: '等待数据', cls: 'text-warning', banner: '等待数据更新' },
+    snapshot: { label: '静态快照', cls: 'text-warning', banner: '显示最近一次数据' },
+    offline: { label: '离线', cls: 'text-danger', banner: '数据暂不可用，请稍后重试' }
   };
-
   function setConnection(state) {
     const meta = CONNECTION[state] || CONNECTION.snapshot;
-    const label = $('#connection-label');
-    const liveState = $('#live-state');
-    if (label) {label.textContent = meta.label;}
-    if (liveState) {
-      liveState.textContent = meta.label;
-      liveState.className = meta.cls;
-    }
-    const telemetrySse = $('#telemetry-sse');
-    if (telemetrySse) {telemetrySse.textContent = meta.code;}
-    const pipeApi = $('#pipe-api');
-    if (pipeApi) {pipeApi.textContent = meta.code;}
+    const badge = $('#live-state');
+    if (badge) { badge.className = `nav-link small ${meta.cls}`; badge.innerHTML = `<i class="dot"></i>${esc(meta.label)}`; }
     const banner = $('#connection-banner');
     if (banner) {
-      if (meta.banner) {
-        banner.hidden = false;
-        banner.textContent = meta.banner;
-        banner.className = `connection-banner ${meta.cls}`;
-      } else {
-        banner.hidden = true;
-        banner.textContent = '';
-      }
+      banner.hidden = !meta.banner;
+      banner.textContent = meta.banner || '';
+      banner.className = meta.banner ? (state === 'offline' ? 'alert alert-danger' : 'alert alert-warning') : 'alert alert-warning';
     }
   }
-
   function startClock() {
     setInterval(() => {
-      const el = $('#last-updated');
-      if (!el) {return;}
-      if (!lastPublishedAt) {
-        el.textContent = '—';
-        const emptyAge = $('#telemetry-age');
-        if (emptyAge) {emptyAge.textContent = '—';}
-        return;
-      }
-      const seconds = Math.max(0, Math.round((Date.now() - Date.parse(lastPublishedAt)) / 1000));
-      const ageEl = $('#telemetry-age');
-      if (ageEl) {ageEl.textContent = `${seconds}s`;}
-      if (seconds < 5) {el.textContent = '刚刚更新';}
-      else if (seconds < 60) {el.textContent = `更新于 ${seconds} 秒前`;}
-      else if (seconds < 3600) {el.textContent = `更新于 ${Math.floor(seconds / 60)} 分钟前`;}
-      else {el.textContent = `更新于 ${Math.floor(seconds / 3600)} 小时前`;}
-      el.title = fmtDateTime(lastPublishedAt);
+      if (!lastPublishedAt) { setText('last-updated', '—'); return; }
+      const s = Math.max(0, Math.round((Date.now() - Date.parse(lastPublishedAt)) / 1000));
+      setText('last-updated', s < 5 ? '刚刚更新' : s < 60 ? `${s} 秒前` : s < 3600 ? `${Math.floor(s / 60)} 分钟前` : `${Math.floor(s / 3600)} 小时前`);
     }, 1000);
   }
-
-  /* ---------- data flow ---------- */
-
   async function fetchApi() {
     try {
       const res = await fetch(API, { cache: 'no-store' });
-      if (res.ok) {return { state: 'live', data: await res.json() };}
-      if (res.status === 503) {return { state: 'waiting' };}
+      if (res.ok) { return { state: 'live', data: await res.json() }; }
+      if (res.status === 503) { return { state: 'waiting' }; }
       return { state: 'fallback' };
-    } catch {
-      return { state: 'unreachable' };
-    }
+    } catch { return { state: 'unreachable' }; }
   }
-
-  async function loadStaticSnapshot() {
-    try {
-      const res = await fetch('data.json', { cache: 'no-store' });
-      if (res.ok) {return await res.json();}
-    } catch {
-      // ignore
-    }
-    return null;
-  }
-
   function applyData(data, source) {
-    if (!data || !data.schemaVersion) {return;}
-    lastPublishedAt = data.publishedAt || data.meta?.generatedAt || lastPublishedAt;
-    if (data.snapshotId && data.snapshotId === lastRenderedId) {return;}
+    if (!data || !data.schemaVersion || (data.snapshotId && data.snapshotId === lastRenderedId)) { return; }
     lastRenderedId = data.snapshotId || null;
+    lastPublishedAt = data.publishedAt || data.meta?.generatedAt || lastPublishedAt;
     current = data;
-    renderAll(data, { animate: false });
-    const telemetry = document.querySelector('.telemetry');
-    if (telemetry) {
-      telemetry.classList.remove('is-fresh');
-      void telemetry.offsetWidth;
-      telemetry.classList.add('is-fresh');
-      setTimeout(() => telemetry.classList.remove('is-fresh'), 900);
-    }
-    if (source === 'live') {setConnection('live');}
+    renderAll(data);
+    if (source === 'live') { setConnection('live'); }
   }
-
-  function renderWaiting() {
-    if (current) {return;}
-    $('#equity-value').textContent = '—';
-    $('#equity-delta').textContent = '等待第一份签名快照';
-    $('#status-headline').textContent = '等待实时数据';
-    $('#status-note').textContent = '认证后端已启动，本地系统尚未完成首次签名推送。';
-    $('#kpis').innerHTML = '';
-  }
-
   function connectStream() {
-    if (eventSource || typeof EventSource === 'undefined') {return;}
+    if (eventSource || typeof EventSource === 'undefined') { return; }
     try {
       eventSource = new EventSource('/api/v1/public/stream');
-      eventSource.addEventListener('state', (event) => {
-        try {
-          const state = JSON.parse(event.data);
-          setConnection(state.status === 'live' ? 'live' : 'waiting');
-        } catch {
-          // ignore malformed state
-        }
-      });
-      eventSource.addEventListener('snapshot', (event) => {
-        try {
-          applyData(JSON.parse(event.data), 'live');
-          setConnection('live');
-        } catch {
-          // ignore malformed snapshot
-        }
-      });
+      eventSource.addEventListener('state', (e) => { try { setConnection(JSON.parse(e.data).status === 'live' ? 'live' : 'waiting'); } catch { /* ignore */ } });
+      eventSource.addEventListener('snapshot', (e) => { try { applyData(JSON.parse(e.data), 'live'); setConnection('live'); } catch { /* ignore */ } });
       eventSource.addEventListener('open', () => setConnection('live'));
-      eventSource.addEventListener('error', () => {
-        if (current) {setConnection('reconnecting');}
-        else {setConnection('waiting');}
-      });
-    } catch {
-      setConnection('reconnecting');
-    }
+      eventSource.addEventListener('error', () => setConnection(current ? 'reconnecting' : 'waiting'));
+    } catch { setConnection('reconnecting'); }
   }
-
   function startPolling() {
-    if (pollTimer) {return;}
+    if (pollTimer) { return; }
     pollTimer = setInterval(async () => {
-      const result = await fetchApi();
-      if (result.state === 'live') {
-        applyData(result.data, 'live');
-        setConnection('live');
-      } else if (result.state === 'waiting') {
-        if (current) {setConnection('reconnecting');}
-        else {setConnection('waiting');}
-      } else if (current) {
-        setConnection('reconnecting');
-      }
+      const r = await fetchApi();
+      if (r.state === 'live') { applyData(r.data, 'live'); setConnection('live'); }
+      else if (r.state === 'waiting') { setConnection(current ? 'reconnecting' : 'waiting'); }
+      else if (current) { setConnection('reconnecting'); }
     }, 10000);
   }
-
-  function startWaitingLoop() {
-    if (waitTimer) {return;}
-    waitTimer = setInterval(async () => {
-      const result = await fetchApi();
-      if (result.state === 'live') {
-        clearInterval(waitTimer);
-        waitTimer = null;
-        applyData(result.data, 'live');
-        setConnection('live');
-        connectStream();
-        startPolling();
-      }
-    }, 5000);
-  }
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible' || !current) {return;}
-    void fetchApi().then((result) => {
-      if (result.state === 'live') {
-        applyData(result.data, 'live');
-        setConnection('live');
-      }
-    });
-  });
-
-  async function bootstrap() {
-    startClock();
-    const result = await fetchApi();
-    if (result.state === 'live') {
-      applyData(result.data, 'live');
-      setConnection('live');
-      connectStream();
-      startPolling();
-      return;
-    }
-    if (result.state === 'waiting') {
-      setConnection('waiting');
-      renderWaiting();
-      startWaitingLoop();
-      return;
-    }
-
-    const staticData = await loadStaticSnapshot();
-    if (staticData) {
-      applyData(staticData, 'snapshot');
-      setConnection('snapshot');
-    } else {
-      setConnection('offline');
-    }
+  async function refreshNow() {
+    const r = await fetchApi();
+    if (r.state === 'live') { applyData(r.data, 'live'); setConnection('live'); }
   }
 
   /* ---------- render ---------- */
-
-  function renderAll(data, { animate = false } = {}) {
+  function renderAll(data) {
     const meta = data.meta || {};
     const lastRun = data.status?.lastRun || {};
     const execution = lastRun.execution || {};
-    const scheduler = data.status?.scheduler || {};
-    const strategyRules = data.strategy?.rules || data.rules || [];
-    const alpha = data.alpha || deriveAlpha(data.market);
-    const sources = (meta.sources || []).map((s) => ({
-      key: s.key,
-      label: s.label || s.name || s.key || '—',
-      asOf: s.asOf
-    }));
+    const sources = meta.sources || [];
     const account = data.account || {};
     const positions = data.positions || [];
-    const fills = data.fills || [];
     const reconciliation = data.reconciliation || {};
-    const performanceData = data.performance || {};
+    const perf = data.performance || {};
     const activity = data.activity || {};
-    const research = data.research || null;
-    const ledgerSource = sources.find((s) => s.key === 'ledger');
-    const pnlSource = sources.find((s) => s.key === 'pnl');
-    const recLabel = reconciliation.status === 'blocked'
-      ? 'BLOCKED'
-      : reconciliation.status === 'clear'
-        ? 'CLEAR'
-        : reconciliation.status === 'pending'
-          ? 'PENDING'
-          : 'N/A';
-    const recSub = reconciliation.status === 'blocked'
-      ? (reconciliation.reason === 'cash_difference'
-          ? '现金差异 · 新开仓暂停'
-          : '持仓差异 · 新开仓暂停')
-      : reconciliation.status === 'clear'
-        ? '无未解释差异'
-        : reconciliation.status === 'pending'
-          ? '等待对账'
-          : '无账本观测';
+    const pnl = data.pnl || {};
 
-    const connCode = (CONNECTION[connection] || CONNECTION.snapshot).code;
-    const telemetrySnapshot = $('#telemetry-snapshot');
-    if (telemetrySnapshot) {telemetrySnapshot.textContent = data.snapshotId ? data.snapshotId.slice(0, 8) : '—';}
-    const telemetrySse = $('#telemetry-sse');
-    if (telemetrySse) {telemetrySse.textContent = connCode;}
-    const telemetryRun = $('#telemetry-run');
-    if (telemetryRun) {telemetryRun.textContent = `${String(lastRun.mode || 'RUN').toUpperCase()}-${String(lastRun.status || 'UNKNOWN').toUpperCase()}`;}
-    const telemetryRecon = $('#telemetry-recon');
-    if (telemetryRecon) {telemetryRecon.textContent = recLabel;}
-    const pipeLedger = $('#pipe-ledger');
-    if (pipeLedger) {pipeLedger.textContent = `${fmtClock(ledgerSource?.asOf)} CST`;}
-    const pipeProjection = $('#pipe-projection');
-    if (pipeProjection) {pipeProjection.textContent = `${fmtClock(meta.generatedAt)} CST`;}
-    const pipePush = $('#pipe-push');
-    if (pipePush) {pipePush.textContent = `${fmtClock(data.publishedAt)} CST`;}
-    const pipeApi = $('#pipe-api');
-    if (pipeApi) {pipeApi.textContent = connCode;}
-
-    const snapTime = $('#snap-time');
-    if (snapTime) {snapTime.textContent = fmtDateTime(meta.generatedAt);}
-    const mastheadDate = $('#masthead-date');
-    if (mastheadDate) {mastheadDate.textContent = fmtDateTime(meta.generatedAt);}
-    const mode = meta.mode === 'live' ? '实盘' : meta.mode === 'paper' ? '模拟盘' : '只读';
-    $('#mode-label').textContent = mode;
-
-    const st = statusMeta(lastRun.status);
-    const tickerStatus = $('#ticker-status');
-    const runCode = `${String(lastRun.mode || 'RUN').toUpperCase()}-${String(lastRun.status || 'UNKNOWN').toUpperCase()}`;
-    tickerStatus.className = `ticker-status${lastRun.ok ? ' is-ok' : ''}`;
-    tickerStatus.innerHTML = `<i class="dot ${lastRun.ok ? 'ok' : ''}"></i> RUN / ${esc(runCode)}`;
-    tickerStatus.title = `${modeLabel(lastRun.mode)} · ${fmtDateTime(lastRun.completedAt)}`;
-
-    /* equity */
-    const equity = data.status?.equity;
+    const equity = data.status?.equity ?? account.equity;
     const baseline = data.status?.baseline;
-    const delta = equity != null && baseline != null ? equity - baseline : null;
-    const deltaPct = delta != null && baseline ? delta / baseline : null;
+    const totalPnl = perf.totalPnl ?? (equity != null && baseline != null ? equity - baseline : null);
+    const retPct = perf.totalReturnPct ?? (totalPnl != null && baseline ? totalPnl / baseline : null);
     const eqEl = $('#equity-value');
-    eqEl.setAttribute('aria-label', fmtMoney(equity));
-
-    if (equity == null) {
-      eqEl.textContent = '—';
-    } else if (reduced || !animate) {
+    if (eqEl) {
       const intPart = Math.floor(equity);
       const cents = Math.round((equity - intPart) * 100).toString().padStart(2, '0');
-      eqEl.innerHTML = `$${intPart.toLocaleString('en-US')}<span class="cents">.${cents}</span>`;
-    } else {
-      const intPart = Math.floor(equity);
-      const cents = Math.round((equity - intPart) * 100).toString().padStart(2, '0');
-      const start = performance.now();
-      const duration = 1100;
-      const step = (now) => {
-        const t = Math.min(1, (now - start) / duration);
-        const eased = 1 - Math.pow(1 - t, 3);
-        const value = Math.round(equity * eased);
-        const c = t >= 1 ? cents : '00';
-        eqEl.innerHTML = `$${value.toLocaleString('en-US')}<span class="cents">.${c}</span>`;
-        if (t < 1) {requestAnimationFrame(step);}
-      };
-      requestAnimationFrame(step);
+      eqEl.innerHTML = `$${intPart.toLocaleString('en-US')}<span class="fs-5 text-body-secondary">.${cents}</span>`;
     }
+    setHtml('equity-delta', `<span class="${clsOf(totalPnl)}">累计 ${fmtSignedMoney(totalPnl)}（${fmtPct(retPct, 2, true)}）</span> <span class="text-body-secondary">初始 ${fmtMoney(baseline, 0)}</span>`);
+    setText('stat-exposure', fmtMoney(account.grossExposure));
+    setText('stat-cash', `可用现金 ${fmtMoney(account.cash)}`);
+    setText('stat-drawdown', fmtPct(perf.maxDrawdownPct, 2));
+    setText('equity-sub', `峰值 ${fmtMoney(perf.peakEquity, 0)}`);
+    setText('stat-fills', `${fmtNum(activity.fills7d)} 笔`);
+    setText('stat-winrate', `累计 ${fmtNum(activity.runsTotal)} 周期 · 近 7 日 ${fmtNum(activity.success7d)}/${fmtNum(activity.runs7d)} 成功`);
+    setText('equity-asof', `权益更新于 ${fmtDateTime(data.status?.equityAsOf || perf.asOf)} `);
 
-    $('#equity-asof').textContent = '更新于 ' + fmtDateTime(data.status?.equityAsOf);
-    $('#equity-delta').innerHTML =
-      `<span class="${delta < 0 ? 'neg' : 'pos'}">${fmtSignedMoney(delta)}</span>` +
-      `<span class="${deltaPct < 0 ? 'neg' : 'pos'}">${fmtPct(deltaPct, 2, true)}</span>` +
-      `<span class="dim">vs 初始基准 ${fmtMoney(baseline, 0)} · ${fmtShortDate(data.status?.baselineAsOf)}</span>`;
-
-    renderEquityChart($('#equity-chart'), data.equityHistory || [], baseline, data.status?.baselineAsOf, animate);
-
-    /* status */
-    const headline = `${String(lastRun.mode || 'RUN').toUpperCase()} / ${String(execution.outcome || lastRun.status || 'UNKNOWN').toUpperCase()}`;
-    $('#status-headline').textContent = headline;
-    $('#run-pill').textContent = `RUN / ${String(lastRun.status || 'UNKNOWN').toUpperCase()}`;
-    $('#run-pill').className = 'pill ' + st.cls;
-
-    const noteBits = [];
-    if (execution.blockReason) {noteBits.push(blockLabel(execution.blockReason));}
-    if (lastRun.research) {noteBits.push('研究任务' + researchLabel(lastRun.research));}
-    noteBits.push('持仓维护与行情记账继续运行');
-    $('#status-note').textContent = noteBits.join('；') + '。';
-
-    const statusRows = [
-      ['周期', `${modeLabel(lastRun.mode)} · ${fmtDateTime(lastRun.completedAt)}`],
-      ['耗时', fmtDuration(lastRun.durationMs)],
-      ['研究', researchLabel(lastRun.research)],
-      ['下单', execution.placementEnabled ? '已启用' : '未启用'],
-      ['资金对账', reconciliation.status === 'blocked' ? `待处理 · ${recSub.replace(' · 新开仓暂停', '')}` : recLabel],
-      ['最近成交', fills[0] ? `${fills[0].instrument} ${fills[0].side === 'buy' ? '买' : '卖'} ${fmtNum(fills[0].quantity)} @ ${fmtMoney(fills[0].price)}` : '—'],
-      ['阻塞', blockLabel(execution.blockReason)],
-      ['最近触发', `日间 ${scheduler.lastFired?.day || '—'} · 夜间 ${scheduler.lastFired?.night || '—'}`],
-      ['最近成功', scheduler.lastSucceeded?.day || '—'],
-      ['调度状态', `日间 ${statusMeta(scheduler.lastStatus?.day).label} · 夜间 ${statusMeta(scheduler.lastStatus?.night).label}`]
-    ];
-    $('#status-list').innerHTML = statusRows.map(([k, v]) => {
-      const bad = (k === '下单' && v === '未启用') ||
-        (k === '资金对账' && String(v).startsWith('待处理'));
-      return `<div><dt>${esc(k)}</dt><dd class="${bad ? 'bad' : ''}">${esc(v)}</dd></div>`;
-    }).join('');
-
-    /* kpis */
-    const kpis = [
-      {
-        label: '累计收益',
-        value: fmtPct(performanceData.totalReturnPct, 2, true),
-        cls: (performanceData.totalReturnPct || 0) > 0 ? 'pos' : ((performanceData.totalReturnPct || 0) < 0 ? 'neg' : ''),
-        sub: `${fmtSignedMoney(performanceData.totalPnl)} · 最大回撤 ${fmtPct(performanceData.maxDrawdownPct, 2)}`
-      },
-      {
-        label: '当前持仓',
-        value: fmtNum(positions.length || (lastRun.positions || []).length),
-        cls: '',
-        sub: `现金 ${fmtMoney(account.cash, 0)} · 敞口 ${fmtMoney(account.grossExposure, 0)}`
-      },
-      {
-        label: '近 7 日成交',
-        value: fmtNum(activity.fills7d),
-        cls: '',
-        sub: `${activity.placements7d ?? 0} 笔下单 · ${activity.intents7d ?? 0} 意向`
-      },
-      {
-        label: '资金对账',
-        value: recLabel,
-        cls: reconciliation.status === 'blocked' ? 'neg' : reconciliation.status === 'clear' ? 'pos' : '',
-        sub: recSub
-      }
-    ];
-    $('#kpis').innerHTML = kpis.map((k) => `
-      <article class="kpi">
-        <div class="kpi-label">${esc(k.label)}</div>
-        <div class="kpi-value ${k.cls}">${esc(k.value)}</div>
-        <div class="kpi-sub">${esc(k.sub)}</div>
-      </article>`).join('');
-
-    /* delivery */
-    const deliverySource = sources.find((s) => s.key === 'activity');
-    const activeRuleCount = strategyRules.filter((r) => r.state === 'active').length;
-    const testedRules = strategyRules.filter((r) => (r.sampleSize ?? 0) > 0);
-    const testedPnl = testedRules.reduce((sum, r) => sum + (r.realizedPnl ?? 0), 0);
-    $('#delivery-asof').textContent = '更新于 ' + fmtDateTime(deliverySource?.asOf);
-    const delivery = [
-      {
-        label: '周期运行',
-        value: fmtNum(activity.runsTotal),
-        sub: `${activity.runs7d ?? 0} 个 / 7天 · ${activity.success7d ?? 0} 成功`
-      },
-      {
-        label: '真实下单',
-        value: fmtNum(activity.placements7d),
-        sub: `${activity.intents7d ?? 0} 意向 · ${activity.refused7d ?? 0} 拒绝`
-      },
-      {
-        label: '策略证据',
-        value: `${activeRuleCount} / ${strategyRules.length}`,
-        sub: `${testedRules.length} 条有样本 · ${fmtSignedMoney(testedPnl)}`
-      },
-      {
-        label: '回测闸门',
-        value: research
-          ? research.activation === 'benchmark_ahead'
-            ? '基准领先'
-            : research.activation === 'selection_likely_noise'
-              ? '疑似噪声'
-              : '规则领先'
-          : '—',
-        sub: research ? `${research.ruleId} · PBO ${fmtPct(research.pbo, 1)}` : '暂无记录'
-      }
-    ];
-    $('#delivery-grid').innerHTML = delivery.map((item) => `
-      <div class="delivery-item">
-        <div class="delivery-label">${esc(item.label)}</div>
-        <div class="delivery-value">${esc(item.value)}</div>
-        <div class="delivery-sub">${esc(item.sub)}</div>
-      </div>`).join('');
-
-    /* research */
-    const researchPanel = $('#research-panel');
-    if (research) {
-      researchPanel.hidden = false;
-      $('#research-asof').textContent = '记录 ' + fmtDateTime(research.recordedAt);
-      const ruleState = strategyRules.find((r) => r.ruleId === research.ruleId)?.state;
-      const cells = [
-        ['规则', research.ruleId, research.ruleTrialId || ''],
-        ['窗口', `${research.fromDate || '—'} — ${research.toDate || '—'}`, `${research.instruments ?? '—'} 个标的 · ${research.trials ?? '—'} 组试验`],
-        ['规则 CAGR', fmtPct(research.rule?.cagr, 2), `最大回撤 ${fmtPct(research.rule?.maxDrawdown, 2)}`],
-        ['SPY 基准', fmtPct(research.benchmark?.cagr, 2), `最大回撤 ${fmtPct(research.benchmark?.maxDrawdown, 2)}`],
-        ['过拟合概率', fmtPct(research.pbo, 1), research.selectionLikelyNoise ? '判定为噪声' : '未判定为噪声'],
-        ['结论', research.activation === 'benchmark_ahead' ? '基准领先' : research.activation === 'selection_likely_noise' ? '疑似噪声' : '规则领先', ruleState === 'retired' ? '规则已退役' : '规则仍在册']
-      ];
-      $('#research-grid').innerHTML = cells.map(([label, value, note]) => `
-        <div class="research-cell">
-          <div class="research-label">${esc(label)}</div>
-          <div class="research-value">${esc(value)}</div>
-          <div class="research-note">${esc(note)}</div>
-        </div>`).join('');
-      $('#research-foot').textContent = research.activation === 'benchmark_ahead'
-        ? '规则跑输同市场 SPY 基准，未获得激活依据；回测记录只作证据，不构成收益预测。'
-        : '回测记录只作策略激活/退役证据，不构成收益预测。';
-    } else {
-      researchPanel.hidden = true;
-    }
-
-    /* positions */
-    if (positions.length > 0) {
-      $('#positions-asof').textContent = `账本 ${fmtShortDate(ledgerSource?.asOf)}`;
-      $('#positions-table tbody').innerHTML = positions.map((p) => {
-        const marketValue = p.marketValue ?? (p.markPrice != null ? p.markPrice * p.quantity : null);
-        const unrealized = p.averageCost != null && p.markPrice != null
-          ? (p.markPrice - p.averageCost) * p.quantity
-          : null;
-        return `<tr>
-          <td><span class="sym">${esc(p.instrument)}</span></td>
-          <td class="${p.side === 'short' ? 'neg' : 'pos'}">${p.side === 'short' ? '空' : '多'}</td>
-          <td><span class="sub">${esc(roleLabel(p))}</span></td>
-          <td class="num">${fmtNum(p.quantity)}</td>
-          <td class="num">${p.averageCost != null ? fmtMoney(p.averageCost) : '—'}</td>
-          <td class="num">${p.markPrice != null ? fmtMoney(p.markPrice) : '—'}</td>
-          <td class="num">${marketValue != null ? fmtMoney(marketValue, 0) : '—'}</td>
-          <td class="num ${unrealized > 0 ? 'pos' : unrealized < 0 ? 'neg' : ''}">${unrealized != null ? fmtSignedMoney(unrealized) : '—'}</td>
-        </tr>`;
-      }).join('');
-      $('#positions-foot').textContent =
-        `当前持仓来自券商对账账本（${fmtDateTime(ledgerSource?.asOf)}），共 ${positions.length} 个标的。`;
-    } else {
-      $('#positions-asof').textContent = `历史账本 ${fmtShortDate(pnlSource?.asOf)}`;
-      $('#positions-table tbody').innerHTML = (data.pnl?.rows || []).map((r) => {
-        const long = (r.netQty || 0) >= 0;
-        return `<tr>
-          <td><span class="sym">${esc(r.instrument)}</span></td>
-          <td class="${long ? 'pos' : 'neg'}">${long ? '多' : '空'}</td>
-          <td class="dim">—</td>
-          <td class="num">${fmtNum(Math.abs(r.netQty))}</td>
-          <td class="num">—</td>
-          <td class="num">—</td>
-          <td class="num">${fmtMoney(Math.abs(r.netCash || 0), 0)}</td>
-          <td class="num">—</td>
-        </tr>`;
-      }).join('');
-      $('#positions-foot').textContent = '当前数据源为历史账本快照；实时持仓等待券商对账。';
-    }
-
-    /* fills */
-    $('#fills-asof').textContent = fills[0] ? '最新 ' + fmtDateTime(fills[0].filledAt) : '—';
-    $('#fills-table tbody').innerHTML = fills.length
-      ? fills.map((f) => `<tr>
-          <td>${fmtDateTime(f.filledAt)}</td>
-          <td><span class="sym">${esc(f.instrument)}</span></td>
-          <td class="${f.side === 'buy' ? 'pos' : 'neg'}">${f.side === 'buy' ? '买' : '卖'}</td>
-          <td class="num">${fmtNum(f.quantity)}</td>
-          <td class="num">${fmtMoney(f.price)}</td>
-          <td class="num">${fmtMoney(f.notional, 0)}</td>
-        </tr>`).join('')
-      : '<tr><td colspan="6" class="dim">暂无成交</td></tr>';
-
-    /* exposure */
-    const roles = data.roles || {};
-    const fam = (roles.families || [])[0] || {};
-    const byRole = roles.summary?.byRole || {};
-    const total = roles.summary?.count || 0;
-    $('#roles-asof').textContent = '更新于 ' + fmtDateTime(roles.asOf);
-    $('#exposure-net').textContent = fam.net != null ? fmtPct(fam.net, 2) : '—';
-
-    const segment = (n, cls) => total
-      ? `<span class="${cls}" style="width:${(n / total * 100).toFixed(2)}%"></span>`
-      : '';
-    const roleBar = $('#role-bar');
-    roleBar.innerHTML =
-      segment(byRole.trend_long || 0, 'r-trend') +
-      segment(byRole.watch || 0, 'r-watch') +
-      segment(byRole.unmanaged || 0, 'r-unmanaged');
-
-    let roleKey = document.querySelector('.role-key');
-    if (!roleKey) {
-      roleKey = document.createElement('div');
-      roleKey.className = 'role-key';
-      roleBar.insertAdjacentElement('afterend', roleKey);
-    }
-    roleKey.innerHTML = `
-      <span><i style="background:var(--lime)"></i>趋势多头 ${byRole.trend_long || 0}</span>
-      <span><i style="background:var(--amber)"></i>观察 ${byRole.watch || 0}</span>
-      <span><i style="background:var(--ink-faint)"></i>未管理 ${byRole.unmanaged || 0}</span>`;
-
-    const roleStats = [
-      ['目标仓位', fmtNum(total)],
-      ['趋势多头', String(byRole.trend_long || 0)],
-      ['观察', String(byRole.watch || 0)],
-      ['未管理', String(byRole.unmanaged || 0)],
-      ['年化波动', fam.annualisedVol != null ? fmtPct(fam.annualisedVol, 2) : '—'],
-      ['市场 Beta', fam.betaToMarket != null ? Number(fam.betaToMarket).toFixed(3) : '—']
-    ];
-    $('#roles-list').innerHTML = roleStats.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('');
-
-    /* hedge */
-    const hedge = roles.hedge || null;
-    $('#hedge-asof').textContent = '更新于 ' + fmtDateTime(roles.asOf);
-    if (hedge) {
-      $('#hedge-headline').textContent = hedge.active ? '对冲已启用' : '对冲未触发';
-      const hedgeStats = [
-        ['对冲标的', hedge.instrument || '—'],
-        ['目标权重', hedge.targetWeight != null ? fmtPct(hedge.targetWeight, 2) : '—'],
-        ['净 Beta（对冲前）', hedge.netBetaBefore != null ? Number(hedge.netBetaBefore).toFixed(3) : '—'],
-        ['净 Beta（对冲后）', hedge.netBetaAfter != null ? Number(hedge.netBetaAfter).toFixed(3) : '—']
-      ];
-      $('#hedge-list').innerHTML = hedgeStats.map(([k, v]) =>
-        `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('');
-      $('#hedge-reason').textContent = hedge.reason || '';
-    } else {
-      $('#hedge-headline').textContent = '暂无对冲评估';
-      $('#hedge-list').innerHTML = '';
-      $('#hedge-reason').textContent = '最近一个周期未计算大盘对冲状态。';
-    }
-
-    /* second opinion */
-    const secondOpinion = roles.secondOpinion || [];
-    $('#second-opinion-asof').textContent = '更新于 ' + fmtDateTime(roles.asOf);
-    $('#second-opinion-list').innerHTML = secondOpinion.length
-      ? secondOpinion.map((row) => `
-        <li>
-          <div>
-            <div class="rule-name">${esc(row.instrument || '—')}</div>
-            <div class="rule-meta">${esc(row.reason || '—')}</div>
-          </div>
-          <div class="rule-right">
-            <span class="tag retired">${esc(verdictLabel(row.verdict))}</span>
-            <div class="rule-meta">方向 <b>${row.side === 'buy' ? '买' : row.side === 'sell' ? '卖' : '—'}</b></div>
-          </div>
-        </li>`).join('')
-      : '<li class="dim">最近一个周期没有记录到未获采信的分歧。</li>';
-
-    /* runs */
-    $('#runs-table tbody').innerHTML = (data.runs || []).slice().toReversed().map((r) => {
-      const s = statusMeta(r.status);
-      return `<tr>
-        <td><span class="sym">${esc(r.etDate || '—')}</span><br><span class="sub">${fmtDateTime(r.firedAt)}</span></td>
-        <td>${modeLabel(r.mode)}</td>
-        <td><span class="pill ${s.cls}">${esc(s.label)}</span></td>
-        <td>${esc(outcomeLabel(r.outcome))}</td>
-        <td class="num">${r.reportedPlacements ?? '—'} / ${r.tradeIntentCount ?? '—'}<br><span class="sub">拒 ${r.refusalCount ?? 0}</span></td>
-        <td><span class="sub">${esc(blockLabel(r.blockReason))}</span></td>
-      </tr>`;
-    }).join('');
-
-    /* strategy */
-    const strategyAsOf = sources.find((s) => s.label.includes('策略'))?.asOf;
-    $('#strategy-asof').textContent = '更新于 ' + fmtShortDate(strategyAsOf);
-    $('#strategy-rules').innerHTML = strategyRules.map((r) => `
-      <li>
-        <div>
-          <div class="rule-name">${esc(r.ruleId)}</div>
-          <div class="rule-meta">${esc(formLabel(r.form))} · 样本 <b>${r.sampleSize ?? 0}</b> · 证据 <b>${esc(r.evidenceStrength || '—')}</b></div>
-        </div>
-        <div class="rule-right">
-          <span class="tag ${r.state === 'active' ? 'active' : 'retired'}">${r.state === 'active' ? '活跃' : '退役'}</span>
-          <div class="rule-meta">权重 <b>${r.weightMultiplier != null ? '×' + Number(r.weightMultiplier).toFixed(2) : '—'}</b></div>
-          <div class="rule-meta">PnL <b>${fmtSignedMoney(r.realizedPnl)}</b></div>
-        </div>
-      </li>`).join('');
-
-    /* alpha */
-    $('#alpha-asof').textContent = '公开信号 · ' + fmtShortDate(alpha.asOf);
-    $('#alpha-table tbody').innerHTML = (alpha.signals || []).map((s) => {
-      const trend = s.trend === 'up' ? '上行' : s.trend === 'down' ? '下行' : '走平';
-      const trendCls = s.trend === 'up' ? 'trend-up' : s.trend === 'down' ? 'trend-down' : 'trend-flat';
-      return `<tr>
-        <td><span class="sym">${esc(s.instrument)}</span></td>
-        <td><span class="${trendCls}">${trend}</span></td>
-        <td class="num ${s.return12m > 0 ? 'pos' : s.return12m < 0 ? 'neg' : ''}">${fmtPct(s.return12m, 1, true)}</td>
-        <td class="num">${fmtPct(s.annualizedVolatility, 1)}</td>
-        <td class="num">${fmtPct(s.ma200DistancePct, 1, true)}</td>
-        <td>${esc(regimeLabel(s.regime))}</td>
-      </tr>`;
-    }).join('');
-    $('#alpha-foot').textContent = `${alpha.note || '公开市场观察，不构成交易建议'}${alpha.status === 'observation' ? ' · 当前为观察期：策略样本不足，Alpha 信号不作交易依据。' : ''}`;
-
-    /* market */
-    $('#market-asof').textContent = '收盘数据 · ' + fmtShortDate(data.market?.asOf);
-    const marketRows = data.market?.rows || [];
-    const maxAbs = Math.max(0.3, ...marketRows.map((m) => Math.abs(m.return12m || 0)));
-    $('#market-table tbody').innerHTML = marketRows.map((m) => {
-      const r12 = m.return12m;
-      const bar = r12 == null ? '' : (() => {
-        const width = (Math.abs(r12) / maxAbs * 50).toFixed(1);
-        return `<span class="ret-bar"><i class="${r12 >= 0 ? 'up' : 'down'}" style="width:${width}%"></i></span>`;
-      })();
-      return `<tr class="${m.return12m == null ? 'dim' : ''}">
-        <td><span class="sym">${esc(m.instrument)}</span></td>
-        <td class="num">${m.lastClose == null ? '—' : Number(m.lastClose).toFixed(2)}</td>
-        <td class="num">${m.lastDate ? fmtShortDate(m.lastDate) : '—'}</td>
-        <td class="num ${m.return1m > 0 ? 'pos' : m.return1m < 0 ? 'neg' : ''}">${fmtPct(m.return1m, 1, true)}</td>
-        <td class="num ${m.return3m > 0 ? 'pos' : m.return3m < 0 ? 'neg' : ''}">${fmtPct(m.return3m, 1, true)}</td>
-        <td class="num">
-          <span class="ret-cell">${bar}<span class="ret-val ${m.return12m > 0 ? 'pos' : m.return12m < 0 ? 'neg' : 'dim'}">${fmtPct(m.return12m, 1, true)}</span></span>
-        </td>
-        <td class="num">${fmtPct(m.annualizedVolatility, 1)}</td>
-        <td>${esc(regimeLabel(m.regime))}</td>
-      </tr>`;
-    }).join('');
-
-    /* sources */
-    $('#source-list').innerHTML = sources.map((s) =>
-      `<div>${esc(s.label)} · ${fmtDateTime(s.asOf)}</div>`).join('');
+    renderEquityChart(data.equityHistory || [], baseline, data.status?.baselineAsOf);
+    renderAllocation(positions, account.grossExposure);
+    renderPositions(positions, account.grossExposure);
+    renderMarket(data.market?.rows || []);
+    renderAlpha(data.alpha?.signals || []);
+    renderResearch(data.research || {});
+    renderRules(data.strategy?.rules || []);
+    renderRisk(data.roles || {});
+    renderDetailPanel(data);
+    renderRuns(data.runs || [], lastRun);
+    renderStatus(data, lastRun, execution, reconciliation, sources, activity, pnl);
+    renderEngine(data.strategy || {}, data.alpha || {});
   }
 
-  function deriveAlpha(market) {
-    const rows = market?.rows || [];
+  /* ---------- charts (AdminKit bundled Chart.js) ---------- */
+  function themeColors() {
+    const cs = getComputedStyle(document.documentElement);
     return {
-      status: 'observation',
-      asOf: market?.asOf,
-      note: '公开市场观察，不构成交易建议',
-      signals: rows.map((m) => {
-        let trend = 'flat';
-        if (m.ma200DistancePct != null && m.ma200DistancePct > 0.02) {trend = 'up';}
-        if (m.ma200DistancePct != null && m.ma200DistancePct < -0.02) {trend = 'down';}
-        return {
-          instrument: m.instrument,
-          trend,
-          return12m: m.return12m,
-          annualizedVolatility: m.annualizedVolatility,
-          regime: m.regime,
-          ma200DistancePct: m.ma200DistancePct
-        };
-      })
+      line: (cs.getPropertyValue('--bs-border-color') || '#dee2e6').trim(),
+      muted: (cs.getPropertyValue('--bs-secondary-color') || '#6c757d').trim(),
+      accent: (cs.getPropertyValue('--bs-primary') || '#3b7ea1').trim()
     };
   }
-
-  /* ---------- chart ---------- */
-
-  function renderEquityChart(el, history, baselineValue, baselineAsOf, _animate) {
-    if (!el) {return;}
-    const points = [];
-    if (baselineValue != null && baselineAsOf) {
-      points.push({ at: baselineAsOf, value: baselineValue, anchor: true });
-    }
+  function renderEquityChart(history, baseline, baselineAsOf) {
+    const canvas = $('#equity-chart');
+    if (!canvas || typeof window.Chart === 'undefined') { return; }
+    let points = [];
+    if (baseline != null && baselineAsOf) { points.push({ at: baselineAsOf, value: baseline, anchor: true }); }
     (history || []).forEach((h) => points.push({ at: h.at || h.date, value: h.equity, anchor: false }));
     points.sort((a, b) => new Date(a.at) - new Date(b.at));
-    if (points.length === 0) {
-      el.textContent = '暂无权益数据';
-      return;
+    if (ui.chartRange !== 'all' && points.length > 2) {
+      const tail = points.filter((p) => !p.anchor).slice(-Number(ui.chartRange));
+      const anchor = points.find((p) => p.anchor);
+      points = anchor ? [anchor, ...tail] : tail;
     }
-
-    const width = Math.max(el.clientWidth || 640, 320);
-    const height = 190;
-    const margin = { l: 50, r: 46, t: 18, b: 24 };
-    const innerWidth = width - margin.l - margin.r;
-    const innerHeight = height - margin.t - margin.b;
-
-    const times = points.map((p) => new Date(p.at).getTime());
-    const t0 = Math.min(...times);
-    const t1 = Math.max(...times);
-    const span = Math.max(t1 - t0, 1);
-    const x = (t) => margin.l + ((t - t0) / span) * innerWidth;
-
-    const values = points.map((p) => p.value);
-    const rawMin = Math.min(...values);
-    const rawMax = Math.max(...values);
-    const padding = Math.max((rawMax - rawMin) * 0.35, 900);
-    const yMin = rawMin - padding;
-    const yMax = rawMax + padding;
-    const y = (v) => margin.t + (1 - (v - yMin) / (yMax - yMin)) * innerHeight;
-
-    let grid = '';
-    for (let i = 0; i <= 3; i += 1) {
-      const v = yMin + ((yMax - yMin) * i) / 3;
-      const gy = y(v);
-      grid += `<line x1="${margin.l}" y1="${gy}" x2="${width - margin.r}" y2="${gy}" stroke="rgba(23,21,15,0.10)" stroke-width="1"/>`;
-      grid += `<text x="${margin.l - 8}" y="${gy + 3}" text-anchor="end" fill="#7c7668" font-family="ui-monospace, Menlo, monospace" font-size="9">${compactMoney(v)}</text>`;
-    }
-
-    const dx = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(times[i]).toFixed(2)},${y(p.value).toFixed(2)}`).join(' ');
-
-    const baseY = baselineValue != null && baselineValue >= yMin && baselineValue <= yMax
-      ? y(baselineValue)
-      : null;
-    const baselineLine = baseY != null
-      ? `<line x1="${margin.l}" y1="${baseY}" x2="${width - margin.r}" y2="${baseY}" stroke="#a89e8b" stroke-width="1" stroke-dasharray="3 4"/>`
-      : '';
-
-    const dots = points.map((p, i) => {
-      const cx = x(times[i]);
-      const cy = y(p.value);
-      const isLast = i === points.length - 1;
-      if (p.anchor) {
-        return `<circle cx="${cx}" cy="${cy}" r="2.5" fill="none" stroke="#a89e8b" stroke-width="1.2"/>`;
+    const c = themeColors();
+    if (equityChart) { equityChart.destroy(); }
+    equityChart = new window.Chart(canvas, {
+      type: 'line',
+      data: {
+        labels: points.map((p) => fmtShortDate(p.at)),
+        datasets: [{
+          label: '账户权益 (USD)',
+          data: points.map((p) => Number(p.value)),
+          borderColor: c.accent,
+          backgroundColor: c.accent + '22',
+          fill: true,
+          tension: 0.25,
+          pointRadius: points.length <= 40 ? 2 : 0,
+          borderWidth: 2
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { grid: { color: c.line }, ticks: { color: c.muted, maxTicksLimit: 8 } },
+          y: { grid: { color: c.line }, ticks: { color: c.muted, callback: (v) => compactMoney(v) } }
+        }
       }
-      return `<circle cx="${cx}" cy="${cy}" r="${isLast ? 3.6 : 2.6}" fill="${isLast ? '#2f5a43' : '#f3efe4'}" stroke="${isLast ? '#2f5a43' : '#48443a'}" stroke-width="1.4"/>`;
-    }).join('');
-
-    const labels = points.map((p, i) => {
-      const cx = x(times[i]);
-      const anchor = i === 0 ? 'start' : i === points.length - 1 ? 'end' : 'middle';
-      return `<text x="${cx}" y="${height - 6}" text-anchor="${anchor}" fill="#7c7668" font-family="ui-monospace, Menlo, monospace" font-size="9">${fmtShortDate(p.at)}</text>`;
-    }).join('');
-
-    const last = points[points.length - 1];
-    const lastX = x(times[times.length - 1]);
-    const lastY = y(last.value);
-    const valueTag = `<text x="${lastX}" y="${lastY - 10}" text-anchor="end" fill="#17150f" font-family="ui-monospace, Menlo, monospace" font-size="10">${compactMoney(last.value)}</text>`;
-    const pathStyle = 'stroke-dashoffset:0';
-
-    el.innerHTML = `
-      <svg viewBox="0 0 ${width} ${height}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
-        ${grid}
-        ${baselineLine}
-        <path style="${pathStyle}" d="${dx}" fill="none" stroke="#2f5a43" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
-        ${dots}
-        ${valueTag}
-        ${labels}
-      </svg>`;
+    });
+  }
+  function renderAllocation(positions, totalExposure) {
+    const canvas = $('#alloc-chart');
+    const legend = $('#alloc-legend');
+    if (!canvas || typeof window.Chart === 'undefined') { return; }
+    const rows = positions.map((p) => ({ instrument: p.instrument, value: p.marketValue ?? (p.markPrice != null ? p.markPrice * p.quantity : 0) })).toSorted((a, b) => b.value - a.value);
+    const c = themeColors();
+    if (allocChart) { allocChart.destroy(); allocChart = null; }
+    allocChart = new window.Chart(canvas, {
+      type: 'doughnut',
+      data: { labels: rows.map((r) => r.instrument), datasets: [{ data: rows.map((r) => r.value), backgroundColor: PALETTE, borderColor: c.line, borderWidth: 1 }] },
+      options: { responsive: true, maintainAspectRatio: false, cutout: '62%', plugins: { legend: { display: false } } }
+    });
+    if (legend) {
+      legend.innerHTML = rows.map((r, i) => `<div class="d-flex justify-content-between small font-monospace"><span><i class="swatch" style="background:${PALETTE[i % PALETTE.length]}"></i>${esc(r.instrument)}</span><span>${fmtPct(totalExposure ? r.value / totalExposure : null, 1)}</span></div>`).join('');
+    }
+    setText('positions-foot', positions.length ? `共 ${positions.length} 个持仓` : '暂无持仓');
   }
 
-  function compactMoney(v) {
-    if (v >= 1000000) {return '$' + (v / 1000000).toFixed(2) + 'M';}
-    if (v >= 1000) {return '$' + (v / 1000).toFixed(1) + 'K';}
-    return '$' + Math.round(v);
+  /* ---------- tables ---------- */
+  function renderPositions(positions, totalExposure) {
+    const body = $('#positions-table tbody');
+    if (!body) { return; }
+    const rows = positions.map((p) => {
+      const mv = p.marketValue ?? (p.markPrice != null ? p.markPrice * p.quantity : null);
+      const unrealized = p.averageCost != null && p.markPrice != null ? (p.markPrice - p.averageCost) * p.quantity : null;
+      return { ...p, marketValue: mv, unrealized, share: mv && totalExposure ? mv / totalExposure : null };
+    }).toSorted((a, b) => (b.marketValue || 0) - (a.marketValue || 0));
+    body.innerHTML = rows.length ? rows.map((p) => `<tr>
+      <td><strong>${esc(p.instrument)}</strong>${p.role ? `<span class="badge bg-secondary-subtle text-secondary-emphasis ms-1">${esc(p.role)}</span>` : ''}</td>
+      <td class="${p.side === 'short' ? 'text-success' : 'text-danger'}">${p.side === 'short' ? '空' : '多'}</td>
+      <td class="text-end">${fmtNum(p.quantity)}</td>
+      <td class="text-end">${fmtMoney(p.averageCost)}</td>
+      <td class="text-end">${fmtMoney(p.markPrice)}</td>
+      <td class="text-end">${fmtMoney(p.marketValue)}</td>
+      <td class="text-end">${fmtPct(p.share, 1)}</td>
+      <td class="text-end ${clsOf(p.unrealized)}">${fmtSignedMoney(p.unrealized)}</td>
+    </tr>`).join('') : '<tr><td colspan="8" class="text-center text-body-secondary py-4">暂无持仓</td></tr>';
+  }
+  function renderMarket(rows) {
+    const body = $('#market-table tbody');
+    if (!body) { return; }
+    const filtered = rows.filter((r) => ui.marketFilter === 'all' || (ui.marketFilter === 'up' && Number(r.return1m) > 0) || (ui.marketFilter === 'down' && Number(r.return1m) < 0));
+    body.innerHTML = filtered.length ? filtered.map((r) => `<tr>
+      <td><strong>${esc(r.instrument)}</strong></td>
+      <td class="text-end">${fmtMoney(r.lastClose)}</td>
+      <td class="text-end ${clsOf(r.return1m)}">${fmtPct(r.return1m, 1, true)}</td>
+      <td class="text-end ${clsOf(r.return3m)}">${fmtPct(r.return3m, 1, true)}</td>
+      <td class="text-end ${clsOf(r.return12m)}">${fmtPct(r.return12m, 1, true)}</td>
+      <td class="text-end">${fmtPct(r.annualizedVolatility, 1)}</td>
+    </tr>`).join('') : '<tr><td colspan="6" class="text-center text-body-secondary py-4">无匹配标的</td></tr>';
+  }
+  function renderAlpha(rows) {
+    const body = $('#alpha-table tbody');
+    if (!body) { return; }
+    body.innerHTML = rows.length ? rows.map((r) => `<tr>
+      <td><strong>${esc(r.instrument)}</strong></td>
+      <td class="${r.trend === 'up' ? 'text-danger' : r.trend === 'down' ? 'text-success' : 'text-body-secondary'}">${esc(r.trend || '—')}</td>
+      <td class="text-end ${clsOf(r.return12m)}">${fmtPct(r.return12m, 1, true)}</td>
+      <td class="text-end">${fmtPct(r.ma200DistancePct, 1, true)}</td>
+      <td class="text-end">${fmtPct(r.annualizedVolatility, 1)}</td>
+      <td><span class="badge bg-info-subtle text-info-emphasis">${esc(r.regime || '—')}</span></td>
+    </tr>`).join('') : '<tr><td colspan="6" class="text-center text-body-secondary py-4">暂无信号</td></tr>';
+  }
+  function renderResearch(research) {
+    const el = $('#research-body');
+    if (!el) { return; }
+    if (!research || !research.rule) { setText('research-verdict', '暂无研究记录'); el.innerHTML = '<p class="text-body-secondary mb-0">暂无公开研究对照数据</p>'; return; }
+    setText('research-verdict', `${cleanLabel(research.verdict || '—')} · PBO ${fmtNum(research.pbo, 2)}`);
+    const card = (title, d) => `<div class="col-md-6 col-xl-3"><div class="card h-100"><div class="card-body py-3">
+      <div class="text-body-secondary small">${esc(title)}</div>
+      <div class="h3 mb-1 ${clsOf(Number(d.cagr))}">${fmtPct(d.cagr, 2, true)}</div>
+      <div class="text-body-secondary small">CAGR · 回撤 ${fmtPct(d.maxDrawdown, 1)} · Sharpe ${fmtNum(d.sharpe, 2)} · 波动 ${fmtPct(d.volatility, 1)}</div>
+    </div></div></div>`;
+    el.innerHTML = `<div class="row g-2 mb-2"><div class="col-12 text-body-secondary small font-monospace">
+      规则 ${esc(research.ruleId)} · 窗口 ${esc(research.fromDate)} → ${esc(research.toDate)} · 标的 ${fmtNum(research.instruments)} · 试验 ${fmtNum(research.trials)} · 记录 ${fmtDateTime(research.recordedAt)}
+    </div></div>
+    <div class="row g-2">
+      ${card('规则组合', research.rule || {})}
+      ${card('基准 ' + (research.benchmarkTrialId || ''), research.benchmark || {})}
+      <div class="col-md-6 col-xl-3"><div class="card h-100"><div class="card-body py-3"><div class="text-body-secondary small">判定</div>
+        <div class="h5 mb-1">${esc(research.verdict || '—')}</div><div class="text-body-secondary small">PBO ${fmtNum(research.pbo, 2)} · 激活 ${esc(research.activation || '—')}</div></div></div></div>
+      <div class="col-md-6 col-xl-3"><div class="card h-100"><div class="card-body py-3"><div class="text-body-secondary small">噪声评估</div>
+        <div class="h5 mb-1">${research.selectionLikelyNoise ? '可能噪声' : '非噪声判定'}</div><div class="text-body-secondary small">胜出 ${esc(research.winnerTrialId || '—')}</div></div></div></div>
+    </div>`;
+  }
+  function renderRules(rules) {
+    const body = $('#rules-table tbody');
+    if (!body) { return; }
+    const sorted = rules.slice().toSorted((a, b) => (b.sampleSize || 0) - (a.sampleSize || 0));
+    body.innerHTML = sorted.length ? sorted.map((r) => `<tr>
+      <td class="font-monospace small">${esc(r.ruleId)}</td>
+      <td class="${r.state === 'active' ? 'text-danger fw-bold' : 'text-body-secondary'}">${esc(r.state)}</td>
+      <td class="text-end">${fmtNum(r.sampleSize)}</td>
+      <td class="text-end">${fmtPct(r.winRate, 0)}</td>
+      <td class="text-end ${clsOf(r.meanReturn)}">${fmtPct(r.meanReturn, 2, true)}</td>
+      <td class="text-end">${fmtNum(r.returnStandardError, 4)}</td>
+      <td class="text-end">${fmtNum(r.weightMultiplier, 2)}</td>
+    </tr>`).join('') : '<tr><td colspan="7" class="text-center text-body-secondary py-4">暂无规则样本</td></tr>';
+  }
+  function renderRisk(roles) {
+    const el = $('#risk-body');
+    if (!el) { return; }
+    const families = roles.families || [];
+    const signed = roles.signedBook || {};
+    const head = `<div class="d-flex flex-wrap gap-3 small text-body-secondary font-monospace mb-2">
+      <span>角色 ${fmtNum(roles.summary?.count)}</span><span>多头敞口 ${fmtPct(signed.longGross, 1)}</span><span>空头敞口 ${fmtPct(signed.shortGross, 1)}</span>
+    </div>`;
+    el.innerHTML = head + (families.length ? families.map((f) => `<div class="mb-3">
+      <div class="d-flex justify-content-between small"><strong>${esc(f.label || f.family)}</strong><span class="font-monospace">${fmtPct(f.riskShare, 1)}</span></div>
+      <div class="progress mt-1" style="height:5px"><div class="progress-bar" style="width:${Math.max(0, Math.min(100, (Number(f.riskShare) || 0) * 100))}%"></div></div>
+      <div class="small text-body-secondary font-monospace mt-1">
+        标的 ${fmtNum(f.names)} · 多 ${fmtNum(f.longs)} / 空 ${fmtNum(f.shorts)} · Beta ${fmtNum(f.betaToMarket, 3)} · 年化波动 ${fmtPct(f.annualisedVol, 1)} · 均值 ${fmtPct(f.realised?.meanReturn, 2, true)} ± ${fmtNum(f.realised?.standardError, 4)}
+      </div>
+    </div>`).join('') : '<p class="text-body-secondary small mb-0">暂无风险分解</p>');
+  }
+  function renderDetailPanel(data) {
+    const el = $('#detail-panel');
+    if (!el) { return; }
+    if (ui.activeTab === 'fills') {
+      const fills = data.fills || [];
+      el.innerHTML = `<div class="table-responsive"><table class="table table-sm table-hover my-0"><thead><tr><th>时间</th><th>标的</th><th>方向</th><th class="text-end">数量</th><th class="text-end">成交价</th><th class="text-end">金额</th></tr></thead><tbody>
+        ${fills.length ? fills.map((f) => `<tr><td>${fmtDateTime(f.filledAt)}</td><td><strong>${esc(f.instrument)}</strong></td><td class="${f.side === 'buy' ? 'text-danger' : 'text-success'}">${f.side === 'buy' ? '买入' : '卖出'}</td><td class="text-end">${fmtNum(f.quantity)}</td><td class="text-end">${fmtMoney(f.price)}</td><td class="text-end">${fmtMoney(f.notional)}</td></tr>`).join('') : '<tr><td colspan="6" class="text-center text-body-secondary py-4">暂无成交</td></tr>'}
+      </tbody></table></div>`;
+    } else if (ui.activeTab === 'rules') {
+      const rules = (data.strategy?.rules || []).slice().toSorted((a, b) => (b.realizedPnl || 0) - (a.realizedPnl || 0));
+      el.innerHTML = `<div class="table-responsive"><table class="table table-sm table-hover my-0"><thead><tr><th>规则</th><th>状态</th><th class="text-end">样本</th><th class="text-end">胜率</th><th class="text-end">已实现</th></tr></thead><tbody>
+        ${rules.length ? rules.map((r) => `<tr><td class="small">${esc(r.ruleId)}</td><td>${esc(r.state)}</td><td class="text-end">${fmtNum(r.sampleSize)}</td><td class="text-end">${fmtPct(r.winRate, 0)}</td><td class="text-end ${clsOf(r.realizedPnl)}">${fmtSignedMoney(r.realizedPnl, 0)}</td></tr>`).join('') : '<tr><td colspan="5" class="text-center text-body-secondary py-4">暂无策略</td></tr>'}
+      </tbody></table></div>`;
+    } else {
+      const rows = (data.pnl?.rows || []).slice().toSorted((a, b) => Math.abs(b.netCash || 0) - Math.abs(a.netCash || 0));
+      el.innerHTML = `<div class="table-responsive"><table class="table table-sm table-hover my-0"><thead><tr><th>规则</th><th>标的</th><th class="text-end">笔数</th><th class="text-end">净数量</th><th class="text-end">净现金流</th></tr></thead><tbody>
+        ${rows.length ? rows.map((r) => `<tr><td class="small">${esc(r.rule)}</td><td><strong>${esc(r.instrument)}</strong></td><td class="text-end">${fmtNum(r.fills)}</td><td class="text-end">${fmtNum(r.netQty)}</td><td class="text-end ${clsOf(r.netCash)}">${fmtSignedMoney(r.netCash, 0)}</td></tr>`).join('') : '<tr><td colspan="5" class="text-center text-body-secondary py-4">暂无盈亏明细</td></tr>'}
+      </tbody></table></div>`;
+    }
+  }
+  function renderRuns(runs, lastRun) {
+    const el = $('#runs-body');
+    if (!el) { return; }
+    const rows = runs.length ? runs : (lastRun.etDate ? [lastRun] : []);
+    el.innerHTML = rows.length ? rows.map((r, idx) => {
+      const key = `${r.etDate || fmtShortDate(r.firedAt)}-${idx}`;
+      const open = ui.openRunRow === key;
+      const detail = open ? `<div class="small text-body-secondary font-monospace mb-2 p-2 bg-body-tertiary rounded">结果 ${esc(outcomeLabel(r.outcome) || runStatusLabel(r.status))} · 研究 ${esc(r.research || '—')} · 意图 ${fmtNum(r.tradeIntentCount ?? r.execution?.tradeIntentCount)} · 拒绝 ${fmtNum(r.refusalCount ?? r.execution?.refusalCount)}</div>` : '';
+      return `<div class="d-flex justify-content-between align-items-center py-2 border-bottom small font-monospace" style="cursor:pointer" data-run-key="${esc(key)}">
+        <span>${esc(r.etDate || fmtShortDate(r.firedAt))} · ${esc(modeLabel(r.mode))}</span>
+        <span class="text-body-secondary">${esc(runStatusLabel(r.status))} · 下单 ${fmtNum(r.reportedPlacements ?? r.execution?.reportedPlacements)}</span>
+      </div>${detail}`;
+    }).join('') : '<p class="text-body-secondary small mb-0">暂无周期记录</p>';
+  }
+  function renderStatus(data, lastRun, execution, reconciliation, sources, activity, pnl) {
+    setText('status-headline', `${modeLabel(lastRun.mode)}周期 · ${outcomeLabel(execution.outcome) || runStatusLabel(lastRun.status)}`);
+    const reconNote = reconciliation.status === 'blocked' ? `对账：${cleanLabel(reconciliation.reason || '待核查')}` : reconciliation.status === 'clear' ? '对账正常' : '暂无对账结论';
+    setText('status-note', `${lastRun.completedAt ? '最近完成 ' + fmtDateTime(lastRun.completedAt) : '暂无完成记录'} · ${reconNote}${blockLabel(execution.blockReason) ? ' · ' + blockLabel(execution.blockReason) : ''}`);
+    const loop = data.moneyLoop || {};
+    const orders = loop.orders || {};
+    const decision = loop.decisionLoop || {};
+    const cycles = loop.cycles || {};
+    const tiles = [
+      ['30 日周期', `${fmtNum(cycles.observed)} 次（${esc(cycles.lastStatus || '—')}）`],
+      ['意向 / 下单 / 拒绝', `${fmtNum(orders.intents)} / ${fmtNum(orders.placed)} / ${fmtNum(orders.refused)}`],
+      ['意向→下单转化', fmtPct(orders.intents ? (orders.placed || 0) / orders.intents : null, 1)],
+      ['决策环提案 / 成交', `${fmtNum(decision.proposed)} / ${fmtNum(decision.filled)}`],
+      ['成交率（提案口径）', fmtPct(decision.proposed ? (decision.filled || 0) / decision.proposed : null, 1)],
+      ['决策环拒绝 / 平仓', `${fmtNum(decision.refused)} / ${fmtNum(decision.closed)}`],
+      ['近 7 日下单 / 拒绝', `${fmtNum(activity.placements7d)} / ${fmtNum(activity.refused7d)}`],
+      ['已平仓 / 已实现', `${fmtNum(pnl.closedCount)} 笔 · ${fmtSignedMoney(pnl.closedRealizedPnl, 0)}`]
+    ];
+    setHtml('money-body', tiles.map(([k, v]) => `<div class="col-6"><div class="p-2 bg-body-tertiary rounded small"><div class="text-body-secondary">${esc(k)}</div><strong class="font-monospace">${esc(v)}</strong></div></div>`).join(''));
+    const now = Date.now();
+    const srcTiles = [
+      ['对账状态', `${reconciliation.status || '—'}${reconciliation.reason ? ' · ' + reconciliation.reason : ''}`, reconciliation.status === 'blocked' ? 'text-warning' : ''],
+      ...sources.map((s) => {
+        const age = s.asOf ? Math.round((now - Date.parse(s.asOf)) / 60000) : null;
+        return [s.label || s.key, Number.isFinite(age) ? `${age} 分钟前` : '—', age != null && age > 120 ? 'text-warning' : ''];
+      })
+    ];
+    setHtml('sources-grid', srcTiles.map(([k, v, cls]) => `<div class="col-6"><div class="p-2 bg-body-tertiary rounded small d-flex justify-content-between gap-2"><span class="text-body-secondary">${esc(k)}</span><strong class="font-monospace ${cls || ''}">${esc(v)}</strong></div></div>`).join(''));
   }
 
-  let resizeTimer;
-  window.addEventListener('resize', () => {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      if (!current) {return;}
-      renderEquityChart(
-        $('#equity-chart'),
-        current.equityHistory || [],
-        current.status?.baseline,
-        current.status?.baselineAsOf,
-        false
-      );
-    }, 160);
-  });
+  /* ---------- 策略与信号 ---------- */
+  function renderEngine(strategy, alpha) {
+    const active = strategy.activeRules || [];
+    setHtml('engine-active', active.length ? active.map((r) => `<div class="border-bottom py-2">
+      <strong>${esc(r.ruleId)}</strong>
+      <div class="small text-body-secondary font-monospace mt-1">
+        ${esc(r.form)} · 样本 ${fmtNum(r.sampleSize)} · 胜率 ${fmtPct(r.winRate, 0)} · 均值 ${fmtPct(r.meanReturn, 2, true)} ± ${fmtNum(r.returnStandardError, 4)}
+      </div>
+      <div class="small font-monospace mt-1">
+        权重 ${fmtNum(r.suggestedWeightMultiplier, 2)} · 已实现 <span class="${clsOf(r.realizedPnl)}">${fmtSignedMoney(r.realizedPnl, 0)}</span>
+      </div>
+    </div>`).join('') + `<p class="text-body-secondary small mb-0 mt-2">统计截至 ${fmtDateTime(strategy.asOf)}；当前启用 ${active.length} 条规则。</p>`
+      : '<p class="text-body-secondary small mb-0">暂无启用规则</p>');
 
+    const iterations = strategy.iterations || [];
+    setHtml('engine-iterations', iterations.length ? iterations.map((it) => `<div class="border-bottom py-2">
+      <div class="d-flex justify-content-between gap-2 small font-monospace">
+        <span>${fmtDateTime(it.at)}</span>
+        <span class="badge ${it.applied ? 'bg-success-subtle text-success-emphasis' : 'bg-secondary-subtle text-secondary-emphasis'}">${it.applied ? '已生效' : '未生效'}</span>
+      </div>
+      <div class="small mt-1"><strong>${esc(it.fromRuleId || '—')}</strong> → <strong>${esc(it.toRuleId || '—')}</strong></div>
+      <div class="small text-body-secondary">${esc(it.rationale || '—')}</div>
+      ${it.evidence ? `<div class="small text-body-secondary font-monospace mt-1">样本 ${fmtNum(it.evidence.sessions)} 日 / ${fmtNum(it.evidence.fills)} 笔 · 收益 ${fmtPct(it.evidence.totalReturnPct, 2, true)} · 回撤 ${fmtPct(it.evidence.maxDrawdownPct, 2)}</div>` : ''}
+    </div>`).join('') : '<p class="text-body-secondary small mb-0">暂无调整记录</p>');
+
+    const channels = alpha.channels || [];
+    setHtml('engine-channels', channels.map((ch, i) => `<div class="py-2 ${i ? 'border-top' : ''}">
+      <strong>${esc(ch.name)}</strong>
+      <div class="small text-body-secondary mt-1">${esc(ch.role)}</div>
+    </div>`).join('') || '<p class="text-body-secondary small mb-0">暂无说明</p>');
+
+    const d = alpha.discovery || {};
+    setText('engine-discovery-meta', d.asOf ? `更新于 ${fmtDateTime(d.asOf)}` : '—');
+    const candidates = d.candidates || [];
+    setHtml('engine-discovery', candidates.length ? candidates.map((c) => `<div class="border-bottom py-2">
+      <strong>${esc(c.label)}</strong>
+      ${c.evidence?.length ? `<div class="small text-body-secondary mt-1">${c.evidence.map((x) => esc(x)).join('；')}</div>` : ''}
+    </div>`).join('') : '<p class="text-body-secondary small mb-0">暂无观察</p>');
+  }
+
+  /* ---------- interactions ---------- */
+  function initInteractions() {
+    $('#chart-range')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-range]');
+      if (!btn || !current) { return; }
+      ui.chartRange = btn.dataset.range;
+      $('#chart-range').querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === btn));
+      renderEquityChart(current.equityHistory || [], current.status?.baseline, current.status?.baselineAsOf);
+    });
+    $('#market-filter')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-filter]');
+      if (!btn || !current) { return; }
+      ui.marketFilter = btn.dataset.filter;
+      $('#market-filter').querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === btn));
+      renderMarket(current.market?.rows || []);
+    });
+    $('#detail-tabs')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-tab]');
+      if (!btn || !current) { return; }
+      ui.activeTab = btn.dataset.tab;
+      $('#detail-tabs').querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === btn));
+      renderDetailPanel(current);
+    });
+    $('#runs-body')?.addEventListener('click', (e) => {
+      const row = e.target.closest('[data-run-key]');
+      if (!row || !current) { return; }
+      const key = row.dataset.runKey;
+      ui.openRunRow = ui.openRunRow === key ? null : key;
+      renderRuns(current.runs || [], current.status?.lastRun || {});
+    });
+    $('#refresh-btn')?.addEventListener('click', () => { void refreshNow(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) { return; }
+      if (e.key.toLowerCase() === 'r') { void refreshNow(); }
+    });
+    document.addEventListener('adminkit:themechange', () => {
+      if (!current) { return; }
+      renderEquityChart(current.equityHistory || [], current.status?.baseline, current.status?.baselineAsOf);
+      renderAllocation(current.positions || [], current.account?.grossExposure);
+    });
+  }
+
+  function renderIcons() {
+    try { window.lucide?.createIcons?.(); } catch { /* AdminKit native icons are advisory */ }
+  }
+  async function bootstrap() {
+    renderIcons();
+    document.addEventListener('DOMContentLoaded', renderIcons, { once: true });
+    setTimeout(renderIcons, 400);
+    initInteractions();
+    startClock();
+    const r = await fetchApi();
+    if (r.state === 'live') { applyData(r.data, 'live'); setConnection('live'); connectStream(); startPolling(); return; }
+    if (r.state === 'waiting') { setConnection('waiting'); return; }
+    setConnection('offline');
+  }
   void bootstrap();
 })();

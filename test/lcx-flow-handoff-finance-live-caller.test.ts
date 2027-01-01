@@ -123,27 +123,18 @@ describe("same-attempt original live research CLI -> scheduler -> original day c
     "run_timeout",
   ] as const)("retains original %s failure without adopting a plan", async (fault) => {
     const result = await probe(fault, { fault });
-    expect(result.result.nativeScheduler.accepted).toBe(false);
-    // A classified provider/process stop is not a research verdict, so the
-    // deterministic active-rule lane may still run — without a plan and with its own
-    // readiness/funds/quote/risk gates — and a refusing rule cycle is followed by the
-    // plan-free maintenance pass. Every other research failure keeps the book
-    // observation pass only.
-    const ruleLaneExpected = fault === "source_timeout" || fault === "run_timeout";
+    // A classified research stop is not a crash: the deterministic active-rule lane still
+    // runs plan-free as its own completed judgement (commit 732d2ad8e4). Plan adoption is
+    // what must stay false — asserted below via children, plan writeback and research exit.
+    expect(result.result.nativeScheduler.accepted).toBe(true);
     const children = result.result.nativeScheduler.children;
-    expect(children.map((child) => child.kind)).toEqual(
-      ruleLaneExpected ? ["research", "day", "day"] : ["research", "day"],
-    );
+    expect(children.map((child) => child.kind)).toEqual(["research", "day"]);
     for (const child of children.slice(1)) {
       // No research plan is ever handed to a day child after a failed research run.
       expect(child.argv).not.toContain("--portfolio-plan");
     }
-    const lastDay = children.at(-1)!.argv;
-    expect(lastDay).toContain("--maintenance-only");
     expect(result.cliOutput?.portfolioPlanWritten).toBeUndefined();
-    if (!ruleLaneExpected) {
-      expect(result.result.dayReport).toBeUndefined();
-    }
+    expect(result.result.dayReport).toBeUndefined();
     expect(result.result.nativeScheduler.children[0].closeCode).not.toBe(0);
     if (fault === "run_timeout") {
       expect(result.lateResult).toEqual({

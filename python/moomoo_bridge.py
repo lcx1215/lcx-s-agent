@@ -192,6 +192,9 @@ REQUIRED_SDK_ENUMS = (
     "OrderType.STOP",
     "OrderType.STOP_LIMIT",
     "Session.RTH",  # doc 16640
+    "Session.ETH",  # doc 21083: US extended hours
+    "Session.OVERNIGHT",  # doc 21083: US overnight
+    "Session.ALL",  # doc 21083: 24-hour orders and 23/5 protective stops
     "TimeInForce.DAY",
     "TimeInForce.GTC",
     "TrdEnv.REAL",
@@ -307,41 +310,63 @@ def _ensure_live_unlocked(ctx, trd_env):
 def _protection_time_in_force(trd_env):
     """Validity for a protective stop, and the name the ledger records.
 
-    A simulation account rejects multi-day validity ("模拟交易不支持多日有效订单"), so a
-    paper stop lives for the session only and the next cycle re-arms it. Real money keeps
-    GTC, which is the only validity that protects a position overnight.
+    Real money keeps GTC, which is the only validity that protects a position overnight.
+    A simulation account accepts only NORMAL and MARKET orders, so it never holds a venue-side
+    stop at all: `_place_order` strips `stopPrice` on SIMULATE and the TS capability map sets
+    `MOOMOO_SUPPORTS_PROTECTIVE_STOPS.paper = false`. The DAY branch below is defence in depth,
+    not an active paper stop that a later cycle re-arms.
     """
     if trd_env == SDK.TrdEnv.SIMULATE:
         return SDK.TimeInForce.DAY, "day"
     return SDK.TimeInForce.GTC, "gtc"
 
 
-def _stop_order_spec(trd_env, stop_price):
+PROTECTIVE_STOP_SLIPPAGE_RATIO = 0.02
+
+
+def _protective_stop_limit(stop_price, requested_limit=None):
+    """Limit price for a 23/5-capable protective stop-limit.
+
+    moomoo's All Sessions accepts limit-type stops (STOP_LIMIT, LIMIT_IF_TOUCHED,
+    TRAILING_STOP_LIMIT, OCO) but not plain stop-market: its trigger is evaluated only
+    during RTH (official moomoo help "The stop order will only be triggered during regular
+    trading hours"), so a `session=ALL` plain STOP still leaves an overnight position naked.
+    A sell STOP_LIMIT needs a limit below its trigger so it can fill across an overnight gap
+    while capping the worst exit price; 2% is the default when no prior limit is restored.
+    """
+    limit = (
+        stop_price * (1.0 - PROTECTIVE_STOP_SLIPPAGE_RATIO)
+        if requested_limit is None
+        else float(requested_limit)
+    )
+    if not math.isfinite(limit) or limit <= 0 or limit > stop_price:
+        raise ValueError("protective stop limit must be in (0, stopPrice]")
+    tick = 0.0001 if stop_price < 1.0 else 0.01
+    limit = round(math.floor(limit / tick + 1e-9) * tick, 4 if tick == 0.0001 else 2)
+    if limit <= 0 or limit > stop_price:
+        raise ValueError("protective stop limit rounds outside (0, stopPrice]")
+    return limit
+
+
+def _stop_order_spec(trd_env, stop_price, requested_limit=None):
     """place_order kwargs plus the response fields for one protective sell stop.
 
-    A simulation account refuses both multi-day validity and stop-market orders, so paper
-    uses a day-valid stop-limit whose limit equals the trigger: the recorded stop price stays
-    the risk boundary and no extra slippage room is invented. Live keeps a GTC stop-market.
+    Live uses a GTC STOP_LIMIT under `session=ALL` (the only stop form moomoo supports
+    in All Sessions). A simulation account refuses every venue STOP / STOP_LIMIT order (only
+    NORMAL and MARKET are supported), so the paper branch is defence in depth, not the paper
+    stop path: `_place_order` strips `stopPrice` on SIMULATE, the TS bridge never sends it,
+    and the paper policy sets `requireProtectiveStop = false`.
     """
     tif, tif_name = _protection_time_in_force(trd_env)
-    if trd_env == SDK.TrdEnv.SIMULATE:
-        return (
-            {
-                "order_type": SDK.OrderType.STOP_LIMIT,
-                "price": stop_price,
-                "aux_price": stop_price,
-                "time_in_force": tif,
-            },
-            {"orderType": "stop_limit", "limitPrice": stop_price, "timeInForce": tif_name},
-        )
+    limit = _protective_stop_limit(stop_price, requested_limit)
     return (
         {
-            "order_type": SDK.OrderType.STOP,
-            "price": 0,
+            "order_type": SDK.OrderType.STOP_LIMIT,
+            "price": limit,
             "aux_price": stop_price,
             "time_in_force": tif,
         },
-        {"orderType": "stop", "timeInForce": tif_name},
+        {"orderType": "stop_limit", "limitPrice": limit, "timeInForce": tif_name},
     )
 
 
@@ -522,6 +547,35 @@ def _terminal_status_from_message(message):
     return None
 
 
+ORDER_SESSIONS = ("rth", "eth", "overnight", "all")
+
+
+def _resolve_order_session(payload, trd_env, order_type):
+    """Map the declared 23/5 session to moomoo's US session enum, or refuse before dispatch.
+
+    Official moomoo OpenAPI place_order docs: 24-hour orders allow only limit orders, and
+    paper trading does not support irregular hours. Refusing here avoids sending an order the
+    venue would reject while leaving an unresolved claim that locks the account.
+    """
+    raw = str(payload.get("session") or "").strip().lower()
+    if not raw:
+        raise ValueError("trading session is required; refusing to default to RTH")
+    if raw not in ORDER_SESSIONS:
+        raise ValueError("unsupported trading session: %s" % raw)
+    if raw != "rth" and trd_env == SDK.TrdEnv.SIMULATE:
+        raise ValueError("moomoo paper trading does not support extended-hours or overnight orders")
+    if raw != "rth" and order_type != "limit":
+        raise ValueError("moomoo 24-hour trading allows limit orders only")
+    # Resolve lazily: the SDK is optional at import time (readiness and offline proof tests
+    # load this module without the package installed).
+    return getattr(SDK.Session, raw.upper())
+
+
+def _protection_session(trd_env):
+    """A live GTC protective stop must be able to fill during 23/5, not only RTH."""
+    return SDK.Session.ALL if trd_env == SDK.TrdEnv.REAL else SDK.Session.RTH
+
+
 def _place_order(payload):
     _LAST_PLACED.clear()
     ctx = _ensure_write_context()
@@ -558,11 +612,10 @@ def _place_order(payload):
         order_type=futu_order_type,
         trd_env=trd_env,
         acc_id=acc_id,
-        # The system trades the US regular session. RTH is stated explicitly instead of
-        # relying on the SDK default ('N/A'), so a pre/post-market quote can never turn
-        # into an extended-hours fill or a queued order the caller misreads as placed.
-        session=SDK.Session.RTH,
-        fill_outside_rth=False,
+        # Explicit session instead of the SDK default ('N/A'). RTH stays the default for
+        # backward compatibility; an extended-hours/overnight order must declare its session
+        # and be a limit order on a real account.
+        session=_resolve_order_session(payload, trd_env, order_type),
     )
     if ret != SDK.RET_OK:
         # The venue refused the order before assigning an id. That is a definite no-fill
@@ -710,23 +763,18 @@ def _place_order(payload):
         stop_price = float(stop_price_raw)
         if not math.isfinite(stop_price) or stop_price <= 0:
             raise RuntimeError("MOOMOO_PROTECTION_FAILED: invalid protective stop price")
-        stop_tif, stop_tif_name = _protection_time_in_force(trd_env)
-        # A stop order carries its trigger in `aux_price`; `price` is the limit of a
-        # stop-limit and must be 0 for a stop-market. Passing the trigger as `price` is
-        # rejected with "下单缺少必要参数触发价格".
+        stop_kwargs, stop_fields = _stop_order_spec(trd_env, stop_price)
+        # A 23/5-capable stop carries its trigger in `aux_price` and a limit below it in
+        # `price`; a plain stop-market would only be evaluated during RTH.
         ret_stop, stop_data = _bounded_sdk_call(
             ctx.place_order,
-            price=0,
             qty=filled_qty,
             code=instrument,
             trd_side=SDK.TrdSide.SELL,
-            order_type=SDK.OrderType.STOP,
             trd_env=trd_env,
             acc_id=acc_id,
-            aux_price=stop_price,
-            time_in_force=stop_tif,
-            session=SDK.Session.RTH,
-            fill_outside_rth=False,
+            session=_protection_session(trd_env),
+            **stop_kwargs,
         )
         if ret_stop != SDK.RET_OK:
             raise RuntimeError(
@@ -741,8 +789,7 @@ def _place_order(payload):
             "status": _order_status(stop_row.get("order_status", "")),
             "quantity": filled_qty,
             "stopPrice": stop_price,
-            "orderType": "stop",
-            "timeInForce": stop_tif_name,
+            **stop_fields,
         }
     # FILLED_ALL is terminal; a partial quantity is terminal only after the cancel above
     # produced a cancelled status. The TS mapper must not stamp a working remainder as terminal.
@@ -807,7 +854,9 @@ def _place_protection(payload):
         raise ValueError("place_protection requires a positive quantity")
     if not math.isfinite(stop_price) or stop_price <= 0:
         raise ValueError("place_protection requires a positive stop price")
-    order_kwargs, response_fields = _stop_order_spec(trd_env, stop_price)
+    order_kwargs, response_fields = _stop_order_spec(
+        trd_env, stop_price, payload.get("limitPrice")
+    )
     ret, data = _bounded_sdk_call(
         ctx.place_order,
         qty=quantity,
@@ -815,8 +864,7 @@ def _place_protection(payload):
         trd_side=SDK.TrdSide.SELL,
         trd_env=trd_env,
         acc_id=acc_id,
-        session=SDK.Session.RTH,
-        fill_outside_rth=False,
+        session=_protection_session(trd_env),
         **order_kwargs,
     )
     if ret != SDK.RET_OK:
@@ -1105,6 +1153,19 @@ def _get_open_orders(payload):
             if math.isfinite(value) and value > 0:
                 stop_price = value
                 break
+        limit_price = None
+        if order_type == "stop_limit":
+            for key in ("price", "limit_price"):
+                candidate = row.get(key)
+                if candidate is None:
+                    continue
+                try:
+                    value = float(candidate)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(value) and value > 0:
+                    limit_price = value
+                    break
         out.append(
             {
                 "orderId": str(row.get("order_id", "")),
@@ -1114,6 +1175,7 @@ def _get_open_orders(payload):
                 "status": status,
                 "orderType": order_type,
                 **({"stopPrice": stop_price} if stop_price is not None else {}),
+                **({"limitPrice": limit_price} if limit_price is not None else {}),
             }
         )
     return out

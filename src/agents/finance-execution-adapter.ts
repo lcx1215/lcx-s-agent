@@ -123,6 +123,9 @@ export type FinanceExecutionTargetWeightAuthorization = z.infer<
 >;
 
 /** The `execution_intent` node. Every field is required: an order path is never inferred. */
+/** US trading session a moomoo order is allowed to fill in (moomoo OpenAPI `Session`). */
+export type MoomooTradingSession = "rth" | "eth" | "overnight" | "all";
+
 export type FinanceExecutionIntent = Readonly<{
   intentId: string;
   /** Points to the upstream candidate/signal record; it is not a strategy-performance claim. */
@@ -132,6 +135,8 @@ export type FinanceExecutionIntent = Readonly<{
   /** Controller-only capital boundary; never supplied by model output. */
   targetWeightAuthorization?: FinanceExecutionTargetWeightAuthorization;
   instrument: string;
+  /** Explicit US trading session for 23/5 orders; absent keeps RTH-only venue behavior. */
+  session?: MoomooTradingSession;
   side: FinanceOrderSide;
   /**
    * Explicit open/close intent. Absent keeps the legacy long-only semantics: a sell

@@ -65,6 +65,10 @@ import {
   type FinanceMoomooRunResult,
 } from "./finance-moomoo-run.js";
 import {
+  discoveryContextForInstrument,
+  readOpportunityDiscovery,
+} from "./finance-opportunity-discovery.js";
+import {
   readFinanceResearchPortfolioPlan,
   financeStrategyCapitalBudget,
   validateFinancePortfolioPlan,
@@ -535,7 +539,7 @@ async function strategyBindingIssue(
     const decisions = await readFinanceIntradayDecisions(directory, {
       instrument: decision.input.instrument,
     });
-    const receipts = receiptsForIntradayStrategy(records.receipts, accountId).filter(
+    const receipts = receiptsForIntradayStrategy(records.receipts, accountId, venue).filter(
       (receipt) => receipt.instrument === decision.input.instrument,
     );
     const boundReceipts = receipts.filter((receipt) =>
@@ -607,6 +611,8 @@ type MeasuredEdgeReader = (
   Readonly<{
     status: string;
     accounts?: readonly Readonly<{
+      accountId?: string;
+      venue?: string;
       methodPerformance?: Readonly<{ methods: readonly MeasuredEdgeMethod[] }>;
     }>[];
   }>
@@ -621,7 +627,13 @@ const readMeasuredEdge: MeasuredEdgeReader = async (directory, asOf) => {
     status: feedback.status,
     accounts: feedback.accounts.flatMap((account) =>
       "methodPerformance" in account
-        ? [{ methodPerformance: { methods: account.methodPerformance.methods } }]
+        ? [
+            {
+              accountId: account.accountId,
+              venue: account.venue,
+              methodPerformance: { methods: account.methodPerformance.methods },
+            },
+          ]
         : [],
     ),
   };
@@ -647,6 +659,7 @@ export async function measureEdge(
   directory: string,
   input: FinanceIntradayDecisionRecord["input"],
   read: MeasuredEdgeReader = readMeasuredEdge,
+  scope?: Readonly<{ venue?: string; accountId?: string }>,
 ): Promise<MeasuredEdge | undefined> {
   const binding = input.strategyBinding;
   if (!binding) {
@@ -657,9 +670,18 @@ export async function measureEdge(
     if (feedback.status !== "present") {
       return undefined;
     }
-    const methods = (feedback.accounts ?? []).flatMap(
-      (account) => account.methodPerformance?.methods ?? [],
-    );
+    // Method cohorts are venue/account-specific: never resize or block an entry on one venue
+    // with closed lots measured on another venue's account.
+    const accounts = (feedback.accounts ?? []).filter((account) => {
+      if (scope?.venue !== undefined && account.venue !== scope.venue) {
+        return false;
+      }
+      if (scope?.accountId !== undefined && account.accountId !== scope.accountId) {
+        return false;
+      }
+      return true;
+    });
+    const methods = accounts.flatMap((account) => account.methodPerformance?.methods ?? []);
     const method = methods.find(
       (candidate) =>
         candidate.ruleId === input.strategyRule &&
@@ -978,16 +1000,23 @@ export async function executeFinanceIntradayDecision(params: {
     const shortQuantity = Math.abs(Math.min(0, brokerHeld));
     // A short entry is a new position from flat; a cover retires an observed short.
     // Long exits keep the existing owned-tranche quantity.
-    const sellQuantity = shortCover
+    const requestedSellQuantity = shortCover
       ? shortQuantity
       : (input.strategyBinding?.managedExitProof?.positionQuantity ?? owned);
+    // A long exit may sell at most what the broker actually holds. When a stale
+    // cross-lane ownership book claims more than the broker (observed 2026-12-29:
+    // intraday-owned 3492 vs broker 276), refusing the whole sell looped 56+ times
+    // a day without ever reducing risk. Capping to the broker total stays strictly
+    // inside the no-oversell boundary while allowing the feasible exit.
+    const sellQuantity = shortCover
+      ? requestedSellQuantity
+      : Math.min(requestedSellQuantity, Math.max(0, brokerHeld));
     const positionRefused = shortOpen
       ? owned !== 0 || brokerHeld !== 0 || input.stopPrice === undefined
       : shortCover
         ? owned >= 0 || brokerHeld >= 0 || shortQuantity <= 0 || shortQuantity > Math.abs(owned)
         : (input.action === "buy" && owned !== 0) ||
-          (input.action === "sell" &&
-            (sellQuantity <= 0 || sellQuantity > owned || sellQuantity > brokerHeld));
+          (input.action === "sell" && (sellQuantity <= 0 || sellQuantity > owned));
     if (positionRefused) {
       const outcome = await appendOutcome({
         signalId: input.signalId,
@@ -1014,9 +1043,13 @@ export async function executeFinanceIntradayDecision(params: {
     const protectiveExit =
       shortCover ||
       (input.action === "sell" &&
-        ["opening_range_stop", "reward_target", "pre_close", "opening_range_flip_exit"].includes(
-          input.reason,
-        ));
+        [
+          "opening_range_stop",
+          "reward_target",
+          "pre_close",
+          "opening_range_flip_exit",
+          "muse_position_sigma",
+        ].includes(input.reason));
     let capitalBudget: FinanceStrategyCapitalBudget | undefined;
     let portfolioPlanRef: string | undefined;
     let capitalBudgetFailure = "plan_read";
@@ -1217,6 +1250,15 @@ export async function executeFinanceIntradayDecision(params: {
     let riskFractionOverride: number | undefined;
     /** The reviewed proposal, so a smaller sell tranche is not mistaken for a resize. */
     let reviewedRiskFraction: number | undefined;
+    // Observed broker cash from the account book read above (moomoo reports it; venues
+    // that do not keep the previous sizing). A buy larger than this is refused by the
+    // execution safety gate after the model review, so bound the entry here.
+    const observedCash =
+      typeof account.availableCash === "number" &&
+      Number.isFinite(account.availableCash) &&
+      account.availableCash >= 0
+        ? account.availableCash
+        : undefined;
     const orderRequest = (price: number): FinanceAlpacaRunRequest => ({
       credentialStateDirectory: params.directory,
       createSafetyContext: params.controller.createSafetyContext,
@@ -1244,15 +1286,29 @@ export async function executeFinanceIntradayDecision(params: {
       market: { referencePrice: price, referencePriceAt: quote.referencePriceAt },
       equity: account.equity,
       ...(input.action === "buy" && !shortCover
-        ? {
-            committedInstrumentNotional: Math.max(
+        ? (() => {
+            const committed = Math.max(
               Math.abs(
                 account.positions.find((position) => position.instrument === input.instrument)
                   ?.marketValue ?? 0,
               ),
               Math.abs(brokerHeld * price),
-            ),
-          }
+            );
+            // The moomoo compiler has no paper-entry clamp of its own (the Alpaca compiler
+            // sizes a paper buy inside min(orderCap, instrumentCap - committed)). Bound the
+            // entry to the same headroom plus observed cash: an intraday entry sized only
+            // from the 1% risk fraction landed at ~2.5x the order cap and was refused by
+            // the execution budget after review (924 of 1005 outcomes, 2026-12-21..24).
+            const maxEntryNotional = Math.max(
+              0,
+              Math.min(
+                orderCaps.maxOrderNotional,
+                orderCaps.maxInstrumentNotional - committed,
+                observedCash ?? Number.POSITIVE_INFINITY,
+              ),
+            );
+            return { committedInstrumentNotional: committed, maxEntryNotional };
+          })()
         : {}),
       runAuthorizationId: `intraday-paper:${input.sessionDate}:${input.signalId}`,
       ...(capitalBudget === undefined
@@ -1308,7 +1364,10 @@ export async function executeFinanceIntradayDecision(params: {
     // Conditional sizing applies to new entries only; exits and covers are bound to the
     // owned quantity. A missing cohort leaves the declared fraction untouched.
     if ((input.action === "buy" && !shortCover) || shortOpen) {
-      measuredEdge = await measureEdge(params.directory, input);
+      measuredEdge = await measureEdge(params.directory, input, readMeasuredEdge, {
+        venue,
+        accountId: params.controller.accountId,
+      });
       riskFractionMultiplier =
         measuredEdge !== undefined && measuredEdge.multiplier < 1
           ? measuredEdge.multiplier
@@ -1442,6 +1501,16 @@ export async function executeFinanceIntradayDecision(params: {
         instruments: [input.instrument],
         asOf: new Date(reviewAtMs).toISOString(),
       });
+      // Active discovery context on every intraday review, scoped to this instrument. One
+      // artifact, one freshness rule. Context only: hypotheses with falsifiers, never a second
+      // source, conviction raise, or authority.
+      const discovery = readOpportunityDiscovery({
+        directory: params.directory,
+        at: new Date(reviewAtMs).toISOString(),
+      });
+      const discoveryContext = discovery
+        ? discoveryContextForInstrument(discovery, input.instrument)
+        : undefined;
       const reviewQuoteIssue = executionQuoteIssue(quote, reviewAtMs);
       if (reviewQuoteIssue !== null) {
         const outcome = await appendOutcome({
@@ -1472,6 +1541,7 @@ export async function executeFinanceIntradayDecision(params: {
         ...(decisionHistory ? { decisionHistory } : {}),
         trackRecord,
         ...(worldContext ? { worldContext } : {}),
+        ...(discoveryContext ? { discoveryContext } : {}),
         asOf: new Date(reviewAtMs).toISOString(),
         signalAnchor: input.signalId,
         ruleIds: [input.strategyRule],

@@ -81,31 +81,39 @@ describe("original scheduler native same-cycle plan consumption", () => {
     "path_conflict",
     "missing_pin",
     "foreign_scope",
-  ] as const)("rejects the %s transport conflict before a day dispatch", async (fault) => {
+  ] as const)("rejects the %s transport conflict without executing the plan", async (fault) => {
     const result = await probe(fault, { fault });
     expect(result.nativeProducer.receipt!.status).toBe("candidate");
     expect(result.originalSummary!.status).toBe("candidate");
-    // A rejected plan must not reach the day trading path. The scheduler still runs a
-    // maintenance-only pass so the book is observed; that pass carries no plan and opens no
-    // exposure.
+    // A rejected plan must not reach the day trading path: no child may carry the rejected
+    // plan. A summary that bound no candidate plan (failed/missing gate or stale plan) still
+    // lets the active rule run plan-free; a bound plan whose provenance did not bind stays a
+    // provenance failure and degrades to maintenance.
+    const provenanceFailure = ["path_conflict", "missing_pin", "foreign_scope"].includes(fault);
     expect(result.children.map((child) => child.kind)).toEqual(["research", "day"]);
-    const maintenance = result.children[1].argv;
-    expect(maintenance).toContain("--maintenance-only");
-    expect(maintenance).not.toContain("--portfolio-plan");
+    const dayChild = result.children[1].argv;
+    expect(dayChild).not.toContain("--portfolio-plan");
     expect(result.record.researchPlanRefresh.ok).toBe(false);
-    expect(result.record.execution).toMatchObject({
-      outcome: "maintenance",
-      blockReason: "research_plan_not_accepted",
-    });
-    expect(result.accepted).toBe(false);
+    if (provenanceFailure) {
+      expect(dayChild).toContain("--maintenance-only");
+      expect(result.record.execution).toMatchObject({
+        outcome: "maintenance",
+        blockReason: "research_plan_not_accepted",
+      });
+      expect(result.accepted).toBe(false);
+    } else {
+      expect(dayChild).not.toContain("--maintenance-only");
+      expect(result.record.execution).toMatchObject({ outcome: "preview_only" });
+      expect(result.accepted).toBe(true);
+    }
   });
   it.each(["research_timeout", "research_cancel"] as const)(
     "keeps %s terminal despite a late original candidate body and exit zero",
     async (fault) => {
       const result = await probe(fault, { fault });
       expect(result.kills).toHaveLength(1);
-      // A cancelled run owns the abort: no maintenance pass follows it. A timeout leaves the
-      // signal usable, so the book is still observed by a plan-free maintenance pass.
+      // A cancelled run owns the abort: no follow-up pass runs. A timeout leaves the signal
+      // usable, so the day still runs the active rule without any plan file.
       const expectedKinds = fault === "research_cancel" ? ["research"] : ["research", "day"];
       expect(result.children.map((child) => child.kind)).toEqual(expectedKinds);
       if (fault === "research_cancel") {
@@ -114,12 +122,11 @@ describe("original scheduler native same-cycle plan consumption", () => {
           blockReason: "research_plan_not_accepted",
         });
       } else {
-        const maintenance = result.children[1].argv;
-        expect(maintenance).toContain("--maintenance-only");
-        expect(maintenance).not.toContain("--portfolio-plan");
+        const ruleLane = result.children[1].argv;
+        expect(ruleLane).not.toContain("--maintenance-only");
+        expect(ruleLane).not.toContain("--portfolio-plan");
         expect(result.record.execution).toMatchObject({
-          outcome: "maintenance",
-          blockReason: "research_plan_not_accepted",
+          outcome: "preview_only",
         });
       }
       expect(result.record.researchPlanRefresh.processResult).toMatchObject({

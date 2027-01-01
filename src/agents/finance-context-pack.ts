@@ -21,6 +21,7 @@ import {
   readFinanceMarketRegimeBriefLatest,
   type FinanceMarketRegimeBrief,
 } from "./finance-market-regime-brief.js";
+import { MOOMOO_SUPPORTS_PROTECTIVE_STOPS } from "./finance-moomoo-bridge.js";
 import {
   readFinanceOutcomeFeedback,
   type FinanceOutcomeFeedback,
@@ -260,7 +261,10 @@ function render(
       : `unavailable (${pack.account.reason})`;
   const protection =
     pack.protection.status === "observed"
-      ? `covered=${pack.protection.coveredQuantity} uncovered=${pack.protection.uncoveredQuantity}`
+      ? `covered=${pack.protection.coveredQuantity} uncovered=${pack.protection.uncoveredQuantity}` +
+        (pack.venue === "moomoo:paper"
+          ? " (moomoo:paper refuses native stop orders; risk boundary is recorded in intent, not placed as a stop)"
+          : "")
       : `unavailable (${pack.protection.reason})`;
   const positions = pack.positions.length
     ? pack.positions
@@ -792,6 +796,26 @@ export async function buildFinanceContextPack(params: {
   const differences = Array.isArray(reconciliation?.differences)
     ? reconciliation.differences.map(String)
     : [];
+  const positionDifferences = Array.isArray(reconciliation?.positionDifferences)
+    ? reconciliation.positionDifferences
+    : [];
+  const toleranceRaw = reconciliation?.tolerance;
+  const tolerance =
+    toleranceRaw !== null && typeof toleranceRaw === "object"
+      ? (toleranceRaw as Record<string, unknown>)
+      : undefined;
+  // A cash-only difference with zero position breaks, no quantity breaks, below the
+  // materiality line does not block new exposure: live cash is read from the broker at
+  // order time by the execution safety gate. Positions differing or a material break
+  // still fall through to `unresolved` / blocking.
+  const cashOnlyNonMaterialGap =
+    cashBasis === "unresolved" &&
+    differences.length === 0 &&
+    positionDifferences.length === 0 &&
+    reconciliation?.positionsReconciled === true &&
+    tolerance !== undefined &&
+    tolerance.quantityBreaks === 0 &&
+    tolerance.material === false;
   const moneyReconciliation =
     reconciliation === undefined
       ? {
@@ -814,13 +838,21 @@ export async function buildFinanceContextPack(params: {
                 "cash gap is the account's initial funding anchor, not an unexplained mismatch",
               ...(cashDifference === undefined ? {} : { cashDifference }),
             }
-          : {
-              status: "unresolved" as const,
-              blocking: true as const,
-              reason: issues.join(",") || "broker reconciliation unresolved",
-              ...(cashDifference === undefined ? {} : { cashDifference }),
-              ...(differences.length === 0 ? {} : { differences }),
-            };
+          : cashOnlyNonMaterialGap
+            ? {
+                status: "explained" as const,
+                blocking: false as const,
+                reason:
+                  "positions reconcile exactly; cash-only non-material difference (non-trade cash such as dividends/interest is not in the deal-only bridge; live cash is checked by the safety gate at execution)",
+                ...(cashDifference === undefined ? {} : { cashDifference }),
+              }
+            : {
+                status: "unresolved" as const,
+                blocking: true as const,
+                reason: issues.join(",") || "broker reconciliation unresolved",
+                ...(cashDifference === undefined ? {} : { cashDifference }),
+                ...(differences.length === 0 ? {} : { differences }),
+              };
 
   const openOrders = Array.isArray(openOrdersRaw)
     ? openOrdersRaw.slice(0, 20).flatMap((order) => {
@@ -978,7 +1010,21 @@ export async function buildFinanceContextPack(params: {
   if (moneyReconciliation.status === "unresolved") {
     nextActions.push(`reconcile money before increasing exposure: ${moneyReconciliation.reason}`);
   }
-  if (protection.status === "observed" && protection.uncoveredQuantity > 0) {
+  // Moomoo paper rejects every native stop order; `requireProtectiveStop: false` is the
+  // declared policy there. Reporting "restore protective stop" on that venue would emit a
+  // permanently unactionable nextAction on every status read while hiding the real risk
+  // boundaries recorded in the intents.
+  const protectiveStopsSupported =
+    venue === "moomoo:paper"
+      ? MOOMOO_SUPPORTS_PROTECTIVE_STOPS.paper
+      : venue === "moomoo:live"
+        ? MOOMOO_SUPPORTS_PROTECTIVE_STOPS.live
+        : true;
+  if (
+    protectiveStopsSupported &&
+    protection.status === "observed" &&
+    protection.uncoveredQuantity > 0
+  ) {
     nextActions.push(
       `restore protective stop for ${protection.uncoveredQuantity} uncovered shares`,
     );

@@ -449,9 +449,12 @@ export function attributeFinanceBrokerMatchedLots(params: {
     };
   }[];
   accountId: string;
+  /** Canonical broker venue of the matched lots; legacy callers stay on Alpaca paper. */
+  venue?: string;
   asOf: string;
   costsVerified: boolean;
 }) {
+  const venue = params.venue ?? "alpaca:paper";
   const methods = new Map<
     string,
     {
@@ -501,11 +504,11 @@ export function attributeFinanceBrokerMatchedLots(params: {
     const receipts = params.receipts.filter(
       (r) =>
         r.accountId === params.accountId &&
-        r.venue === "alpaca:paper" &&
+        r.venue === venue &&
         r.adapterKind === "venue" &&
         r.side === entrySide &&
         r.instrument === lot.instrument &&
-        r.fill.venueRef === `alpaca:paper:${lot.entryOrderId}` &&
+        r.fill.venueRef === `${venue}:${lot.entryOrderId}` &&
         r.fill.filledQuantity + 1e-6 >=
           (matchedByOrder.get(lot.entryOrderId) ?? Number.POSITIVE_INFINITY) &&
         r.fill.terminalOrderIdentity?.terminal === true &&
@@ -820,6 +823,7 @@ export async function readFinanceBrokerProfitFeedback(
           receipts: positions.receipts,
           decisions,
           accountId: record.accountId,
+          venue: record.venue,
           asOf,
           costsVerified: fifo.netMatchedPnl !== null,
         });

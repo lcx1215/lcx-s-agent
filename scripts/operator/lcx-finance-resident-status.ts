@@ -11,6 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { buildFinanceContextPack } from "../../src/agents/finance-context-pack.js";
+import { inspectFinanceEvidencePlane } from "../../src/agents/finance-evidence-plane.js";
 import { readFinanceSchedulerWakes } from "../../src/agents/finance-scheduler-ledger.js";
 import { resolveFinanceStateDir } from "../../src/agents/finance-state-dir.js";
 import { inspectFinanceSchedulerStatus } from "./lcx-finance-scheduler.js";
@@ -167,8 +168,14 @@ async function buildStatus(directory: string) {
       progress.status === "responsive" || progress.status === "stale"
         ? asText(progress.phase)
         : "unknown",
+    marketSessionPhase: status.marketSessionPhase,
+    marketTradeDate: status.marketTradeDate,
+    orderPhaseIssue: status.orderPhaseIssue,
     slots,
     lastRun,
+    researchConclusion: status.researchConclusion,
+    alphaLifecycle: status.alphaLifecycle,
+    evidencePlane: await inspectFinanceEvidencePlane(root.directory),
     account: pack.account,
     money: pack.moneyReconciliation,
     positions: pack.positions,
@@ -206,7 +213,7 @@ function renderText(status: Awaited<ReturnType<typeof buildStatus>>): string {
   return [
     "LCX FINANCE RESIDENT",
     `as of: ${status.asOf}`,
-    `venue: ${status.venue} | phase: ${status.phase} | pid: ${status.pid ?? "none"} (${status.processPresent ? "present" : "absent"})`,
+    `venue: ${status.venue} | phase: ${status.phase} | market: ${status.marketSessionPhase} (${status.marketTradeDate}, phase diagnostic ${status.orderPhaseIssue ?? "none"}; not a dispatch gate) | pid: ${status.pid ?? "none"} (${status.processPresent ? "present" : "absent"})`,
     `last tick: ${status.lastTickAt ?? "unknown"}${status.lastTickAgeSeconds === null ? "" : ` (${status.lastTickAgeSeconds}s ago)`}`,
     `account: ${account}`,
     `positions: ${positions}`,
@@ -214,6 +221,10 @@ function renderText(status: Awaited<ReturnType<typeof buildStatus>>): string {
     `money: ${moneyLine(status.money)}`,
     `feedback: closed=${status.feedback.closedOutcomeCount} net=${status.feedback.netRealizedPnl} lossStreak=${status.feedback.consecutiveLosses} risk=${status.feedback.riskMultiplier}`,
     `prior thought: ${prior}`,
+    `research conclusion: ${status.researchConclusion.available ? `etDate=${status.researchConclusion.etDate} attempt=${status.researchConclusion.attempt} evidence=${status.researchConclusion.evidence} sha256=${status.researchConclusion.sha256.slice(0, 12)} chars=${status.researchConclusion.chars}` : `none (${status.researchConclusion.reason})`}`,
+    `alpha lifecycle: active=${status.alphaLifecycle.active} retired=${status.alphaLifecycle.retired} reinstated=${status.alphaLifecycle.reinstated}`,
+    `desk linkage: stats->alpha=${status.evidencePlane.linkage.statisticsToAlpha} alpha->backtest=${status.evidencePlane.linkage.alphaToBacktest} backtest->strategy=${status.evidencePlane.linkage.backtestToStrategy} strategy->stats=${status.evidencePlane.linkage.strategyToStatistics} plane=${status.evidencePlane.backtest?.dataFingerprint.slice(0, 24) ?? "none"}@${status.evidencePlane.backtest?.costBps ?? "?"}bps`,
+    `relation validation: ${status.evidencePlane.relationValidation ? `evaluated=${status.evidencePlane.relationValidation.evaluated} passed=${status.evidencePlane.relationValidation.passed} rejected=${status.evidencePlane.relationValidation.rejected} asOf=${status.evidencePlane.relationValidation.asOf}` : "none"}`,
     `slots: ${status.slots.map((slot) => `${slot.mode}@${slot.time}=${slot.status}`).join(" | ")}`,
     `last run: ${status.lastRun ? `${status.lastRun.mode} ${status.lastRun.status} ${status.lastRun.at} outcome=${status.lastRun.outcome}` : "(none)"}`,
     `wakes: pending=${status.pendingWakes}${status.nextWakeAt ? ` next=${status.nextWakeAt}` : ""}`,

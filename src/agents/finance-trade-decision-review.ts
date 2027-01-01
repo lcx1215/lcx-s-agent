@@ -23,6 +23,7 @@ import {
   FinanceBrokerExitResponseSchema,
 } from "./finance-expectation-gap.js";
 import type { FinanceIntradayRuleSummary } from "./finance-intraday-paper.js";
+import type { FinanceDiscoveryContext } from "./finance-opportunity-discovery.js";
 import type { FinanceStrategyCapitalBudget } from "./finance-portfolio-composition.js";
 import { FINANCE_TRADER_DECISION_WORKFLOW } from "./finance-strategy-method-kit.js";
 import type { FinanceThesisDecisionContext } from "./finance-thesis-decision-context.js";
@@ -58,6 +59,8 @@ export const FINANCE_INTRADAY_QUOTE_APPROVAL_POLICY = "within_reviewed_bid_ask_v
  * provider into a refusal. The value stays below the adapter's 300s hard ceiling.
  */
 export const FINANCE_TRADE_DECISION_REVIEW_TIMEOUT_MS = 180_000;
+/** Fits the declared ask file + a bounded attested conclusion, with headroom; still bounds prompt size. */
+export const MAX_TASK_OBJECTIVE_BYTES = 16_384;
 
 export type FinanceTradeDecisionCandidate = Readonly<{
   candidateId: string;
@@ -127,6 +130,7 @@ export type FinanceIntradayTradeDecisionCandidate = Readonly<{
   signalReason:
     | "opening_range_breakout"
     | "opening_range_breakdown"
+    | "muse_position_sigma"
     | "opening_range_stop"
     | "reward_target"
     | "pre_close"
@@ -200,6 +204,12 @@ export type FinanceIntradayTradeDecisionReviewRequest = Readonly<{
   accountEconomics?: FinanceAccountEconomicFeedback;
   /** Context only; see the daily packet field of the same name. */
   worldContext?: FinanceWorldOpportunityContext;
+  /**
+   * Instrument-scoped findings from the active discovery scans (pairs, anomalies, statistical
+   * relations). Context only: hypotheses with falsifiers, never a current quote, a second
+   * independent source, a conviction raise, or an order authorization.
+   */
+  discoveryContext?: FinanceDiscoveryContext;
   /**
    * The reviewer's own past forecast record, rendered from the latest night-review
    * reflection. Historical statistics across scored calls — never current market or
@@ -664,6 +674,12 @@ export function reviewPrompt(payload: unknown): string {
           `World opportunity context: ${JSON.stringify(payload.worldContext)}`,
         ]
       : []),
+    ...(isRecord(payload) && isRecord(payload.discoveryContext)
+      ? [
+          "When discoveryContext is supplied, it lists instrument-scoped hypotheses the system's active discovery scans found (relative-value pair dislocations, bottom-up tape anomalies, FDR-corrected return regressions and lead-lag precedence). It is background, not evidence for this candidate: it is not a current quote, it does not satisfy the two-source requirement, it cannot raise conviction, and it never authorizes an order. Treat each entry as a hypothesis with its own falsifier, state in the rationale if supplied packet facts already satisfy that falsifier, and do not read an empty list or a stale-scan note as proof that nothing is happening in the market.",
+          `Discovery context: ${JSON.stringify(payload.discoveryContext)}`,
+        ]
+      : []),
     "Deterministic opportunity context (not proof of positive expected return):",
     JSON.stringify(buildFinanceOpportunityContext(payload as FinanceTradeDecisionReviewRequest)),
     "Decision packet:",
@@ -688,16 +704,17 @@ export function createFinanceTradeDecisionReviewer(
   dependencies: ReviewerDependencies = {},
 ): FinanceTradeDecisionReviewer {
   const taskObjective = dependencies.taskObjective;
-  // The task objective is the research ask. It grew past the old 4096-byte bound
-  // (ops/prompts/finance-research-ask.md is ~4.8 KB) when the two-classifier paragraph
-  // was added, so every intraday review failed instantly with prompt_input_invalid and
-  // no order could ever be placed. The bound still guards against an unbounded objective;
-  // 8192 leaves headroom for the ask to evolve without re-breaking execution.
+  // The task objective is the research ask plus an optional attested LLM conclusion.
+  // Measured 2027-01-01: ops/prompts/finance-research-ask.md is 8198 bytes, already above
+  // the old 8192 bound, so every intraday review failed pre-call with prompt_input_invalid
+  // (latencyMs=0, modelCalls=0) even before provider billing was considered. The bound
+  // still guards against an unbounded objective but must fit the declared ask (8198 B)
+  // plus a bounded 1200-char conclusion (up to 3 B/char UTF-8) with headroom.
   const invalidObjective =
     taskObjective !== undefined &&
     (typeof taskObjective !== "string" ||
       !taskObjective.trim() ||
-      Buffer.byteLength(taskObjective, "utf8") > 8192);
+      Buffer.byteLength(taskObjective, "utf8") > MAX_TASK_OBJECTIVE_BYTES);
   if (invalidObjective) {
     return async () => ({
       status: "failed",

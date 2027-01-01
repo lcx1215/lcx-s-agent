@@ -447,6 +447,62 @@ describe("intraday decision execution bridge", () => {
     expect(runOrder).not.toHaveBeenCalled();
   });
 
+  it("treats observed zero broker cash as a real entry ceiling before model review", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-zero-cash-"));
+    temporary.push(directory);
+    const strategyBinding = await activeRuleBinding(directory);
+    const decision = (
+      await appendFinanceIntradayDecision(directory, {
+        signalId: "zero-cash-buy",
+        instrument: "SPY",
+        sessionDate: "2026-09-18",
+        action: "buy",
+        reason: "opening_range_breakout",
+        referencePrice: 100,
+        referencePriceAt: "2026-09-18T15:00:01.000Z",
+        stopPrice: 99,
+        targetPrice: 102,
+        datasetHeadRef: "c".repeat(64),
+        strategyRule: "opening_range_breakout_long_next_bar_v1",
+        strategyBinding,
+      })
+    ).record;
+    const reviewer = approvingReviewer();
+    const runOrder = vi.fn(async () => ({ ok: false as const, refusals: ["fixture final gate"] }));
+    const result = await executeFinanceIntradayDecision({
+      directory,
+      decision,
+      controller: {
+        accountId: "paper-account",
+        accountBookProvider: async () => ({
+          accountId: "paper-account",
+          venue: "alpaca:paper" as const,
+          observedAt: "2026-09-18T15:00:01.000Z",
+          expiresAt: "2026-09-18T15:01:01.000Z",
+          equity: 100_000,
+          availableCash: 0,
+          positions: [],
+        }),
+        executionQuoteProvider: async () => ({
+          referencePrice: 100,
+          referencePriceAt: "2026-09-18T15:00:01.000Z",
+          sourceUrlOrArtifact: "fixture://quote",
+          bidPrice: 99.9,
+          askPrice: 100,
+          maxAgeMs: 30_000,
+        }),
+        createSafetyContext: vi.fn(() => ({ kind: "controller_execution_safety" as const })),
+      },
+      caps: { maxOrderNotional: 5000, maxInstrumentNotional: 10_000, maxOrdersPerRun: 1 },
+      tradeDecisionReviewer: reviewer,
+      now: () => Date.parse("2026-09-18T15:00:02.000Z"),
+      runOrder: runOrder as never,
+    });
+    expect(result.status).toBe("refused");
+    expect(reviewer).not.toHaveBeenCalled();
+    expect(runOrder).not.toHaveBeenCalled();
+  });
+
   it("sizes a short open from its stop inside the order caps and declares the open effect", async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-short-open-"));
     temporary.push(directory);

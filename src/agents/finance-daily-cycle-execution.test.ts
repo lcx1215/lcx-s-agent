@@ -692,6 +692,46 @@ describe("daily cycle execution data boundary", () => {
     expect(report.refusals.join()).toContain("model vetoed");
   });
 
+  it("refuses live placement when model approval is unavailable but keeps paper advisory", async () => {
+    const failedReview = async (): Promise<FinanceTradeDecisionReviewResult> => ({
+      status: "failed",
+      attempted: true,
+      provider: "unavailable",
+      modelId: "unavailable",
+      latencyMs: 1,
+      providerCallObserved: false,
+      adapterAttested: false,
+      failureCode: "provider_payment_required",
+    });
+    const live = await runFinanceDailyCycle({
+      ...params,
+      venue: "moomoo",
+      moomooMode: "live",
+      executionQuotes: quotes(),
+      tradeDecisionReviewer: failedReview,
+    });
+    expect(live.tradeDecisionReview).toMatchObject({
+      status: "failed",
+      failureCode: "provider_payment_required",
+    });
+    expect(mocks.moomoo).not.toHaveBeenCalled();
+    expect(live.refusals.join()).toContain(
+      "model review unavailable; refusing live venue placement",
+    );
+
+    mocks.moomoo.mockClear();
+    const paper = await runFinanceDailyCycle({
+      ...params,
+      venue: "moomoo",
+      moomooMode: "paper",
+      executionQuotes: quotes(),
+      tradeDecisionReviewer: failedReview,
+    });
+    expect(paper.tradeDecisionReview.status).toBe("failed");
+    expect(mocks.moomoo).toHaveBeenCalled();
+    expect(paper.refusals.join()).not.toContain("refusing live venue placement");
+  });
+
   it("refuses an unknown venue instead of silently falling back to paper", async () => {
     const report = await runFinanceDailyCycle({
       ...params,

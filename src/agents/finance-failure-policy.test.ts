@@ -24,6 +24,37 @@ describe("finance failure policy", () => {
     });
   });
 
+  it("names mark/bar inconsistency explicitly as non-blocking degradation", () => {
+    expect(
+      classifyFinanceFailure(
+        "SPY: latest position mark price 740.08 does not match latest EOD bar close 740.23",
+      ),
+    ).toMatchObject({
+      kind: "mark_bar_inconsistent",
+      runBlocking: false,
+      degraded: true,
+    });
+  });
+
+  it("names provider payment refusal explicitly regardless of its wrapper wording", () => {
+    for (const message of [
+      "model adapter provider_payment_required",
+      "model routing failed: provider_payment_required",
+      "provider payment cooldown active until 2026-12-27T14:11:52.111Z",
+      "model call failed: insufficient balance",
+    ]) {
+      expect(classifyFinanceFailure(message)).toMatchObject({
+        kind: "provider_payment_required",
+        runBlocking: false,
+        degraded: true,
+      });
+    }
+    // A quoted 402 in market content is not payment evidence.
+    expect(classifyFinanceFailure("Market example: price 402").kind).not.toBe(
+      "provider_payment_required",
+    );
+  });
+
   it("marks research/source/model/tool failures as non-blocking degradation", () => {
     for (const message of [
       "research_plan_not_accepted",

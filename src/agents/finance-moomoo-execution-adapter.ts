@@ -178,6 +178,9 @@ export function createMoomooExecutionAdapter(
                   quantity: protection.quantity,
                   stopPrice: protection.stopPrice,
                   orderType: protection.orderType,
+                  ...(protection.limitPrice === undefined
+                    ? {}
+                    : { limitPrice: protection.limitPrice }),
                 };
               }
               const open = (await client.getOpenOrders(signal)).find(
@@ -199,6 +202,7 @@ export function createMoomooExecutionAdapter(
                 filledQuantity: 0,
                 stopPrice: open.stopPrice ?? protection.stopPrice,
                 orderType: open.orderType === "stop_limit" ? "stop_limit" : "stop",
+                ...(open.limitPrice === undefined ? {} : { limitPrice: open.limitPrice }),
               };
             },
             cancelStop: async (id) => {
@@ -227,14 +231,17 @@ export function createMoomooExecutionAdapter(
             describeOrderRequestState: (error) =>
               error instanceof MoomooOrderTerminalError ? "invoked" : undefined,
             restoreProtection: async (quantity, stopPrice, orderType, limitPrice) => {
-              if (orderType !== "stop" || limitPrice !== undefined) {
-                throw new MoomooProtectionError("moomoo can only restore a plain stop protection");
+              if (orderType !== "stop_limit" || limitPrice === undefined) {
+                throw new MoomooProtectionError(
+                  "moomoo can only restore a 23/5 stop-limit protection",
+                );
               }
               restoredProtection = await client.placeProtection!(
                 symbol,
                 quantity,
                 stopPrice,
                 signal,
+                limitPrice,
               );
             },
           });

@@ -68,6 +68,7 @@ export type FinanceSchedulerIntradayLastTick = Readonly<{
   reason?:
     | "opening_range_breakout"
     | "opening_range_breakdown"
+    | "muse_position_sigma"
     | "opening_range_stop"
     | "reward_target"
     | "pre_close"
@@ -110,9 +111,10 @@ export type SchedulerState = {
 export function reconcileStaleSchedulerRunningState(
   state: SchedulerState,
   etDate: string,
+  keys: readonly string[] = ["day", "night"],
 ): Array<{ mode: string; attemptedDate: string | null }> {
   const recovered: Array<{ mode: string; attemptedDate: string | null }> = [];
-  for (const mode of ["day", "night"] as const) {
+  for (const mode of keys) {
     if (state.lastStatus[mode] !== "running") {
       continue;
     }
@@ -149,6 +151,7 @@ const FINANCE_SCHEDULER_INTRADAY_ACTIONS = new Set(["buy", "sell", "hold"]);
 const FINANCE_SCHEDULER_INTRADAY_REASONS = new Set([
   "opening_range_breakout",
   "opening_range_breakdown",
+  "muse_position_sigma",
   "opening_range_stop",
   "reward_target",
   "pre_close",
@@ -230,6 +233,7 @@ export function normalizeFinanceSchedulerIntradayLastTick(
         referenceTime === undefined ||
         (reason !== "opening_range_breakout" &&
           reason !== "opening_range_breakdown" &&
+          reason !== "muse_position_sigma" &&
           reason !== "opening_range_stop" &&
           reason !== "reward_target" &&
           reason !== "pre_close"))) ||

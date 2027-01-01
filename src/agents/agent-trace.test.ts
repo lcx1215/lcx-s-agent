@@ -11,11 +11,39 @@ describe("agent trace extraction", () => {
     expect(classifyTraceReason("429 rate limit")).toBe("provider_quota");
     expect(classifyTraceReason("401 unauthorized")).toBe("provider_access");
     expect(classifyTraceReason("request timed out")).toBe("timeout");
+    expect(classifyTraceReason("source evidence is timed_out")).toBe("timeout");
     expect(classifyTraceReason("fetch failed: ECONNRESET")).toBe("network");
     expect(classifyTraceReason("tool argument rejected")).toBe("tool_misuse");
     // A committee that merely reports missing lanes is not a classified failure.
     expect(classifyTraceReason("committee status=failed; missing=risk_check")).toBeUndefined();
     expect(classifyTraceReason(undefined)).toBeUndefined();
+  });
+
+  it("classifies a committee role failure from its recorded provider error", () => {
+    const trace = buildAgentRunTraceFromReceipt({
+      gates: [{ id: "committee", passed: false, reason: "committee status=failed" }],
+      committee: {
+        coverage: { missingLanes: ["research_draft", "risk_check"] },
+        model: {
+          roleStatuses: [
+            { taskId: "data_cleaning", status: "completed" },
+            {
+              taskId: "research_draft",
+              status: "failed",
+              error: "model routing failed: provider_payment_required",
+            },
+          ],
+        },
+      },
+    });
+    const byId = new Map(trace.events.map((event) => [event.id, event]));
+    expect(byId.get("research_draft")).toMatchObject({
+      kind: "model_call",
+      status: "failed",
+      failureClass: "provider_billing",
+    });
+    // A lane with no recorded individual error stays unclassified, not borrowed.
+    expect(byId.get("risk_check")?.failureClass).toBeUndefined();
   });
 
   it("extracts gates, missing lanes and failed jobs from a real receipt shape", () => {
@@ -103,6 +131,34 @@ describe("agent trace extraction", () => {
         status: "failed",
         failureClass: "provider_billing",
         detail: "committee: research_run_failed",
+      },
+    ]);
+  });
+
+  it("identifies a real operator receipt by correlationId and classifies timed_out gates", () => {
+    const trace = buildAgentRunTraceFromReceipt({
+      schemaVersion: "lcx_finance_research_operator_v1",
+      status: "needs_review",
+      gates: [
+        {
+          id: "source",
+          passed: false,
+          reason: "research input coverage missing; source evidence is timed_out",
+        },
+      ],
+      batch: {
+        correlationId: "finance-research:a660d85c0b4425da",
+        status: "timed_out",
+      },
+    });
+    expect(trace.runId).toBe("finance-research:a660d85c0b4425da");
+    expect(trace.events).toEqual([
+      {
+        kind: "gate",
+        id: "source",
+        status: "failed",
+        failureClass: "timeout",
+        detail: "research input coverage missing; source evidence is timed_out",
       },
     ]);
   });

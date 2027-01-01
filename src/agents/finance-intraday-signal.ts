@@ -1,5 +1,6 @@
 import { caseflowFingerprint } from "./finance-caseflow.js";
 import type { FinanceIntradayBar } from "./finance-intraday-ledger.js";
+import { computeMuseRadar } from "./finance-muse-radar.js";
 
 export type FinanceIntradayPositionState = Readonly<{
   instrument: string;
@@ -20,6 +21,7 @@ export type FinanceIntradaySignal = Readonly<{
   reason:
     | "opening_range_breakout"
     | "opening_range_breakdown"
+    | "muse_position_sigma"
     | "opening_range_stop"
     | "reward_target"
     | "pre_close"
@@ -64,6 +66,12 @@ export function evaluateFinanceIntradaySignal(params: {
    * never to the market data.
    */
   direction?: "long" | "short";
+  /**
+   * Enable the deterministic MUSE position-sigma radar when the opening-range rule has no
+   * trigger. Generates more intraday opportunities without extra model calls; approval stays
+   * with the existing execution path.
+   */
+  muse?: boolean;
 }): FinanceIntradaySignal {
   const openingRangeBars = params.openingRangeBars ?? 6;
   const rewardRisk = params.rewardRisk ?? 2;
@@ -194,6 +202,25 @@ export function evaluateFinanceIntradaySignal(params: {
         reason = "opening_range_breakout";
         stopPrice = openingLow;
         targetPrice = latest.close + (latest.close - openingLow) * rewardRisk;
+      }
+    }
+    if (params.muse === true && action === "hold" && !openingRangeGap) {
+      const radar = computeMuseRadar(bars);
+      if (radar) {
+        // MUSE position σ: positive = price below midline (mean-reversion buy),
+        // negative = above midline. Stops sit one ATR away, target is the midline.
+        if (direction === "long" && radar.positionSigma >= 0.5) {
+          action = "buy";
+          reason = "muse_position_sigma";
+          stopPrice = latest.close - radar.atr;
+          targetPrice = radar.midline;
+        } else if (direction === "short" && radar.positionSigma <= -0.5) {
+          action = "sell";
+          positionEffect = "open";
+          reason = "muse_position_sigma";
+          stopPrice = latest.close + radar.atr;
+          targetPrice = radar.midline;
+        }
       }
     }
   }

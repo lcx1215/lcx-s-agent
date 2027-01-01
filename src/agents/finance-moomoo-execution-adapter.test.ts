@@ -25,13 +25,22 @@ function mockBridge(result: MoomooOrderResult): MoomooBridge & {
       filledAt: "2026-10-30T00:00:00Z",
       terminal: true,
     })),
-    placeProtection: vi.fn(async (instrument: string, quantity: number, stopPrice: number) => ({
-      orderId: "stop-2",
-      status: "submitted",
-      quantity,
-      stopPrice,
-      orderType: "stop" as const,
-    })),
+    placeProtection: vi.fn(
+      async (
+        _instrument: string,
+        quantity: number,
+        stopPrice: number,
+        _signal: AbortSignal,
+        limitPrice?: number,
+      ) => ({
+        orderId: "stop-2",
+        status: "submitted",
+        quantity,
+        stopPrice,
+        orderType: "stop_limit" as const,
+        ...(limitPrice === undefined ? {} : { limitPrice }),
+      }),
+    ),
     getAccount: vi.fn(async () => ({
       accountId: "A1",
       cash: 0,
@@ -174,8 +183,9 @@ describe("createMoomooExecutionAdapter", () => {
         side: "sell",
         quantity: 10,
         status: "submitted",
-        orderType: "stop",
+        orderType: "stop_limit",
         stopPrice: 90,
+        limitPrice: 88.2,
       },
     ]);
     bridge.placeOrder.mockImplementation(async () => {
@@ -193,7 +203,9 @@ describe("createMoomooExecutionAdapter", () => {
     const facts = {
       positionQuantity: 10,
       reservedSellQuantity: 10,
-      protectiveOrders: [{ id: "stop-1", quantity: 10, stopPrice: 90, orderType: "stop" }],
+      protectiveOrders: [
+        { id: "stop-1", quantity: 10, stopPrice: 90, orderType: "stop_limit", limitPrice: 88.2 },
+      ],
     } as never;
     const result = await adapter.execute(
       intent({ side: "sell", quantity: 4, orderType: "market" }) as never,
@@ -201,12 +213,19 @@ describe("createMoomooExecutionAdapter", () => {
       facts,
     );
     expect(bridge.cancelOrder).toHaveBeenCalledWith("stop-1", expect.any(AbortSignal));
-    expect(bridge.placeProtection).toHaveBeenCalledWith("AAPL", 6, 90, expect.any(AbortSignal));
+    expect(bridge.placeProtection).toHaveBeenCalledWith(
+      "AAPL",
+      6,
+      90,
+      expect.any(AbortSignal),
+      88.2,
+    );
     expect(result.protectionOrder).toMatchObject({
       orderId: "stop-2",
       quantity: 6,
       stopPrice: 90,
-      orderType: "stop",
+      orderType: "stop_limit",
+      limitPrice: 88.2,
     });
   });
 
@@ -265,8 +284,9 @@ describe("createMoomooExecutionAdapter", () => {
         side: "sell",
         quantity: 10,
         status: "submitted",
-        orderType: "stop",
+        orderType: "stop_limit",
         stopPrice: 90,
+        limitPrice: 88.2,
       },
     ]);
     bridge.placeOrder.mockRejectedValue(
@@ -280,11 +300,25 @@ describe("createMoomooExecutionAdapter", () => {
         {
           positionQuantity: 10,
           reservedSellQuantity: 10,
-          protectiveOrders: [{ id: "stop-1", quantity: 10, stopPrice: 90, orderType: "stop" }],
+          protectiveOrders: [
+            {
+              id: "stop-1",
+              quantity: 10,
+              stopPrice: 90,
+              orderType: "stop_limit",
+              limitPrice: 88.2,
+            },
+          ],
         } as never,
       )
       .catch((caught: unknown) => caught);
-    expect(bridge.placeProtection).toHaveBeenCalledWith("AAPL", 10, 90, expect.any(AbortSignal));
+    expect(bridge.placeProtection).toHaveBeenCalledWith(
+      "AAPL",
+      10,
+      90,
+      expect.any(AbortSignal),
+      88.2,
+    );
     expect(error).toBeInstanceOf(FinanceExecutionSafetyDispatchError);
     expect((error as FinanceExecutionSafetyDispatchError).httpStatus).toBe(422);
     expect((error as FinanceExecutionSafetyDispatchError).cause).toBeInstanceOf(

@@ -36,6 +36,12 @@ not progress. Never let the tone of a report imply otherwise.
 
 State as of **2026-12-13 17:35 +08**. Re-check live; do not inherit these numbers.
 
+> **2026-12-28 补充指针（本卡已过期，勿按 §3 现状行动）**：下句「Sole hard blocker = funding」
+> 已于 2026-12-15 被证伪——充值后真跑 LLM 10/13 站推理，plan 仍不产出，真因是 `allGatesPassed`
+> 的 quality 资本边界（directAnswer 无执行权；full-review 门未过且调用量高一个数量级），
+> 详见 `.workbuddy-ai/memory/MEMORY.md`「12-15 证伪」与 `memory/finance-system-map.md` §4i/§4h。
+> 当前判据、外部阻塞与推进顺序以那两处及现场读数为准；本卡 §3/§4/§6 仅留作历史快照。
+
 - **The赚钱 criterion is still 0.** Not because of a missing connection.
 - **Sole hard blocker = funding.** Live check at that time:
   `GET https://api.deepseek.com/user/balance` → `is_available:false`, USD/CNY `null`;

@@ -13,7 +13,7 @@
  * Usage:
  *   node --import tsx scripts/operator/lcx-self-audit.ts --json [--write]
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -154,6 +154,154 @@ async function checkSucceededButEmpty(findings: Finding[]): Promise<void> {
   }
 }
 
+/** Start one MCP stdio server and ask it for its own tools/list. */
+function listMcpServerTools(
+  command: string,
+  args: string[],
+  cwd: string | undefined,
+  env: Record<string, string>,
+): Promise<string[] | undefined> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    let settled = false;
+    let buffer = "";
+    const finish = (tools: string[] | undefined) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // already gone
+      }
+      resolve(tools);
+    };
+    const timer = setTimeout(() => finish(undefined), 20_000);
+    child.stdout.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString("utf8");
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          continue;
+        }
+        try {
+          const frame = JSON.parse(trimmed) as {
+            id?: number;
+            result?: { tools?: Array<{ name?: string }> };
+          };
+          if (frame.id === 2 && Array.isArray(frame.result?.tools)) {
+            finish(
+              frame.result.tools
+                .map((tool) => tool.name)
+                .filter((name): name is string => typeof name === "string"),
+            );
+            return;
+          }
+        } catch {
+          // partial/non-JSON line; keep reading
+        }
+      }
+    });
+    child.on("error", () => finish(undefined));
+    child.on("exit", () => finish(undefined));
+    const send = (frame: unknown) => {
+      try {
+        child.stdin.write(`${JSON.stringify(frame)}\n`);
+      } catch {
+        // child exited between writes
+      }
+    };
+    send({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "lcx-self-audit", version: "0.0.0" },
+      },
+    });
+    send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+  });
+}
+
+/**
+ * The live cockpit is DSH; its model reaches LCX tools through the mcp-lcx stdio
+ * server declared in the DSH profile patch. Probing that server is the truthful
+ * read of "the tool surface the model actually has" when the OpenClaw gateway
+ * has no MCP servers configured.
+ */
+async function listDshCockpitMcpTools(): Promise<{ tools: string[]; source: string } | undefined> {
+  const dshHome =
+    process.env.DSH_HOME ??
+    path.join(process.env.HOME ?? "", ".openclaw", "workspace", "state", "dsh");
+  const patchPath = path.join(dshHome, "profiles", "web", "cordis.patch.yml");
+  let text: string;
+  try {
+    text = await fs.readFile(patchPath, "utf8");
+  } catch {
+    return undefined;
+  }
+  const { parse } = await import("yaml");
+  let doc: unknown;
+  try {
+    doc = parse(text, {
+      customTags: [{ tag: "tag:yaml.org,2002:js", resolve: (value: string) => value }],
+    });
+  } catch {
+    return undefined;
+  }
+  const entries: Array<Record<string, unknown>> = [];
+  if (Array.isArray(doc)) {
+    for (const item of doc) {
+      if (!item || typeof item !== "object") {
+        continue;
+      }
+      const row = item as Record<string, unknown>;
+      if (Array.isArray(row.insert)) {
+        for (const nested of row.insert) {
+          if (nested && typeof nested === "object") {
+            entries.push(nested as Record<string, unknown>);
+          }
+        }
+      } else {
+        entries.push(row);
+      }
+    }
+  }
+  const entry = entries.find((row) => row.id === "mcp-lcx");
+  const config = entry?.config as
+    | {
+        command?: unknown;
+        args?: unknown;
+        cwd?: unknown;
+        env?: unknown;
+      }
+    | undefined;
+  if (typeof config?.command !== "string" || !Array.isArray(config.args)) {
+    return undefined;
+  }
+  const env: Record<string, string> = { ...(process.env as Record<string, string>) };
+  // !!js env expressions are left to the defaults the DSH launcher already supplies.
+  env.OPENCLAW_HOME = env.OPENCLAW_HOME ?? path.join(process.env.HOME ?? "", ".openclaw");
+  env.DSH_INTEGRATION = env.DSH_INTEGRATION ?? "lcx";
+  const tools = await listMcpServerTools(
+    config.command,
+    config.args.filter((arg): arg is string => typeof arg === "string"),
+    typeof config.cwd === "string" ? config.cwd : undefined,
+    env,
+  );
+  if (!tools) {
+    return undefined;
+  }
+  return { tools, source: `mcp-lcx tools/list (${patchPath})` };
+}
+
 /** A tool the system claims to have but cannot see is the same as no tool. */
 async function checkDeclaredTools(findings: Finding[]): Promise<void> {
   const toolsMd = path.join(WORKSPACE, "TOOLS.md");
@@ -172,33 +320,44 @@ async function checkDeclaredTools(findings: Finding[]): Promise<void> {
   if (claimed.size === 0) {
     return;
   }
-  // Ask the same server the model uses; do not trust a hardcoded list.
-  const { createOpenClawTools } = await import("../../src/agents/openclaw-tools.ts");
-  const { loadConfig } = await import("../../src/config/config.ts");
-  const tools = createOpenClawTools({
-    config: loadConfig(),
-    workspaceDir: WORKSPACE,
-  });
-  const listTool = tools.find((t) => t.name === "mcp_list_tools");
-  if (!listTool) {
-    findings.push({
-      id: "mcp-list-tools-missing",
-      severity: "error",
-      kind: "tool_surface_missing",
-      claim: "TOOLS.md tells the model to use mcp_list_tools",
-      reality: "mcp_list_tools is not in the tool surface",
-      evidence: [{ source: toolsMd, detail: "documented as available" }],
-    });
-    return;
-  }
-  let declared: { tools?: Array<{ name: string }> };
+  // Ask the surface the model actually uses. In the DSH cockpit that is the mcp-lcx
+  // stdio server; fall back to the OpenClaw gateway's MCP registry when absent.
+  let surface: { tools: string[]; source: string } | undefined;
+  let failure: string | undefined;
   try {
-    const res = await listTool.execute("probe", { server: "gated_edit" });
-    const outer = JSON.parse(JSON.stringify(res)) as { content?: Array<{ text?: string }> };
-    declared = JSON.parse(outer?.content?.[0]?.text ?? "{}") as {
-      tools?: Array<{ name: string }>;
-    };
+    surface = await listDshCockpitMcpTools();
   } catch (error) {
+    failure = `dsh mcp-lcx tools/list failed: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  if (!surface) {
+    try {
+      const { createOpenClawTools } = await import("../../src/agents/openclaw-tools.ts");
+      const { loadConfig } = await import("../../src/config/config.ts");
+      const tools = createOpenClawTools({
+        config: loadConfig(),
+        workspaceDir: WORKSPACE,
+      });
+      const listTool = tools.find((t) => t.name === "mcp_list_tools");
+      if (listTool) {
+        const res = await listTool.execute("probe", { server: "gated_edit" });
+        const outer = JSON.parse(JSON.stringify(res)) as { content?: Array<{ text?: string }> };
+        const declared = JSON.parse(outer?.content?.[0]?.text ?? "{}") as {
+          tools?: Array<{ name: string }>;
+        };
+        surface = {
+          tools: (declared.tools ?? []).map((t) => t.name),
+          source: "mcp_list_tools(gated_edit)",
+        };
+      } else {
+        failure = failure ?? "mcp_list_tools is not in the OpenClaw tool surface";
+      }
+    } catch (error) {
+      failure =
+        failure ??
+        `mcp_list_tools(gated_edit) failed: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+  if (!surface) {
     // An audit must report an unreachable surface, never die on it: a throw here
     // would skip every remaining check and read as "no problems found".
     findings.push({
@@ -206,12 +365,12 @@ async function checkDeclaredTools(findings: Finding[]): Promise<void> {
       severity: "error",
       kind: "declared_tool_surface_unreachable",
       claim: "TOOLS.md documents gated_edit tools that the live MCP tool surface must expose",
-      reality: `mcp_list_tools(gated_edit) failed: ${error instanceof Error ? error.message : String(error)}`,
+      reality: `no live MCP tool surface could be probed (${failure ?? "unknown"})`,
       evidence: [{ source: toolsMd, detail: `claimed: ${[...claimed].join(", ")}` }],
     });
     return;
   }
-  const names = new Set((declared.tools ?? []).map((t) => t.name));
+  const names = new Set(surface.tools);
   const absent = [...claimed].filter((name) => !names.has(name));
   if (absent.length > 0) {
     findings.push({
@@ -220,7 +379,7 @@ async function checkDeclaredTools(findings: Finding[]): Promise<void> {
       kind: "declared_tool_absent",
       claim: `TOOLS.md documents ${claimed.size} gated_edit tools`,
       reality: `${absent.length} are absent from the live MCP tool surface`,
-      evidence: absent.map((name) => ({ source: "mcp_list_tools(gated_edit)", detail: name })),
+      evidence: absent.map((name) => ({ source: surface.source, detail: name })),
     });
   }
 }
@@ -283,9 +442,9 @@ async function checkStaleKnowledgePipelines(findings: Finding[]): Promise<void> 
     return;
   }
 
-  const claimed = /lcx-local-operator-latest\.json：checkedAt\s*=\s*([0-9T:Z.-]+)/u.exec(
-    artifact,
-  )?.[1];
+  const claimed =
+    /source\.checkedAt[：:=]\s*([0-9T:Z.-]+)/u.exec(artifact)?.[1] ??
+    /lcx-local-operator-latest\.json：checkedAt\s*=\s*([0-9T:Z.-]+)/u.exec(artifact)?.[1];
   const real = JSON.parse(sourceText).checkedAt as string | undefined;
   if (!claimed || !real) {
     return;
@@ -552,6 +711,196 @@ export async function checkRuntimeCodeDrift(
   });
 }
 
+/**
+ * The finance ledgers grow with every cycle and nothing reclaims their free pages or
+ * WAL. Report footprint, oversized WALs, growth since the last maintenance receipt, and
+ * a maintenance job that has never run or has gone stale.
+ */
+export async function checkDatabaseFootprint(findings: Finding[]): Promise<void> {
+  const dir = path.join(REPO_ROOT, "state", "finance");
+  let entries: string[];
+  try {
+    entries = await fs.readdir(dir);
+  } catch {
+    return;
+  }
+  const MiB = 1024 * 1024;
+  const GiB = 1024 * MiB;
+  let totalBytes = 0;
+  const sizes: Array<{ file: string; bytes: number; walBytes: number }> = [];
+  for (const name of entries) {
+    if (!name.endsWith(".sqlite") || name.includes(".bak")) {
+      continue;
+    }
+    try {
+      const bytes = (await fs.stat(path.join(dir, name))).size;
+      let walBytes = 0;
+      try {
+        walBytes = (await fs.stat(path.join(dir, `${name}-wal`))).size;
+      } catch {
+        walBytes = 0;
+      }
+      totalBytes += bytes;
+      sizes.push({ file: name, bytes, walBytes });
+    } catch {
+      // A database that vanishes mid-scan is skipped, not fatal.
+    }
+  }
+  if (sizes.length === 0) {
+    return;
+  }
+  const largest = sizes.toSorted((a, b) => b.bytes - a.bytes)[0];
+  if (totalBytes > 1.5 * GiB || largest.bytes > 512 * MiB) {
+    findings.push({
+      id: "database-footprint",
+      severity: "warn",
+      kind: "database_footprint",
+      claim:
+        "the finance state plane stays within maintenance thresholds (1.5 GiB total, 512 MiB per database)",
+      reality: `${sizes.length} SQLite databases total ${(totalBytes / MiB).toFixed(0)} MiB; largest ${largest.file} is ${(largest.bytes / MiB).toFixed(0)} MiB`,
+      evidence: sizes
+        .toSorted((a, b) => b.bytes - a.bytes)
+        .slice(0, 5)
+        .map((item) => ({
+          source: path.join(dir, item.file),
+          detail: `${(item.bytes / MiB).toFixed(0)} MiB + wal ${(item.walBytes / MiB).toFixed(1)} MiB`,
+        })),
+    });
+  }
+  const heavyWal = sizes.filter((item) => item.walBytes > 64 * MiB);
+  if (heavyWal.length > 0) {
+    findings.push({
+      id: "database-wal-uncheckpointed",
+      severity: "warn",
+      kind: "database_wal_uncheckpointed",
+      claim: "WAL files stay small because wal_checkpoint(TRUNCATE) runs on schedule",
+      reality: `${heavyWal.length} database(s) carry a WAL larger than 64 MiB`,
+      evidence: heavyWal.slice(0, 5).map((item) => ({
+        source: path.join(dir, `${item.file}-wal`),
+        detail: `${(item.walBytes / MiB).toFixed(1)} MiB WAL beside ${(item.bytes / MiB).toFixed(0)} MiB database`,
+      })),
+    });
+  }
+  const receiptPath = path.join(dir, "db-maintenance-latest.json");
+  try {
+    const receipt = JSON.parse(await fs.readFile(receiptPath, "utf8")) as {
+      at?: string;
+      totalBytesAfter?: number;
+      oversized?: Array<{ directory?: string; file?: string; bytes?: number }>;
+    };
+    const oversized = (receipt.oversized ?? []).filter(
+      (item) => typeof item.bytes === "number" && item.bytes > 0,
+    );
+    if (oversized.length > 0) {
+      findings.push({
+        id: "database-oversized",
+        severity: "warn",
+        kind: "database_oversized",
+        claim: "maintained SQLite databases stay below 1 GiB",
+        reality: `${oversized.length} database(s) exceed 1 GiB: ${oversized
+          .map((item) => `${item.file ?? "?"} (${((item.bytes ?? 0) / MiB).toFixed(0)} MiB)`)
+          .join(", ")}`,
+        evidence: oversized.slice(0, 5).map((item) => ({
+          source: path.join(item.directory ?? dir, item.file ?? "unknown.sqlite"),
+          detail: `bytes=${item.bytes}`,
+        })),
+      });
+    }
+    const at = receipt.at ? new Date(receipt.at) : null;
+    const ageDays =
+      at && !Number.isNaN(at.getTime()) ? (Date.now() - at.getTime()) / 86_400_000 : null;
+    if (typeof receipt.totalBytesAfter === "number" && receipt.totalBytesAfter > 0) {
+      const growth = totalBytes - receipt.totalBytesAfter;
+      if (growth > Math.max(50 * MiB, receipt.totalBytesAfter * 0.25)) {
+        findings.push({
+          id: "database-growth",
+          severity: "warn",
+          kind: "database_growth",
+          claim: "finance database size stays near its last maintained footprint",
+          reality: `grew ${(growth / MiB).toFixed(0)} MiB since ${receipt.at ?? "the last maintenance"} (${(receipt.totalBytesAfter / MiB).toFixed(0)} MiB -> ${(totalBytes / MiB).toFixed(0)} MiB)`,
+          evidence: [
+            { source: receiptPath, detail: `totalBytesAfter=${receipt.totalBytesAfter}` },
+            { source: dir, detail: `current totalBytes=${totalBytes}` },
+          ],
+        });
+      }
+    }
+    if (ageDays !== null && ageDays > 14) {
+      findings.push({
+        id: "database-maintenance-stale",
+        severity: "warn",
+        kind: "database_maintenance_stale",
+        claim: "the scheduled SQLite maintenance job keeps its receipt current",
+        reality: `last maintenance receipt is ${ageDays.toFixed(0)} days old (${receipt.at ?? "?"})`,
+        evidence: [{ source: receiptPath, detail: `at=${receipt.at ?? "?"}` }],
+      });
+    }
+  } catch {
+    findings.push({
+      id: "database-maintenance-missing",
+      severity: "warn",
+      kind: "database_maintenance_missing",
+      claim: "finance SQLite databases are maintained by a scheduled checkpoint/VACUUM job",
+      reality: "no maintenance receipt exists; WAL checkpoint and VACUUM have never run",
+      evidence: [{ source: receiptPath, detail: "missing or unreadable" }],
+    });
+  }
+}
+
+/**
+ * Scheduled self-improvement and cockpit memory are only real if they keep
+ * producing: a stale RSI ledger means the observation loop stopped, and a missing
+ * cockpit database means portal decisions have no durable store.
+ */
+export async function checkSelfImprovementCadence(findings: Finding[]): Promise<void> {
+  const ledgerRoot = path.join(WORKSPACE, "logs", "rsi-ledger");
+  try {
+    const entries = await fs.readdir(ledgerRoot);
+    const latest = entries
+      .filter((name) => /^\d{4}$/u.test(name))
+      .toSorted()
+      .at(-1);
+    if (!latest) {
+      throw new Error("no iterations");
+    }
+    const recordPath = path.join(ledgerRoot, latest, "record.json");
+    const stat = await fs.stat(recordPath);
+    const ageHours = (Date.now() - stat.mtimeMs) / 3_600_000;
+    if (ageHours > 36) {
+      findings.push({
+        id: "rsi-loop-stale",
+        severity: "warn",
+        kind: "rsi_loop_stale",
+        claim: "the scheduled RSI observation loop appends a ledger record at least every 36h",
+        reality: `latest ledger record ${latest} is ${ageHours.toFixed(0)}h old`,
+        evidence: [{ source: recordPath, detail: `mtime=${stat.mtime.toISOString()}` }],
+      });
+    }
+  } catch {
+    findings.push({
+      id: "rsi-loop-missing",
+      severity: "warn",
+      kind: "rsi_loop_missing",
+      claim: "the scheduled RSI observation loop appends its observations to a ledger",
+      reality: "no RSI ledger record could be read",
+      evidence: [{ source: ledgerRoot, detail: "missing or unreadable" }],
+    });
+  }
+  const memoryPath = path.join(WORKSPACE, "state", "dsh", "cockpit-memory.sqlite");
+  try {
+    await fs.access(memoryPath);
+  } catch {
+    findings.push({
+      id: "cockpit-memory-missing",
+      severity: "warn",
+      kind: "cockpit_memory_missing",
+      claim: "the cockpit keeps a durable memory database for decisions and notes",
+      reality: "state/dsh/cockpit-memory.sqlite is missing",
+      evidence: [{ source: memoryPath, detail: "missing" }],
+    });
+  }
+}
+
 export async function runSelfAudit(): Promise<AuditReport> {
   const findings: Finding[] = [];
   await checkEvidenceAvailability(findings);
@@ -563,6 +912,8 @@ export async function runSelfAudit(): Promise<AuditReport> {
   await checkStaleKnowledgePipelines(findings);
   await checkPaperOnlyExecution(findings);
   await checkFailingCronJobs(findings);
+  await checkDatabaseFootprint(findings);
+  await checkSelfImprovementCadence(findings);
   return makeReport(findings);
 }
 

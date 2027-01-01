@@ -617,7 +617,11 @@ export function requestFinanceSchedulerWake(
  */
 export function claimDueFinanceSchedulerWakes(
   directory: string,
-  options: Readonly<{ now?: string; limit?: number }> = {},
+  options: Readonly<{
+    now?: string;
+    limit?: number;
+    modes?: readonly FinanceSchedulerWakeMode[];
+  }> = {},
 ): readonly FinanceSchedulerWakeState[] {
   const limit = options.limit ?? 2;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 8) {
@@ -628,6 +632,10 @@ export function claimDueFinanceSchedulerWakes(
   if (!Number.isFinite(nowMs)) {
     throw new Error("finance wake claim time must be an ISO timestamp");
   }
+  const modes = options.modes;
+  if (modes !== undefined && modes.some((mode) => !FINANCE_SCHEDULER_WAKE_MODES.includes(mode))) {
+    throw new Error("finance wake claim mode is unsupported");
+  }
   if (!fs.existsSync(path.join(directory, FINANCE_SCHEDULER_DATABASE))) {
     return [];
   }
@@ -635,13 +643,19 @@ export function claimDueFinanceSchedulerWakes(
   try {
     db.exec("BEGIN IMMEDIATE");
     const staleBefore = new Date(nowMs - WAKE_CLAIM_STALE_MS).toISOString();
+    const modeFilter =
+      modes === undefined
+        ? ""
+        : modes.length === 0
+          ? " AND 0"
+          : ` AND mode IN (${modes.map(() => "?").join(", ")})`;
     const rows = db
       .prepare(
         `SELECT body, digest, due_at, attempts, claimed_at FROM scheduler_wakes
-         WHERE completed_at IS NULL AND due_at<=? AND (claimed_at IS NULL OR claimed_at<=?)
+         WHERE completed_at IS NULL AND due_at<=? AND (claimed_at IS NULL OR claimed_at<=?)${modeFilter}
          ORDER BY due_at, requested_at LIMIT ?`,
       )
-      .all(now, staleBefore, limit) as Array<Record<string, unknown>>;
+      .all(now, staleBefore, ...(modes ?? []), limit) as Array<Record<string, unknown>>;
     const claim = db.prepare("UPDATE scheduler_wakes SET claimed_at=? WHERE wake_id=?");
     for (const row of rows) {
       const wake = parseWake(row);

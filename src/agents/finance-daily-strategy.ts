@@ -45,7 +45,48 @@ export function readFinanceDailyUniversePolicy(
   );
 }
 
-/** Bind the existing daily trend engine, not a dispatcher for arbitrary rule bodies. */
+export type FinanceRelationFollowDeclaration = Readonly<{
+  form: "relation_lead_lag_follow";
+  formVersion: "1";
+  ruleId: string;
+  leader: string;
+  follower: string;
+  lagSessions: number;
+  instruments: readonly string[];
+  universePolicy: FinanceUniversePolicy;
+}>;
+
+export type FinanceBoundDailyStrategy =
+  | ReturnType<typeof validateFinanceDailyStrategyDeclaration>
+  | FinanceRelationFollowDeclaration;
+
+export function isFinanceRelationFollowDeclaration(
+  declaration: FinanceBoundDailyStrategy,
+): declaration is FinanceRelationFollowDeclaration {
+  return declaration.form === "relation_lead_lag_follow";
+}
+
+/** Bind an active daily rule to its declared native executor (no substitution of methods). */
+export function bindFinanceDailyRule(
+  rules: readonly Pick<
+    FinanceStrategyRule,
+    "ruleId" | "state" | "form" | "formVersion" | "emits" | "schedule" | "body" | "instruments"
+  >[],
+): FinanceBoundDailyStrategy {
+  const active = rules.filter((rule) => rule.state === "active");
+  if (active.length !== 1) {
+    throw new Error(
+      "daily execution requires exactly one active strategy; multiple strategies need an explicit portfolio composition",
+    );
+  }
+  const rule = active[0];
+  if (rule.form === "relation_lead_lag_follow") {
+    return validateFinanceRelationFollowDeclaration(rule);
+  }
+  return validateFinanceDailyStrategyDeclaration(rule);
+}
+
+/** Trend-only binder retained for callers whose contract is explicitly monthly trend. */
 export function bindFinanceDailyStrategy(
   rules: readonly Pick<
     FinanceStrategyRule,
@@ -58,8 +99,85 @@ export function bindFinanceDailyStrategy(
       "daily trend execution requires exactly one active strategy; multiple strategies need an explicit portfolio composition",
     );
   }
-  const rule = active[0];
-  return validateFinanceDailyStrategyDeclaration(rule);
+  return validateFinanceDailyStrategyDeclaration(active[0]);
+}
+
+/**
+ * Native declaration validation for a long-only lead-lag follower: no shorts, no leverage,
+ * one declared follower, and one explicit leader lag. The signal reads only completed bars.
+ */
+export function validateFinanceRelationFollowDeclaration(
+  rule: Pick<
+    FinanceStrategyRule,
+    "ruleId" | "form" | "formVersion" | "emits" | "schedule" | "body" | "instruments"
+  >,
+): FinanceRelationFollowDeclaration {
+  if (
+    rule.form !== "relation_lead_lag_follow" ||
+    rule.formVersion !== "1" ||
+    rule.emits !== "target_weights"
+  ) {
+    throw new Error(
+      `strategy ${rule.ruleId}: no daily executor for ${rule.form}/${rule.formVersion}`,
+    );
+  }
+  if (rule.schedule.kind !== "daily") {
+    throw new Error(`strategy ${rule.ruleId}: lead-lag follower requires daily signal schedule`);
+  }
+  const frozen = rule.body.frozenRule;
+  if (!isRecord(frozen)) {
+    throw new Error(`strategy ${rule.ruleId}: frozenRule is required`);
+  }
+  const leader = frozen.leader;
+  const follower = frozen.follower;
+  const lagSessions = frozen.lagSessions;
+  if (
+    typeof leader !== "string" ||
+    !leader.trim() ||
+    typeof follower !== "string" ||
+    !follower.trim() ||
+    !Number.isInteger(lagSessions) ||
+    (lagSessions as number) < 1 ||
+    (lagSessions as number) > 10
+  ) {
+    throw new Error(
+      `strategy ${rule.ruleId}: frozenRule requires leader, follower and lagSessions 1..10`,
+    );
+  }
+  if (!rule.instruments.includes(follower) || !rule.instruments.includes(leader)) {
+    throw new Error(
+      `strategy ${rule.ruleId}: leader and follower must both be declared instruments`,
+    );
+  }
+  return {
+    form: "relation_lead_lag_follow",
+    formVersion: "1",
+    ruleId: rule.ruleId,
+    leader,
+    follower,
+    lagSessions: lagSessions as number,
+    instruments: [...rule.instruments],
+    universePolicy: parseFinanceUniversePolicy(frozen.universePolicy, rule.ruleId),
+  };
+}
+
+/** Long-only decision from the leader's already completed bar; never uses the current bar. */
+export function financeLeadLagFollowDecision(params: {
+  leaderCloses: readonly number[];
+  lagSessions: number;
+}): { holdFollower: boolean } {
+  const { leaderCloses, lagSessions } = params;
+  const end = leaderCloses.length - 1; // last completed bar
+  const prior = end - lagSessions;
+  if (prior < 0) {
+    return { holdFollower: false };
+  }
+  const now = leaderCloses[end];
+  const before = leaderCloses[prior];
+  if (!(now > 0) || !(before > 0)) {
+    return { holdFollower: false };
+  }
+  return { holdFollower: now / before - 1 > 0 };
 }
 
 /** Native form/body/timing validation; inspecting a draft does not activate it. */
@@ -120,7 +238,7 @@ export function validateFinanceDailyStrategyDeclaration(
   }
   return {
     ruleId: rule.ruleId,
-    form: rule.form,
+    form: "cross_asset_trend" as const,
     formVersion: rule.formVersion,
     lookbackMonths: lookback,
     instruments: [...rule.instruments],

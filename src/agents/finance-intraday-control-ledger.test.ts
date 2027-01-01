@@ -12,6 +12,7 @@ import {
   appendFinanceIntradayDecision,
   appendFinanceIntradayOutcome,
   closeFinanceIntradayControlLedger,
+  FinanceIntradayDecisionReviewReceiptSchema,
   initializeFinanceIntradayControlLedger,
   readFinanceIntradayExecutionCoverage,
   readFinanceIntradayAccountHistory,
@@ -1313,4 +1314,55 @@ it("does not initialize cursor authentication during old-ledger history reads", 
   } finally {
     db.close();
   }
+});
+
+it("accepts advisory discoveryContext on intraday model review requests without relaxing strict decision fields", () => {
+  const request = {
+    schemaVersion: "lcx_finance_intraday_trade_decision_review_v1",
+    venue: "alpaca:paper",
+    asOf: "2026-12-28T15:48:00.000Z",
+    signalAnchor: "intraday-signal-1",
+    ruleIds: ["opening_range_breakout_long_next_bar_v1"],
+    equity: 100_000,
+    caps: { maxOrderNotional: 1_000, maxInstrumentNotional: 2_000, maxOrdersPerRun: 1 },
+    positionBookObservedAt: "2026-12-28T15:47:59.000Z",
+    reconciliation: { status: "ready", historyStatus: "reconciled", uncertaintyReserve: 0 },
+    positions: [{ instrument: "EEM", quantity: 0, marketValue: 0 }],
+    worldContext: { topics: [] },
+    discoveryContext: { relations: [], anomalies: [], note: "advisory only" },
+    candidates: [
+      {
+        candidateId: "intraday-signal-1",
+        instrument: "EEM",
+        side: "buy",
+        strategyRule: "opening_range_breakout_long_next_bar_v1",
+        signalReason: "opening_range_breakout",
+        signalReferencePrice: 50,
+        signalReferencePriceAt: "2026-12-28T15:47:55.000Z",
+        datasetHeadRef: "c".repeat(64),
+        marketSession: {
+          date: "2026-12-28",
+          openAt: "2026-12-28T14:30:00.000Z",
+          closeAt: "2026-12-28T21:00:00.000Z",
+          openMinute: 570,
+          closeMinute: 960,
+          observedAt: "2026-12-28T14:00:00.000Z",
+          calendarRef: "d".repeat(64),
+          sourceUrlOrArtifact: "fixture://market-calendar",
+        },
+        intradayOwnedQuantity: 0,
+        brokerPositionQuantity: 0,
+        executionQuote: {
+          referencePrice: 50.1,
+          referencePriceAt: "2026-12-28T15:47:59.000Z",
+          sourceUrlOrArtifact: "fixture quote source",
+          ageMs: 1000,
+          maxAgeMs: 5000,
+        },
+      },
+    ],
+  };
+  const schema = FinanceIntradayDecisionReviewReceiptSchema.shape.request;
+  expect(schema.safeParse(request).success).toBe(true);
+  expect(schema.safeParse({ ...request, unexpectedDecisionField: true }).success).toBe(false);
 });

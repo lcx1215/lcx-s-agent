@@ -2,7 +2,10 @@ import {
   financeBacktestActivationIssue,
   readLatestFinanceBacktestRecordForRule,
 } from "./finance-backtest-engine.js";
-import { validateFinanceDailyStrategyDeclaration } from "./finance-daily-strategy.js";
+import {
+  validateFinanceDailyStrategyDeclaration,
+  validateFinanceRelationFollowDeclaration,
+} from "./finance-daily-strategy.js";
 import {
   FINANCE_INTRADAY_RULE_FORMS,
   validateFinanceIntradayRuleDeclaration,
@@ -26,6 +29,13 @@ export function validateFinanceStrategyImplementation(rule: FinanceStrategyRule)
     return {
       owner: "finance-daily-strategy",
       contract: validateFinanceDailyStrategyDeclaration(rule),
+      boundary: "native_contract_validation_not_replay_profitability_or_order_authority",
+    };
+  }
+  if (rule.form === "relation_lead_lag_follow") {
+    return {
+      owner: "finance-daily-strategy",
+      contract: validateFinanceRelationFollowDeclaration(rule),
       boundary: "native_contract_validation_not_replay_profitability_or_order_authority",
     };
   }

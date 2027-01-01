@@ -34,6 +34,10 @@ const BUSINESS_STATUS = path.join(
   "operator",
   "lcx-finance-resident-status.ts",
 );
+const PORTAL_DECISIONS = path.join(REPO_ROOT, "scripts", "operator", "lcx-portal-decisions.ts");
+const COCKPIT_MEMORY = path.join(REPO_ROOT, "scripts", "operator", "lcx-cockpit-memory.ts");
+const GUARDED_EXEC = path.join(REPO_ROOT, "scripts", "operator", "lcx-guarded-exec.ts");
+const REAL_COST_LEDGER = path.join(REPO_ROOT, "scripts", "operator", "lcx-real-cost-ledger.ts");
 const NODE = process.execPath;
 
 const TOOLS = [
@@ -184,6 +188,111 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "portal_record_decision",
+    description:
+      "Append one key decision or constraint agreed in the DSH conversation portal into the resident system's memory recall surface (memory/portal-decisions.md). Append-only, timestamped, provenance-tagged; never modifies prior decisions, ledgers, credentials, execution gates or protected summaries. Use when the owner settles a policy, scope, constraint or next-step decision in the conversation that the resident serve/scheduler should see on its next wake. This is operator context, NOT an order and NOT execution authority.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        decision: {
+          type: "string",
+          description: "One concise decision or constraint (1..800 chars).",
+        },
+        reason: { type: "string", description: "Optional short rationale (<=500 chars)." },
+        source: { type: "string", description: "Provenance tag; defaults to dsh-portal." },
+      },
+      required: ["decision"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "portal_decisions_read",
+    description:
+      "Read the most recent decisions recorded from the DSH conversation portal (read-only). Use to confirm a decision actually reached the resident system's recall surface before claiming it is in effect.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "number",
+          description: "Number of recent decisions to return (1..50, default 5).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cockpit_memory_record",
+    description:
+      "Persist one long-term memory note in the cockpit's own SQLite database (state/dsh/cockpit-memory.sqlite, table notes), separate from the finance execution ledgers. Use for durable facts, owner preferences, lessons and commitments worth recalling in future sessions. Never holds orders, credentials, account state or execution authority.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: {
+          type: "string",
+          enum: ["fact", "preference", "lesson", "commitment"],
+          description: "Memory class.",
+        },
+        title: { type: "string", description: "Short title (1..200 chars)." },
+        body: { type: "string", description: "Memory content (1..4000 chars)." },
+        source: { type: "string", description: "Provenance tag; defaults to dsh-portal." },
+      },
+      required: ["kind", "title", "body"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cockpit_memory_read",
+    description:
+      "Read recent long-term memory notes from the cockpit database (read-only), optionally filtered by kind. Decisions live in portal_decisions_read.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: {
+          type: "string",
+          enum: ["fact", "preference", "lesson", "commitment"],
+          description: "Optional memory class filter.",
+        },
+        limit: {
+          type: "number",
+          description: "Number of recent notes to return (1..50, default 10).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "exec_command",
+    description:
+      "Run a general shell command on this Mac with the same hands-on capability as peer agents, through an audited boundary guard. Every command is judged BEFORE execution and recorded in guarded-exec/decisions.jsonl. HARD-DENIED: finance/verify ledgers, claims, trade journal, execution-safety, runtime identity, openclaw.json, credentials/keys/auth, destructive rm/force-push/reset-hard/clean, pipe-to-shell. This tool NEVER places orders, changes ledgers, or relaxes allGatesPassed / approval seat / reconciliation. Prefer gated_edit for code and memory edits; use exec_command for diagnostics, processes, launchctl, logs and general operations.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        command: { type: "string", description: "Shell command to execute (1..8000 chars)." },
+        cwd: {
+          type: "string",
+          description: "Working directory; defaults to the system repository root.",
+        },
+        reason: { type: "string", description: "Short reason recorded in the audit log." },
+        timeoutMs: {
+          type: "number",
+          description: "Per-command timeout in ms (default 60000, max 300000).",
+        },
+      },
+      required: ["command"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "system_usage",
+    description:
+      "Read the system's real model-call and cost ledger (read-only). Use when the owner asks about usage, token/cost accounting, provider call counts, or what the system spent. Reports evidence boundaries honestly: unconfirmed token/cost fields stay null, never estimated as fact. Never edits or calls a provider.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
 ];
 
 function send(frame) {
@@ -276,6 +385,52 @@ async function callTool(name, args) {
   } else if (name === "business_status") {
     script = BUSINESS_STATUS;
     argsForEditor = ["--json"];
+  } else if (name === "portal_record_decision") {
+    script = PORTAL_DECISIONS;
+    argsForEditor = ["--record"];
+    stdinPayload = JSON.stringify({
+      decision: String(args?.decision ?? ""),
+      ...(typeof args?.reason === "string" ? { reason: args.reason } : {}),
+      ...(typeof args?.source === "string" ? { source: args.source } : {}),
+    });
+  } else if (name === "portal_decisions_read") {
+    script = PORTAL_DECISIONS;
+    argsForEditor = ["--json"];
+    if (typeof args?.limit === "number" && Number.isFinite(args.limit)) {
+      argsForEditor.push("--limit", String(Math.trunc(args.limit)));
+    }
+  } else if (name === "cockpit_memory_record") {
+    script = COCKPIT_MEMORY;
+    argsForEditor = ["--record-note", "--json"];
+    stdinPayload = JSON.stringify({
+      kind: String(args?.kind ?? ""),
+      title: String(args?.title ?? ""),
+      body: String(args?.body ?? ""),
+      ...(typeof args?.source === "string" ? { source: args.source } : {}),
+    });
+  } else if (name === "cockpit_memory_read") {
+    script = COCKPIT_MEMORY;
+    argsForEditor = ["--notes", "--json"];
+    if (typeof args?.limit === "number" && Number.isFinite(args.limit)) {
+      argsForEditor.push("--limit", String(Math.trunc(args.limit)));
+    }
+    if (typeof args?.kind === "string" && args.kind) {
+      argsForEditor.push("--kind", args.kind);
+    }
+  } else if (name === "exec_command") {
+    script = GUARDED_EXEC;
+    argsForEditor = [];
+    stdinPayload = JSON.stringify({
+      command: String(args?.command ?? ""),
+      ...(typeof args?.cwd === "string" ? { cwd: args.cwd } : {}),
+      ...(typeof args?.reason === "string" ? { reason: args.reason } : {}),
+      ...(typeof args?.timeoutMs === "number" && Number.isFinite(args.timeoutMs)
+        ? { timeoutMs: args.timeoutMs }
+        : {}),
+    });
+  } else if (name === "system_usage") {
+    script = REAL_COST_LEDGER;
+    argsForEditor = ["--json"];
   } else if (name === "gated_edit") {
     argsForEditor = ["--apply"];
     // Only forward fields the caller actually supplied. Coercing a missing
@@ -324,7 +479,12 @@ async function callTool(name, args) {
       return { ok: false, raw: text.slice(0, 2000) };
     }
   })();
-  const payload = name === "verify_run" ? compactVerifyResult(parsed) : parsed;
+  const payload =
+    name === "verify_run"
+      ? compactVerifyResult(parsed)
+      : name === "system_usage"
+        ? { ...parsed, markdown: undefined }
+        : parsed;
   return {
     content: [{ type: "text", text: JSON.stringify(payload) }],
     isError: false,

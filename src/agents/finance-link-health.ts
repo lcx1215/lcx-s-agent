@@ -21,10 +21,16 @@ import { readFinanceBarLedger } from "./finance-bar-ledger.js";
 import { readFinanceBrokerReconciliation } from "./finance-broker-reconciliation.js";
 import { resolveFinanceCredentialEnv } from "./finance-credential-env.js";
 import {
-  DEFAULT_FINANCE_CYCLE_SLOTS,
   FINANCE_TRADING_WEEKDAYS,
+  financeCycleSlotKey,
+  financeCycleSlotsForVenue,
   financeEtClock,
+  isFinanceCycleSlotDue,
 } from "./finance-cycle-schedule.js";
+import {
+  financeUsEquitySessionBounds,
+  isFinanceUsEquitySessionDate,
+} from "./finance-history-coverage.js";
 import {
   readFinanceDynamicIntradayExitTargets,
   readFinanceRetiredIntradayExitTargets,
@@ -450,19 +456,76 @@ export async function readFinanceLinkHealth(
   const declinedCount = sampleRows.filter(
     (row) => row.direction !== "buy" && row.direction !== "sell",
   ).length;
+  // A due day that landed on a market holiday has no bar to settle against until the next
+  // session trades; the settlement owner keeps those calls pending on purpose. Counting them
+  // as missing results made the detector report a false break every holiday weekend
+  // (2026-12-27: 10 calls due 2026-12-25, Christmas, reported "with no result").
+  // A session date only yields a settlement bar once it has closed. Before today's close,
+  // calls due on or after today are still waiting for a completed session, not missing results.
+  const etClock = financeEtClock(observedAt);
+  const todayBounds = financeUsEquitySessionBounds(etClock.date);
+  const todayClosed = todayBounds !== undefined && etClock.minutes >= todayBounds.closeMinute;
+  const lastSettleableDay = todayClosed
+    ? today
+    : new Date(Date.parse(`${today}T00:00:00.000Z`) - 86_400_000).toISOString().slice(0, 10);
+  const sessionBetween = (
+    dueDay: string,
+    endDay: string,
+  ): "session" | "no_completed_session" | "calendar_unverified" => {
+    const start = Date.parse(`${dueDay}T00:00:00.000Z`);
+    const end = Date.parse(`${endDay}T00:00:00.000Z`);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) {
+      return "calendar_unverified";
+    }
+    if (start > end) {
+      return "no_completed_session";
+    }
+    const days = Math.min(60, Math.floor((end - start) / 86_400_000));
+    let unverified = false;
+    for (let i = 0; i <= days; i += 1) {
+      const date = new Date(start + i * 86_400_000).toISOString().slice(0, 10);
+      const session = isFinanceUsEquitySessionDate(date);
+      if (session === true) {
+        return "session";
+      }
+      if (session === undefined) {
+        unverified = true;
+      }
+    }
+    return unverified ? "calendar_unverified" : "no_completed_session";
+  };
+  const states = matured.map((entry) => ({
+    entry,
+    between: sessionBetween(entry.dueDay, lastSettleableDay),
+  }));
+  const awaitingNextSession = states
+    .filter(({ between }) => between === "no_completed_session")
+    .map(({ entry }) => entry);
+  const calendarUnverifiedCount = states.filter(
+    ({ between }) => between === "calendar_unverified",
+  ).length;
+  const settleableMatured = matured.length - awaitingNextSession.length;
   // Maturity is compared by day and settlement accumulates, so this counts calls that are due and
   // unaccounted for — not a per-call reconciliation.
-  const unsettled = Math.max(0, matured.length - scored.lines);
+  const unsettled = Math.max(0, settleableMatured - scored.lines);
+  // An unverified calendar year cannot be dismissed as "awaiting the next session": doing so
+  // would absorb every matured call once the offline holiday table expires and keep this check
+  // green forever. Fail loud, matching finance-scheduler-health and scheduler_slots.
+  const ok = unsettled === 0 && calendarUnverifiedCount === 0;
   checks.push({
     id: "settlement_supply",
-    severity: unsettled > 0 ? "warn" : "info",
-    ok: unsettled === 0,
+    severity: ok ? "info" : "warn",
+    ok,
     summary:
-      unsettled > 0
-        ? `${matured.length} call(s) past their horizon, ${scored.lines} scored: ${unsettled} with no result`
-        : matured.length === 0
-          ? `${samples.lines} recorded: ${waiting.length} inside their horizon${earliestDue ? `, earliest settles ${earliestDue}` : ""}${declinedCount > 0 ? `, ${declinedCount} declined rather than bet` : ""} — nothing due yet`
-          : `${samples.lines} recorded, ${scored.lines} settled${declinedCount > 0 ? `, ${declinedCount} declined rather than bet` : ""}`,
+      calendarUnverifiedCount > 0
+        ? `${calendarUnverifiedCount} matured call(s) fall in an unverified exchange calendar year; settlement supply cannot be verified`
+        : unsettled > 0
+          ? `${settleableMatured} call(s) past their horizon, ${scored.lines} scored: ${unsettled} with no result`
+          : matured.length === 0
+            ? `${samples.lines} recorded: ${waiting.length} inside their horizon${earliestDue ? `, earliest settles ${earliestDue}` : ""}${declinedCount > 0 ? `, ${declinedCount} declined rather than bet` : ""} — nothing due yet`
+            : awaitingNextSession.length > 0
+              ? `${matured.length} call(s) past their calendar horizon, ${scored.lines} scored, ${awaitingNextSession.length} awaiting the next trading session — nothing missing`
+              : `${samples.lines} recorded, ${scored.lines} settled${declinedCount > 0 ? `, ${declinedCount} declined rather than bet` : ""}`,
     detail: {
       samplesFile: financeResearchSamplesPath(directory),
       scoredFile: financeResearchScoredPath(directory),
@@ -471,6 +534,8 @@ export async function readFinanceLinkHealth(
       sampleCount: samples.lines,
       scoredCount: scored.lines,
       maturedCount: matured.length,
+      awaitingNextSessionCount: awaitingNextSession.length,
+      calendarUnverifiedCount,
       waitingCount: waiting.length,
       declinedCount,
       earliestDueDay: earliestDue,
@@ -542,17 +607,25 @@ export async function readFinanceLinkHealth(
   const latestStatus = typeof recordedStatus === "string" ? recordedStatus : undefined;
   const lastStatus = schedulerState?.lastStatus ?? {};
   const schedulerClock = financeEtClock(observedAt);
-  const dueSlots = DEFAULT_FINANCE_CYCLE_SLOTS.filter(
-    (slot) =>
-      FINANCE_TRADING_WEEKDAYS.includes(schedulerClock.weekday) &&
-      schedulerClock.minutes >= slot.hour * 60 + slot.minute,
+  // A verified exchange holiday has no due slots (the resident scheduler skips them too);
+  // an unverified calendar year stays due rather than declaring the loop healthy by silence.
+  const sessionDateVerified = isFinanceUsEquitySessionDate(schedulerClock.date) !== false;
+  const slots = financeCycleSlotsForVenue(options.venue);
+  const dueSlots = slots.filter((slot) =>
+    slot.phase !== undefined
+      ? isFinanceCycleSlotDue(slot, schedulerClock, lastFired)
+      : sessionDateVerified &&
+        FINANCE_TRADING_WEEKDAYS.includes(schedulerClock.weekday) &&
+        schedulerClock.minutes >= slot.hour * 60 + slot.minute,
   );
-  const unresolvedDueSlots = dueSlots.filter(
-    (slot) =>
-      lastFired[slot.mode] !== schedulerClock.date ||
-      lastSucceeded[slot.mode] !== schedulerClock.date ||
-      lastStatus[slot.mode] !== "succeeded",
-  );
+  const unresolvedDueSlots = dueSlots.filter((slot) => {
+    const key = financeCycleSlotKey(slot);
+    return (
+      lastFired[key] !== schedulerClock.date ||
+      lastSucceeded[key] !== schedulerClock.date ||
+      lastStatus[key] !== "succeeded"
+    );
+  });
   const lastRunDate =
     typeof schedulerState?.lastRun?.firedAt === "string" &&
     Number.isFinite(Date.parse(schedulerState.lastRun.firedAt))
@@ -564,6 +637,7 @@ export async function readFinanceLinkHealth(
     latestStatus !== "succeeded" &&
     (lastRunDate === undefined || lastRunDate === schedulerClock.date);
   const slotsSucceeded = unresolvedDueSlots.length === 0 && !latestRunUnsuccessful;
+  const schedulerClockTime = `${String(Math.floor(schedulerClock.minutes / 60)).padStart(2, "0")}:${String(schedulerClock.minutes % 60).padStart(2, "0")}`;
   checks.push({
     id: "scheduler_slots",
     severity: slotsSucceeded ? "info" : "warn",
@@ -572,7 +646,7 @@ export async function readFinanceLinkHealth(
       ? `scheduler state unreadable: ${schedulerError}`
       : slotsSucceeded
         ? dueSlots.length === 0
-          ? `no finance cycle slot is due yet (${schedulerClock.date} ${schedulerClock.minutes} ET); this is not a freshness check`
+          ? `no finance cycle slot is due yet (${schedulerClock.date} ${schedulerClockTime} ET); this is not a freshness check`
           : `all due finance cycle slots succeeded (${dueSlots.map((slot) => slot.mode).join(", ")}); this is not a freshness check`
         : `scheduler success unverified for due slot(s) ${unresolvedDueSlots.map((slot) => slot.mode).join(", ")}: day attempted ${lastFired.day ?? "never"}, succeeded ${lastSucceeded.day ?? "unknown"}, status ${lastStatus.day ?? "unknown"}; night attempted ${lastFired.night ?? "never"}, succeeded ${lastSucceeded.night ?? "unknown"}, status ${lastStatus.night ?? "unknown"}; latest status ${latestStatus ?? "unknown"}`,
     detail: {

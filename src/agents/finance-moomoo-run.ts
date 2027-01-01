@@ -1,3 +1,4 @@
+import { financeEtClock, financeUsEquityPhaseOfClock } from "./finance-cycle-schedule.js";
 /**
  * Moomoo venue call site: conclusion -> readiness gate -> compiled intent -> moomoo order -> receipt.
  *
@@ -29,7 +30,12 @@ import {
   type FinanceResearchConclusion,
 } from "./finance-intent-compiler.js";
 import type { FinanceStrategyClass } from "./finance-mandate.js";
-import { MoomooBridgeClient, type MoomooBridge } from "./finance-moomoo-bridge.js";
+import {
+  MoomooBridgeClient,
+  financeMoomooSessionForPhase,
+  type MoomooBridge,
+  type MoomooTradingSession,
+} from "./finance-moomoo-bridge.js";
 import { createMoomooExecutionAdapter } from "./finance-moomoo-execution-adapter.js";
 import { assertMoomooRunReady, type MoomooReadinessConfig } from "./finance-moomoo-readiness.js";
 import { assertNotPlacedToday, markPlaced } from "./finance-order-day-guard.js";
@@ -49,6 +55,8 @@ export type FinanceMoomooRunRequest = Readonly<{
   targetWeightAuthorization?: FinanceExecutionTargetWeightAuthorization;
   /** Observed price and the time it belongs to. "Now" is never assumed. */
   market: { referencePrice: number; referencePriceAt: string };
+  /** Trusted controller override for the US session; absent derives from the observed price time. */
+  session?: MoomooTradingSession;
   /** Account equity in the same currency as the reference price. */
   equity: number;
   /** The explicit authorization that admitted this run. Empty is refused. */
@@ -75,6 +83,12 @@ export type FinanceMoomooRunRequest = Readonly<{
   quantityOverride?: number;
   committedInstrumentNotional?: number;
   ordersPlacedThisRun?: number;
+  /**
+   * Controller-only entry notional ceiling. Shrinks a paper-mode buy inside the declared
+   * headroom instead of compiling above it and being refused by the execution budget
+   * after the model review. Absent keeps the previous sizing.
+   */
+  maxEntryNotional?: number;
   recordedAt?: string;
   /** `"live"` (default) or `"paper"`. Live must be armed via LCX_FINANCE_LIVE_EXECUTION=1. */
   mode?: "paper" | "live";
@@ -111,10 +125,29 @@ export type FinanceMoomooRunResult = Readonly<
 export function compileFinanceMoomooOrderIntent(
   request: FinanceMoomooRunRequest,
 ): FinanceIntentCompilationResult {
+  // NYSE Arca Rule 7.34-E(T)(b)(1): an order without a session designation is rejected.
+  // Refusing here prevents a closed/pause observation from silently defaulting to RTH
+  // in the Python bridge and dispatching a stale-hours order.
+  const observedAt = Date.parse(request.market.referencePriceAt);
+  const clock = Number.isFinite(observedAt) ? financeEtClock(new Date(observedAt)) : undefined;
+  const phase = clock ? financeUsEquityPhaseOfClock(clock) : undefined;
+  const session = request.session ?? (phase ? financeMoomooSessionForPhase(phase) : undefined);
+  if (phase === "closed" || phase === "maintenance_pause" || session === undefined) {
+    return {
+      ok: false,
+      refusals: [
+        "refuse: no US order session at the observed quote time (closed, 20:00-21:00 ET maintenance pause, or invalid timestamp)",
+      ],
+    };
+  }
   return compileExecutionIntent({
     conclusion: request.conclusion,
     market: request.market,
+    session,
     equity: request.equity,
+    ...(request.maxEntryNotional === undefined
+      ? {}
+      : { maxEntryNotional: request.maxEntryNotional }),
     ...(request.targetWeightAuthorization === undefined
       ? {}
       : { maxAuthorizedNotional: request.targetWeightAuthorization.maxOrderNotional }),

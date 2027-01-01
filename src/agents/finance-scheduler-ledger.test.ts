@@ -134,6 +134,34 @@ it("retains an idempotent agent wake until it is due and claimed", () => {
   });
 });
 
+it("claims only requested wake modes so a phase gate cannot defer maintenance wakes", () => {
+  const now = "2026-12-27T16:00:00.000Z"; // Sunday, market closed
+  requestFinanceSchedulerWake(directory, {
+    mode: "day",
+    reason: "new risk cycle",
+    dueAt: now,
+    wakeId: "wake:day",
+    requestedAt: now,
+  });
+  requestFinanceSchedulerWake(directory, {
+    mode: "maintenance",
+    reason: "book observation",
+    dueAt: now,
+    wakeId: "wake:maintenance",
+    requestedAt: now,
+  });
+  expect(
+    claimDueFinanceSchedulerWakes(directory, { now, modes: ["maintenance"] }).map((w) => w.wakeId),
+  ).toEqual(["wake:maintenance"]);
+  expect(readFinanceSchedulerWakes(directory).map((w) => [w.wakeId, w.claimedAt])).toEqual([
+    ["wake:day", null],
+    ["wake:maintenance", now],
+  ]);
+  expect(() =>
+    claimDueFinanceSchedulerWakes(directory, { now, modes: ["bogus" as "day"] }),
+  ).toThrow("unsupported");
+});
+
 it("completes a wake once and defers a failed wake without spinning", () => {
   const now = "2026-11-03T14:00:00.000Z";
   requestFinanceSchedulerWake(directory, {

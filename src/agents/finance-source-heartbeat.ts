@@ -433,6 +433,25 @@ export function planFinanceSourceHeartbeat(
 }
 
 /**
+ * Upper bound for how long one due heartbeat may hold the durable state lock.
+ * A provider can spend `timeoutMs` on its realtime sample plus another `timeoutMs` on
+ * collection writes and diagnostic quota-lane waiting, so dividing by concurrency
+ * under-counted real elapsed time (150s budget vs 401-1074s measured on 2026-12-28)
+ * and let the write-lock watchdog forcibly release the lock mid-probe, overlapping
+ * consecutive batches. Bound by the serial two-phase worst case instead; dead-pid
+ * checks still clear the lock promptly after a crash.
+ */
+export function financeSourceHeartbeatMaxLockHoldMs(
+  candidateCount: number,
+  timeoutMs: number,
+): number {
+  return Math.min(
+    FINANCE_SOURCE_HEARTBEAT_MAX_TIMER_MS,
+    Math.max(60_000, candidateCount * timeoutMs * 2 + 180_000),
+  );
+}
+
+/**
  * Rotate at most one supported representative per provider per due interval; retain endpoint history.
  * Successful financial-statement probes also feed the existing fundamental store.
  * Callers must opt into this function for network activity; the source-health read path remains
@@ -486,10 +505,7 @@ export async function runFinanceSourceHeartbeat(options: HeartbeatOptions = {}) 
     throw new Error("heartbeat maxSourceConcurrency must be an integer between 1 and 8");
   }
   const maxSourceConcurrency = Math.min(requestedConcurrency, Math.max(1, candidates.length));
-  const maxLockHoldMs = Math.max(
-    60_000,
-    Math.ceil(candidates.length / maxSourceConcurrency) * timeoutMs + 30_000,
-  );
+  const maxLockHoldMs = financeSourceHeartbeatMaxLockHoldMs(candidates.length, timeoutMs);
   if (
     !Number.isSafeInteger(maxLockHoldMs) ||
     maxLockHoldMs > FINANCE_SOURCE_HEARTBEAT_MAX_TIMER_MS

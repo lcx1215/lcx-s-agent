@@ -127,3 +127,38 @@ it("does not turn conflicting, ungrounded or unseen responses into consideration
   expect(unseen?.respondedCount).toBe(0);
   expect(unseen?.entries[0].reason).toBe("feedback_not_in_response_stage_input");
 });
+
+it("accepts a moomoo:paper intraday history bound to a moomoo portfolio context", () => {
+  const moomooSource: FinanceCommitteeEvidence = {
+    ...source,
+    text: JSON.stringify({
+      intradayExecutionHistory: {
+        ...JSON.parse(source.text).intradayExecutionHistory,
+        venue: "moomoo:paper",
+      },
+    }),
+  };
+  const result = buildFinanceResearchIntradayFeedbackReview({
+    evidence: [moomooSource],
+    asOf,
+    researchAccepted: false,
+    portfolioContext: {
+      accountId: "account",
+      venue: "moomoo",
+      validityMinutes: 60,
+      conflictPolicy: "block",
+      activeStrategyIds: [],
+      requiredInstruments: [],
+    },
+    artifact: artifact([
+      {
+        outcomeRef: refs[0],
+        disposition: "deferred",
+        reason: "Retain unresolved moomoo intraday refusal.",
+      },
+    ]),
+  });
+  expect(result?.entries).toHaveLength(3);
+  expect(result?.entries[0].reason).toBe("Retain unresolved moomoo intraday refusal.");
+  expect(result?.gaps).toEqual([]);
+});

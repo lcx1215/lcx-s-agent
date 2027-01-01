@@ -22,6 +22,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { saveJsonFile } from "../infra/json-file.js";
 
 export const FINANCE_INTENT_DIR = "intents";
 export const FINANCE_INTENT_CONSUMED_DIR = "consumed";
@@ -136,6 +137,8 @@ export function completeFinanceIntent(
     outcome,
   };
   const target = path.join(consumed, path.basename(pending.path));
-  fs.writeFileSync(target, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+  // The consumed receipt is the only record that the intent ran; a crash mid-write must not
+  // leave a truncated JSON file behind before the pending intent is removed.
+  saveJsonFile(target, receipt);
   fs.rmSync(pending.path, { force: true });
 }

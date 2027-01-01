@@ -54,6 +54,7 @@ import { readFinanceDailyDecisionHistory } from "./finance-daily-decision-histor
 import {
   annualisedVol,
   FINANCE_DAILY_VOLATILITY_LOOKBACK_CLOSES,
+  financeLeadLagFollowDecision,
   financeMonthlyTrendReturn,
 } from "./finance-daily-strategy.js";
 import {
@@ -86,6 +87,7 @@ import {
   type FinanceExecutionSafetyContextFactory,
 } from "./finance-execution-safety.js";
 import { createChinaReachableUsEodHistoryCollectionAdapter } from "./finance-free-market-collection-adapters.js";
+import { readFinanceIntradayOwnedPositions } from "./finance-intraday-position.js";
 import {
   createFinanceMarketCollectionRegistry,
   resolveFinanceMarketCollectionRegistryOptionsFromEnv,
@@ -114,6 +116,7 @@ import {
   projectFinancePositions,
   readFinanceAccountPositionLedger,
   readFinancePositionLedger,
+  readFinancePositionRecords,
 } from "./finance-position-ledger.js";
 import {
   assignFinancePositionRoles,
@@ -459,6 +462,13 @@ export type FinanceDailyAccountBook = Readonly<{
   observedAt: string;
   expiresAt: string;
   equity: number;
+  /**
+   * Observed broker cash from the same book read. Optional: a venue whose book cannot
+   * report cash keeps the previous behaviour. The intraday entry path bounds a buy to
+   * this when present, because a size that exceeds available cash is refused by the
+   * execution safety gate after the model review (moomoo paper, 2026-12-21..24).
+   */
+  availableCash?: number;
   positions: readonly { instrument: string; quantity: number; marketValue: number }[];
   /** Read-only early screening evidence, never execution authority or a reserved claim. */
   executionCapacity?: Readonly<{
@@ -570,15 +580,26 @@ export type FinanceDailyCycleParams = Readonly<{
   exposureScale?: number;
   /** Controller-declared account budgets and reviewed research targets. Never model authority. */
   portfolioPlan?: FinancePortfolioPlan;
-  trendStrategies?: readonly {
-    ruleId: string;
-    lookbackMonths: number;
-    instruments: readonly string[];
-    /** Optional ranking; absent keeps "every instrument with a positive trend". */
-    selection?: FinanceSelectionDeclaration;
-    /** Optional absolute exposure budget; absent keeps the fully-invested core/tactical split. */
-    riskBudget?: FinanceRiskBudgetDeclaration;
-  }[];
+  trendStrategies?: readonly (
+    | {
+        form?: "cross_asset_trend";
+        ruleId: string;
+        lookbackMonths: number;
+        instruments: readonly string[];
+        /** Optional ranking; absent keeps "every instrument with a positive trend". */
+        selection?: FinanceSelectionDeclaration;
+        /** Optional absolute exposure budget; absent keeps the fully-invested core/tactical split. */
+        riskBudget?: FinanceRiskBudgetDeclaration;
+      }
+    | {
+        form: "relation_lead_lag_follow";
+        ruleId: string;
+        leader: string;
+        follower: string;
+        lagSessions: number;
+        instruments: readonly string[];
+      }
+  )[];
   /**
    * Controller-reviewed portfolio candidates emitted by a non-trend research strategy
    * (pair/stat-arb, options, cross-asset, …). They are composed into the same
@@ -1748,6 +1769,45 @@ export async function runFinanceDailyCycle(
     ) {
       continue;
     }
+    if (strategy.form === "relation_lead_lag_follow") {
+      const leaderCloses = closes.get(strategy.leader);
+      const followerCloses = closes.get(strategy.follower);
+      if (!leaderCloses || !followerCloses) {
+        throw new Error(
+          `strategy ${strategy.ruleId}: missing completed bars for ${strategy.leader}/${strategy.follower}`,
+        );
+      }
+      const decision = financeLeadLagFollowDecision({
+        leaderCloses,
+        lagSessions: strategy.lagSessions,
+      });
+      const vol = annualisedVol(followerCloses);
+      if (!Number.isFinite(vol) || vol <= 0) {
+        throw new Error(`strategy ${strategy.ruleId}: invalid volatility for ${strategy.follower}`);
+      }
+      const followerTargets: FinanceDailyCycleTarget[] = strategy.instruments.map((instrument) => ({
+        instrument,
+        signal: instrument === strategy.follower && decision.holdFollower ? "hold" : "cash",
+        weight: instrument === strategy.follower && decision.holdFollower ? 1 : 0,
+        annualisedVol: instrument === strategy.follower ? vol : Number.NaN,
+        lastBarDate: lastBar.get(instrument)?.date ?? "",
+        close: lastBar.get(instrument)?.close ?? Number.NaN,
+      }));
+      for (const target of followerTargets) {
+        metadata.set(target.instrument, target);
+      }
+      candidates.push({
+        strategyId: strategy.ruleId,
+        basis: "price_strategy",
+        evidenceReceiptId: `relation_follow:${strategy.ruleId}:${lastBar.get(strategy.leader)?.date ?? ""}:${strategy.lagSessions}`,
+        targets: followerTargets.map((target) => ({
+          instrument: target.instrument,
+          weight: target.weight,
+          stance: target.signal === "hold" ? "accumulate" : "reduce",
+        })),
+      });
+      continue;
+    }
     const raw: {
       instrument: string;
       signal: "hold" | "cash";
@@ -2052,6 +2112,32 @@ export async function runFinanceDailyCycle(
   }
   for (const [instrument, issue] of inconsistentMarkBars) {
     dataIssues.push(`${instrument}: ${issue}`);
+  }
+
+  // Cross-lane ownership boundary: the intraday overlay tracks its own lots by
+  // `intent:intraday-` receipts while the daily cycle sees only broker totals. Without
+  // reserving those lots a daily rebalance can sell intraday-owned shares (observed
+  // 2026-12-29: 3217 EEM sold out of 3492 intraday-owned, leaving the intraday lane
+  // refusing its own exits 56 times/day against a 276-share broker book).
+  let intradayOwnedQuantity: Map<string, number> | undefined;
+  if (accountBook && params.accountId && (params.venue === "moomoo" || params.venue === "alpaca")) {
+    try {
+      const records = await readFinancePositionRecords(directory);
+      const owned = await readFinanceIntradayOwnedPositions({
+        directory,
+        accountId: params.accountId,
+        venue: financeCycleVenueScope(params.venue, params.moomooMode),
+        receipts: records.receipts,
+      });
+      intradayOwnedQuantity = new Map(
+        owned.positions.map((position) => [position.instrument, position.quantity]),
+      );
+    } catch (error) {
+      dataIssues.push(
+        `intraday-owned positions unreadable: ${error instanceof Error ? error.message : String(error)}; refusing daily sells`,
+      );
+      intradayOwnedQuantity = new Map();
+    }
   }
 
   // A rule whose budget was withheld (retire proposal) or whose ledger record is retired stops
@@ -2487,11 +2573,28 @@ export async function runFinanceDailyCycle(
               Math.floor((caps.maxInstrumentNotional - Math.abs(current) * equity) * 100) / 100,
             )
           : Number.POSITIVE_INFINITY;
-    const notional = Number(Math.min(desiredNotional, caps.maxOrderNotional, headroom).toFixed(2));
+    let notional = Number(Math.min(desiredNotional, caps.maxOrderNotional, headroom).toFixed(2));
     if (delta > 0 && desiredNotional >= 0.01 && headroom < 0.01) {
       refusals.push(
         `${target.instrument}: instrument exposure at declared cap; target remains unmet`,
       );
+    }
+    if (
+      notional > 0 &&
+      delta < 0 &&
+      (currentWeight.get(target.instrument) ?? 0) > 0 &&
+      intradayOwnedQuantity !== undefined
+    ) {
+      const held = ledgerQuantity.get(target.instrument) ?? 0;
+      const reserved = intradayOwnedQuantity.get(target.instrument) ?? 0;
+      if (reserved > 0 && held > 0) {
+        const free = Math.max(0, held - reserved);
+        const freeWeight = (currentWeight.get(target.instrument) ?? 0) * (free / held);
+        const cap = Number((freeWeight * equity).toFixed(2));
+        // A normal protective cap: the reduced notional (or `action: "none"`) is
+        // visible in the drift row. Do not mark the whole cycle as failed for it.
+        notional = Math.min(notional, cap);
+      }
     }
     const action = notional <= 0 ? "none" : delta > 0 ? "buy" : "sell";
     const positionEffect =
@@ -3114,6 +3217,15 @@ export async function runFinanceDailyCycle(
       // Veto enforcement applies to every review-capable venue, not just Alpaca. Without
       // this, a moomoo review could veto a candidate but the order would still dispatch.
       if (params.venue === "alpaca" || params.venue === "moomoo") {
+        // Paper treats model review as advisory (f4176d2bb4); real money does not. The
+        // model is the approval brain: without a completed review there is no authority
+        // to place live orders, even when the deterministic rule lane produced the plan.
+        if (params.moomooMode === "live" && tradeDecisionReview.status !== "completed") {
+          refusals.push(
+            item.instrument + ": model review unavailable; refusing live venue placement",
+          );
+          continue;
+        }
         const candidateId = reviewCandidateId(item);
         if (tradeDecisionReview.status === "completed" && !reviewCandidateById.has(candidateId)) {
           refusals.push(

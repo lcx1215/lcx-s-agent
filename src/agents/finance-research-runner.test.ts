@@ -4742,7 +4742,7 @@ it("does not spend quality calls after mandatory allocation preparation has fail
   expect(result.quarterlyOutput.adopted).toBe(false);
 });
 
-it("stops allocation model calls when only part of the declared scope has evidence", async () => {
+it("runs the model on partial scope coverage while keeping the capital boundary closed", async () => {
   const invoke = vi.fn(modelInvoker);
   const result = await runFinanceResearchRun({
     input: {
@@ -4778,10 +4778,9 @@ it("stops allocation model calls when only part of the declared scope has eviden
   expect(result.batch?.committeeEvidence.some((item) => item.id === "finance-model:SPY")).toBe(
     true,
   );
-  expect(invoke).not.toHaveBeenCalled();
-  expect(result.missingEvidence).toContain("portfolio_source_coverage_incomplete");
+  expect(invoke).toHaveBeenCalled();
+  expect(result.gates).toContainEqual(expect.objectContaining({ id: "source", passed: false }));
   expect(result.portfolioPlan).toBeUndefined();
-  expect(result.committee).toBeUndefined();
   expect(result.quarterlyOutput.adopted).toBe(false);
 });
 

@@ -76,6 +76,13 @@ export async function backfillOutcomes(params: {
    * when omitted the reachable market adapter is used.
    */
   seriesFor?: (instrument: string) => Promise<readonly Bar[]>;
+  /**
+   * When `seriesFor` is supplied and its bars do not reach the exit day we need, fall back to
+   * the remote EOD adapter. Off by default because an injected series is authoritative for its
+   * caller (e.g. a test or a deliberately closed book); the night cycle opts in because its
+   * refreshed ledger covers active instruments but not necessarily every research sample.
+   */
+  fallbackSeriesToRemote?: boolean;
   /** Benchmark for excess scoring; `null` scores every call on its absolute move. */
   benchmark?: string | null;
 }): Promise<OutcomeBackfillResult> {
@@ -126,13 +133,44 @@ export async function backfillOutcomes(params: {
     return Object.freeze({ scored, pending, declined, issues });
   }
 
+  // A supplied series source (e.g. the EOD bar ledger just refreshed by the night cycle) is
+  // authoritative only when it reaches the day we need to settle against. An instrument outside
+  // the refreshed universe can have a stale ledger series, so fall back to the remote adapter
+  // instead of deferring that call's settlement forever.
+  const requiredThrough = new Map<string, string>();
+  for (const entry of closed) {
+    const instrument = entry.sample.instrument.toUpperCase();
+    const day = entry.dueAt.slice(0, 10);
+    const previous = requiredThrough.get(instrument);
+    if (previous === undefined || day > previous) {
+      requiredThrough.set(instrument, day);
+    }
+  }
+  if (benchmark !== null && requiredThrough.size > 0) {
+    const latestDueDay = [...requiredThrough.values()].toSorted().at(-1)!;
+    const previous = requiredThrough.get(benchmark);
+    if (previous === undefined || latestDueDay > previous) {
+      requiredThrough.set(benchmark, latestDueDay);
+    }
+  }
+
   const adapter = createChinaReachableUsEodHistoryCollectionAdapter();
   // `readonly` because `seriesFor` supplies an immutable series, and nothing downstream mutates
   // it: settling a sample only reads a bar. Declaring a mutable array here is a lie that turns
   // into a type error the moment an injected series is returned as-is.
   const loadBars = async (instrument: string): Promise<readonly Bar[]> => {
     if (params.seriesFor) {
-      return params.seriesFor(instrument);
+      const injected = await params.seriesFor(instrument);
+      if (!params.fallbackSeriesToRemote) {
+        return injected;
+      }
+      const required = requiredThrough.get(instrument);
+      if (
+        injected.length > 0 &&
+        (required === undefined || injected.some((bar) => bar.date >= required))
+      ) {
+        return injected;
+      }
     }
     const rows = await adapter.collect(
       {

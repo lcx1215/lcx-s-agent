@@ -96,10 +96,11 @@ async function priorExitWasExplicitlyRetired(
     return false;
   }
   try {
+    const venue = options.venue ?? "alpaca:paper";
     const claims = await readFinanceExecutionSafetyClaims({
       stateDir: options.directory,
       accountId: options.accountId,
-      venue: "alpaca:paper",
+      venue,
       signal: options.signal,
     });
     return claims.some(
@@ -109,7 +110,7 @@ async function priorExitWasExplicitlyRetired(
         Date.parse(claim.operatorRetirement.retiredAt) <= now.getTime() &&
         claim.binding !== undefined &&
         claim.binding.accountId === options.accountId &&
-        claim.binding.venue === "alpaca:paper" &&
+        claim.binding.venue === venue &&
         claim.instrument === decision.input.instrument &&
         claim.binding.intent.instrument === decision.input.instrument &&
         claim.binding.intent.side === side &&
@@ -126,6 +127,12 @@ async function priorExitWasExplicitlyRetired(
 export type FinanceIntradayMonitorOptions = Readonly<{
   directory: string;
   accountId?: string;
+  /**
+   * Venue whose intraday inventory this tick owns (`moomoo:paper`, `alpaca:paper`, ...).
+   * Defaults to the historical `alpaca:paper`; a moomoo tick that omits it cannot see its
+   * own positions, so no stop/target/pre-close exit can fire for them.
+   */
+  venue?: string;
   exitOnly?: boolean;
   instrument: string;
   intervalSeconds: 60 | 300 | 900;
@@ -140,6 +147,8 @@ export type FinanceIntradayMonitorOptions = Readonly<{
    */
   strategyContracts?: readonly FinanceIntradayActiveRuleContract[];
   scope?: FinanceIntradayMonitorScope;
+  /** Enable the deterministic MUSE position-sigma radar alongside opening-range signals. */
+  muse?: boolean;
   now?: Date;
   signal?: AbortSignal;
   sync?: typeof syncAlpacaIntradayBars;
@@ -257,6 +266,10 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
     return Object.freeze({ status: "blocked_missing_strategy_binding" as const, clock });
   }
   const instrument = options.instrument.trim().toUpperCase();
+  // The venue whose intraday inventory this tick owns. Defaults to the historical
+  // alpaca:paper; a moomoo tick must name its venue or it cannot see its own positions
+  // (readFinanceIntradayOwnedPositions filters receipts by venue, default alpaca:paper).
+  const venue = options.venue ?? "alpaca:paper";
   const strategyRead = await readFinanceStrategyRuleLedger(options.directory);
   const requestedIds = new Set(requestedContracts.map((contract) => contract.ruleId));
   const matchingRules = strategyRead.ledger.rules.filter(
@@ -469,6 +482,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
         openingRangeBars: observed.openingRangeBars,
         rewardRisk: observed.rewardRisk,
         direction: observed.direction,
+        muse: options.muse,
         ...(observed.preCloseExitEnabled ? { marketOpenAt: marketSession.openAt } : {}),
       }),
       datasetHeadRef: intraday.headRef,
@@ -479,6 +493,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
   const intradayBook = await readFinanceIntradayOwnedPositions({
     directory: options.directory,
     accountId: options.accountId,
+    venue,
     instrument,
     receipts: positionRecords.receipts,
   });
@@ -509,6 +524,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
     const strategyReceipts = receiptsForIntradayStrategy(
       positionRecords.receipts,
       options.accountId,
+      venue,
     );
     entryDecision = decisionForOpenIntradayPosition({
       decisions,
@@ -529,7 +545,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
       const entryReceipt = strategyReceipts.find(
         (receipt) =>
           receipt.accountId === options.accountId &&
-          receipt.venue === "alpaca:paper" &&
+          receipt.venue === venue &&
           receipt.instrument === instrument &&
           receipt.intentId === `intent:${entryDecision!.input.signalId}` &&
           receipt.side === entryDecision!.input.action &&
@@ -589,7 +605,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
           ? strategyReceipts.find(
               (receipt) =>
                 receipt.accountId === options.accountId &&
-                receipt.venue === "alpaca:paper" &&
+                receipt.venue === venue &&
                 receipt.instrument === priorExit.input.instrument &&
                 receipt.intentId === `intent:${priorExit.input.signalId}` &&
                 receipt.side === exitAction &&
@@ -731,6 +747,7 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
       openingRangeBars: contract.openingRangeBars,
       rewardRisk: contract.rewardRisk,
       direction: contract.direction,
+      muse: options.muse,
       ...(contract.preCloseExitEnabled ? { marketOpenAt: marketSession.openAt } : {}),
       ...(position && entryDecision
         ? {
@@ -966,4 +983,18 @@ export async function runFinanceIntradayMonitorTick(options: FinanceIntradayMoni
     decision: appended.record,
     executionAuthority: "none" as const,
   });
+}
+
+/**
+ * Monitor statuses that mean "no normal hold/decision because something is blocked or
+ * inconsistent" — e.g. `buy_already_terminal` with an invisible position, or
+ * `blocked_position_without_strategy_state`. Normal statuses (no_signal, entry_cutoff,
+ * outside_cash_session) are excluded so call-site logging stays low-noise.
+ */
+export function isIntradayMonitorDiagnosticStatus(status: string): boolean {
+  return (
+    status.startsWith("blocked_") ||
+    status === "buy_already_terminal" ||
+    status === "session_exit_bar_missing"
+  );
 }

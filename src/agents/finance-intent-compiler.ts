@@ -33,6 +33,9 @@ import {
   type UsEquityPriceNormalizationProvenance,
 } from "./finance-us-equity-price-normalization.js";
 
+/** Marketable limit offset for 23/5 extended/overnight sessions, where market orders are illegal. */
+export const FINANCE_EXTENDED_HOURS_MARKETABLE_LIMIT_BPS = 20;
+
 export type FinanceConclusionDirection = "buy" | "sell" | "hold" | "avoid";
 
 export type FinanceResearchConclusion = Readonly<{
@@ -70,6 +73,8 @@ export type CompileExecutionIntentParams = Readonly<{
   conclusion: FinanceResearchConclusion;
   /** Observed price and the time it belongs to. "Now" is never assumed. */
   market: { referencePrice: number; referencePriceAt: string };
+  /** Trusted controller-derived US trading session for 23/5 orders. */
+  session?: FinanceExecutionIntent["session"];
   /** Account equity in the same currency as the reference price. */
   equity: number;
   /** Existing position in this instrument, if any. */
@@ -435,20 +440,34 @@ export function compileExecutionIntent(
     }
   }
 
+  // 23/5 venue rule (NYSE Arca Rule 7.34-E(T)(c), moomoo OpenAPI): market orders are
+  // RTH-only; any ETH/OVERNIGHT/ALL session must be a limit order. An exact-quantity
+  // controller override must not suppress this conversion, otherwise every derived
+  // exit in the extended/overnight sessions compiles to an unplaceable market order.
+  const extendedSession = params.session !== undefined && params.session !== "rth";
+  const effectiveMarketableLimitBps =
+    params.marketableLimitBps ??
+    (extendedSession ? FINANCE_EXTENDED_HOURS_MARKETABLE_LIMIT_BPS : undefined);
   let limitPrice: number | undefined;
   if (
-    params.marketableLimitBps !== undefined &&
-    params.quantityOverride === undefined &&
+    effectiveMarketableLimitBps !== undefined &&
+    (params.quantityOverride === undefined || extendedSession) &&
     refusals.length === 0
   ) {
-    const bps = params.marketableLimitBps;
+    const bps = effectiveMarketableLimitBps;
     if (!Number.isFinite(bps) || bps < 0 || bps > 300) {
       refusals.push("refuse: marketable limit offset must be between 0 and 300 bps");
     } else if (Number.isFinite(market.referencePrice) && market.referencePrice > 0) {
       const limitSide = conclusion.direction === "buy" ? "buy" : "sell";
       limitPrice = marketableLimitPrice(market.referencePrice, limitSide, bps);
-      // The safety gate prices a buy at its limit, so size it there too.
-      if (limitSide === "buy" && limitPrice > market.referencePrice) {
+      // The safety gate prices a buy at its limit, so size it there too. An exact
+      // quantity override was already checked against the ceilings above; do not
+      // silently resize it here.
+      if (
+        params.quantityOverride === undefined &&
+        limitSide === "buy" &&
+        limitPrice > market.referencePrice
+      ) {
         const ceilings = [params.maxAuthorizedNotional, params.maxEntryNotional].filter(
           (value): value is number => value !== undefined && Number.isFinite(value) && value >= 0,
         );
@@ -482,6 +501,7 @@ export function compileExecutionIntent(
       intentId: `intent:${conclusion.conclusionId}`,
       ...(decisionRef === undefined ? {} : { decisionRef }),
       instrument,
+      ...(params.session === undefined ? {} : { session: params.session }),
       side,
       ...(limitPrice === undefined
         ? { orderType: "market" as const }

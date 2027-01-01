@@ -18,6 +18,8 @@
 export type FinanceFailureKind =
   | "money_mismatch"
   | "quote_unavailable"
+  | "mark_bar_inconsistent"
+  | "provider_payment_required"
   | "research_unavailable"
   | "source_unavailable"
   | "model_unavailable"
@@ -59,6 +61,31 @@ const QUOTE_PATTERNS: readonly RegExp[] = [
   /stale quote/i,
   /reference price/i,
   /quote_binding_missing/i,
+];
+
+/**
+ * A position mark and the newest EOD bar describe different observations. Execution must
+ * wait for a same-source refresh, so this degrades the run -- but it is not a money
+ * mismatch or a failed read, and classifying it as `unknown` hid the real reason every
+ * cycle carried a stale-mark book (2026-12-27: 7 symbols in the deployed dry run).
+ */
+const MARK_BAR_PATTERNS: readonly RegExp[] = [
+  /latest position mark .* does not match latest EOD bar close/i,
+];
+
+/**
+ * A provider payment refusal (HTTP 402 or the local 15-minute payment cooldown derived from
+ * it) is an external funding blocker, not a transient model failure and not a broker money
+ * mismatch. Both `model adapter provider_payment_required` and
+ * `model routing failed: provider_payment_required` used to land in different classes
+ * (`unknown` vs `model_unavailable`), hiding the one action that unblocks the run.
+ * Deliberately narrow: a quoted `402` in market content is not payment evidence.
+ */
+const PAYMENT_PATTERNS: readonly RegExp[] = [
+  /provider_payment_required/i,
+  /payment[ _-]?required/i,
+  /insufficient[ _-](?:balance|credits)/i,
+  /provider payment cooldown/i,
 ];
 
 const RESEARCH_PATTERNS: readonly RegExp[] = [
@@ -141,6 +168,12 @@ export function classifyFinanceFailure(value: unknown): FinanceFailureClassifica
     // A stale quote is a fact about one order; the cycle skips that instrument and
     // continues. It does not make the day an unsuccessful trading day.
     return Object.freeze({ kind: "quote_unavailable", runBlocking: false, degraded: true });
+  }
+  if (MARK_BAR_PATTERNS.some((pattern) => pattern.test(message))) {
+    return Object.freeze({ kind: "mark_bar_inconsistent", runBlocking: false, degraded: true });
+  }
+  if (PAYMENT_PATTERNS.some((pattern) => pattern.test(message))) {
+    return Object.freeze({ kind: "provider_payment_required", runBlocking: false, degraded: true });
   }
   if (RESEARCH_PATTERNS.some((pattern) => pattern.test(message))) {
     return Object.freeze({ kind: "research_unavailable", runBlocking: false, degraded: true });

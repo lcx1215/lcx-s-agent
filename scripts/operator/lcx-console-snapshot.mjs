@@ -222,6 +222,13 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
   const roles = readJson(stateDir, "position-roles-latest.json");
   const regime = readJson(stateDir, "market-regime-brief-latest.json");
   const perf = readJson(stateDir, "strategy-rule-performance-latest.json");
+  const discovery = readJson(stateDir, "finance-discovery-latest.json");
+  let iterations = [];
+  try {
+    iterations = readJsonl(stateDir, "strategy-iterations.jsonl");
+  } catch {
+    iterations = [];
+  }
   const ledger = readLatestReconciliation(stateDir);
   const fillActivity = readFillActivity(stateDir);
   const fills = fillActivity.fills;
@@ -594,12 +601,82 @@ export function buildSnapshot(repoRoot = defaultRepoRoot) {
     strategy: {
       activeCount: strategyRules.filter((r) => r.state === "active").length,
       rules: strategyRules,
+      activeRules: strategyRules
+        .filter((r) => r.state === "active")
+        .map((r) => ({
+          ruleId: r.ruleId,
+          form: r.form,
+          sampleSize: finite(r.sampleSize),
+          winRate: r.winRate,
+          meanReturn: r.meanReturn,
+          returnStandardError: r.returnStandardError,
+          evidenceStrength: r.evidenceStrength,
+          suggestedAction: r.suggestedAction,
+          suggestedWeightMultiplier: finite(r.suggestedWeightMultiplier),
+          realizedPnl: finite(r.realizedPnl),
+        })),
+      iterations: iterations
+        .slice(-6)
+        .toReversed()
+        .map((it) => ({
+          at: iso(it.at),
+          action: it.action,
+          fromRuleId: it.fromRuleId,
+          toRuleId: it.toRuleId,
+          diagnosis: it.diagnosis,
+          rationale: clampText(it.rationale, 240),
+          applied: Boolean(it.applied),
+          evidence: it.evidence
+            ? {
+                sessions: finite(it.evidence.sessions),
+                fills: finite(it.evidence.fills),
+                totalReturnPct: finite(it.evidence.totalReturnPct),
+                maxDrawdownPct: finite(it.evidence.maxDrawdownPct),
+                verdict: it.evidence.verdict,
+              }
+            : null,
+        })),
+      asOf: iso(perf.asOf),
     },
     alpha: {
       status: anyMeasured ? "measured" : "observation",
       asOf: iso(regime.asOf),
-      note: "公开市场观察，不构成交易建议",
+      note: "市场观察，不构成投资建议",
       signals: alphaSignals,
+      channels: [
+        {
+          name: "机会发现与统计扫描",
+          role: "扫描相对价值配对、尾部异常、相关性与领先滞后，形成市场观察",
+          cadence: "日循环",
+        },
+        {
+          name: "多源实时行情与宏观信号",
+          role: "整合实时报价与宏观指标，提供价格与非价格数据",
+          cadence: "每轮研究",
+        },
+        {
+          name: "策略研究与回测对照",
+          role: "规则与基准的年化收益、最大回撤、夏普与过拟合概率对照，决定激活或退役",
+          cadence: "研究触发",
+        },
+        {
+          name: "绩效归因与规则迭代",
+          role: "把实际成交归因到策略，按样本量、波动与历史表现调整配置",
+          cadence: "按结算周期",
+        },
+      ],
+      discovery: {
+        asOf: iso(discovery.asOf),
+        poolSize: finite(discovery.poolSize),
+        pairCount: (discovery.pairs || []).length,
+        anomalyCount: (discovery.anomalies || []).length,
+        relationCount: (discovery.relations || []).length,
+        candidates: (discovery.relations || []).slice(0, 4).map((c) => ({
+          kind: c.kind,
+          label: clampText(c.label, 180),
+          evidence: (c.evidence || []).slice(0, 2).map((x) => clampText(x, 180)),
+        })),
+      },
     },
     market: {
       asOf: iso(regime.asOf),

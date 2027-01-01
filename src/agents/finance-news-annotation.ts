@@ -17,6 +17,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { saveJsonFile } from "../infra/json-file.js";
 import {
   evaluateClef,
   resolveClefConfig,
@@ -96,8 +97,9 @@ export function readClefDailyBudget(
 }
 
 export function writeClefDailyBudget(filePath: string, budget: ClefDailyBudget): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(budget)}\n`, { mode: 0o600 });
+  // Atomic replace: a truncated budget file reads back as `used: 0`, silently resetting the
+  // daily quota and admitting another full day of paid clef calls after a crash or ENOSPC.
+  saveJsonFile(filePath, budget);
 }
 
 function buildClefRequest(item: NewsAnnotationItem, label: string | null): ClefRequest {

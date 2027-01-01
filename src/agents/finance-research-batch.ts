@@ -17,10 +17,12 @@
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { saveJsonFile } from "../infra/json-file.js";
 import { readFinanceBarLedger, type FinanceBar } from "./finance-bar-ledger.js";
 import { chartStructureSignal, computeChartStructure } from "./finance-chart-structure.js";
 import { resolveFinanceCredentialEnv } from "./finance-credential-env.js";
+import { readLatestFinanceBacktestRecord } from "./finance-evidence-plane.js";
 import {
   defaultEvidenceWindow,
   parseAvPublishedAgeDays,
@@ -46,6 +48,11 @@ import {
   runFinanceMarketCollectionRefresh,
 } from "./finance-market-collection-registry.js";
 import { newsSentimentSignal } from "./finance-news-sentiment-signal.js";
+import {
+  FINANCE_DISCOVERY_ARTIFACT,
+  runOpportunityDiscovery,
+  type FinanceDiscovery,
+} from "./finance-opportunity-discovery.js";
 import { createRegisteredCapabilityAdapters } from "./finance-registered-capability-adapters.js";
 import {
   relativeValueSpreadSignal,
@@ -800,6 +807,12 @@ export async function runResearchBatch(
      * pattern unless it opts in).
      */
     enableRelativeValueSignal?: boolean;
+    /**
+     * Run the single active-discovery pipeline over the same `peerBars` (default false):
+     * pairs, bottom-up anomalies and FDR-corrected statistical relations, written as ONE
+     * `finance-discovery-latest.json` artifact. Open questions only, no execution authority.
+     */
+    enableOpportunityDiscovery?: boolean;
     warn?: (message: string) => void;
     /** Stamped on every record so settlement can score a shorter horizon than the default. */
     horizonDays?: number;
@@ -811,6 +824,7 @@ export async function runResearchBatch(
   requested: number;
   recorded: readonly BatchRecord[];
   skipped: number;
+  discovery?: FinanceDiscovery;
 }> {
   const env = (resolveFinanceCredentialEnv(params.env ?? process.env) ?? {}) as Record<
     string,
@@ -845,8 +859,13 @@ export async function runResearchBatch(
     (a) => a.id === "finnhub_stock_price_target",
   );
 
+  // Any batch that builds/uses a peer pool executes the relative-value leg in `collectOne`,
+  // so its rows must be labelled `relative-value` even for discovery-only callers; otherwise
+  // same-day default idempotency would treat those rows as a completed default pass.
   const signalConfig: "default" | "relative-value" =
-    params.enableRelativeValueSignal === true || params.peerBars !== undefined
+    params.enableRelativeValueSignal === true ||
+    params.enableOpportunityDiscovery === true ||
+    params.peerBars !== undefined
       ? "relative-value"
       : "default";
   // Idempotent per instrument and day WITHIN the same signal configuration: a retry, a cron
@@ -868,14 +887,17 @@ export async function runResearchBatch(
       }
     });
 
-  const barFor = params.barFor ?? defaultBarFor(params.directory, todo);
+  const barFor = params.barFor ?? defaultBarFor(params.directory, requested);
   // Opt-in only, same precedent as macroFor/newsFor/insiderFor: absent (the default) means the
   // relative-value source is simply not present for this batch, not a forced extra read for
   // every existing caller that has never heard of it. `enableRelativeValueSignal: true` builds
   // the peer pool from the very `barFor` this batch is already paying for -- no second read.
+  // Build the peer/discovery pool from the full requested universe, not just the day's
+  // unsampled `todo`: a same-day retry with a partial `todo` must not replace the full
+  // discovery artifact with a scan of the remaining symbols only.
   const peerBars =
     params.peerBars ??
-    (params.enableRelativeValueSignal ? await defaultPeerBars(barFor, todo) : undefined);
+    (signalConfig === "relative-value" ? await defaultPeerBars(barFor, requested) : undefined);
   const recorded: BatchRecord[] = [];
   for (const instrument of todo) {
     const record = await collectOne({
@@ -904,6 +926,36 @@ export async function runResearchBatch(
     appendFileSync(recordPath, recorded.map((r) => JSON.stringify(r)).join("\n") + "\n");
   }
 
+  let discovery: FinanceDiscovery | undefined;
+  // An empty auto-derived pool (no requested symbols or no bars) must not overwrite a valid
+  // earlier discovery artifact for the day. An explicit `params.peerBars` is honoured as given.
+  if (
+    params.enableOpportunityDiscovery === true &&
+    peerBars !== undefined &&
+    (params.peerBars !== undefined || peerBars.size > 0)
+  ) {
+    discovery = runOpportunityDiscovery(peerBars, asOf);
+    const stateDir = resolveFinanceStateDir({ directory: params.directory }).directory;
+    // Declare the same bar-ledger/cost plane the backtest desk uses so statistical
+    // candidates and macro verdicts can be compared on one basis.
+    const backtest = readLatestFinanceBacktestRecord(stateDir);
+    if (backtest) {
+      discovery = {
+        ...discovery,
+        evidencePlaneRef: {
+          dataFingerprint: backtest.dataFingerprint,
+          costBps: backtest.costModel.turnoverCostBps,
+          backtestRecordId: backtest.recordId,
+        },
+      };
+    }
+    mkdirSync(stateDir, { recursive: true });
+    // Atomic replace: `readOpportunityDiscovery` treats a truncated JSON file as "no discovery",
+    // which would silently drop the day's scan on a crash mid-write.
+    saveJsonFile(join(stateDir, `finance-discovery-${day}.json`), discovery);
+    saveJsonFile(join(stateDir, FINANCE_DISCOVERY_ARTIFACT), discovery);
+  }
+
   return {
     asOf,
     recordPath,
@@ -911,5 +963,6 @@ export async function runResearchBatch(
     requested: requested.length,
     recorded,
     skipped,
+    ...(discovery === undefined ? {} : { discovery }),
   };
 }

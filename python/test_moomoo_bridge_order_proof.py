@@ -90,6 +90,7 @@ def _place(bridge):
             "orderType": "limit",
             "quantity": 51,
             "limitPrice": 529.03,
+            "session": "rth",
             "mode": "paper",
         }
     )
@@ -131,6 +132,83 @@ def check_unproven_stays_unresolved(bridge):
     raise AssertionError("a refusal that proves nothing must not become a fill")
 
 
+def check_235_sessions(bridge):
+    sdk = bridge.SDK
+    real = sdk.TrdEnv.REAL
+    paper = sdk.TrdEnv.SIMULATE
+    assert bridge._resolve_order_session({"session": "rth"}, real, "limit") == sdk.Session.RTH
+    try:
+        bridge._resolve_order_session({}, real, "limit")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a missing session must never default to RTH")
+    assert bridge._resolve_order_session({"session": "ETH"}, real, "limit") == sdk.Session.ETH
+    assert (
+        bridge._resolve_order_session({"session": "overnight"}, real, "limit")
+        == sdk.Session.OVERNIGHT
+    )
+    assert bridge._resolve_order_session({"session": "ALL"}, real, "limit") == sdk.Session.ALL
+    assert bridge._protection_session(real) == sdk.Session.ALL
+    assert bridge._protection_session(paper) == sdk.Session.RTH
+    # Official moomoo: plain STOP triggers only in RTH; All Sessions accepts limit-type
+    # stops only. A live GTC protection must therefore be STOP_LIMIT with a limit below
+    # its trigger, or the overnight position is unprotected.
+    kwargs, fields = bridge._stop_order_spec(real, 100.0)
+    assert kwargs["order_type"] == sdk.OrderType.STOP_LIMIT
+    assert kwargs["aux_price"] == 100.0
+    assert 0 < kwargs["price"] <= 100.0
+    assert kwargs["time_in_force"] == sdk.TimeInForce.GTC
+    assert fields == {"orderType": "stop_limit", "limitPrice": kwargs["price"], "timeInForce": "gtc"}
+    restored_kwargs, _ = bridge._stop_order_spec(real, 100.0, 96.5)
+    assert restored_kwargs["price"] == 96.5
+    assert restored_kwargs["aux_price"] == 100.0
+    for bad_limit in (0, -1, 100.01, float("nan")):
+        try:
+            bridge._stop_order_spec(real, 100.0, bad_limit)
+        except ValueError:
+            continue
+        raise AssertionError("must reject invalid protective stop limit: %r" % bad_limit)
+    for payload, env, order_type in [
+        ({"session": "bogus"}, real, "limit"),
+        ({"session": "eth"}, real, "market"),
+        ({"session": "overnight"}, paper, "limit"),
+        ({"session": "all"}, paper, "limit"),
+    ]:
+        try:
+            bridge._resolve_order_session(payload, env, order_type)
+        except ValueError:
+            continue
+        raise AssertionError("must refuse before dispatch: %r" % (payload, env, order_type))
+    print("OK   23/5 session routing and live 23/5 protective stop")
+
+
+def check_live_protection_dispatch(bridge):
+    sdk = bridge.SDK
+    captured = {}
+
+    def fake_call(fn, *args, **kwargs):
+        captured.update(kwargs)
+        return sdk.RET_OK, _FakeFrame([{"order_id": "stop-9", "order_status": "SUBMITTED"}])
+
+    bridge._ensure_write_context = lambda: _FakeTradeContext("stop-9", 10)
+    bridge._trd_env = lambda *_args, **_kwargs: sdk.TrdEnv.REAL
+    bridge._ensure_live_unlocked = lambda *_args, **_kwargs: None
+    bridge._resolve_account_id = lambda *_args, **_kwargs: "283445328626195428"
+    bridge._bounded_sdk_call = fake_call
+    result = bridge._place_protection(
+        {"instrument": "US.SPY", "quantity": 10, "stopPrice": 500.0, "mode": "live"}
+    )
+    assert captured["order_type"] == sdk.OrderType.STOP_LIMIT
+    assert captured["session"] == sdk.Session.ALL
+    assert captured["aux_price"] == 500.0
+    assert 0 < captured["price"] <= 500.0
+    assert result["orderType"] == "stop_limit"
+    assert result["limitPrice"] == captured["price"]
+    assert result["timeInForce"] == "gtc"
+    print("OK   live protection dispatches a 23/5 stop-limit under session=ALL")
+
+
 def main():
     try:
         import moomoo  # noqa: F401
@@ -142,6 +220,8 @@ def main():
     check_terminal_parsing(bridge)
     check_filled_proof(bridge)
     check_unproven_stays_unresolved(bridge)
+    check_235_sessions(bridge)
+    check_live_protection_dispatch(bridge)
     print("PASS moomoo bridge order proof")
     return 0
 

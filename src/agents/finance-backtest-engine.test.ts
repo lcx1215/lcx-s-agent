@@ -1,7 +1,12 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   FINANCE_BACKTEST_RECORD_SCHEMA,
   alignFinanceBacktestCloses,
+  appendFinanceBacktestRecord,
+  countPersistedBacktestTrials,
   evaluateFinanceBacktestTrial,
   financeBacktestActivationIssue,
   judgeFinanceBacktestTrials,
@@ -275,6 +280,69 @@ describe("judgeFinanceBacktestTrials", () => {
     expect(typeof verdict.probabilityOfBacktestOverfitting).toBe("number");
     expect(typeof verdict.selectionLikelyNoise).toBe("boolean");
   });
+
+  it("deflates against the cumulative durable trial count, not only trials in one record", () => {
+    let seed = 19;
+    const rand = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed / 0x7fffffff;
+    };
+    const results = Array.from({ length: 4 }, (_, index) => {
+      const dailyReturns = Array.from(
+        { length: 500 },
+        () => 0.0003 + index * 0.0001 + (rand() - 0.5) * 0.012,
+      );
+      return {
+        trialId: `trial-${index}`,
+        dailyReturns,
+        metric: summarizeFinanceBacktest(dailyReturns, [1], [1], 0),
+      };
+    });
+    const single = judgeFinanceBacktestTrials(results);
+    const cumulative = judgeFinanceBacktestTrials(results, { cumulativeTrials: 120 });
+    expect(single.trials).toBe(4);
+    expect(cumulative.trials).toBe(120);
+    expect(cumulative.expectedMaxSharpe).toBeGreaterThan(single.expectedMaxSharpe);
+    expect(cumulative.deflatedSharpeRatio).toBeLessThan(single.deflatedSharpeRatio);
+  });
+});
+
+describe("countPersistedBacktestTrials", () => {
+  it("counts distinct candidate × window trials, so re-running the same grid does not inflate N", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lcx-bt-keys-"));
+    try {
+      const record = {
+        schemaVersion: FINANCE_BACKTEST_RECORD_SCHEMA as typeof FINANCE_BACKTEST_RECORD_SCHEMA,
+        recordId: "rec-1",
+        recordedAt: "2026-12-31T00:00:00.000Z",
+        benchmarkTrialId: "spy_buy_and_hold",
+        question: "q",
+        instruments: ["SPY"],
+        fromDate: "2016-02-01",
+        toDate: "2026-12-31",
+        costModel: { turnoverCostBps: 10, shortBorrowAnnualBps: 0 },
+        dataFingerprint: "fp",
+        trials: [
+          { trialId: "spy_buy_and_hold", metric: {} as never },
+          { trialId: "top1_vol26", metric: {} as never },
+          { trialId: "top4_vol26", metric: {} as never },
+        ],
+        caveats: [],
+      };
+      await appendFinanceBacktestRecord(dir, record);
+      expect(await countPersistedBacktestTrials(dir)).toBe(2);
+      await appendFinanceBacktestRecord(dir, { ...record, recordId: "rec-2" });
+      expect(await countPersistedBacktestTrials(dir)).toBe(2);
+      await appendFinanceBacktestRecord(dir, {
+        ...record,
+        recordId: "rec-3",
+        fromDate: "2023-01-01",
+      });
+      expect(await countPersistedBacktestTrials(dir)).toBe(4);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("runFinanceBacktestTrials", () => {
@@ -419,7 +487,7 @@ describe("financeBacktestActivationIssue — judge the rule, not the family winn
     expect(issue).toMatch(/non-positive CAGR/u);
   });
 
-  it("passes a rule trial that beats the benchmark on Sharpe when the family is not judged noise", () => {
+  it("blocks a non-winner rule trial that beats the benchmark but not the selection-bias barrier", () => {
     const issue = financeBacktestActivationIssue(
       record({
         ruleTrialId: "rule",
@@ -428,6 +496,22 @@ describe("financeBacktestActivationIssue — judge the rule, not the family winn
           { trialId: "rule", metric: metric(0.15, 0.055) },
           { trialId: "spy", metric: metric(0.12, 0.04) },
           { trialId: "other", metric: metric(0.2, 0.06) },
+        ],
+        verdict: verdict({ winnerTrialId: "other", trials: 3 }),
+      }),
+    );
+    expect(issue).toMatch(/selection-bias barrier/u);
+  });
+
+  it("passes a non-winner rule trial that clears both the benchmark and the selection-bias barrier", () => {
+    const issue = financeBacktestActivationIssue(
+      record({
+        ruleTrialId: "rule",
+        benchmarkTrialId: "spy",
+        trials: [
+          { trialId: "rule", metric: metric(0.15, 0.45) },
+          { trialId: "spy", metric: metric(0.12, 0.04) },
+          { trialId: "other", metric: metric(0.2, 0.6) },
         ],
         verdict: verdict({ winnerTrialId: "other", trials: 3 }),
       }),

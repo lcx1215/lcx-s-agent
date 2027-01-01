@@ -19,6 +19,7 @@ import {
 } from "./finance-intraday-control-ledger.js";
 import { appendFinanceIntradayBars } from "./finance-intraday-ledger.js";
 import {
+  isIntradayMonitorDiagnosticStatus,
   runFinanceIntradayMonitorTick,
   type FinanceIntradayMonitorOptions,
 } from "./finance-intraday-monitor.js";
@@ -1555,6 +1556,101 @@ describe("resident intraday monitor tick", () => {
     expect(await readFinanceIntradayDecisions(directory)).toHaveLength(0);
   });
 
+  it("sees a moomoo:paper intraday position only when the tick names its venue", async () => {
+    // 2026-12-23 DELL: bought on moomoo:paper and never exited at pre-close because the
+    // monitor read intraday inventory with the alpaca:paper default. Naming the venue
+    // makes the owned position visible so the pre-close sell can be recorded.
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "intraday-monitor-moomoo-venue-"));
+    temporary.push(directory);
+    const contract = await activeContract(
+      directory,
+      { paperExecutionEligibility: "paper_execution_eligible" },
+      {
+        ruleId: FINANCE_INTRADAY_OPENING_RANGE_RULE_V2,
+        formVersion: FINANCE_INTRADAY_OPENING_RANGE_FORM_VERSION_V2,
+      },
+    );
+    const signalId = "intraday-moomoo-venue-entry";
+    await appendFinanceIntradayDecision(directory, {
+      signalId,
+      instrument: "SPY",
+      sessionDate: "2026-09-17",
+      action: "buy",
+      reason: "opening_range_breakout",
+      referencePrice: 100,
+      referencePriceAt: "2026-09-17T19:55:00.000Z",
+      stopPrice: 99,
+      targetPrice: 110,
+      datasetHeadRef: "a".repeat(64),
+      strategyRule: contract.ruleId,
+      strategyBinding: {
+        declarationRef: contract.declarationRef,
+        activationRef: contract.activationRef,
+        declaredInstruments: [...contract.instruments],
+        parameters: {
+          openingRangeBars: contract.openingRangeBars,
+          rewardRisk: contract.rewardRisk,
+          intervalSeconds: contract.intervalSeconds,
+          feed: contract.feed,
+        },
+        scope: "strategy_universe" as const,
+      },
+    });
+    await appendFinanceExecutionReceipt(
+      directory,
+      buildFinanceExecutionReceipt({
+        intent: {
+          intentId: `intent:${signalId}`,
+          instrument: "SPY",
+          side: "buy",
+          orderType: "market",
+          quantity: 1,
+          referencePrice: 100,
+          referencePriceAt: "2026-09-17T19:55:00.000Z",
+          runAuthorizationId: "intraday-monitor-moomoo-venue-fixture",
+          rationale: "moomoo intraday entry fixture",
+        },
+        adapter: { id: "moomoo-venue", venue: "moomoo:paper", kind: "venue" },
+        fill: {
+          filledQuantity: 1,
+          fillPrice: 100,
+          filledAt: "2026-09-17T19:55:01.000Z",
+          venueRef: "moomoo:paper:intraday-entry-fixture",
+          terminalOrderIdentity: { orderId: "intraday-entry-fixture", terminal: true },
+        },
+        recordedAt: "2026-09-17T19:55:01.000Z",
+        accountId: "paper-account",
+      }),
+    );
+    await appendSession(directory, "2026-09-18", regularSessionBars("2026-09-18", 77));
+    const base = {
+      directory,
+      accountId: "paper-account",
+      instrument: "SPY",
+      intervalSeconds: 300 as const,
+      feed: "iex" as const,
+      openingRangeBars: 6,
+      rewardRisk: 2,
+      strategyContract: contract,
+      scope: { kind: "strategy_universe" as const },
+      sync: vi.fn(async () => ({}) as never),
+    };
+    const alpacaDefault = await monitorTickWithFixtureCalendar({
+      ...base,
+      now: new Date("2026-09-18T19:55:00.000Z"),
+    });
+    expect(alpacaDefault.status).not.toBe("decision_recorded");
+    const moomoo = await monitorTickWithFixtureCalendar({
+      ...base,
+      venue: "moomoo:paper",
+      now: new Date("2026-09-18T19:55:00.000Z"),
+    });
+    expect(moomoo).toMatchObject({
+      status: "decision_recorded",
+      signal: { action: "sell", reason: "pre_close" },
+    });
+  });
+
   it.each([
     { retired: false, ruleId: FINANCE_INTRADAY_OPENING_RANGE_RULE_V2 },
     { retired: true, ruleId: FINANCE_INTRADAY_OPENING_RANGE_RULE_V2 },
@@ -2084,4 +2180,13 @@ describe("multi-rule entry conflict resolution via research portfolio plan", () 
     expect(result.status).toBe("blocked_conflicting_entry_signals");
     expect(await readFinanceIntradayDecisions(directory)).toEqual([]);
   });
+});
+
+it("flags diagnostic monitor statuses without flagging normal holds", () => {
+  expect(isIntradayMonitorDiagnosticStatus("buy_already_terminal")).toBe(true);
+  expect(isIntradayMonitorDiagnosticStatus("blocked_position_without_strategy_state")).toBe(true);
+  expect(isIntradayMonitorDiagnosticStatus("session_exit_bar_missing")).toBe(true);
+  expect(isIntradayMonitorDiagnosticStatus("no_signal")).toBe(false);
+  expect(isIntradayMonitorDiagnosticStatus("entry_cutoff_reached")).toBe(false);
+  expect(isIntradayMonitorDiagnosticStatus("outside_cash_session")).toBe(false);
 });

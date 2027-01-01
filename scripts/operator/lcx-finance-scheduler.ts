@@ -45,20 +45,33 @@ import {
   FinanceAccountReadError,
   financeReadFailureDiagnostic,
 } from "../../src/agents/finance-alpaca-safety-transport.js";
+import {
+  readAlphaLifecycle,
+  reconcileAlphaLifecycle,
+} from "../../src/agents/finance-alpha-lifecycle.js";
+import { runBacktestLabProfiles } from "../../src/agents/finance-backtest-lab.js";
 import { caseflowFingerprint } from "../../src/agents/finance-caseflow.js";
 import { resolveFinanceCredentialEnv } from "../../src/agents/finance-credential-env.js";
 import {
-  DEFAULT_FINANCE_CYCLE_SLOTS,
   FINANCE_MARKET_TZ,
   FINANCE_TRADING_WEEKDAYS,
+  financeClosedDatesFor,
+  financeCycleSlotKey,
+  financeCycleSlotsForVenue,
   financeEtClock,
+  financeUsEquityMarketPhase,
+  financeUsEquityNewRiskPhaseIssue,
+  financeUsEquityPhaseOfClock,
+  financeUsEquityTradeDateOfClock,
   isFinanceCycleSlotDue,
   latestCompletedWeekdaySessionDate,
   universeSnapshotSessionIsCurrent,
 } from "../../src/agents/finance-cycle-schedule.js";
 import { refreshFinanceEodBarsAndMarks } from "../../src/agents/finance-daily-cycle.js";
+import { inspectFinanceEvidencePlane } from "../../src/agents/finance-evidence-plane.js";
 import { FINANCE_RISK_BUDGET_ANY_INSTRUMENT } from "../../src/agents/finance-execution-adapter.js";
 import { FinanceExecutionSafetyFactsError } from "../../src/agents/finance-execution-safety.js";
+import { runFutuQuoteHeartbeat } from "../../src/agents/finance-futu-quote-heartbeat.js";
 import { runFinanceHistoricalPositionMaintenance } from "../../src/agents/finance-historical-position-maintenance.js";
 import {
   completeFinanceIntent,
@@ -74,6 +87,7 @@ import { runFinanceIntradayEdgeRetirement } from "../../src/agents/finance-intra
 import { executeFinanceIntradayDecision } from "../../src/agents/finance-intraday-execution.js";
 import { readFinanceIntradayLedger } from "../../src/agents/finance-intraday-ledger.js";
 import {
+  isIntradayMonitorDiagnosticStatus,
   resolveFinanceIntradayCashSession,
   runFinanceIntradayMonitorTick,
 } from "../../src/agents/finance-intraday-monitor.js";
@@ -108,7 +122,9 @@ import {
   writeFinanceNightReviewEvidence,
   type FinanceNightSettlementSummary,
 } from "../../src/agents/finance-night-review-context.js";
+import { readOpportunityDiscovery } from "../../src/agents/finance-opportunity-discovery.js";
 import { captureFinancePaperEconomicWindow } from "../../src/agents/finance-paper-economic-window.js";
+import { readPortalDecisionContext } from "../../src/agents/finance-portal-context.js";
 import {
   FINANCE_RESEARCH_PORTFOLIO_PLAN_FILENAME,
   financePortfolioPlanSchema,
@@ -122,6 +138,14 @@ import {
 import { runFinancePositionMarkingPass } from "../../src/agents/finance-position-marking.js";
 import { createFinanceRealtimeSourceRegistry } from "../../src/agents/finance-realtime-source-registry.js";
 import { buildFinanceReflectionCycle } from "../../src/agents/finance-reflection-cycle.js";
+import {
+  validateRelationFindings,
+  writeRelationValidation,
+} from "../../src/agents/finance-relation-strategy.js";
+import {
+  formatResearchConclusionObjective,
+  inspectLatestResearchConclusion,
+} from "../../src/agents/finance-research-conclusion.js";
 import { buildFinanceHistoricalResearchFeedback } from "../../src/agents/finance-research-evidence.js";
 import {
   financeResearchPortfolioAbstentionSchema,
@@ -168,6 +192,11 @@ import {
   writeFinanceSchedulerState,
   initializeFinanceSchedulerDatabase,
 } from "../../src/agents/finance-scheduler-state.js";
+import {
+  buildSelfClues,
+  readSelfClues,
+  writeSelfClues,
+} from "../../src/agents/finance-self-clue-mining.js";
 import { runFinanceSourceHeartbeat } from "../../src/agents/finance-source-heartbeat.js";
 import {
   FINANCE_DAILY_CYCLE_RUNS_FILENAME,
@@ -219,6 +248,8 @@ import { runStrategyIteration } from "./lcx-strategy-iteration.ts";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CYCLE_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-finance-daily-cycle.ts");
 const RESEARCH_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-finance-research-run.ts");
+/** Last logged diagnostic monitor status per instrument (keeps status logs non-repeating). */
+const lastDiagnosticMonitorStatus = new Map<string, string>();
 /**
  * Budgets for every research child (day preflight, night review, manual run).
  *
@@ -230,13 +261,15 @@ const RESEARCH_SCRIPT = path.join(REPO_ROOT, "scripts", "operator", "lcx-finance
  * was never this ceiling (124 of 512 dispatched) but the per-job reservation; see
  * `finance-run-checkpoints.ts` for that fix.
  */
+// Bounded so the unattended LLM research conclusion costs a fraction of the old
+// 256-call / 512-API DAG while still producing a genuine model view to feed decisions.
 const FINANCE_RESEARCH_CHILD_BUDGET_ARGS = [
   "--max-api-calls",
-  "512",
+  "64",
   "--max-model-calls",
-  "256",
+  "12",
   "--run-timeout-ms",
-  "1800000",
+  "600000",
 ] as const;
 const UNIVERSE_SELECTION_SCRIPT = path.join(
   REPO_ROOT,
@@ -351,11 +384,15 @@ export function parseFinanceSchedulerArgs(argv: readonly string[]): SchedulerOpt
   let directory: string | undefined;
   let timeoutMs = DEFAULT_FINANCE_CYCLE_TIMEOUT_MS;
   const extraArgs: string[] = [];
-  // Off by default: the heartbeat probes every data source on every tick, writes only to
-  // the log, and no gate, plan or order reads its result — pure recurring load on a machine
-  // that cannot afford it (9 probes per tick, measured 2026-11-12). `--no-source-heartbeat`
-  // is kept as an explicit, still-valid declaration.
-  let sourceHeartbeatEnabled = false;
+  // On by default for resident continuous operation: the heartbeat owns a durable 15-minute
+  // due interval (5 minutes after failure), a diagnostic quota lane and bounded concurrency,
+  // so a 60-second scheduler tick does not fan out to every provider. It keeps provider and
+  // OAuth liveness evidence fresh (including futu CLI) without touching any gate or order.
+  // `--no-source-heartbeat` remains as the explicit opt-out.
+  let sourceHeartbeatEnabled = true;
+  // LLM research stays ON, but bounded to 12 model calls / 64 API calls (was 256/512),
+  // and its conclusion is fed into the direct approval seat. Turning research off entirely
+  // would leave only per-candidate veto with no model market view.
   let nightResearchReviewEnabled = true;
   let nightTuningEnabled = true;
   let researchResumeEnabled = true;
@@ -1110,13 +1147,33 @@ export function inspectNightResearchAcceptance(
   return { ok: failedReasons.length === 0, expectedAsOf, failedReasons, delivery };
 }
 
+/** Declared cycle venue, used when the research context file is unavailable. */
+export function declaredCycleVenue(context: CycleContext): string | undefined {
+  const args = context.options.extraArgs;
+  const venueArgIndex = args.indexOf("--venue");
+  const venueArg = venueArgIndex < 0 ? undefined : args[venueArgIndex + 1];
+  const modeIndex = args.indexOf("--moomoo-mode");
+  const modeValue = modeIndex >= 0 ? args[modeIndex + 1] : undefined;
+  const moomooMode = modeValue === "paper" || modeValue === "live" ? modeValue : undefined;
+  if (venueArg === "moomoo" || venueArg === "moomoo:paper" || venueArg === "moomoo:live") {
+    return financeCycleVenueScope(venueArg, moomooMode);
+  }
+  if (venueArg === "paper" || venueArg === "alpaca" || venueArg === "alpaca:paper") {
+    return "alpaca:paper";
+  }
+  return undefined;
+}
+
 function readNightResearchScope(context: CycleContext): {
   accountId?: string;
   venue?: string;
 } {
+  // Never fall through to the legacy alpaca:paper scope on a moomoo cycle: an unreadable
+  // context file must still use the venue the cycle itself declared.
+  const fallbackVenue = declaredCycleVenue(context);
   const contextPath = context.options.researchPlan?.contextPath;
   if (!contextPath) {
-    return {};
+    return fallbackVenue === undefined ? {} : { venue: fallbackVenue };
   }
   try {
     const parsed = financeResearchPortfolioContextSchema.parse(
@@ -1135,7 +1192,7 @@ function readNightResearchScope(context: CycleContext): {
       venue: financeCycleVenueScope(parsed.venue, mode),
     };
   } catch {
-    return {};
+    return fallbackVenue === undefined ? {} : { venue: fallbackVenue };
   }
 }
 
@@ -1303,11 +1360,11 @@ async function runNightResearchReview(params: {
         "--native-tools",
         ...FINANCE_RESEARCH_CHILD_BUDGET_ARGS,
         "--max-concurrency",
-        "8",
+        "4",
         "--max-sources-per-job",
         "6",
         "--retry-attempts",
-        "2",
+        "1",
         "--execute-modules",
         "--write",
         "--scheduler-summary",
@@ -1892,13 +1949,15 @@ async function runDayResearchPreflight(params: {
     // Carry both diagnostics in ONE read-only evidence item: the next research run sees
     // where the loop is broken without a new evidence shape or any execution authority.
     const disabledThinkingSteps = [
-      ...(params.context.options.premarketResearchEnabled ? [] : ["premarket_research"]),
+      ...((params.context.options.premarketResearchEnabled ?? true) ? [] : ["premarket_research"]),
       ...(params.context.options.worldResearchEnabled ? [] : ["overnight_world_scan"]),
       ...(params.context.options.nightResearchReviewEnabled ? [] : ["night_review"]),
     ];
+    const thinkingAt = new Date(params.attempt.firedAt);
     const thinking = planFinanceThinkingCycle({
       directory: params.context.root.directory,
-      at: new Date(params.attempt.firedAt),
+      at: thinkingAt,
+      closedDates: financeClosedDatesFor(thinkingAt),
       ...(disabledThinkingSteps.length > 0 ? { disabledSteps: disabledThinkingSteps } : {}),
     });
     const feedbackEvidence = {
@@ -2064,11 +2123,11 @@ async function runDayResearchPreflight(params: {
         "--native-tools",
         ...FINANCE_RESEARCH_CHILD_BUDGET_ARGS,
         "--max-concurrency",
-        "8",
+        "4",
         "--max-sources-per-job",
         "6",
         "--retry-attempts",
-        "2",
+        "1",
         "--execute-modules",
         "--write",
         "--scheduler-summary",
@@ -2158,6 +2217,96 @@ function runNightTuning(params: {
  * A failure here must not take the night cycle down, but it must not vanish
  * either: the result is returned and written into the run receipt.
  */
+/**
+ * Refresh full-history backtest evidence before the night strategy-iteration gate reads it.
+ * Zero model calls and zero network: local bar-ledger only, bounded to one sweep per night
+ * settlement. A lab failure is returned explicitly, never treated as a passing verdict.
+ */
+async function runBacktestLabStage(params: { directory: string; firedAt: string }) {
+  try {
+    const result = await runBacktestLabProfiles({
+      directory: params.directory,
+      persistRecords: true,
+      now: () => new Date(params.firedAt),
+    });
+    return Object.freeze({
+      ok: true,
+      status: "completed",
+      savedRecords: result.totalSavedRecords,
+      profiles: result.profiles.map((item) => ({
+        profileId: item.profile.profileId,
+        costBps: item.profile.costBps,
+        benchmarkTrialId: item.profile.benchmarkTrialId,
+        cumulativeTrials: item.bundle.cumulativeTrials,
+        shortlist: item.reports.flatMap((report) => report.shortlist),
+      })),
+    });
+  } catch (error) {
+    return Object.freeze({
+      ok: false,
+      status: "failed",
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * Turn tonight's statistical relation findings into concrete testable strategies and judge
+ * them with the same DSR/PBO discipline as every other candidate. Passing candidates are
+ * implementation requests only — this stage never declares, activates or places anything.
+ */
+async function runRelationValidationStage(params: { directory: string; firedAt: string }) {
+  try {
+    const discovery = readOpportunityDiscovery({ directory: params.directory, at: params.firedAt });
+    if (discovery === undefined) {
+      return Object.freeze({ ok: true, status: "skipped", reason: "no_fresh_discovery" });
+    }
+    const result = await validateRelationFindings({
+      directory: params.directory,
+      discovery,
+      persistRecords: true,
+      now: () => new Date(params.firedAt),
+    });
+    writeRelationValidation(params.directory, result);
+    // Passed relation strategies enter the same alpha lifecycle ledger as self-mined clues,
+    // so a relation that later fails the gate is retired by the same append-only rule.
+    const existingActive = [...readAlphaLifecycle(params.directory).values()]
+      .filter((entry) => entry.action !== "retired" && entry.kind === "self_clue")
+      .map((entry) => ({
+        id: entry.alphaId,
+        kind: "self_clue" as const,
+        evidenceSha256: entry.evidenceSha256,
+      }));
+    const lifecycle = reconcileAlphaLifecycle({
+      directory: params.directory,
+      active: [
+        ...existingActive,
+        ...result.passed.map((item) => ({
+          id: `relation:${item.ruleId}`,
+          kind: "relation_candidate" as const,
+          evidenceSha256: createHash("sha256")
+            .update(`${item.ruleId}|${item.deflatedSharpeRatio.toFixed(6)}|${item.trials}`)
+            .digest("hex"),
+        })),
+      ],
+    });
+    return Object.freeze({
+      ok: true,
+      status: "completed",
+      evaluated: result.evaluated,
+      passed: result.passed.map((item) => item.ruleId),
+      rejected: result.rejected.length,
+      lifecycle,
+    });
+  } catch (error) {
+    return Object.freeze({
+      ok: false,
+      status: "failed",
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 async function runStrategyIterationStage(params: { directory: string; firedAt: string }) {
   try {
     const result = await runStrategyIteration({
@@ -2366,6 +2515,7 @@ type CycleContext = {
   reconciliationWake?: ReturnType<typeof createFinanceSchedulerReconciliationWake>;
   observeAccountReconciliation?: (observation: AccountReconciliationObservation) => void;
   sourceHeartbeatInFlight?: boolean;
+  futuQuoteHeartbeatInFlight?: boolean;
   positionMarkingInFlight?: boolean;
   lastPositionMarkingAtMs?: number;
   lastIntradayTick?: FinanceSchedulerIntradayLastTick | null;
@@ -3716,7 +3866,7 @@ export function financeDayRetryEligibility(
   });
 }
 
-async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
+async function fire(context: CycleContext, mode: Mode, slotKey: string = mode): Promise<boolean> {
   if (context.signal.aborted) {
     return false;
   }
@@ -3738,7 +3888,11 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   const startedAt = Date.now();
   const state = readFinanceSchedulerState(directory);
   const firedEtDate = financeEtClock(new Date(startedAt)).date;
-  const recovered = reconcileStaleSchedulerRunningState(state, firedEtDate);
+  const recovered = reconcileStaleSchedulerRunningState(
+    state,
+    firedEtDate,
+    effectiveCycleSlots(context).map(financeCycleSlotKey),
+  );
   if (recovered.length > 0) {
     process.stderr.write(
       `cycle recovered: stale running ${recovered
@@ -3747,9 +3901,10 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     );
     writeFinanceSchedulerState(directory, state);
   }
-  const intentPending = mode === "day" && readPendingFinanceIntent(directory) !== undefined;
+  const intentPending =
+    mode === "day" && slotKey === "day" && readPendingFinanceIntent(directory) !== undefined;
   const retry =
-    mode === "day" && state.lastFired.day === firedEtDate
+    mode === "day" && slotKey === "day" && state.lastFired.day === firedEtDate
       ? financeDayRetryEligibility(state, firedEtDate, startedAt)
       : undefined;
   const attempt = {
@@ -3793,16 +3948,16 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
       `cycle retry: day ${attempt.etDate} failed before the venue (${retry.reason}); one autonomous retry\n`,
     );
   }
-  if (state.lastStatus[mode] === "running") {
+  if (state.lastStatus[slotKey] === "running") {
     process.stderr.write(
-      `cycle blocked: ${mode} is still marked running for ET ${state.lastFired[mode] ?? "unknown"}; the previous attempt must be reconciled before replay\n`,
+      `cycle blocked: ${slotKey} is still marked running for ET ${state.lastFired[slotKey] ?? "unknown"}; the previous attempt must be reconciled before replay\n`,
     );
     return false;
   }
   // Persist before spawning, for both scheduled and manual attempts. A crash is
   // uncertain execution, not permission to repeat a possible venue action.
-  state.lastFired[mode] = attempt.etDate;
-  state.lastStatus[mode] = "running";
+  state.lastFired[slotKey] = attempt.etDate;
+  state.lastStatus[slotKey] = "running";
   state.lastRun = { ...attempt, status: "running" };
   writeFinanceSchedulerState(directory, state);
   let dayPreflightProgressFailure: { error: unknown } | undefined;
@@ -3833,7 +3988,10 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   // request is exactly the opposite and must run it.
   const intentSkipsResearch = pendingIntent?.intent.kind === "rebalance";
   const research =
-    mode === "day" && context.options.researchPlan && !intentSkipsResearch
+    mode === "day" &&
+    (context.options.premarketResearchEnabled ?? true) &&
+    context.options.researchPlan &&
+    !intentSkipsResearch
       ? dayPreflightProgressFailure
         ? failedDayResearchPreflight("read_failed", dayPreflightProgressFailure.error)
         : await runDayResearchPreflight({
@@ -3949,28 +4107,21 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   let maintenanceAccepted = false;
   let ruleExecutionAccepted = false;
   const maintenanceArgs = context.options.extraArgs.filter((arg) => arg !== "--place");
-  // Research can end without an adoptable capital plan in two ways that still leave the
-  // day with a usable judgement: it reported a classified provider/process stop, or it
-  // delivered a direct answer instead of a reviewed plan. Neither is a trading halt —
+  // Research can end without an adoptable capital plan in several ways: it reported a
+  // classified provider/process stop, delivered a direct answer instead of a reviewed
+  // plan, or ran to a verdict whose gates did not pass. None of those is a trading halt —
   // the active declared rule still computes a deterministic target, and the day cycle's
   // own readiness, funds, quote, risk, deduplication and reconciliation gates decide
-  // whether it becomes an order. Excluded on purpose: an explicit reviewed abstention, a
-  // plan whose provenance did not bind, a research verdict with no answer (the gates
-  // refused this research), and a preflight that never read the account (that is an
-  // evidence failure, not a rule opportunity).
-  // Research can end without an adoptable capital plan in two ways that still leave the
-  // day with a usable judgement: it reported a classified provider/process stop, or it
-  // delivered a direct answer instead of a reviewed plan. Neither is a trading halt —
-  // the active declared rule still computes a deterministic target, and the day cycle's
-  // own readiness, funds, quote, risk, deduplication and reconciliation gates decide
-  // whether it becomes an order. Excluded on purpose: an explicit reviewed abstention, a
-  // plan whose provenance did not bind, a research verdict with no answer (the gates
-  // refused this research), and a preflight that never read the account (that is an
-  // evidence failure, not a rule opportunity).
-  // 2026-11-09: widening this guard to every `needs_review` verdict was tried again and
-  // reverted — it turns exactly 25 safety assertions red (the same experiment as before).
-  // The One Decision Loop needs its OWN trigger on a pending journal decision, not a
-  // relaxed research gate. Do not "fix" the 25 tests to make this pass.
+  // whether it becomes an order. The rule lane never receives `--portfolio-plan`, so a
+  // rejected research plan on disk is never executed.
+  // Excluded on purpose: an explicit reviewed abstention, a plan whose provenance did not
+  // bind (researchPayload present but not accepted), and a preflight that never read the
+  // account (controllerEvidenceStatus — that is an evidence failure, not a rule opportunity).
+  // 2026-12-29 owner decision: the rule lane is independent of a research verdict with no
+  // answer. The 2026-11-09 experiment that widened this guard was blocked by the then
+  // current safety assertions; those assertions have been re-scoped to what they actually
+  // protect (no rejected plan execution, no placement outside the execution gate) instead
+  // of asserting that research failure silences the active rule.
   // A venue whose book could not be synced or reconciled is not usable for placement this
   // run: the account facts a placement needs were never observed. Research already ran on
   // the last known ledger, so the day degrades to maintenance instead of dispatching a
@@ -3991,9 +4142,7 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
       !researchAccepted &&
       researchAbstention === undefined &&
       researchPayload === undefined &&
-      research.controllerEvidenceStatus === undefined &&
-      (researchDelivered !== undefined ||
-        researchChildFailedOnInfrastructure(research.stdout, research.stderr)));
+      research.controllerEvidenceStatus === undefined);
   // A queued intent gets its own run authorization in either lane: the slot attempt already
   // holds `daily-cycle:<date>`, and the execution-safety ledger must not read a deliberate
   // second request as a replay of the first one.
@@ -4200,6 +4349,14 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   // gated on settlement (there must be a new outcome to learn from) but not on
   // nightTuningEnabled: the owner asked for the system to iterate its own paper
   // strategy, and that switch has been off.
+  const backtestSweep =
+    settlement && mode === "night"
+      ? await runBacktestLabStage({ directory, firedAt: attempt.firedAt })
+      : undefined;
+  const relationValidation =
+    settlement && mode === "night"
+      ? await runRelationValidationStage({ directory, firedAt: attempt.firedAt })
+      : undefined;
   const strategyIteration =
     settlement && mode === "night"
       ? await runStrategyIterationStage({ directory, firedAt: attempt.firedAt })
@@ -4419,6 +4576,8 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
     ...(intradayCloseCapture ? { intradayCloseCapture } : {}),
     ...(universeSelection ? { universeSelection } : {}),
     ...(tuningLifecycle ? { tuningLifecycle } : {}),
+    ...(backtestSweep ? { backtestSweep } : {}),
+    ...(relationValidation ? { relationValidation } : {}),
     ...(strategyIteration ? { strategyIteration } : {}),
     ...(nightLearning === undefined ? {} : { nightLearning }),
     ...(settlement?.sampleSource ? { nightSampleSourceRead: settlement.sampleSource } : {}),
@@ -4426,9 +4585,9 @@ async function fire(context: CycleContext, mode: Mode): Promise<boolean> {
   };
 
   if (record.ok) {
-    state.lastSucceeded[mode] = attempt.etDate;
+    state.lastSucceeded[slotKey] = attempt.etDate;
   }
-  state.lastStatus[mode] = record.status;
+  state.lastStatus[slotKey] = record.status;
   state.lastRun = record;
   writeFinanceSchedulerState(directory, state);
   fs.appendFileSync(path.join(directory, RUNS_LOG), `${JSON.stringify(record)}\n`);
@@ -4533,29 +4692,38 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
       // declared venue; both schemas carry `accountId`.
       const venueArg = args[args.indexOf("--venue") + 1] ?? "paper";
       const broker = venueArg === "paper" ? "alpaca" : venueBroker(venueArg);
+      const modeArgIndex = args.indexOf("--moomoo-mode");
+      const moomooModeArg = modeArgIndex >= 0 ? args[modeArgIndex + 1] : undefined;
       const accountId =
         broker === "moomoo"
           ? financeMoomooCyclePolicySchema.parse(policy).accountId
           : financeAlpacaCyclePolicySchema.parse(policy).accountId;
-      const venueLabel = broker === "moomoo" ? venueArg : "alpaca:paper";
+      // Canonical venue label (`moomoo:paper` / `moomoo:live`), never bare `moomoo`: receipts
+      // and readers scope on the broker:mode label. Split form `--venue moomoo --moomoo-mode live`
+      // must not fall back to paper.
+      const venueLabel =
+        broker === "moomoo"
+          ? venueArg === "moomoo:live" || (venueArg === "moomoo" && moomooModeArg === "live")
+            ? "moomoo:live"
+            : "moomoo:paper"
+          : "alpaca:paper";
       const retiredTargets = await readFinanceRetiredIntradayExitTargets(
         context.root.directory,
         accountId,
+        venueLabel,
       );
       const dynamicTargets =
         context.options.intraday?.instrumentSource === "system_universe" &&
         context.options.intraday.strategyContract
           ? await readFinanceDynamicIntradayExitTargets(
               context.root.directory,
-              // Intraday inventory is Alpaca-only, but the live controller's
-              // accountId is moomoo's. Pinning to `parsedPolicy.accountId`
-              // matched nothing, so 18 open lots produced no exit target
-              // (measured 2026-12-06). `null` = whichever account holds the
-              // intraday book at alpaca:paper.
+              // The live controller's accountId is the venue's; `null` = whichever
+              // account holds intraday inventory at this venue.
               null,
               context.options.intraday.scope?.kind === "system_universe"
                 ? context.options.intraday.instruments
                 : [],
+              venueLabel,
             )
           : [];
       const targets = [...retiredTargets, ...dynamicTargets];
@@ -4574,7 +4742,7 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
                   directory: context.root.directory,
                   policy,
                   instruments: [target.instrument],
-                  mode: venueArg === "moomoo:live" ? "live" : "paper",
+                  mode: venueLabel === "moomoo:live" ? "live" : "paper",
                   maxAgeMs: numericExtra(args, "--execution-max-age-ms"),
                 })
               : createFinanceAlpacaCycleController({
@@ -4594,6 +4762,7 @@ export async function runFinanceRetiredIntradayExitTick(context: CycleContext): 
           result = await runFinanceIntradayMonitorTick({
             directory: context.root.directory,
             accountId: exitController.accountId,
+            venue: venueLabel,
             instrument: target.instrument,
             exitOnly: true,
             intervalSeconds: target.contract.intervalSeconds,
@@ -5360,6 +5529,7 @@ async function runTradingTickOnAccountLane(
         const book = await readFinanceIntradayOwnedPositions({
           directory: context.root.directory,
           accountId: context.intradayController.accountId,
+          venue: tickVenueLabel,
           receipts: records.receipts,
         });
         return book.positions.filter((position) => position.quantity > 0).map((p) => p.instrument);
@@ -5384,7 +5554,9 @@ async function runTradingTickOnAccountLane(
           ...(context.intradayController
             ? { accountId: context.intradayController.accountId }
             : {}),
+          venue: tickVenueLabel,
           instrument,
+          muse: true,
           intervalSeconds: context.options.intraday.intervalSeconds,
           feed: context.options.intraday.feed,
           openingRangeBars: context.options.intraday.openingRangeBars,
@@ -5431,6 +5603,18 @@ async function runTradingTickOnAccountLane(
           nowMs: Date.now(),
           intervalSeconds: context.options.intraday.intervalSeconds,
         });
+        // Non-decision statuses used to be silent, which hid a monitor that could not
+        // see its own position (DELL 2026-12-23). Log once per instrument per status.
+        if (isIntradayMonitorDiagnosticStatus(result.status)) {
+          if (lastDiagnosticMonitorStatus.get(instrument) !== result.status) {
+            lastDiagnosticMonitorStatus.set(instrument, result.status);
+            process.stdout.write(
+              `[${new Date().toISOString()}] intraday ${instrument} monitorStatus=${result.status}\n`,
+            );
+          }
+        } else {
+          lastDiagnosticMonitorStatus.delete(instrument);
+        }
         if (
           result.status === "decision_recorded" ||
           result.status === "decision_pending_execution"
@@ -5467,7 +5651,26 @@ async function runTradingTickOnAccountLane(
                 ),
               },
               tradeDecisionReviewer: createIntradayTradeDecisionReviewer(
-                context.options.researchPlan?.ask,
+                [
+                  context.options.researchPlan?.ask,
+                  (() => {
+                    const clock = financeEtClock(new Date());
+                    const inspection = inspectLatestResearchConclusion(
+                      context.root.directory,
+                      clock.date,
+                      financeEtClock(new Date(Date.now() - 86_400_000)).date,
+                      FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS,
+                    );
+                    return inspection.available
+                      ? formatResearchConclusionObjective(inspection)
+                      : undefined;
+                  })(),
+                  readPortalDecisionContext().text,
+                ]
+                  .filter(
+                    (part): part is string => typeof part === "string" && part.trim().length > 0,
+                  )
+                  .join("\n\n") || undefined,
                 {
                   directory: context.root.directory,
                   accountId: context.intradayController.accountId,
@@ -5510,8 +5713,17 @@ async function runTradingTickOnAccountLane(
             const reviewStatus = tradeDecisionReview
               ? `${tradeDecisionReview.status}/${tradeDecisionReview.decision?.decision ?? tradeDecisionReview.failureCode ?? "unknown"}`
               : "not_reached";
+            // The refusal reason lives in the outcome ledger; printing only the model
+            // review status made payment look like the cause for every refusal
+            // (2026-12-24: 924 of 1005 refusals were risk_budget_order_notional_exceeded).
+            const refusalReasons =
+              isObjectRecord(execution.outcome) && Array.isArray(execution.outcome.reasons)
+                ? execution.outcome.reasons
+                    .filter((reason): reason is string => typeof reason === "string")
+                    .join(",")
+                : "";
             process.stdout.write(
-              `[${new Date().toISOString()}] intraday ${instrument} execution=${execution.status} modelReview=${reviewStatus}${tradeDecisionReview ? ` latencyMs=${tradeDecisionReview.latencyMs}` : ""}\n`,
+              `[${new Date().toISOString()}] intraday ${instrument} execution=${execution.status} modelReview=${reviewStatus}${tradeDecisionReview ? ` latencyMs=${tradeDecisionReview.latencyMs}` : ""}${refusalReasons ? ` reasons=${refusalReasons.slice(0, 240)}` : ""}\n`,
             );
           }
         }
@@ -5559,18 +5771,30 @@ async function runTradingTickOnAccountLane(
   }
 }
 
+/** Effective venue after a standing moomoo switch; paper stays RTH-only, live gets 23/5 slots. */
+function effectiveCycleSlots(context: CycleContext) {
+  const args = applyMoomooVenueSwitch(
+    context.options.extraArgs,
+    readMoomooVenueSwitch(context.root.directory),
+  );
+  const index = args.indexOf("--venue");
+  return financeCycleSlotsForVenue(index < 0 ? undefined : args[index + 1]);
+}
+
 function scheduledCycleDue(context: CycleContext): boolean {
   const clock = financeEtClock(new Date());
   const state = readFinanceSchedulerState(context.root.directory);
-  return DEFAULT_FINANCE_CYCLE_SLOTS.some(
+  const slots = effectiveCycleSlots(context);
+  return slots.some(
     (slot) =>
       isFinanceCycleSlotDue(slot, clock, state.lastFired) ||
       // The pending autonomous retry is a due cycle for this guard: the intraday tick must
       // not start an order while the retrying day cycle is about to read the same book.
-      (slot.mode === "day" &&
+      (financeCycleSlotKey(slot) === "day" &&
         clock.minutes >= slot.hour * 60 + slot.minute &&
         financeDayRetryEligibility(state, clock.date, Date.now()).allowed) ||
-      (slot.mode === "day" && readPendingFinanceIntent(context.root.directory) !== undefined),
+      (financeCycleSlotKey(slot) === "day" &&
+        readPendingFinanceIntent(context.root.directory) !== undefined),
   );
 }
 
@@ -5630,6 +5854,29 @@ function resolveFinancePositionMarking(
  * heartbeat: a failed price read is diagnostic degradation, never a reason to hold the trading
  * loop.
  */
+/** Keep the resident process's futu CLI quote + OAuth refresh alive without a new timer. */
+function startFutuQuoteHeartbeatIfDue(context: CycleContext): void {
+  if (context.futuQuoteHeartbeatInFlight || context.signal.aborted) {
+    return;
+  }
+  context.futuQuoteHeartbeatInFlight = true;
+  void runFutuQuoteHeartbeat({ directory: context.root.directory })
+    .then((result) => {
+      context.futuQuoteHeartbeatInFlight = false;
+      if (result.probed && result.state?.status === "error") {
+        process.stderr.write(
+          `futu-quote-heartbeat degraded: ${result.state.error ?? "unknown error"}\n`,
+        );
+      }
+    })
+    .catch((error: unknown) => {
+      context.futuQuoteHeartbeatInFlight = false;
+      process.stderr.write(
+        `futu-quote-heartbeat unavailable: ${error instanceof Error ? error.message : "unknown error"}\n`,
+      );
+    });
+}
+
 function startPositionMarkingIfDue(context: CycleContext): void {
   if (context.positionMarkingInFlight) {
     return;
@@ -5769,7 +6016,7 @@ async function tick(context: CycleContext): Promise<void> {
   // before the fixed slots so a day wake becomes today's attempt and the slot dedupes
   // through the existing lastFired guard instead of firing twice.
   await runDueFinanceWakes(context);
-  for (const slot of DEFAULT_FINANCE_CYCLE_SLOTS) {
+  for (const slot of effectiveCycleSlots(context)) {
     if (context.signal.aborted) {
       break;
     }
@@ -5782,16 +6029,16 @@ async function tick(context: CycleContext): Promise<void> {
     // never be consulted (2026-12-08: the 10:00 ET attempt degraded to maintenance and the
     // session stayed at zero until a human ran the cycle).
     const intentDue =
-      slot.mode === "day" &&
+      financeCycleSlotKey(slot) === "day" &&
       !isFinanceCycleSlotDue(slot, clock, state.lastFired) &&
       readPendingFinanceIntent(context.root.directory) !== undefined;
     const retryDue =
-      slot.mode === "day" &&
+      financeCycleSlotKey(slot) === "day" &&
       !isFinanceCycleSlotDue(slot, clock, state.lastFired) &&
       clock.minutes >= slot.hour * 60 + slot.minute &&
       financeDayRetryEligibility(state, clock.date, Date.now()).allowed;
     if (intentDue || retryDue || isFinanceCycleSlotDue(slot, clock, state.lastFired)) {
-      await fire(context, slot.mode);
+      await fire(context, slot.mode, financeCycleSlotKey(slot));
     }
   }
   // Recovery has its existing bounded child and must not delay an already-due phase.
@@ -5800,6 +6047,7 @@ async function tick(context: CycleContext): Promise<void> {
   // fill. Refresh them here on an interval, in flight, so a slow price source cannot delay the
   // next trading decision.
   startPositionMarkingIfDue(context);
+  startFutuQuoteHeartbeatIfDue(context);
   // Diagnostic provider probes must not hold the resident scheduling loop open. A
   // degraded source may take several bounded timeout batches, but that work is independent
   // of the next scheduler tick and trading decision.
@@ -6590,7 +6838,7 @@ export async function startPremarketResearch(
   root: FinanceStateDir,
   options: SchedulerOptions,
 ): Promise<void> {
-  if (!options.premarketResearchEnabled) {
+  if (!(options.premarketResearchEnabled ?? true)) {
     return;
   }
   const plan = options.researchPlan;
@@ -6598,19 +6846,61 @@ export async function startPremarketResearch(
     return;
   }
   const etDate = financeEtClock(new Date()).date;
-  // The overnight scan asks the day a question. Opt-in: only an ask file that contains
-  // the placeholder is filled, so an operator who never asked for this keeps their text
-  // byte-for-byte and the target extraction from the ask is untouched.
+  // The overnight scan asks the day a question, joined by falsifiable clues mined from our
+  // own scored outcomes. Opt-in: only an ask file that contains the placeholder is filled,
+  // so an operator who never asked for this keeps their text byte-for-byte and the target
+  // extraction from the ask is untouched.
+  const selfClues = buildSelfClues(root.directory, new Date());
+  const plane = await inspectFinanceEvidencePlane(root.directory);
+  const activeRelationCandidates = [...readAlphaLifecycle(root.directory).values()]
+    .filter((entry) => entry.action !== "retired" && entry.kind === "relation_candidate")
+    .map((entry) => ({
+      id: entry.alphaId,
+      kind: "relation_candidate" as const,
+      evidenceSha256: entry.evidenceSha256,
+    }));
+  const alphaLifecycle = reconcileAlphaLifecycle({
+    directory: root.directory,
+    active: [
+      ...selfClues.clues.map((clue) => ({
+        id: clue.id,
+        evidenceSha256: clue.evidenceSha256,
+      })),
+      ...activeRelationCandidates,
+    ],
+    ...(plane.backtest
+      ? {
+          evidencePlane: {
+            dataFingerprint: plane.backtest.dataFingerprint,
+            costBps: plane.backtest.costBps,
+            ...(plane.statistics ? { discoveryAsOf: plane.statistics.asOf } : {}),
+            ...(plane.backtest.recordId ? { backtestRecordId: plane.backtest.recordId } : {}),
+          },
+        }
+      : {}),
+  });
+  try {
+    writeSelfClues(root.directory, selfClues);
+  } catch (error) {
+    process.stderr.write(
+      `self clues not recorded: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
   const composed = composeResearchAskWithOpenQuestions({
     ask: plan.ask,
     opportunities: readLatestWorldOpportunities(root.directory)?.opportunities ?? [],
+    selfClues: selfClues.clues,
   });
   // The day plan is rewritten every tick, before any early return: it is the one place
   // that says which thinking is due and which hand-off is still open. Writing it only
   // when a research run starts would leave it missing exactly when it is needed — on a
   // day whose research already ran.
   // Compute the plan once: the on-disk hand-off and the child's evidence must agree.
-  const thinkingPlan = planFinanceThinkingCycle({ directory: root.directory, at: new Date() });
+  const thinkingPlan = planFinanceThinkingCycle({
+    directory: root.directory,
+    at: new Date(),
+    closedDates: financeClosedDatesFor(new Date()),
+  });
   try {
     fs.writeFileSync(
       path.join(root.directory, `thinking-cycle-${etDate}.json`),
@@ -6648,6 +6938,37 @@ export async function startPremarketResearch(
         steps: thinkingPlan.steps.map((step) => ({ id: step.id, status: step.status })),
       }),
     },
+    ...(() => {
+      // Single discovery pipeline: one artifact, one evidence entry, one freshness rule.
+      // Open questions with falsifiers, never directions or execution authority.
+      const discovery = readOpportunityDiscovery({
+        directory: root.directory,
+        at: premarketAsOf,
+      });
+      return discovery === undefined
+        ? []
+        : [
+            {
+              id: `finance-discovery:${etDate}`,
+              source: "finance-opportunity-discovery",
+              timestamp: premarketAsOf,
+              text: JSON.stringify(discovery),
+            },
+          ];
+    })(),
+    ...(() => {
+      const clues = readSelfClues({ directory: root.directory, at: premarketAsOf });
+      return clues === undefined
+        ? []
+        : [
+            {
+              id: `finance-self-clues:${etDate}`,
+              source: "finance-self-clue-mining",
+              timestamp: premarketAsOf,
+              text: JSON.stringify({ ...clues, alphaLifecycle }),
+            },
+          ];
+    })(),
   ];
   fs.writeFileSync(premarketEvidencePath, `${JSON.stringify(thinkingEvidence, null, 2)}\n`, {
     mode: 0o600,
@@ -6871,9 +7192,21 @@ function inspectFinanceRuntimeIdentity(directory: string) {
   };
 }
 
+function readStatusVenue(directory: string): string | undefined {
+  try {
+    const status = JSON.parse(
+      fs.readFileSync(path.join(directory, "resident-status.json"), "utf8"),
+    ) as { venue?: unknown };
+    return typeof status.venue === "string" ? status.venue : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Date()) {
   const state = readFinanceSchedulerState(root.directory);
   const clock = financeEtClock(at);
+  const marketTradeDate = financeUsEquityTradeDateOfClock(clock);
   const pid = readFinanceSchedulerPid(root.directory);
   const processPresent = pid !== null && financeSchedulerPidPresent(pid);
   const lockPresent = fs.existsSync(path.join(root.directory, FINANCE_SCHEDULER_LOCK));
@@ -6882,6 +7215,9 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
     observedAt: at.toISOString(),
     timezone: FINANCE_MARKET_TZ,
     clock,
+    marketSessionPhase: financeUsEquityMarketPhase(at),
+    marketTradeDate,
+    orderPhaseIssue: financeUsEquityNewRiskPhaseIssue(financeUsEquityPhaseOfClock(clock)),
     root,
     pid,
     processPresent,
@@ -6896,30 +7232,55 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
         : "no_process_observed",
     progress: inspectFinanceSchedulerProgress(root.directory, pid, processPresent, at.getTime()),
     runtimeIdentity: inspectFinanceRuntimeIdentity(root.directory),
+    // Visibility for the approval-seat context: attested LLM conclusion provenance only,
+    // never the deterministic fallback brief and never execution authority.
+    researchConclusion: (() => {
+      const inspection = inspectLatestResearchConclusion(
+        root.directory,
+        clock.date,
+        financeEtClock(new Date(at.getTime() - 86_400_000)).date,
+        FINANCE_RESEARCH_QUOTA_MAX_ATTEMPTS,
+      );
+      return inspection.available
+        ? { available: true as const, ...inspection.provenance }
+        : inspection;
+    })(),
+    alphaLifecycle: (() => {
+      const entries = [...readAlphaLifecycle(root.directory).values()];
+      return {
+        active: entries.filter((entry) => entry.action !== "retired").length,
+        retired: entries.filter((entry) => entry.action === "retired").length,
+        reinstated: entries.filter((entry) => entry.action === "reinstated").length,
+      };
+    })(),
     executionHealthVerified: false,
-    slots: DEFAULT_FINANCE_CYCLE_SLOTS.map((slot) => ({
-      mode: slot.mode,
-      scheduledTime: `${String(slot.hour).padStart(2, "0")}:${String(slot.minute).padStart(2, "0")}`,
-      status:
-        state.lastStatus[slot.mode] === "running" && state.lastFired[slot.mode] !== clock.date
-          ? "reconciliation_required"
-          : state.lastFired[slot.mode] === clock.date
-            ? (state.lastStatus[slot.mode] ??
-              (state.lastSucceeded[slot.mode] === clock.date
-                ? "succeeded"
-                : "attempted_outcome_unknown"))
-            : !FINANCE_TRADING_WEEKDAYS.includes(clock.weekday)
-              ? "outside_schedule"
-              : isFinanceCycleSlotDue(slot, clock, state.lastFired)
-                ? "due_unattempted"
-                : "not_due",
-      researchFailureClass:
-        slot.mode === "day" && isObjectRecord(state.lastRun?.researchFailure)
-          ? String(state.lastRun.researchFailure.failureClass)
-          : null,
-      attemptedDate: state.lastFired[slot.mode] ?? null,
-      succeededDate: state.lastSucceeded[slot.mode] ?? null,
-    })),
+    slots: financeCycleSlotsForVenue(readStatusVenue(root.directory)).map((slot) => {
+      const key = financeCycleSlotKey(slot);
+      return {
+        mode: slot.mode,
+        id: key,
+        scheduledTime: `${String(slot.hour).padStart(2, "0")}:${String(slot.minute).padStart(2, "0")}`,
+        status:
+          state.lastStatus[key] === "running" && state.lastFired[key] !== clock.date
+            ? "reconciliation_required"
+            : state.lastFired[key] === clock.date
+              ? (state.lastStatus[key] ??
+                (state.lastSucceeded[key] === clock.date
+                  ? "succeeded"
+                  : "attempted_outcome_unknown"))
+              : !FINANCE_TRADING_WEEKDAYS.includes(clock.weekday) && slot.phase === undefined
+                ? "outside_schedule"
+                : isFinanceCycleSlotDue(slot, clock, state.lastFired)
+                  ? "due_unattempted"
+                  : "not_due",
+        researchFailureClass:
+          key === "day" && isObjectRecord(state.lastRun?.researchFailure)
+            ? String(state.lastRun.researchFailure.failureClass)
+            : null,
+        attemptedDate: state.lastFired[key] ?? null,
+        succeededDate: state.lastSucceeded[key] ?? null,
+      };
+    }),
     lastRun: state.lastRun
       ? {
           runId: state.lastRun.runId,
@@ -6933,7 +7294,11 @@ export function inspectFinanceSchedulerStatus(root: FinanceStateDir, at = new Da
       : null,
     // The 24-hour thinking cycle: which phase we are in, which step is due, and which
     // hand-off between phases did not happen.
-    thinking: planFinanceThinkingCycle({ directory: root.directory, at }),
+    thinking: planFinanceThinkingCycle({
+      directory: root.directory,
+      at,
+      closedDates: financeClosedDatesFor(at),
+    }),
     // Premarket research runs detached once per ET date, so its state is only visible
     // here if it is read back: attempts, how the last one ended, and whether a quota
     // resume is pending.

@@ -23,13 +23,48 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
  */
 import fs from "node:fs";
 import path from "node:path";
+import {
+  financeEtClock,
+  financeUsEquityPhaseOfClock,
+  type FinanceUsEquityMarketPhase,
+} from "./finance-cycle-schedule.js";
 import type {
   FinanceExecutionFill,
   FinanceExecutionIntent,
   FinanceExecutionProtection,
+  MoomooTradingSession,
 } from "./finance-execution-adapter.js";
 
+export type { MoomooTradingSession } from "./finance-execution-adapter.js";
 export type MoomooExecutionMode = "paper" | "live";
+
+/** Map a 23/5 market phase to moomoo's US order session; closed/pause admits no order. */
+export function financeMoomooSessionForPhase(
+  phase: FinanceUsEquityMarketPhase,
+): MoomooTradingSession | undefined {
+  switch (phase) {
+    case "regular_session":
+      return "rth";
+    case "global_premarket":
+    case "global_afterhours":
+      return "eth";
+    case "global_overnight":
+      return "overnight";
+    case "maintenance_pause":
+    case "closed":
+      return undefined;
+  }
+}
+
+export function financeMoomooSessionForObservation(at: string): MoomooTradingSession | undefined {
+  const timestamp = Date.parse(at);
+  if (!Number.isFinite(timestamp)) {
+    return undefined;
+  }
+  return financeMoomooSessionForPhase(
+    financeUsEquityPhaseOfClock(financeEtClock(new Date(timestamp))),
+  );
+}
 
 /**
  * Interpreter that runs the bridge. Readiness probes use the same resolution.
@@ -149,6 +184,8 @@ export type MoomooOpenOrder = {
   orderType?: "market" | "limit" | "stop" | "stop_limit";
   /** Trigger price for a stop order when the venue reports it. */
   stopPrice?: number;
+  /** Limit price of a stop-limit order when the venue reports it. */
+  limitPrice?: number;
 };
 
 /** The seam every moomoo consumer depends on. Injectable for tests. */
@@ -156,12 +193,13 @@ export interface MoomooBridge {
   placeOrder(intent: FinanceExecutionIntent, signal: AbortSignal): Promise<MoomooOrderResult>;
   /** Cancel one working order and prove its final state. */
   cancelOrder?(orderId: string, signal: AbortSignal): Promise<MoomooOrderResult>;
-  /** Place a GTC sell stop for an existing long position. */
+  /** Place a GTC 23/5-capable sell stop-limit for an existing long position. */
   placeProtection?(
     instrument: string,
     quantity: number,
     stopPrice: number,
     signal: AbortSignal,
+    limitPrice?: number,
   ): Promise<MoomooProtectionOrder>;
   getAccount(signal: AbortSignal): Promise<MoomooAccountSnapshot>;
   getPositions(signal: AbortSignal): Promise<MoomooPosition[]>;
@@ -343,10 +381,17 @@ export class MoomooBridgeClient implements MoomooBridge {
     quantity: number,
     stopPrice: number,
     signal: AbortSignal,
+    limitPrice?: number,
   ): Promise<MoomooProtectionOrder> {
     return (await this.request(
       "place_protection",
-      { instrument, quantity, stopPrice, mode: this.mode },
+      {
+        instrument,
+        quantity,
+        stopPrice,
+        mode: this.mode,
+        ...(limitPrice === undefined ? {} : { limitPrice }),
+      },
       signal,
     )) as MoomooProtectionOrder;
   }
@@ -448,6 +493,7 @@ export const MOOMOO_SUPPORTS_PROTECTIVE_STOPS: Record<MoomooExecutionMode, boole
 export function buildMoomooOrderPayload(intent: FinanceExecutionIntent, mode: MoomooExecutionMode) {
   return {
     instrument: toMoomooCode(intent.instrument),
+    ...(intent.session === undefined ? {} : { session: intent.session }),
     side: intent.side,
     orderType: intent.orderType,
     quantity: intent.quantity,

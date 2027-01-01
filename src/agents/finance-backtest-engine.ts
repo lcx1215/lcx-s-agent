@@ -59,7 +59,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type {
   FinanceMarketCollectionAdapter,
@@ -324,6 +324,7 @@ export type FinanceBacktestVerdict = Readonly<{
  */
 export function judgeFinanceBacktestTrials(
   results: readonly FinanceBacktestTrialResult[],
+  options?: { cumulativeTrials?: number },
 ): FinanceBacktestVerdict {
   if (results.length < 2) {
     throw new Error("judging multiple-testing bias requires at least two trials");
@@ -332,9 +333,16 @@ export function judgeFinanceBacktestTrials(
     item.metric.sharpe > best.metric.sharpe ? item : best,
   );
   const years = winner.dailyReturns.length / 252;
+  // Harvey & Liu (2015): the haircut depends on the number of tests conducted across the
+  // whole research effort, not merely the candidates inside one record. Persisted records
+  // are the durable log; unrecorded manual trials remain outside it and are caveated.
+  const cumulativeTrials = Math.max(
+    results.length,
+    Math.floor(options?.cumulativeTrials ?? results.length),
+  );
   const dsr = deflatedSharpe({
     returns: [...winner.dailyReturns],
-    trials: results.length,
+    trials: cumulativeTrials,
     years,
   });
   const pbo = backtestOverfitProbability({
@@ -343,7 +351,7 @@ export function judgeFinanceBacktestTrials(
   const selectionLikelyNoise = pbo.pbo >= 0.5;
   return Object.freeze({
     winnerTrialId: winner.trialId,
-    trials: results.length,
+    trials: cumulativeTrials,
     years,
     expectedMaxSharpe: dsr.expectedMaxSharpe,
     winnerSharpe: winner.metric.sharpe,
@@ -525,6 +533,8 @@ export async function runFinanceBacktestTrials(params: {
   /** When supplied, every signal's optional `fetch` can reach any registered collection kind. */
   adapters?: readonly FinanceMarketCollectionAdapter[];
   caveats?: readonly string[];
+  /** Total candidate trials in the durable search log including this run (for DSR). */
+  cumulativeTrials?: number;
   now?: () => Date;
 }): Promise<FinanceBacktestRecord> {
   if (params.trials.length === 0) {
@@ -560,7 +570,10 @@ export async function runFinanceBacktestTrials(params: {
       metric: evaluated.metric,
     });
   }
-  const verdict = results.length >= 2 ? judgeFinanceBacktestTrials(results) : undefined;
+  const verdict =
+    results.length >= 2
+      ? judgeFinanceBacktestTrials(results, { cumulativeTrials: params.cumulativeTrials })
+      : undefined;
   const now = (params.now ?? (() => new Date()))();
   return Object.freeze({
     schemaVersion: FINANCE_BACKTEST_RECORD_SCHEMA,
@@ -582,6 +595,11 @@ export async function runFinanceBacktestTrials(params: {
 }
 
 const BACKTEST_RECORDS_SUBDIR = "backtest-records";
+const BACKTEST_TRIAL_LOG = "backtest-trial-log.jsonl";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 /** Persist one record under state/finance/backtest-records/; never overwrites a prior record. */
 export async function appendFinanceBacktestRecord(
@@ -593,6 +611,93 @@ export async function appendFinanceBacktestRecord(
   const path = join(dir, `${record.recordedAt.replace(/[:.]/gu, "-")}-${record.recordId}.json`);
   await writeFile(path, JSON.stringify(record, null, 2), "utf8");
   return path;
+}
+
+/**
+ * Count candidate trials already recorded in the durable backtest log (excluding each record's
+ * benchmark), keyed by (trialId, window) so re-running an unchanged grid does NOT inflate N.
+ *
+ * Naively summing every persisted record makes N grow by one full grid every night until no
+ * candidate can ever clear the deflated-Sharpe bar — a slow-motion research deadlock, not
+ * multiple-testing control. Harvey & Liu (2015) require a judgment on how many distinct tests
+ * were conducted; re-measuring the same candidate on the same window is not a new test.
+ */
+export async function readPersistedBacktestTrialKeys(directory: string): Promise<Set<string>> {
+  const dir = join(directory, BACKTEST_RECORDS_SUBDIR);
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return new Set<string>();
+  }
+  const keys = new Set<string>();
+  for (const entry of entries) {
+    if (!entry.endsWith(".json")) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(await readFile(join(dir, entry), "utf8")) as FinanceBacktestRecord;
+      if (
+        parsed.schemaVersion !== FINANCE_BACKTEST_RECORD_SCHEMA ||
+        !Array.isArray(parsed.trials)
+      ) {
+        continue;
+      }
+      for (const trial of parsed.trials) {
+        if (trial.trialId === parsed.benchmarkTrialId) {
+          continue;
+        }
+        keys.add(`${trial.trialId}|${parsed.fromDate}|${parsed.toDate}`);
+      }
+    } catch {
+      // One malformed file must not erase the rest of the search log.
+    }
+  }
+  // Include exploratory sweeps that did not persist full records, so unlogged manual trials
+  // cannot quietly deflate N (Harvey & Liu 2015).
+  let logRaw: string;
+  try {
+    logRaw = await readFile(join(directory, BACKTEST_TRIAL_LOG), "utf8");
+  } catch {
+    logRaw = "";
+  }
+  for (const line of logRaw.split("\n").filter((item) => item.trim().length > 0)) {
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (isRecord(parsed) && Array.isArray(parsed.trialKeys)) {
+        for (const key of parsed.trialKeys) {
+          if (typeof key === "string") {
+            keys.add(key);
+          }
+        }
+      }
+    } catch {
+      // One malformed line must not erase the rest of the trial log.
+    }
+  }
+  return keys;
+}
+
+/** Log distinct trials from an exploratory sweep without persisting full backtest records. */
+export async function appendExploratoryTrialKeys(
+  directory: string,
+  trialKeys: readonly string[],
+  recordedAt = new Date().toISOString(),
+): Promise<void> {
+  if (trialKeys.length === 0) {
+    return;
+  }
+  await mkdir(directory, { recursive: true });
+  await appendFile(
+    join(directory, BACKTEST_TRIAL_LOG),
+    `${JSON.stringify({ recordedAt, trialKeys: [...new Set(trialKeys)].toSorted() })}\n`,
+    "utf8",
+  );
+}
+
+/** Number of distinct candidate × window trials in the durable backtest log. */
+export async function countPersistedBacktestTrials(directory: string): Promise<number> {
+  return (await readPersistedBacktestTrialKeys(directory)).size;
 }
 
 /** Read every persisted record tagged with `ruleId`, most recent first by `recordedAt`. */
@@ -701,18 +806,28 @@ export function financeBacktestActivationIssue(record: FinanceBacktestRecord): s
       `the record does not show the rule beats its own baseline`
     );
   }
-  // The deflated Sharpe belongs to the verdict winner. Apply it only when that is the trial
-  // being judged; for a non-winner rule trial the benchmark comparison above is the evidence.
-  if (
-    record.verdict &&
-    judgedTrialId === record.verdict.winnerTrialId &&
-    record.verdict.deflatedSharpeRatio < 0.95
-  ) {
-    return (
-      `backtest record ${record.recordId}: deflated Sharpe ratio ` +
-      `${(record.verdict.deflatedSharpeRatio * 100).toFixed(1)}% is below the 95% bar after ` +
-      `correcting for ${record.verdict.trials} trials tried`
-    );
+  // Selection bias applies to the whole search, not only to whichever trial happened to win.
+  // A rule trial that beats the benchmark but is not the family winner must still clear the
+  // same null barrier E[max SR | N] that the deflated Sharpe uses; otherwise the activation
+  // gate can be satisfied by a trial the DSR verdict never tested.
+  if (record.verdict && record.verdict.trials >= 2) {
+    if (trial.metric.sharpe <= record.verdict.expectedMaxSharpe) {
+      return (
+        `backtest record ${record.recordId}: rule trial ${trial.trialId} Sharpe ` +
+        `${trial.metric.sharpe.toFixed(3)} does not clear the selection-bias barrier ` +
+        `${record.verdict.expectedMaxSharpe.toFixed(3)} for ${record.verdict.trials} trials`
+      );
+    }
+    if (
+      judgedTrialId === record.verdict.winnerTrialId &&
+      record.verdict.deflatedSharpeRatio < 0.95
+    ) {
+      return (
+        `backtest record ${record.recordId}: deflated Sharpe ratio ` +
+        `${(record.verdict.deflatedSharpeRatio * 100).toFixed(1)}% is below the 95% bar after ` +
+        `correcting for ${record.verdict.trials} trials tried`
+      );
+    }
   }
   return null;
 }
