@@ -2,7 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { recordedKeys, researchPricedRows, runResearchBatch } from "./finance-research-batch.js";
+import {
+  finnhubNewsItems,
+  recordedKeys,
+  researchPricedRows,
+  runResearchBatch,
+} from "./finance-research-batch.js";
 import {
   activateFinanceStrategyRule,
   declareFinanceStrategyRule,
@@ -318,4 +323,46 @@ it("shares one verified ledger snapshot across default fallback instruments", as
   } finally {
     vi.restoreAllMocks();
   }
+});
+
+describe("finnhubNewsItems", () => {
+  const nowMs = Date.parse("2026-12-25T00:00:00.000Z");
+  const dayMs = 86_400_000;
+
+  it("maps dated headlines to scored items with age in days", () => {
+    const rows = [
+      {
+        datetime: Math.floor((nowMs - 2 * dayMs) / 1000),
+        headline: "Company beats earnings and raises guidance",
+        summary: "Record revenue surge",
+      },
+      {
+        datetime: Math.floor((nowMs - 5 * dayMs) / 1000),
+        headline: "Shares plunge as profit falls and outlook cut",
+        summary: "Weak demand",
+      },
+    ];
+    const items = finnhubNewsItems(rows, nowMs);
+    expect(items).toHaveLength(2);
+    expect(items[0].ageDays).toBeCloseTo(2, 5);
+    expect(items[0].score).toBeGreaterThan(0);
+    expect(items[1].ageDays).toBeCloseTo(5, 5);
+    expect(items[1].score).toBeLessThan(0);
+  });
+
+  it("drops rows without a usable timestamp or without a lexical hit", () => {
+    const rows = [
+      { datetime: null, headline: "Record beat" },
+      { datetime: Math.floor((nowMs - dayMs) / 1000), headline: "Company announces meeting" },
+      { datetime: Math.floor((nowMs + dayMs) / 1000), headline: "Record beat" },
+      { headline: "Record beat" },
+      "not an object",
+    ];
+    expect(finnhubNewsItems(rows, nowMs)).toEqual([]);
+  });
+
+  it("does not emit a neutral zero for an unscored cohort", () => {
+    const items = finnhubNewsItems([], nowMs);
+    expect(items).toEqual([]);
+  });
 });
